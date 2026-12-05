@@ -10,6 +10,7 @@ import {
     buildPartyOptions,
     buildTaxCodeOptions,
     computeJournalBalance,
+    hasPositiveMoney,
     sanitizeDecimalInput,
     type JournalDraftLine,
 } from './helpers';
@@ -87,8 +88,8 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                                 const party = line.party_id ? partiesById.get(line.party_id) : null;
                                 const tax = line.tax_code_id ? taxCodesById.get(line.tax_code_id) : null;
                                 const dim = line.dimension_id ? dimensionsById.get(line.dimension_id) : null;
-                                const hasDebit = line.debit.trim() !== '' && Number(line.debit) !== 0;
-                                const hasCredit = line.credit.trim() !== '' && Number(line.credit) !== 0;
+                                const hasDebit = hasPositiveMoney(line.debit, currency);
+                                const hasCredit = hasPositiveMoney(line.credit, currency);
 
                                 return (
                                     <tr
@@ -351,9 +352,11 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                         <>
                             <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
                             <span className="text-amber-800 dark:text-amber-300">
-                                {balance.differenceMinor !== 0n
-                                    ? `Out of balance by ${formatMoney(balance.difference, currency)} (${balance.differenceMinor > 0n ? 'needs credit' : 'needs debit'})`
-                                    : 'Add at least 2 lines with accounts and amounts'}
+                                {balance.hasIncompleteLine
+                                    ? 'Select an account and non-zero debit or credit for every entered line'
+                                    : balance.differenceMinor !== 0n
+                                      ? `Out of balance by ${formatMoney(balance.difference, currency)} (${balance.differenceMinor > 0n ? 'needs credit' : 'needs debit'})`
+                                      : 'Add at least 2 lines with accounts and amounts'}
                             </span>
                         </>
                     )}
