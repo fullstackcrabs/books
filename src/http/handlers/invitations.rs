@@ -1,6 +1,7 @@
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{Json, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
 use laravel::mail;
 use laravel::prelude::Params;
 use laravel::str::{self, Uuid};
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::handlers::auth::sha256_hex;
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, wants_inertia_or_html};
 use crate::mail::WorkspaceInvitationMailable;
 use crate::models::{User, WorkspaceInvitation, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::{with_admin_context, with_workspace_context};
@@ -31,8 +32,11 @@ struct InvitationDetailsRow {
     workspace_id: Uuid,
     workspace_name: String,
     workspace_slug: String,
+    functional_currency: String,
     email: String,
     role: String,
+    invited_by_name: Option<String>,
+    expires_at: Timestamp,
     is_expired: bool,
     accepted_at: Option<Timestamp>,
     revoked_at: Option<Timestamp>,
@@ -142,15 +146,19 @@ pub async fn store(
     ))
 }
 
-pub async fn show(Params(token): Params<String>) -> laravel::Result<Json<Value>> {
-    let token_hash = sha256_hex(token.trim());
+pub async fn show(inertia: Inertia, Params(token): Params<String>, request: Request) -> laravel::Result<Response> {
+    let is_inertia = wants_inertia_or_html(&request);
+    let raw_token = token.trim().to_string();
+    let token_hash = sha256_hex(&raw_token);
     let row: Option<InvitationDetailsRow> = with_admin_context(async move || {
         db::query!(
             "SELECT wi.id, wi.workspace_id, w.name AS workspace_name, w.slug AS workspace_slug,
-                    wi.email, wi.role, (wi.expires_at <= now()) AS is_expired,
+                    w.functional_currency, wi.email, wi.role, u.name AS invited_by_name,
+                    wi.expires_at, (wi.expires_at <= now()) AS is_expired,
                     wi.accepted_at, wi.revoked_at
              FROM workspace_invitations wi
              INNER JOIN workspaces w ON w.id = wi.workspace_id
+             LEFT JOIN users u ON u.id = wi.invited_by
              WHERE wi.token_hash = {token_hash}"
         )
         .select_one_as()
@@ -159,6 +167,17 @@ pub async fn show(Params(token): Params<String>) -> laravel::Result<Json<Value>>
     .await?;
 
     let Some(row) = row else {
+        if is_inertia {
+            return Ok(inertia
+                .render(
+                    "Invitations/Show",
+                    props! {
+                        invitation => Value::Null,
+                        error => "This invitation link is invalid, expired, or has already been revoked.",
+                    },
+                )
+                .into_response());
+        }
         laravel::abort!(404, "Invitation not found");
     };
 
@@ -172,17 +191,44 @@ pub async fn show(Params(token): Params<String>) -> laravel::Result<Json<Value>>
         "pending"
     };
 
+    if is_inertia {
+        let invitation = json!({
+            "token": raw_token,
+            "email": row.email,
+            "role": row.role,
+            "workspace_name": row.workspace_name,
+            "workspace_slug": row.workspace_slug,
+            "functional_currency": row.functional_currency,
+            "invited_by_name": row.invited_by_name,
+            "expires_at": row.expires_at.to_string(),
+            "status": status,
+        });
+        return Ok(inertia
+            .render(
+                "Invitations/Show",
+                props! {
+                    invitation => invitation,
+                    error => Value::Null,
+                },
+            )
+            .into_response());
+    }
+
     Ok(Json(json!({
         "invitation": {
             "id": row.id,
             "workspace_id": row.workspace_id,
             "workspace_name": row.workspace_name,
             "workspace_slug": row.workspace_slug,
+            "functional_currency": row.functional_currency,
             "email": row.email,
             "role": row.role,
+            "invited_by_name": row.invited_by_name,
+            "expires_at": row.expires_at.to_string(),
             "status": status,
         }
-    })))
+    }))
+    .into_response())
 }
 
 pub async fn accept(auth: Auth<User>, Params(token): Params<String>) -> laravel::Result<Json<Value>> {
@@ -198,10 +244,12 @@ pub async fn accept(auth: Auth<User>, Params(token): Params<String>) -> laravel:
     let outcome: Result<(String, String), (StatusCode, &'static str)> = with_admin_context(async move || {
         let row: Option<InvitationDetailsRow> = db::query!(
             "SELECT wi.id, wi.workspace_id, w.name AS workspace_name, w.slug AS workspace_slug,
-                    wi.email, wi.role, (wi.expires_at <= now()) AS is_expired,
+                    w.functional_currency, wi.email, wi.role, u.name AS invited_by_name,
+                    wi.expires_at, (wi.expires_at <= now()) AS is_expired,
                     wi.accepted_at, wi.revoked_at
              FROM workspace_invitations wi
              INNER JOIN workspaces w ON w.id = wi.workspace_id
+             LEFT JOIN users u ON u.id = wi.invited_by
              WHERE wi.token_hash = {token_hash}"
         )
         .select_one_as()
