@@ -79,31 +79,40 @@ async fn five_role_rbac_policy_matrix_enforces_all_permissions(_app: Application
     assert!(owner.can(WorkspacePolicy::manage_owners, &ws).await?);
     assert!(owner.can(WorkspacePolicy::manage_members, &ws).await?);
     assert!(owner.can(WorkspacePolicy::close_periods, &ws).await?);
+    assert!(owner.can(WorkspacePolicy::draft_journals, &ws).await?);
+    assert!(owner.can(WorkspacePolicy::post_journals, &ws).await?);
 
-    // Admin can manage members/settings/webhooks/COA/periods, but NOT delete workspace or manage owners
+    // Admin can manage members/settings/webhooks/COA/periods and draft/post journals,
+    // but NOT delete workspace or manage owners
     assert!(!admin.can(WorkspacePolicy::delete_workspace, &ws).await?);
     assert!(!admin.can(WorkspacePolicy::manage_owners, &ws).await?);
     assert!(admin.can(WorkspacePolicy::manage_members, &ws).await?);
     assert!(admin.can(WorkspacePolicy::manage_webhooks, &ws).await?);
     assert!(admin.can(WorkspacePolicy::close_periods, &ws).await?);
+    assert!(admin.can(WorkspacePolicy::draft_journals, &ws).await?);
+    assert!(admin.can(WorkspacePolicy::post_journals, &ws).await?);
 
-    // Accountant can manage COA, close periods, void/reverse, post, reconcile, but NOT manage members/settings
+    // Accountant can manage COA, close periods, void/reverse, draft, post, reconcile,
+    // but NOT manage members/settings
     assert!(!accountant.can(WorkspacePolicy::manage_members, &ws).await?);
     assert!(!accountant.can(WorkspacePolicy::manage_settings, &ws).await?);
     assert!(accountant.can(WorkspacePolicy::manage_coa, &ws).await?);
     assert!(accountant.can(WorkspacePolicy::close_periods, &ws).await?);
     assert!(accountant.can(WorkspacePolicy::void_or_reverse_journals, &ws).await?);
+    assert!(accountant.can(WorkspacePolicy::draft_journals, &ws).await?);
     assert!(accountant.can(WorkspacePolicy::post_journals, &ws).await?);
 
-    // Bookkeeper can post journals & reconcile, but NOT manage COA, close periods, or void/reverse
+    // Bookkeeper can draft journals & reconcile, but NOT post journals, manage COA, close periods, or void/reverse
     assert!(!bookkeeper.can(WorkspacePolicy::manage_coa, &ws).await?);
     assert!(!bookkeeper.can(WorkspacePolicy::close_periods, &ws).await?);
     assert!(!bookkeeper.can(WorkspacePolicy::void_or_reverse_journals, &ws).await?);
-    assert!(bookkeeper.can(WorkspacePolicy::post_journals, &ws).await?);
+    assert!(!bookkeeper.can(WorkspacePolicy::post_journals, &ws).await?);
+    assert!(bookkeeper.can(WorkspacePolicy::draft_journals, &ws).await?);
     assert!(bookkeeper.can(WorkspacePolicy::reconcile, &ws).await?);
 
     // Viewer can only view
     assert!(viewer.can(WorkspacePolicy::view, &ws).await?);
+    assert!(!viewer.can(WorkspacePolicy::draft_journals, &ws).await?);
     assert!(!viewer.can(WorkspacePolicy::post_journals, &ws).await?);
     assert!(!viewer.can(WorkspacePolicy::reconcile, &ws).await?);
 

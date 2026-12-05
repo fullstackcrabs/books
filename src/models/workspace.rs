@@ -67,8 +67,12 @@ impl WorkspaceRole {
         matches!(self, Self::Owner | Self::Admin | Self::Accountant)
     }
 
-    pub fn can_post_journals(self) -> bool {
+    pub fn can_draft_journals(self) -> bool {
         matches!(self, Self::Owner | Self::Admin | Self::Accountant | Self::Bookkeeper)
+    }
+
+    pub fn can_post_journals(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin | Self::Accountant)
     }
 
     pub fn can_void_or_reverse_journals(self) -> bool {
@@ -235,6 +239,12 @@ impl WorkspacePolicy {
             .is_some_and(WorkspaceRole::can_close_periods))
     }
 
+    pub async fn draft_journals(user: &User, workspace: &Workspace) -> laravel::Result<bool> {
+        Ok(Self::role_for(user, workspace)
+            .await?
+            .is_some_and(WorkspaceRole::can_draft_journals))
+    }
+
     pub async fn post_journals(user: &User, workspace: &Workspace) -> laravel::Result<bool> {
         Ok(Self::role_for(user, workspace)
             .await?
@@ -258,11 +268,14 @@ impl WorkspacePolicy {
     async fn role_for(user: &User, workspace: &Workspace) -> laravel::Result<Option<WorkspaceRole>> {
         let user_id = user.id as i64;
         let workspace_id = workspace.id;
-        let role: Option<String> = db::query!(
-            "SELECT role FROM workspace_members
-             WHERE workspace_id = {workspace_id} AND user_id = {user_id}"
-        )
-        .scalar()
+        let role: Option<String> = crate::tenancy::with_admin_context(async move || {
+            db::query!(
+                "SELECT role FROM workspace_members
+                 WHERE workspace_id = {workspace_id} AND user_id = {user_id}"
+            )
+            .scalar()
+            .await
+        })
         .await?;
 
         role.map(|r| r.parse::<WorkspaceRole>().map_err(laravel::Error::msg))
