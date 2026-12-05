@@ -79,10 +79,28 @@ where
 
 /// Explicit admin-context transaction for context-free paths (workspace creation,
 /// auth lookups, invitation token validation, seeding).
+///
+/// When `ADMIN_DATABASE_URL` is configured to a distinct `BYPASSRLS` connection,
+/// routes the transaction through the named `admin` connection; otherwise uses the
+/// default connection (preserving `refresh_database()` transaction visibility in tests).
 pub async fn with_admin_context<T, F, Fut>(f: F) -> laravel::Result<T>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = laravel::Result<T>>,
 {
-    db::transaction(async move |_tx| f().await).await
+    let use_named_admin = match (
+        std::env::var("ADMIN_DATABASE_URL").ok(),
+        std::env::var("DATABASE_URL").ok(),
+    ) {
+        (Some(admin), Some(default)) => !admin.is_empty() && admin != default,
+        (Some(admin), None) => !admin.is_empty(),
+        _ => false,
+    };
+
+    if use_named_admin {
+        let admin = db::connection("admin")?;
+        admin.transaction(async move |_tx| f().await).await
+    } else {
+        db::transaction(async move |_tx| f().await).await
+    }
 }

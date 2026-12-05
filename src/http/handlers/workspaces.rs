@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::{CoaPreset, apply_coa_preset, normalize_currency, seed_ph_bir_tax_codes};
 use crate::models::{User, Workspace, WorkspaceMember, WorkspacePolicy, WorkspaceRole};
-use crate::tenancy::{CurrentWorkspace, with_workspace_context};
+use crate::tenancy::{CurrentWorkspace, with_admin_context, with_workspace_context};
 
 #[derive(Deserialize, Validate)]
 #[validate(authenticated)]
@@ -110,9 +110,8 @@ pub async fn store(
     let user_id = user.id as i64;
     let name = input.name.trim().to_string();
 
-    let workspace: Workspace = db::transaction(async move |tx| {
+    let workspace_res: laravel::Result<Workspace> = with_admin_context(async move || {
         let ws: Workspace = db::query!(
-            tx,
             "INSERT INTO workspaces (id, name, slug, functional_currency, timezone, created_by)
              VALUES ({ws_id}, {name}, {slug}, {currency}, {timezone}, {user_id})
              RETURNING id, name, slug, functional_currency, timezone, fiscal_year_start_month,
@@ -123,7 +122,6 @@ pub async fn store(
         .ok_or_else(|| laravel::Error::msg("Failed to create workspace"))?;
 
         db::query!(
-            tx,
             "INSERT INTO workspace_members (id, workspace_id, user_id, role)
              VALUES ({member_id}, {ws_id}, {user_id}, 'owner')"
         )
@@ -137,7 +135,15 @@ pub async fn store(
 
         Ok(ws)
     })
-    .await?;
+    .await;
+
+    let workspace = match workspace_res {
+        Ok(ws) => ws,
+        Err(err) if db::is_unique_violation(&err) => {
+            laravel::abort!(422, "A workspace with this slug already exists");
+        }
+        Err(err) => return Err(err),
+    };
 
     Ok((
         StatusCode::CREATED,
