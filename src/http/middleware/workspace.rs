@@ -2,14 +2,20 @@ use laravel::auth::Auth;
 use laravel::db;
 use laravel::http::{Next, Request, Response, middleware};
 use laravel::prelude::Params;
+use serde::Deserialize;
 
 use crate::models::{User, Workspace, WorkspaceMember, WorkspaceRole};
 use crate::tenancy::CurrentWorkspace;
 
+#[derive(Deserialize)]
+struct WorkspaceSlugParam {
+    slug: String,
+}
+
 #[middleware]
 pub async fn resolve_workspace(
     auth: Auth<User>,
-    Params(slug): Params<String>,
+    Params(WorkspaceSlugParam { slug }): Params<WorkspaceSlugParam>,
     mut request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
