@@ -978,6 +978,10 @@ pub async fn apply_coa_preset_with_options(
     .update()
     .await?;
 
+    if include_ph_tax {
+        seed_ph_bir_tax_codes(workspace_id).await?;
+    }
+
     if let Some(&first_account_id) = created_by_number
         .values()
         .next()
