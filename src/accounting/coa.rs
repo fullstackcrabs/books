@@ -718,6 +718,20 @@ async fn build_preset_plan(
                     fill_subtype_ids.push((existing.id, spec.subtype.to_string()));
                 }
                 resolved_spec_accounts.insert(spec.number, PlannedAccountTarget::Existing(existing.id));
+            } else if let Some(named) = by_name_and_type.get(&(spec.name.to_lowercase(), spec.account_type)) {
+                will_reuse.push(CoaPresetPlannedReuse {
+                    name: named.name.clone(),
+                    account_number: Some(named.account_number.clone()),
+                    matched_by: "name".into(),
+                });
+                if named.subtype.as_deref().is_none_or(|s| s.trim().is_empty()) && !spec.subtype.is_empty() {
+                    will_fill_subtype.push(CoaPresetPlannedFillSubtype {
+                        name: named.name.clone(),
+                        subtype: spec.subtype.to_string(),
+                    });
+                    fill_subtype_ids.push((named.id, spec.subtype.to_string()));
+                }
+                resolved_spec_accounts.insert(spec.number, PlannedAccountTarget::Existing(named.id));
             } else {
                 conflicts.push(CoaPresetConflict {
                     account_number: spec.number.to_string(),
