@@ -320,6 +320,7 @@ impl JournalService {
         }
 
         PeriodCloseService::assert_date_open(workspace_id, input.entry_date).await?;
+        Self::validate_workspace_references(workspace_id, input.party_id, &input.lines).await?;
 
         let resolved_lines = Self::validate_and_resolve_lines(
             workspace_id,
@@ -402,7 +403,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdateDraftInput,
     ) -> laravel::Result<JournalWithLines> {
-        let existing = Self::fetch_header(workspace_id, journal_id).await?;
+        let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg(
                 "Only draft journals can be edited; use amend-by-reversal for posted entries",
@@ -410,6 +411,7 @@ impl JournalService {
         }
 
         PeriodCloseService::assert_date_change_open(workspace_id, existing.entry_date, input.entry_date).await?;
+        Self::validate_workspace_references(workspace_id, input.party_id, &input.lines).await?;
 
         let kind: TransactionKind = existing.transaction_type.parse().map_err(laravel::Error::msg)?;
         let resolved_lines = Self::validate_and_resolve_lines(
@@ -472,7 +474,7 @@ impl JournalService {
     }
 
     pub async fn delete_draft(workspace_id: Uuid, actor_user_id: i64, journal_id: Uuid) -> laravel::Result<()> {
-        let existing = Self::fetch_header(workspace_id, journal_id).await?;
+        let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg("Only draft journals can be deleted"));
         }
@@ -503,7 +505,7 @@ impl JournalService {
         actor_user_id: i64,
         journal_id: Uuid,
     ) -> laravel::Result<JournalWithLines> {
-        let existing = Self::fetch_header(workspace_id, journal_id).await?;
+        let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg(format!(
                 "Cannot post journal with status '{}'",
@@ -515,6 +517,7 @@ impl JournalService {
 
         let lines = Self::fetch_lines(journal_id).await?;
         Self::assert_lines_balanced(&lines)?;
+        Self::assert_line_accounts_active(workspace_id, &lines).await?;
 
         let header = Self::transition_draft_to_posted(workspace_id, journal_id, actor_user_id).await?;
         Ok(JournalWithLines { header, lines })
@@ -525,12 +528,17 @@ impl JournalService {
         actor_user_id: i64,
         journal_id: Uuid,
     ) -> laravel::Result<JournalWithLines> {
-        let existing = Self::fetch_header(workspace_id, journal_id).await?;
+        let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "posted" {
             return Err(laravel::Error::msg(format!(
                 "Only posted journals can be voided (current status: '{}')",
                 existing.status
             )));
+        }
+        if existing.reverses_journal_id.is_some() {
+            return Err(laravel::Error::msg(
+                "Cannot void a reversal journal; post a replacement or new adjustment instead",
+            ));
         }
         if existing.reversed_by_journal_id.is_some() {
             return Err(laravel::Error::msg(
@@ -669,7 +677,7 @@ impl JournalService {
             return Err(laravel::Error::msg("Amendment reason is required"));
         }
 
-        let original = Self::fetch_header(workspace_id, original_id).await?;
+        let original = Self::fetch_header_for_update(workspace_id, original_id).await?;
         if original.status != "posted" {
             return Err(laravel::Error::msg("Only posted journals can be amended by reversal"));
         }
@@ -739,6 +747,7 @@ impl JournalService {
 
         let replacement = if let Some(rep_input) = input.replacement {
             PeriodCloseService::assert_date_open(workspace_id, rep_input.entry_date).await?;
+            Self::validate_workspace_references(workspace_id, rep_input.party_id, &rep_input.lines).await?;
             let resolved_rep = Self::validate_and_resolve_lines(
                 workspace_id,
                 functional_currency,
@@ -970,6 +979,11 @@ impl JournalService {
         }
 
         if require_balanced {
+            if foreign_debits_total <= zero || foreign_debits_total != foreign_credits_total {
+                return Err(laravel::Error::msg(format!(
+                    "Journal is unbalanced in transaction currency ({tx_currency}): debit {foreign_debits_total} != credit {foreign_credits_total}"
+                )));
+            }
             let mut sum_d = zero.clone();
             let mut sum_c = zero.clone();
             for l in &resolved {
@@ -1061,6 +1075,24 @@ impl JournalService {
         Ok(header)
     }
 
+    async fn fetch_header_for_update(workspace_id: Uuid, journal_id: Uuid) -> laravel::Result<JournalHeader> {
+        let header: Option<JournalHeader> = db::query!(
+            "SELECT id, workspace_id, entry_number, entry_date, transaction_type, status,
+                    description, reference, currency_code, party_id,
+                    reverses_journal_id, reversed_by_journal_id,
+                    replaces_journal_id, amendment_reason,
+                    idempotency_key, posted_at, posted_by, voided_at, voided_by,
+                    created_by, created_at, updated_at
+             FROM journal_headers
+             WHERE id = {journal_id} AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+
+        header.ok_or_else(|| laravel::Error::msg("Journal entry not found"))
+    }
+
     async fn fetch_header(workspace_id: Uuid, journal_id: Uuid) -> laravel::Result<JournalHeader> {
         let header: Option<JournalHeader> = db::query!(
             "SELECT id, workspace_id, entry_number, entry_date, transaction_type, status,
@@ -1098,15 +1130,128 @@ impl JournalService {
         let zero = Decimal::from(0_i64);
         let mut sum_d = zero.clone();
         let mut sum_c = zero.clone();
+        let mut sum_fd = zero.clone();
+        let mut sum_fc = zero.clone();
         for l in lines {
             sum_d = (&sum_d + &l.debit).round(MONEY_SCALE);
             sum_c = (&sum_c + &l.credit).round(MONEY_SCALE);
+            sum_fd = (&sum_fd + &l.foreign_debit).round(MONEY_SCALE);
+            sum_fc = (&sum_fc + &l.foreign_credit).round(MONEY_SCALE);
+        }
+        if sum_fd <= zero || sum_fd != sum_fc {
+            return Err(laravel::Error::msg(format!(
+                "Posted journal is unbalanced in foreign currency: debit {sum_fd} != credit {sum_fc}"
+            )));
         }
         if sum_d <= zero || sum_d != sum_c {
             return Err(laravel::Error::msg(format!(
                 "Posted journal is unbalanced: debit {sum_d} != credit {sum_c}"
             )));
         }
+        Ok(())
+    }
+
+    async fn assert_line_accounts_active(workspace_id: Uuid, lines: &[JournalLine]) -> laravel::Result<()> {
+        let unique_ids: Vec<Uuid> = lines
+            .iter()
+            .map(|l| l.account_id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        let rows: Vec<AccountCheckRow> = db::query!(
+            "SELECT id, account_type, is_active
+             FROM accounts
+             WHERE workspace_id = {workspace_id} AND id = ANY({unique_ids})"
+        )
+        .select_as()
+        .await?;
+
+        if rows.len() != unique_ids.len() {
+            return Err(laravel::Error::msg(
+                "One or more journal line accounts do not belong to this workspace",
+            ));
+        }
+        for acct in rows {
+            if !acct.is_active {
+                return Err(laravel::Error::msg(format!(
+                    "Cannot post to inactive account {}",
+                    acct.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn validate_workspace_references(
+        workspace_id: Uuid,
+        header_party_id: Option<Uuid>,
+        lines: &[JournalLineInput],
+    ) -> laravel::Result<()> {
+        let mut party_ids: HashSet<Uuid> = HashSet::new();
+        if let Some(pid) = header_party_id {
+            party_ids.insert(pid);
+        }
+        let mut tax_code_ids: HashSet<Uuid> = HashSet::new();
+        let mut dimension_ids: HashSet<Uuid> = HashSet::new();
+
+        for l in lines {
+            if let Some(pid) = l.party_id {
+                party_ids.insert(pid);
+            }
+            if let Some(tcid) = l.tax_code_id {
+                tax_code_ids.insert(tcid);
+            }
+            if let Some(did) = l.dimension_id {
+                dimension_ids.insert(did);
+            }
+        }
+
+        if !party_ids.is_empty() {
+            let ids: Vec<Uuid> = party_ids.into_iter().collect();
+            let count: i64 = db::query!(
+                "SELECT COUNT(*)::BIGINT FROM parties WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if count as usize != ids.len() {
+                return Err(laravel::Error::msg(
+                    "One or more party references do not belong to this workspace",
+                ));
+            }
+        }
+
+        if !tax_code_ids.is_empty() {
+            let ids: Vec<Uuid> = tax_code_ids.into_iter().collect();
+            let count: i64 = db::query!(
+                "SELECT COUNT(*)::BIGINT FROM tax_codes WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if count as usize != ids.len() {
+                return Err(laravel::Error::msg(
+                    "One or more tax code references do not belong to this workspace",
+                ));
+            }
+        }
+
+        if !dimension_ids.is_empty() {
+            let ids: Vec<Uuid> = dimension_ids.into_iter().collect();
+            let count: i64 = db::query!(
+                "SELECT COUNT(*)::BIGINT FROM dimensions WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if count as usize != ids.len() {
+                return Err(laravel::Error::msg(
+                    "One or more dimension references do not belong to this workspace",
+                ));
+            }
+        }
+
         Ok(())
     }
 
