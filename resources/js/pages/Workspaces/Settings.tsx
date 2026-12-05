@@ -4,13 +4,17 @@ import { Head, router, useForm, usePage } from '@inertiajs/react';
 import {
     Building2,
     Check,
+    ChevronDown,
+    ChevronUp,
     Copy,
     Eye,
     EyeOff,
     FolderGit2,
+    History,
     KeyRound,
     Plus,
     RefreshCw,
+    RotateCcw,
     Settings,
     ShieldCheck,
     Trash2,
@@ -31,6 +35,7 @@ import type {
     AccountOptionSummary,
     CategoryMappingItem,
     SharedProps,
+    WebhookDeliveryItem,
     WebhookEndpointItem,
     WorkspaceApiTokenItem,
     WorkspaceInvitation,
@@ -50,6 +55,8 @@ export interface WorkspaceSettingsProps {
     accounts?: AccountOptionSummary[];
     webhooks?: WebhookEndpointItem[];
     apiTokens?: WorkspaceApiTokenItem[];
+    initialWebhookDeliveries?: Record<string, WebhookDeliveryItem[]>;
+    initialExpandedWebhookId?: string | null;
 }
 
 const MONTHS = [
@@ -73,6 +80,7 @@ const EMPTY_MAPPINGS: CategoryMappingItem[] = [];
 const EMPTY_ACCOUNTS: AccountOptionSummary[] = [];
 const EMPTY_WEBHOOKS: WebhookEndpointItem[] = [];
 const EMPTY_API_TOKENS: WorkspaceApiTokenItem[] = [];
+const EMPTY_DELIVERIES_MAP: Record<string, WebhookDeliveryItem[]> = {};
 
 export default function WorkspaceSettings({
     initialTab = 'general',
@@ -84,6 +92,8 @@ export default function WorkspaceSettings({
     accounts = EMPTY_ACCOUNTS,
     webhooks = EMPTY_WEBHOOKS,
     apiTokens = EMPTY_API_TOKENS,
+    initialWebhookDeliveries = EMPTY_DELIVERIES_MAP,
+    initialExpandedWebhookId = null,
 }: WorkspaceSettingsProps) {
     const { auth, workspace } = usePage<SharedProps>().props;
     const { showToast } = useToast();
@@ -104,6 +114,11 @@ export default function WorkspaceSettings({
     const [tokenBusy, setTokenBusy] = useState(false);
     const [newlyCreatedToken, setNewlyCreatedToken] = useState<{ name: string; plaintext: string } | null>(null);
     const [tokenToRevoke, setTokenToRevoke] = useState<WorkspaceApiTokenItem | null>(null);
+    const [expandedWebhookId, setExpandedWebhookId] = useState<string | null>(initialExpandedWebhookId);
+    const [deliveriesByHook, setDeliveriesByHook] =
+        useState<Record<string, WebhookDeliveryItem[]>>(initialWebhookDeliveries);
+    const [loadingDeliveriesId, setLoadingDeliveriesId] = useState<string | null>(null);
+    const [replayingDeliveryId, setReplayingDeliveryId] = useState<string | null>(null);
 
     const slug = workspace?.slug ?? '';
     const canManage = workspace ? canManageWorkspace(workspace.role) : false;
@@ -332,6 +347,72 @@ export default function WorkspaceSettings({
                 showToast('Webhook deleted', { icon: 'info' });
             },
         });
+    };
+
+    const loadWebhookDeliveries = async (hookId: string) => {
+        if (!slug || !canManage) return;
+        setLoadingDeliveriesId(hookId);
+        try {
+            const res = await fetch(workspacePath(slug, `/webhooks/${hookId}/deliveries`), {
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json' },
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { deliveries?: WebhookDeliveryItem[] };
+            setDeliveriesByHook((prev) => ({
+                ...prev,
+                [hookId]: data.deliveries ?? [],
+            }));
+        } catch {
+            showToast('Could not load webhook deliveries', { icon: 'error' });
+        } finally {
+            setLoadingDeliveriesId(null);
+        }
+    };
+
+    const handleToggleDeliveries = (hookId: string) => {
+        if (!canManage) return;
+        if (expandedWebhookId === hookId) {
+            setExpandedWebhookId(null);
+            return;
+        }
+        setExpandedWebhookId(hookId);
+        if (!deliveriesByHook[hookId]) {
+            void loadWebhookDeliveries(hookId);
+        }
+    };
+
+    const handleReplayDelivery = async (hook: WebhookEndpointItem, delivery: WebhookDeliveryItem) => {
+        if (!slug || !canManage || !hook.is_active || delivery.status === 'pending') return;
+        const hookId = hook.id;
+        const deliveryId = delivery.id;
+        setReplayingDeliveryId(deliveryId);
+        try {
+            const res = await fetch(workspacePath(slug, `/webhooks/${hookId}/deliveries/${deliveryId}/replay`), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { delivery?: WebhookDeliveryItem };
+            if (data.delivery) {
+                const updated = data.delivery;
+                setDeliveriesByHook((prev) => ({
+                    ...prev,
+                    [hookId]: (prev[hookId] ?? []).map((d) => (d.id === deliveryId ? updated : d)),
+                }));
+            } else {
+                await loadWebhookDeliveries(hookId);
+            }
+            showToast('Webhook delivery queued for replay', { icon: 'success' });
+        } catch {
+            showToast('Could not replay webhook delivery', { icon: 'error' });
+        } finally {
+            setReplayingDeliveryId(null);
+        }
     };
 
     const handleCreateApiToken = async (e: FormEvent) => {
@@ -905,6 +986,19 @@ export default function WorkspaceSettings({
                                                     <div className="flex items-center gap-2">
                                                         <button
                                                             type="button"
+                                                            onClick={() => handleToggleDeliveries(hook.id)}
+                                                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                        >
+                                                            <History className="h-3.5 w-3.5" />
+                                                            Deliveries
+                                                            {expandedWebhookId === hook.id ? (
+                                                                <ChevronUp className="h-3 w-3" />
+                                                            ) : (
+                                                                <ChevronDown className="h-3 w-3" />
+                                                            )}
+                                                        </button>
+                                                        <button
+                                                            type="button"
                                                             onClick={() => handleToggleWebhook(hook)}
                                                             className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                                                         >
@@ -958,6 +1052,113 @@ export default function WorkspaceSettings({
                                                             <Eye className="h-3.5 w-3.5" />
                                                         )}
                                                     </button>
+                                                </div>
+                                            )}
+
+                                            {canManage && expandedWebhookId === hook.id && (
+                                                <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
+                                                    <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
+                                                        <span className="text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
+                                                            Recent Deliveries (last 100)
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            disabled={loadingDeliveriesId === hook.id}
+                                                            onClick={() => void loadWebhookDeliveries(hook.id)}
+                                                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-800"
+                                                        >
+                                                            <RefreshCw
+                                                                className={`h-3 w-3 ${loadingDeliveriesId === hook.id ? 'animate-spin' : ''}`}
+                                                            />
+                                                            Refresh
+                                                        </button>
+                                                    </div>
+
+                                                    {loadingDeliveriesId === hook.id && !deliveriesByHook[hook.id] ? (
+                                                        <div className="px-4 py-6 text-center text-xs text-slate-400">
+                                                            Loading delivery history…
+                                                        </div>
+                                                    ) : (deliveriesByHook[hook.id] ?? []).length === 0 ? (
+                                                        <div className="px-4 py-6 text-center text-xs text-slate-400">
+                                                            No deliveries recorded for this endpoint yet.
+                                                        </div>
+                                                    ) : (
+                                                        <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
+                                                            {(deliveriesByHook[hook.id] ?? []).map((d) => {
+                                                                const statusStyle =
+                                                                    d.status === 'delivered'
+                                                                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                                                        : d.status === 'failed'
+                                                                          ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                                                          : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300';
+                                                                return (
+                                                                    <div
+                                                                        key={d.id}
+                                                                        className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                                                                    >
+                                                                        <div className="min-w-0 space-y-0.5">
+                                                                            <div className="flex flex-wrap items-center gap-2">
+                                                                                <code className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                                                                    {d.event_name}
+                                                                                </code>
+                                                                                <span
+                                                                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold capitalize ${statusStyle}`}
+                                                                                >
+                                                                                    {d.status}
+                                                                                </span>
+                                                                                {d.last_http_status != null && (
+                                                                                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                                                                        HTTP {d.last_http_status}
+                                                                                    </span>
+                                                                                )}
+                                                                                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                                                                    · {d.attempt_count}{' '}
+                                                                                    {d.attempt_count === 1
+                                                                                        ? 'attempt'
+                                                                                        : 'attempts'}
+                                                                                </span>
+                                                                                <span className="font-mono text-[11px] text-slate-400">
+                                                                                    ·{' '}
+                                                                                    {(d.delivered_at ?? d.created_at)
+                                                                                        .slice(0, 19)
+                                                                                        .replace('T', ' ')}
+                                                                                </span>
+                                                                            </div>
+                                                                            {d.last_error && (
+                                                                                <p className="truncate font-mono text-[11px] text-red-600 dark:text-red-400">
+                                                                                    {d.last_error}
+                                                                                </p>
+                                                                            )}
+                                                                        </div>
+                                                                        <button
+                                                                            type="button"
+                                                                            disabled={
+                                                                                replayingDeliveryId === d.id ||
+                                                                                !hook.is_active ||
+                                                                                d.status === 'pending'
+                                                                            }
+                                                                            title={
+                                                                                !hook.is_active
+                                                                                    ? 'Resume endpoint before replaying deliveries'
+                                                                                    : d.status === 'pending'
+                                                                                      ? 'Delivery is already queued'
+                                                                                      : 'Replay webhook delivery'
+                                                                            }
+                                                                            onClick={() =>
+                                                                                void handleReplayDelivery(hook, d)
+                                                                            }
+                                                                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                                        >
+                                                                            <RotateCcw className="h-3 w-3" />
+                                                                            {replayingDeliveryId === d.id
+                                                                                ? 'Replaying…'
+                                                                                : 'Replay'}
+                                                                        </button>
+                                                                    </div>
+                                                                );
+                                                            })}
+                                                        </div>
+                                                    )}
                                                 </div>
                                             )}
                                         </div>
