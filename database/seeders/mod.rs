@@ -656,53 +656,450 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
         )
         .await?;
 
-    // November BPI reconciliation — in progress (2 of 3 statement lines matched)
+    // --- November 2026 (22 realistic BPI Checking transactions -> 4-page bank statement) ---
+    let mut nov_stmt_lines: Vec<(StatementLineInput, Option<Uuid>)> = Vec::with_capacity(22);
+
+    // Helper for simple VAT-12 sales/service receipts into BPI Checking
+    type VatSaleSeed<'a> = (
+        &'a str,
+        i8,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Uuid,
+        bool,
+    );
+    let nov_vat_sales: &[VatSaleSeed<'_>] = &[
+        (
+            "demo-ph-2026-11-02-sales",
+            2,
+            "Wholesale merchandise delivery (12% Output VAT)",
+            "SI-2026-1101",
+            "40100",
+            "80000.00",
+            "9600.00",
+            "PESONet Credit — Ayala Retail Group Inc.",
+            ayala,
+            true,
+        ),
+        (
+            "demo-ph-2026-11-11-sales",
+            11,
+            "Wholesale merchandise delivery — Batch 2 (12% Output VAT)",
+            "SI-2026-1104",
+            "40100",
+            "60000.00",
+            "7200.00",
+            "PESONet Credit — Ayala Retail Group Inc.",
+            ayala,
+            true,
+        ),
+        (
+            "demo-ph-2026-11-17-service",
+            17,
+            "Systems integration milestone billing (12% Output VAT)",
+            "SI-2026-1108",
+            "40200",
+            "100000.00",
+            "12000.00",
+            "PESONet Credit — BGC Tech Solutions Corp.",
+            bgc_tech,
+            true,
+        ),
+        (
+            "demo-ph-2026-11-20-sales",
+            20,
+            "Wholesale restock delivery (12% Output VAT)",
+            "SI-2026-1111",
+            "40100",
+            "50000.00",
+            "6000.00",
+            "PESONet Credit — Ayala Retail Group Inc.",
+            ayala,
+            true,
+        ),
+        (
+            "demo-ph-2026-11-25-sales",
+            25,
+            "Late-November wholesale order (12% Output VAT)",
+            "SI-2026-1115",
+            "40100",
+            "70000.00",
+            "8400.00",
+            "PESONet Credit — Ayala Retail Group Inc.",
+            ayala,
+            true,
+        ),
+        (
+            "demo-ph-2026-11-30-service",
+            30,
+            "Month-end managed support retainer (12% Output VAT)",
+            "SI-2026-1120",
+            "40200",
+            "85000.00",
+            "10200.00",
+            "PESONet Credit — BGC Tech Solutions Corp.",
+            bgc_tech,
+            false,
+        ),
+    ];
+
+    for (key, day, desc, ref_no, rev_acct, net_s, vat_s, stmt_desc, party_id, matched) in nov_vat_sales {
+        let gross = dec(net_s)? + dec(vat_s)?;
+        let gross_s = gross.to_string();
+        let j = ctx
+            .seed_journal(
+                key,
+                d(2026, 11, *day)?,
+                TransactionKind::PayIn,
+                desc,
+                Some(ref_no),
+                "PHP",
+                None,
+                Some(*party_id),
+                vec![
+                    ctx.line("10200", &gross_s, "0", None, Some(*party_id), None, Some(dim_sales))?,
+                    ctx.line(rev_acct, "0", net_s, None, Some(*party_id), None, Some(dim_sales))?,
+                    ctx.line(
+                        "21100",
+                        "0",
+                        vat_s,
+                        Some("12% Output VAT"),
+                        Some(*party_id),
+                        Some("VAT-12"),
+                        Some(dim_sales),
+                    )?,
+                ],
+                true,
+            )
+            .await?;
+        nov_stmt_lines.push((
+            StatementLineInput {
+                transaction_date: d(2026, 11, *day)?,
+                description: (*stmt_desc).to_string(),
+                reference: Some((*ref_no).to_string()),
+                amount: gross,
+                external_id: Some(format!("bpi-202611-{day:02}-in")),
+                bbox: None,
+                page: None,
+            },
+            if *matched {
+                Some(find_line_id(&j, bank_acct_id)?)
+            } else {
+                None
+            },
+        ));
+    }
+
+    // Helper for VAT-12 operating/COGS expenses paid via BPI Checking
+    type VatExpenseSeed<'a> = (&'a str, i8, &'a str, &'a str, &'a str, &'a str, &'a str, &'a str, bool);
+    let nov_vat_expenses: &[VatExpenseSeed<'_>] = &[
+        (
+            "demo-ph-2026-11-03-meralco",
+            3,
+            "November commercial electricity bill (12% Input VAT)",
+            "OR-MER-1103",
+            "60400",
+            "15000.00",
+            "1800.00",
+            "Bills Payment — Meralco Commercial",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-04-cogs",
+            4,
+            "Inventory purchase — Batch 1 (12% Input VAT)",
+            "SI-MMD-4410",
+            "50100",
+            "50000.00",
+            "6000.00",
+            "InstaPay — Metro Manila Distributors",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-06-pldt",
+            6,
+            "PLDT Enterprise dedicated fiber internet (12% Input VAT)",
+            "OR-PLDT-1106",
+            "60400",
+            "11000.00",
+            "1320.00",
+            "Auto-Debit — PLDT Enterprise Fiber",
+            false,
+        ),
+        (
+            "demo-ph-2026-11-10-lbc",
+            10,
+            "Provincial freight & courier dispatch (12% Input VAT)",
+            "OR-LBC-8812",
+            "50100",
+            "8000.00",
+            "960.00",
+            "InstaPay — LBC Express Logistics",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-12-supplies",
+            12,
+            "Office stationery & printer toners (12% Input VAT)",
+            "OR-OW-3319",
+            "60100",
+            "10000.00",
+            "1200.00",
+            "BPI Online — Office Warehouse Supplies",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-18-cogs",
+            18,
+            "Inventory purchase — Batch 2 (12% Input VAT)",
+            "SI-MMD-4488",
+            "50100",
+            "40000.00",
+            "4800.00",
+            "InstaPay — Metro Manila Distributors",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-19-globe",
+            19,
+            "Globe Business mobile plans (12% Input VAT)",
+            "OR-GLB-1119",
+            "60400",
+            "5000.00",
+            "600.00",
+            "Auto-Debit — Globe Business Mobile",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-23-lbc",
+            23,
+            "Metro Manila courier & warehouse delivery (12% Input VAT)",
+            "OR-LBC-8904",
+            "50100",
+            "9000.00",
+            "1080.00",
+            "BPI Online — LBC Express Logistics",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-26-cogs",
+            26,
+            "Inventory restock — Batch 3 (12% Input VAT)",
+            "SI-MMD-4520",
+            "50100",
+            "20000.00",
+            "2400.00",
+            "InstaPay — Metro Manila Distributors",
+            true,
+        ),
+        (
+            "demo-ph-2026-11-27-saas",
+            27,
+            "Cloud hosting & workspace software renewals (12% Input VAT)",
+            "OR-CLD-1127",
+            "60400",
+            "6000.00",
+            "720.00",
+            "BPI Online — Cloud & SaaS Subscriptions",
+            false,
+        ),
+    ];
+
+    for (key, day, desc, ref_no, exp_acct, net_s, vat_s, stmt_desc, matched) in nov_vat_expenses {
+        let gross = dec(net_s)? + dec(vat_s)?;
+        let gross_s = gross.to_string();
+        let j = ctx
+            .seed_journal(
+                key,
+                d(2026, 11, *day)?,
+                TransactionKind::PayOut,
+                desc,
+                Some(ref_no),
+                "PHP",
+                None,
+                None,
+                vec![
+                    ctx.line(exp_acct, net_s, "0", None, None, None, Some(dim_ops))?,
+                    ctx.line(
+                        "12000",
+                        vat_s,
+                        "0",
+                        Some("12% Input VAT"),
+                        None,
+                        Some("VAT-12"),
+                        Some(dim_ops),
+                    )?,
+                    ctx.line("10200", "0", &gross_s, None, None, None, Some(dim_ops))?,
+                ],
+                true,
+            )
+            .await?;
+        nov_stmt_lines.push((
+            StatementLineInput {
+                transaction_date: d(2026, 11, *day)?,
+                description: (*stmt_desc).to_string(),
+                reference: Some((*ref_no).to_string()),
+                amount: -gross,
+                external_id: Some(format!("bpi-202611-{day:02}-out")),
+                bbox: None,
+                page: None,
+            },
+            if *matched {
+                Some(find_line_id(&j, bank_acct_id)?)
+            } else {
+                None
+            },
+        ));
+    }
+
+    // Petty cash replenishment & bi-monthly payroll batches
+    let nov_petty = ctx
+        .seed_journal(
+            "demo-ph-2026-11-13-petty",
+            d(2026, 11, 13)?,
+            TransactionKind::Transfer,
+            "November petty cash replenishment from BPI checking",
+            Some("TRF-2026-1113"),
+            "PHP",
+            None,
+            None,
+            vec![
+                ctx.line("10100", "15000.00", "0", None, None, None, Some(dim_ops))?,
+                ctx.line("10200", "0", "15000.00", None, None, None, Some(dim_ops))?,
+            ],
+            true,
+        )
+        .await?;
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 13)?,
+            description: "Cash Withdrawal — Petty Cash Replenishment".to_string(),
+            reference: Some("TRF-2026-1113".to_string()),
+            amount: dec("-15000.00")?,
+            external_id: Some("bpi-202611-13-trf".to_string()),
+            bbox: None,
+            page: None,
+        },
+        Some(find_line_id(&nov_petty, bank_acct_id)?),
+    ));
+
+    let _nov_payroll_1 = ctx
+        .seed_journal(
+            "demo-ph-2026-11-14-payroll",
+            d(2026, 11, 14)?,
+            TransactionKind::PayOut,
+            "Mid-month staff payroll disbursement (Nov 1–15)",
+            Some("PR-2026-11A"),
+            "PHP",
+            None,
+            None,
+            vec![
+                ctx.line("60100", "85000.00", "0", None, None, None, Some(dim_ops))?,
+                ctx.line("10200", "0", "85000.00", None, None, None, Some(dim_ops))?,
+            ],
+            true,
+        )
+        .await?;
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 14)?,
+            description: "BPI BizLink — Mid-Month Payroll Batch".to_string(),
+            reference: Some("PR-2026-11A".to_string()),
+            amount: dec("-85000.00")?,
+            external_id: Some("bpi-202611-14-pay".to_string()),
+            bbox: None,
+            page: None,
+        },
+        None,
+    ));
+
+    let nov_payroll_2 = ctx
+        .seed_journal(
+            "demo-ph-2026-11-28-payroll",
+            d(2026, 11, 28)?,
+            TransactionKind::PayOut,
+            "Month-end staff payroll disbursement (Nov 16–30)",
+            Some("PR-2026-11B"),
+            "PHP",
+            None,
+            None,
+            vec![
+                ctx.line("60100", "85000.00", "0", None, None, None, Some(dim_ops))?,
+                ctx.line("10200", "0", "85000.00", None, None, None, Some(dim_ops))?,
+            ],
+            true,
+        )
+        .await?;
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 28)?,
+            description: "BPI BizLink — Month-End Payroll Batch".to_string(),
+            reference: Some("PR-2026-11B".to_string()),
+            amount: dec("-85000.00")?,
+            external_id: Some("bpi-202611-28-pay".to_string()),
+            bbox: None,
+            page: None,
+        },
+        Some(find_line_id(&nov_payroll_2, bank_acct_id)?),
+    ));
+
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 8)?,
+            description: "PESONet Credit — BGC Tech Solutions Corp.".to_string(),
+            reference: Some("SI-2026-1102".to_string()),
+            amount: dec("224000.00")?,
+            external_id: Some("bpi-202611-01".to_string()),
+            bbox: None,
+            page: None,
+        },
+        Some(find_line_id(&nov_retainer, bank_acct_id)?),
+    ));
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 15)?,
+            description: "Check #00118 — Makati Prime Properties".to_string(),
+            reference: Some("OR-2026-4519".to_string()),
+            amount: dec("-42800.00")?,
+            external_id: Some("bpi-202611-02".to_string()),
+            bbox: None,
+            page: None,
+        },
+        Some(find_line_id(&nov_rent, bank_acct_id)?),
+    ));
+    nov_stmt_lines.push((
+        StatementLineInput {
+            transaction_date: d(2026, 11, 22)?,
+            description: "InstaPay — Reyes & Santos CPA Firm".to_string(),
+            reference: Some("OR-2026-8821".to_string()),
+            amount: dec("-32100.00")?,
+            external_id: Some("bpi-202611-03".to_string()),
+            bbox: None,
+            page: None,
+        },
+        None,
+    ));
+
+    nov_stmt_lines.sort_by_key(|(line, _)| (line.transaction_date, line.external_id.clone()));
+    let nov_opening = dec("686900.00")?;
+    let nov_ending = nov_stmt_lines
+        .iter()
+        .fold(nov_opening.clone(), |acc, (l, _)| acc + l.amount.clone());
+
+    // November BPI reconciliation — in progress (17 of 22 statement lines matched across 4 pages)
     ensure_reconciliation_with_matches(
         ws_id,
         owner_id,
         bpi_fa_id,
         d(2026, 11, 1)?,
         d(2026, 11, 30)?,
-        dec("686900.00")?,
-        dec("836000.00")?,
-        vec![
-            (
-                StatementLineInput {
-                    transaction_date: d(2026, 11, 8)?,
-                    description: "PESONet Credit — BGC Tech Solutions Corp.".to_string(),
-                    reference: Some("SI-2026-1102".to_string()),
-                    amount: dec("224000.00")?,
-                    external_id: Some("bpi-202611-01".to_string()),
-                    bbox: None,
-                    page: None,
-                },
-                Some(find_line_id(&nov_retainer, bank_acct_id)?),
-            ),
-            (
-                StatementLineInput {
-                    transaction_date: d(2026, 11, 15)?,
-                    description: "Check #00118 — Makati Prime Properties".to_string(),
-                    reference: Some("OR-2026-4519".to_string()),
-                    amount: dec("-42800.00")?,
-                    external_id: Some("bpi-202611-02".to_string()),
-                    bbox: None,
-                    page: None,
-                },
-                Some(find_line_id(&nov_rent, bank_acct_id)?),
-            ),
-            (
-                StatementLineInput {
-                    transaction_date: d(2026, 11, 22)?,
-                    description: "InstaPay — Reyes & Santos CPA Firm".to_string(),
-                    reference: Some("OR-2026-8821".to_string()),
-                    amount: dec("-32100.00")?,
-                    external_id: Some("bpi-202611-03".to_string()),
-                    bbox: None,
-                    page: None,
-                },
-                None,
-            ),
-        ],
+        nov_opening,
+        nov_ending,
+        nov_stmt_lines,
         false,
     )
     .await?;
@@ -1516,15 +1913,29 @@ fn render_demo_statement_pages(
         running_balances.push(running.clone());
     }
 
-    let split_at = if lines.len() >= 2 {
-        lines.len().div_ceil(2)
+    let page_slices: Vec<(usize, usize)> = if lines.len() <= 5 {
+        let split_at = if lines.len() >= 2 {
+            lines.len().div_ceil(2)
+        } else {
+            lines.len()
+        };
+        if split_at < lines.len() {
+            vec![(0, split_at), (split_at, lines.len())]
+        } else {
+            vec![(0, lines.len())]
+        }
     } else {
-        lines.len()
-    };
-    let page_slices: Vec<(usize, usize)> = if split_at < lines.len() {
-        vec![(0, split_at), (split_at, lines.len())]
-    } else {
-        vec![(0, lines.len())]
+        // Multi-page layout: 5 lines on page 1 (with header & balance summary), 6 lines per continuation page
+        let mut slices = Vec::new();
+        let page1_end = 5.min(lines.len());
+        slices.push((0, page1_end));
+        let mut idx = page1_end;
+        while idx < lines.len() {
+            let next_end = (idx + 6).min(lines.len());
+            slices.push((idx, next_end));
+            idx = next_end;
+        }
+        slices
     };
     let total_pages = page_slices.len();
 
