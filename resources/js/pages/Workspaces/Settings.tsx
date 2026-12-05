@@ -211,6 +211,15 @@ export default function WorkspaceSettings({
     const handleSaveGeneral = (e: FormEvent) => {
         e.preventDefault();
         if (!slug) return;
+        generalForm.transform((data) => {
+            const month = Number.parseInt(data.fiscal_year_start_month, 10);
+            return {
+                name: data.name,
+                functional_currency: data.functional_currency,
+                timezone: data.timezone,
+                ...(Number.isInteger(month) && month >= 1 && month <= 12 ? { fiscal_year_start_month: month } : {}),
+            };
+        });
         generalForm.patch(workspacePath(slug, '/settings'), {
             preserveScroll: true,
             onSuccess: () => showToast('Workspace settings saved', { icon: 'success' }),
