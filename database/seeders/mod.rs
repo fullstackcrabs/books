@@ -27,20 +27,16 @@ pub async fn seed_demo_workspaces() -> laravel::Result<()> {
         .unwrap_or_else(|| format!("demo-{}", str::uuid()));
     let owner_id = ensure_demo_user("Demo Owner", "demo@books.local", &demo_password).await?;
 
-    let rate_date =
-        Date::new(2026, 12, 1).map_err(|e| laravel::Error::msg(format!("invalid seed date: {e}")))?;
+    let rate_date = Date::new(2026, 12, 1).map_err(|e| laravel::Error::msg(format!("invalid seed date: {e}")))?;
 
     if let Some(ph_ws_id) =
-        ensure_demo_workspace("Manila Trading Co.", "manila-trading", "PHP", "Asia/Manila", owner_id)
-            .await?
+        ensure_demo_workspace("Manila Trading Co.", "manila-trading", "PHP", "Asia/Manila", owner_id).await?
     {
         apply_coa_preset(ph_ws_id, "PHP", CoaPreset::PhilippinesSmb).await?;
         seed_ph_bir_tax_codes(ph_ws_id).await?;
 
-        let usd_to_php =
-            Decimal::from_str("58.50000000").map_err(|e| laravel::Error::msg(e.to_string()))?;
-        ExchangeRateService::upsert_rate(ph_ws_id, "USD", "PHP", usd_to_php, rate_date, "bsp_reference")
-            .await?;
+        let usd_to_php = Decimal::from_str("58.50000000").map_err(|e| laravel::Error::msg(e.to_string()))?;
+        ExchangeRateService::upsert_rate(ph_ws_id, "USD", "PHP", usd_to_php, rate_date, "bsp_reference").await?;
 
         seed_balanced_demo_journal(
             ph_ws_id,
@@ -70,10 +66,8 @@ pub async fn seed_demo_workspaces() -> laravel::Result<()> {
     {
         apply_coa_preset(usd_ws_id, "USD", CoaPreset::GeneralSmallBusiness).await?;
 
-        let php_to_usd =
-            Decimal::from_str("0.01709402").map_err(|e| laravel::Error::msg(e.to_string()))?;
-        ExchangeRateService::upsert_rate(usd_ws_id, "PHP", "USD", php_to_usd, rate_date, "manual")
-            .await?;
+        let php_to_usd = Decimal::from_str("0.01709402").map_err(|e| laravel::Error::msg(e.to_string()))?;
+        ExchangeRateService::upsert_rate(usd_ws_id, "PHP", "USD", php_to_usd, rate_date, "manual").await?;
 
         seed_balanced_demo_journal(
             usd_ws_id,
@@ -132,11 +126,9 @@ async fn ensure_demo_workspace(
     timezone: &str,
     owner_user_id: i64,
 ) -> laravel::Result<Option<Uuid>> {
-    if let Some(existing) = db::query!(
-        "SELECT id, created_by FROM workspaces WHERE slug = {slug}"
-    )
-    .select_one_as::<ExistingWorkspaceRow>()
-    .await?
+    if let Some(existing) = db::query!("SELECT id, created_by FROM workspaces WHERE slug = {slug}")
+        .select_one_as::<ExistingWorkspaceRow>()
+        .await?
     {
         if existing.created_by == Some(owner_user_id) {
             return Ok(Some(existing.id));

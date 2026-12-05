@@ -390,11 +390,7 @@ const PHILIPPINES_TAX_MAPPINGS: &[MappingSpec] = &[
 ];
 
 /// Applies a COA preset idempotently without deleting existing workspace accounts.
-pub async fn apply_coa_preset(
-    workspace_id: Uuid,
-    currency_code: &str,
-    preset: CoaPreset,
-) -> laravel::Result<usize> {
+pub async fn apply_coa_preset(workspace_id: Uuid, currency_code: &str, preset: CoaPreset) -> laravel::Result<usize> {
     let currency = normalize_currency(currency_code)?;
     let include_ph_tax = preset == CoaPreset::PhilippinesSmb;
 
@@ -417,26 +413,10 @@ pub async fn apply_coa_preset(
             id
         } else {
             let id = str::uuid();
-            let bir_income_category = if include_ph_tax {
-                spec.bir_income_category
-            } else {
-                None
-            };
-            let vat_classification = if include_ph_tax {
-                spec.vat_classification
-            } else {
-                None
-            };
-            let is_vat_exempt = if include_ph_tax {
-                spec.is_vat_exempt
-            } else {
-                false
-            };
-            let default_atc_code = if include_ph_tax {
-                spec.default_atc_code
-            } else {
-                None
-            };
+            let bir_income_category = if include_ph_tax { spec.bir_income_category } else { None };
+            let vat_classification = if include_ph_tax { spec.vat_classification } else { None };
+            let is_vat_exempt = if include_ph_tax { spec.is_vat_exempt } else { false };
+            let default_atc_code = if include_ph_tax { spec.default_atc_code } else { None };
 
             db::query!(
                 "INSERT INTO accounts (
