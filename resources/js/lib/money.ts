@@ -118,11 +118,15 @@ export function sumMoney(values: readonly string[], minorUnits = 2): string {
 export function isBalanced(debits: readonly string[], credits: readonly string[], minorUnits = 2): boolean {
     let debitTotal = 0n;
     for (const d of debits) {
-        debitTotal += moneyToMinorUnits(d, minorUnits);
+        const val = moneyToMinorUnits(d, minorUnits);
+        if (val < 0n) return false;
+        debitTotal += val;
     }
     let creditTotal = 0n;
     for (const c of credits) {
-        creditTotal += moneyToMinorUnits(c, minorUnits);
+        const val = moneyToMinorUnits(c, minorUnits);
+        if (val < 0n) return false;
+        creditTotal += val;
     }
     return debitTotal > 0n && debitTotal === creditTotal;
 }
@@ -133,12 +137,20 @@ export function isBalanced(debits: readonly string[], credits: readonly string[]
  */
 export function convertWithRate(amount: string, exchangeRate: string, targetMinorUnits = 2): string {
     const RATE_SCALE = 8;
-    const amountMinor = moneyToMinorUnits(amount, targetMinorUnits, 'foreign amount');
+    const amountScaled = moneyToMinorUnits(amount, RATE_SCALE, 'foreign amount');
     const rateScaled = moneyToMinorUnits(exchangeRate, RATE_SCALE, 'exchange rate');
-    const divisor = 10n ** BigInt(RATE_SCALE);
-    const product = amountMinor * rateScaled;
-    const half = divisor / 2n;
-    const rounded = product >= 0n ? (product + half) / divisor : (product - half) / divisor;
+    const product = amountScaled * rateScaled;
+    const shift = 2 * RATE_SCALE - targetMinorUnits;
+
+    let rounded: bigint;
+    if (shift >= 0) {
+        const divisor = 10n ** BigInt(shift);
+        const half = divisor / 2n;
+        rounded = product >= 0n ? (product + half) / divisor : (product - half) / divisor;
+    } else {
+        rounded = product * 10n ** BigInt(-shift);
+    }
+
     return minorUnitsToMoney(rounded, targetMinorUnits);
 }
 

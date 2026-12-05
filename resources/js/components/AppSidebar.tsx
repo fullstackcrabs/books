@@ -22,7 +22,7 @@ import { OrganizationSwitcher } from '@/components/OrganizationSwitcher';
 import { useSidebar } from '@/components/SidebarContext';
 import { useTheme } from '@/components/ThemeContext';
 import { useIsCompactNav } from '@/hooks/useBreakpoint';
-import { canPostJournals, workspacePath } from '@/types/books';
+import { canDraftJournals, workspacePath } from '@/types/books';
 import type { SharedProps } from '@/types/books';
 
 interface NavItem {
@@ -43,7 +43,7 @@ export function AppSidebar() {
     const [mobileOpen, setMobileOpen] = useState(false);
 
     const slug = workspace?.slug ?? '';
-    const canCreateEntry = workspace ? canPostJournals(workspace.role) : false;
+    const canCreateEntry = workspace ? canDraftJournals(workspace.role) : false;
 
     const accountingItems: NavItem[] = slug
         ? [

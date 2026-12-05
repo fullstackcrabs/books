@@ -156,9 +156,9 @@ export default function InvitationShow({ invitation, error }: InvitationShowProp
                         )}
                         <button
                             type="button"
-                            disabled={acceptForm.processing}
+                            disabled={acceptForm.processing || emailMismatch}
                             onClick={handleAccept}
-                            className="flex h-11 w-full items-center justify-center rounded-xl bg-gradient-to-r from-[#2a9d8f] to-[#1f8a7c] text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:opacity-60"
+                            className="flex h-11 w-full items-center justify-center rounded-xl bg-gradient-to-r from-[#2a9d8f] to-[#1f8a7c] text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
                         >
                             {acceptForm.processing
                                 ? 'Joining workspace...'

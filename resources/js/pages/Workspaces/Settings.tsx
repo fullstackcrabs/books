@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Head, router, useForm, usePage } from '@inertiajs/react';
 import {
@@ -108,6 +108,14 @@ export default function WorkspaceSettings({
         }
         return init;
     });
+
+    useEffect(() => {
+        const next: Record<string, string> = {};
+        for (const item of categoryMappings) {
+            next[item.mapping_key] = item.account_id ?? '';
+        }
+        setMappingDrafts(next);
+    }, [categoryMappings]);
     const [savingMappings, setSavingMappings] = useState(false);
 
     const webhookForm = useForm({
@@ -581,9 +589,11 @@ export default function WorkspaceSettings({
                                         const meta = WORKSPACE_ROLE_META[invite.role];
                                         const inviteUrl =
                                             invite.invite_url ??
-                                            (typeof window !== 'undefined'
-                                                ? `${window.location.origin}/invitations/${invite.token}`
-                                                : `/invitations/${invite.token}`);
+                                            (invite.token
+                                                ? typeof window !== 'undefined'
+                                                    ? `${window.location.origin}/invitations/${invite.token}`
+                                                    : `/invitations/${invite.token}`
+                                                : null);
                                         return (
                                             <div
                                                 key={invite.id}
@@ -605,20 +615,22 @@ export default function WorkspaceSettings({
                                                     </p>
                                                 </div>
                                                 <div className="flex items-center gap-2">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() =>
-                                                            void handleCopyText(invite.id, inviteUrl, 'Invite link')
-                                                        }
-                                                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                                                    >
-                                                        {copiedId === invite.id ? (
-                                                            <Check className="h-3.5 w-3.5 text-emerald-600" />
-                                                        ) : (
-                                                            <Copy className="h-3.5 w-3.5" />
-                                                        )}
-                                                        Copy link
-                                                    </button>
+                                                    {inviteUrl && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                void handleCopyText(invite.id, inviteUrl, 'Invite link')
+                                                            }
+                                                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                        >
+                                                            {copiedId === invite.id ? (
+                                                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                                                            ) : (
+                                                                <Copy className="h-3.5 w-3.5" />
+                                                            )}
+                                                            Copy link
+                                                        </button>
+                                                    )}
                                                     {canManage && (
                                                         <button
                                                             type="button"
@@ -811,6 +823,9 @@ export default function WorkspaceSettings({
                                                     </span>
                                                     <button
                                                         type="button"
+                                                        aria-label={
+                                                            revealed ? 'Hide signing secret' : 'Reveal signing secret'
+                                                        }
                                                         onClick={() =>
                                                             setRevealedSecrets((prev) => ({
                                                                 ...prev,

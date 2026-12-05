@@ -131,5 +131,9 @@ export function canClosePeriod(role: WorkspaceRole | undefined): boolean {
 }
 
 export function canPostJournals(role: WorkspaceRole | undefined): boolean {
+    return role === 'owner' || role === 'admin' || role === 'accountant';
+}
+
+export function canDraftJournals(role: WorkspaceRole | undefined): boolean {
     return role === 'owner' || role === 'admin' || role === 'accountant' || role === 'bookkeeper';
 }
