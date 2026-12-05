@@ -54,37 +54,57 @@ const TYPE_LABEL_MAP: Record<string, AccountType> = {
     'other expenses': 'other_expense',
 };
 
-function parseCsvLine(line: string): string[] {
-    const out: string[] = [];
-    let current = '';
+function parseCsvRecords(content: string): string[][] {
+    const records: string[][] = [];
+    let row: string[] = [];
+    let field = '';
     let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        if (ch === '"') {
-            if (inQuotes && line[i + 1] === '"') {
-                current += '"';
-                i++;
+
+    for (let i = 0; i < content.length; i++) {
+        const ch = content[i];
+        if (inQuotes) {
+            if (ch === '"') {
+                if (content[i + 1] === '"') {
+                    field += '"';
+                    i++;
+                } else {
+                    inQuotes = false;
+                }
             } else {
-                inQuotes = !inQuotes;
+                field += ch;
             }
-        } else if (ch === ',' && !inQuotes) {
-            out.push(current.trim());
-            current = '';
+        } else if (ch === '"') {
+            inQuotes = true;
+        } else if (ch === ',') {
+            row.push(field.trim());
+            field = '';
+        } else if (ch === '\r' || ch === '\n') {
+            if (ch === '\r' && content[i + 1] === '\n') {
+                i++;
+            }
+            row.push(field.trim());
+            if (row.some((cell) => cell.length > 0)) {
+                records.push(row);
+            }
+            row = [];
+            field = '';
         } else {
-            current += ch;
+            field += ch;
         }
     }
-    out.push(current.trim());
-    return out;
+
+    row.push(field.trim());
+    if (row.some((cell) => cell.length > 0)) {
+        records.push(row);
+    }
+
+    return records;
 }
 
 function validateCsvLocally(content: string): ValidationResult {
-    const lines = content
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
+    const records = parseCsvRecords(content);
 
-    if (lines.length <= 1) {
+    if (records.length <= 1) {
         return { total: 0, valid: 0, invalid: 0, rows: [] };
     }
 
@@ -92,8 +112,8 @@ function validateCsvLocally(content: string): ValidationResult {
     let validCount = 0;
     let invalidCount = 0;
 
-    for (let idx = 1; idx < lines.length; idx++) {
-        const cols = parseCsvLine(lines[idx]);
+    for (let idx = 1; idx < records.length; idx++) {
+        const cols = records[idx];
         const [
             name = '',
             accountNumber = '',
@@ -357,7 +377,7 @@ export const ImportCategoriesModal: React.FC<ImportCategoriesModalProps> = ({ is
                     {csvContent && (
                         <div className="mt-4">
                             <p className="tabular-figures text-sm font-medium text-[#2a9d8f]">
-                                File loaded ({Math.max(0, csvContent.trim().split(/\r?\n/).length - 1)} rows)
+                                File loaded ({Math.max(0, parseCsvRecords(csvContent).length - 1)} rows)
                             </p>
                         </div>
                     )}
