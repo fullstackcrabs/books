@@ -633,6 +633,41 @@ async fn financial_reports_point_in_time_balance_sheet_cash_flow_exhaustiveness_
     assert_eq!(fin_json["balanceSheet"]["total_assets"], "24200.00000000");
     assert_eq!(fin_json["cashFlow"]["beginning_cash"], "10000.00000000");
     assert_eq!(fin_json["cashFlow"]["ending_cash"], "19200.00000000");
+    // Blocker 2 regression: Trial Balance on /financials is cumulative as_of `to` (includes Jan 10,000 bank deposit)
+    let tb_rows = fin_json["trialBalance"]["rows"].as_array().expect("tb rows");
+    let bank_tb = tb_rows
+        .iter()
+        .find(|r| r["code"] == "10200")
+        .expect("bank row in cumulative trial balance");
+    assert_eq!(bank_tb["net_balance"], "19200.00000000");
+
+    // Blocker 3 regression: tax control accounts with only out-of-period lines still appear with zero delta
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let march_tax = TaxExportService::tax_summary(ws_id, dt("2026-03-01"), dt("2026-03-31")).await?;
+        assert!(
+            march_tax
+                .control_account_deltas
+                .iter()
+                .any(|c| c.source_key == "output_vat" && c.period_delta == d("0")),
+            "mapped tax control account with out-of-period lines must appear with zero delta"
+        );
+        Ok(())
+    })
+    .await?;
+
+    // Cash flow subtype regression: plural COA subtypes + non-cash accumulated_depreciation
+    assert_eq!(
+        app::accounting::classify_cash_flow_section("asset", Some("fixed_assets")),
+        app::accounting::CashFlowSection::Investing
+    );
+    assert_eq!(
+        app::accounting::classify_cash_flow_section("asset", Some("accumulated_depreciation")),
+        app::accounting::CashFlowSection::Operating
+    );
+    assert_eq!(
+        app::accounting::classify_cash_flow_section("liability", Some("short_term_debt")),
+        app::accounting::CashFlowSection::Financing
+    );
 
     Ok(())
 }
@@ -887,6 +922,20 @@ async fn webhooks_hmac_ssrf_secret_hygiene_outbound_delivery_and_inbound_dedup(
         .await;
     dup_inbound.assert_status(202);
     assert_eq!(dup_inbound.json()["deduplicated"], true);
+
+    // Blocker 1 regression: raw body with non-alphabetical keys and whitespace must pass HMAC verification
+    let raw_non_canonical = format!(
+        "{{\n  \"workspace_id\": \"{ws_id}\",\n  \"data\": {{ \"z\": 1, \"a\": 2 }},\n  \"event_type\": \"tax.filed\",\n  \"event_id\": \"evt_raw_order_001\"\n}}"
+    );
+    let raw_sig = sign_payload("inbound_secret_xyz", Timestamp::now().as_second(), &raw_non_canonical);
+    let raw_ok = app
+        .post("/api/webhooks/inbound/buwiz-forms")
+        .header("content-type", "application/json")
+        .header("x-books-signature", raw_sig)
+        .body(raw_non_canonical)
+        .await;
+    raw_ok.assert_status(202);
+    assert_eq!(raw_ok.json()["deduplicated"], false);
 
     // Also test CreateWebhookEndpointInput SSRF directly at service level
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
