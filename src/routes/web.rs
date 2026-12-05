@@ -70,6 +70,7 @@ pub fn routes(route: &mut Router) {
             route.post("/periods/close", periods::close);
             route.post("/periods/reopen", periods::reopen);
 
+            route.get("/reference", reference::page);
             route.get("/parties", reference::parties_index);
             route.post("/parties", reference::parties_store);
             route.get("/dimensions", reference::dimensions_index);

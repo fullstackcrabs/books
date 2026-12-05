@@ -47,6 +47,14 @@ pub struct FinancialsQuery {
     pub to: Option<String>,
 }
 
+#[laravel::query]
+pub struct TaxSummaryQuery {
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct ApiWorkspaceParam {
     pub workspace: String,
@@ -229,17 +237,31 @@ pub async fn cash_flow(
 
 pub async fn tax_summary(
     auth: Auth<User>,
-    Query(q): Query<PeriodQuery>,
+    inertia: Inertia,
+    Query(q): Query<TaxSummaryQuery>,
     request: Request,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
-    let from = parse_date(&q.from, "from")?;
-    let to = parse_date(&q.to, "to")?;
+    let is_inertia = wants_inertia_or_html(&request);
+    let today = Timestamp::now().to_string()[..10]
+        .parse::<Date>()
+        .map_err(|e| laravel::Error::msg(format!("Failed to parse today date: {e}")))?;
+    let default_from = Date::new(today.year(), today.month(), 1)
+        .map_err(|e| laravel::Error::msg(format!("Invalid month start: {e}")))?;
+
+    let from = match q.from.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => parse_date(raw, "from")?,
+        None => default_from,
+    };
+    let to = match q.to.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => parse_date(raw, "to")?,
+        None => today,
+    };
 
     let ws_id = current.workspace.id;
     let actor_id = Some(user.id as i64);
@@ -250,10 +272,27 @@ pub async fn tax_summary(
     })
     .await;
 
-    match res {
-        Ok(report) => Ok(Json(json!(report))),
+    let report = match res {
+        Ok(report) => report,
         Err(e) => laravel::abort!(422, "{e}"),
+    };
+
+    if is_inertia {
+        let from_str = from.to_string();
+        let to_str = to.to_string();
+        return Ok(inertia
+            .render(
+                "Tax/Summary",
+                props! {
+                    from => from_str,
+                    to => to_str,
+                    taxSummary => report,
+                },
+            )
+            .into_response());
     }
+
+    Ok(Json(json!(report)).into_response())
 }
 
 /// Versioned API endpoint for `buwiz-forms` (`GET /api/v1/workspaces/{workspace}/tax-summary?from=...&to=...`),

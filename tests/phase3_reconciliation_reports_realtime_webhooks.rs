@@ -669,6 +669,44 @@ async fn financial_reports_point_in_time_balance_sheet_cash_flow_exhaustiveness_
         app::accounting::CashFlowSection::Financing
     );
 
+    // Verify M6 Inertia page routes: GET /w/rep-co/reports/tax-summary and GET /w/rep-co/reference
+    let tax_page_resp = app
+        .get("/w/rep-co/reports/tax-summary?from=2026-02-01&to=2026-02-28")
+        .acting_as(&owner)
+        .await;
+    tax_page_resp.assert_status(200);
+    assert_eq!(tax_page_resp.json()["output_vat_total"], "1200.00000000");
+
+    let tax_default_resp = app.get("/w/rep-co/reports/tax-summary").acting_as(&owner).await;
+    tax_default_resp.assert_status(200);
+
+    let ref_page_resp = app
+        .get("/w/rep-co/reference?tab=exchange-rates")
+        .acting_as(&owner)
+        .await;
+    ref_page_resp.assert_status(200);
+    let ref_json = ref_page_resp.json();
+    assert_eq!(ref_json["initialTab"], "exchange-rates");
+    assert!(ref_json["parties"].is_array());
+    assert!(ref_json["dimensions"].is_array());
+    assert!(ref_json["exchangeRates"].is_array());
+
+    // Confirm seeded revenue/other_income accounts never carry EWT ATCs (WC*/WI*)
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let bad_rev_atc: i64 = db::query!(
+            "SELECT COUNT(*) FROM accounts
+             WHERE workspace_id = {ws_id}
+               AND account_type IN ('revenue', 'other_income')
+               AND (default_atc_code LIKE 'WC%' OR default_atc_code LIKE 'WI%')"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        assert_eq!(bad_rev_atc, 0, "revenue accounts must never carry EWT ATC codes");
+        Ok(())
+    })
+    .await?;
+
     Ok(())
 }
 
