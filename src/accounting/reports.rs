@@ -1421,9 +1421,20 @@ impl ReportService {
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let trimmed_start = value.trim_start_matches([' ', '\t']);
+    let starts_with_formula = value.starts_with(['=', '+', '@', '\t', '\r'])
+        || trimmed_start.starts_with(['=', '+', '@'])
+        || ((value.starts_with('-') || trimmed_start.starts_with('-')) && value.trim().parse::<Decimal>().is_err());
+
+    let safe = if starts_with_formula {
+        format!("'{value}")
     } else {
         value.to_string()
+    };
+
+    if safe.contains(',') || safe.contains('"') || safe.contains('\n') || safe.contains('\r') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
     }
 }
