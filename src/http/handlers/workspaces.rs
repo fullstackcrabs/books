@@ -101,11 +101,12 @@ pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
 
 pub async fn store(
     auth: Auth<User>,
-    Valid(input): Valid<CreateWorkspaceInput>,
-) -> laravel::Result<(StatusCode, Json<Value>)> {
+    input: ValidRequest<CreateWorkspaceInput>,
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
+    let is_inertia = input.request().headers().contains_key("x-inertia");
 
     let currency = match normalize_currency(input.functional_currency.as_deref().unwrap_or("PHP")) {
         Ok(code) => code,
@@ -179,13 +180,23 @@ pub async fn store(
         Err(err) => return Err(err),
     };
 
+    if is_inertia {
+        let location = format!("/w/{}", workspace.slug);
+        return Ok((
+            StatusCode::SEE_OTHER,
+            [(laravel::http::header::LOCATION, location)],
+        )
+            .into_response());
+    }
+
     Ok((
         StatusCode::CREATED,
         Json(json!({
             "workspace": workspace,
             "role": WorkspaceRole::Owner,
         })),
-    ))
+    )
+        .into_response())
 }
 
 pub fn wants_inertia_or_html(request: &Request) -> bool {

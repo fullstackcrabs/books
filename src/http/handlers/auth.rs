@@ -1,13 +1,13 @@
 use laravel::auth::Auth;
 use laravel::db;
 use laravel::hash::{self, Password};
-use laravel::http::{IntoResponse, Json, Response, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, header};
 use laravel::inertia::{Inertia, props};
 use laravel::mail;
 use laravel::model::create;
 use laravel::str;
 use laravel::time::Timestamp;
-use laravel::validation::{Valid, Validate};
+use laravel::validation::{ValidRequest, Validate};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::mail::EmailOtpMailable;
 use crate::models::User;
+use crate::tenancy::with_admin_context;
 
 const OTP_TTL_MINUTES: i64 = 10;
 
@@ -87,10 +88,36 @@ pub async fn show_register(inertia: Inertia) -> laravel::Result<Response> {
     Ok(inertia.render("Auth/Register", props! {}).into_response())
 }
 
+fn see_other(location: impl Into<String>) -> Response {
+    (StatusCode::SEE_OTHER, [(header::LOCATION, location.into())]).into_response()
+}
+
+async fn post_auth_destination(user_id: i64) -> laravel::Result<String> {
+    let first_slug: Option<String> = with_admin_context(async move || {
+        db::query!(
+            "SELECT w.slug
+             FROM workspaces w
+             INNER JOIN workspace_members wm ON wm.workspace_id = w.id
+             WHERE wm.user_id = {user_id}
+             ORDER BY w.created_at ASC
+             LIMIT 1"
+        )
+        .scalar()
+        .await
+    })
+    .await?;
+
+    Ok(match first_slug {
+        Some(slug) => format!("/w/{slug}"),
+        None => "/workspaces/create".to_string(),
+    })
+}
+
 pub async fn register(
     auth: Auth<User>,
-    Valid(input): Valid<RegisterInput>,
-) -> laravel::Result<(StatusCode, Json<Value>)> {
+    input: ValidRequest<RegisterInput>,
+) -> laravel::Result<Response> {
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     let user = create!(User {
         name: &input.name,
         email: &input.email,
@@ -99,6 +126,10 @@ pub async fn register(
     .await?;
 
     auth.login(&user).await?;
+
+    if is_inertia {
+        return Ok(see_other("/workspaces/create"));
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -109,10 +140,12 @@ pub async fn register(
                 email: user.email,
             }
         })),
-    ))
+    )
+        .into_response())
 }
 
-pub async fn login(auth: Auth<User>, Valid(input): Valid<LoginInput>) -> laravel::Result<Json<Value>> {
+pub async fn login(auth: Auth<User>, input: ValidRequest<LoginInput>) -> laravel::Result<Response> {
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     auth.attempt(&input.email, &input.password)
         .remember(input.remember)
         .await?;
@@ -122,18 +155,28 @@ pub async fn login(auth: Auth<User>, Valid(input): Valid<LoginInput>) -> laravel
         .await?
         .ok_or_else(|| laravel::Error::msg("Authenticated user missing after login"))?;
 
+    if is_inertia {
+        let dest = post_auth_destination(user.id as i64).await?;
+        return Ok(see_other(dest));
+    }
+
     Ok(Json(json!({
         "user": AuthUserResponse {
             id: user.id,
             name: user.name,
             email: user.email,
         }
-    })))
+    }))
+    .into_response())
 }
 
-pub async fn logout(auth: Auth<User>) -> laravel::Result<Json<Value>> {
+pub async fn logout(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
+    let is_inertia = request.headers().contains_key("x-inertia");
     auth.logout().await?;
-    Ok(Json(json!({ "ok": true })))
+    if is_inertia {
+        return Ok(see_other("/login"));
+    }
+    Ok(Json(json!({ "ok": true })).into_response())
 }
 
 pub async fn me(auth: Auth<User>) -> laravel::Result<Json<Value>> {
@@ -150,7 +193,11 @@ pub async fn me(auth: Auth<User>) -> laravel::Result<Json<Value>> {
     })))
 }
 
-pub async fn request_otp(Valid(input): Valid<OtpRequestInput>) -> laravel::Result<Json<Value>> {
+pub async fn request_otp(
+    inertia: Inertia,
+    input: ValidRequest<OtpRequestInput>,
+) -> laravel::Result<Response> {
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     let email = input.email.trim().to_lowercase();
     let code = generate_six_digit_otp();
     let code_hash = sha256_hex(&format!("{email}:{code}"));
@@ -181,10 +228,25 @@ pub async fn request_otp(Valid(input): Valid<OtpRequestInput>) -> laravel::Resul
     };
     mail::to(&email).send(mailable).await?;
 
+    if is_inertia {
+        return Ok(inertia
+            .render(
+                "Auth/Login",
+                props! {
+                    status => format!("We sent a 6-digit code to {email}."),
+                    otpSent => true,
+                    otpEmail => email,
+                    initialTab => "otp",
+                },
+            )
+            .into_response());
+    }
+
     Ok(Json(json!({
         "sent": true,
         "expires_in_minutes": OTP_TTL_MINUTES
-    })))
+    }))
+    .into_response())
 }
 
 #[derive(laravel::db::FromRow)]
@@ -197,7 +259,11 @@ struct OtpLookupRow {
     consumed_at: Option<Timestamp>,
 }
 
-pub async fn verify_otp(auth: Auth<User>, Valid(input): Valid<OtpVerifyInput>) -> laravel::Result<Json<Value>> {
+pub async fn verify_otp(
+    auth: Auth<User>,
+    input: ValidRequest<OtpVerifyInput>,
+) -> laravel::Result<Response> {
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     let email = input.email.trim().to_lowercase();
     let submitted_hash = sha256_hex(&format!("{email}:{}", input.code.trim()));
 
@@ -287,13 +353,19 @@ pub async fn verify_otp(auth: Auth<User>, Valid(input): Valid<OtpVerifyInput>) -
 
     auth.login(&user).await?;
 
+    if is_inertia {
+        let dest = post_auth_destination(user.id as i64).await?;
+        return Ok(see_other(dest));
+    }
+
     Ok(Json(json!({
         "user": AuthUserResponse {
             id: user.id,
             name: user.name,
             email: user.email,
         }
-    })))
+    }))
+    .into_response())
 }
 
 fn generate_six_digit_otp() -> String {
