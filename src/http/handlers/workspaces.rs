@@ -1,13 +1,15 @@
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{Json, Request, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
 use laravel::prelude::Params;
 use laravel::str::{self, Uuid};
+use laravel::time::{Timestamp, civil::Date};
 use laravel::validation::{Valid, ValidRequest, Validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::accounting::{CoaPreset, apply_coa_preset, normalize_currency, seed_ph_bir_tax_codes};
+use crate::accounting::{CoaPreset, ReportService, apply_coa_preset, normalize_currency, seed_ph_bir_tax_codes};
 use crate::models::{User, Workspace, WorkspaceMember, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::{CurrentWorkspace, with_admin_context, with_workspace_context};
 
@@ -160,25 +162,74 @@ pub async fn store(
     ))
 }
 
-pub async fn show(request: Request) -> laravel::Result<Json<Value>> {
+fn wants_inertia_or_html(request: &Request) -> bool {
+    if request.headers().contains_key("x-inertia") {
+        return true;
+    }
+    request
+        .headers()
+        .get(laravel::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+pub fn shared_workspace_props(current: &CurrentWorkspace) -> (Value, Value) {
+    let workspace = json!({
+        "id": current.workspace.id,
+        "name": current.workspace.name,
+        "slug": current.workspace.slug,
+        "functional_currency": current.workspace.functional_currency,
+        "timezone": current.workspace.timezone,
+        "role": current.role,
+        "closed_through": current.workspace.books_closed_through,
+    });
+    let realtime = json!({
+        "channel": format!("private-workspaces.{}", current.workspace.id),
+    });
+    (workspace, realtime)
+}
+
+pub async fn show(inertia: Inertia, request: Request) -> laravel::Result<Response> {
     let current = current_workspace(&request)?;
     let ws_id = current.workspace.id;
     let user_id = Some(current.member.user_id);
     let role = current.role;
+    let is_inertia = wants_inertia_or_html(&request);
+    let today = Timestamp::now().to_string()[..10]
+        .parse::<Date>()
+        .map_err(|e| laravel::Error::msg(format!("Failed to parse today date: {e}")))?;
 
-    let account_count: i64 = with_workspace_context(ws_id, user_id, role, async move |_ctx| {
-        Ok(db::query!("SELECT COUNT(*) FROM accounts")
+    let (account_count, summary) = with_workspace_context(ws_id, user_id, role, async move |_ctx| {
+        let count = db::query!("SELECT COUNT(*) FROM accounts")
             .scalar::<i64>()
             .await?
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let summary = ReportService::dashboard_summary(ws_id, today).await?;
+        Ok((count, summary))
     })
     .await?;
+
+    if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Dashboard/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    summary => summary,
+                },
+            )
+            .into_response());
+    }
 
     Ok(Json(json!({
         "workspace": current.workspace,
         "role": current.role,
         "account_count": account_count,
-    })))
+        "summary": summary,
+    }))
+    .into_response())
 }
 
 pub async fn members_index(request: Request) -> laravel::Result<Json<Value>> {
@@ -251,7 +302,7 @@ pub async fn members_update_role(
             WorkspaceMember::ensure_not_last_owner(ws_id, member_id).await?;
         }
 
-        db::query!(
+        let updated: WorkspaceMember = db::query!(
             "UPDATE workspace_members
                  SET role = {role_str}, updated_at = now()
                  WHERE id = {member_id}
@@ -259,7 +310,19 @@ pub async fn members_update_role(
         )
         .update_returning_as()
         .await?
-        .ok_or_else(|| laravel::Error::msg("Member not found"))
+        .ok_or_else(|| laravel::Error::msg("Member not found"))?;
+
+        crate::events::MemberUpdated {
+            workspace_id: ws_id,
+            member_user_id: updated.user_id,
+            action: "role_updated".into(),
+            role: Some(updated.role.clone()),
+            occurred_at: crate::events::now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(updated)
     })
     .await?;
 
@@ -309,9 +372,20 @@ pub async fn members_destroy(
             WorkspaceMember::ensure_not_last_owner(ws_id, member_id).await?;
         }
 
+        let removed_user_id = target_member.user_id;
         db::query!("DELETE FROM workspace_members WHERE id = {member_id}")
             .delete()
             .await?;
+
+        crate::events::MemberUpdated {
+            workspace_id: ws_id,
+            member_user_id: removed_user_id,
+            action: "removed".into(),
+            role: None,
+            occurred_at: crate::events::now_iso8601(),
+        }
+        .dispatch()
+        .await?;
         Ok(())
     })
     .await?;

@@ -164,10 +164,15 @@ pub struct Reconciliation {
     pub financial_account_id: Uuid,
     pub statement_start_date: Date,
     pub statement_end_date: Date,
+    pub beginning_balance: Decimal,
     pub statement_ending_balance: Decimal,
+    pub cleared_balance: Option<Decimal>,
+    pub uncleared_total: Option<Decimal>,
     pub status: String,
     pub completed_at: Option<Timestamp>,
     pub completed_by: Option<i64>,
+    pub reopened_at: Option<Timestamp>,
+    pub reopened_by: Option<i64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -182,6 +187,7 @@ pub struct StatementLine {
     pub reference: Option<String>,
     pub amount: Decimal,
     pub external_id: Option<String>,
+    pub is_ignored: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

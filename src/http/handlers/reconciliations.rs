@@ -1,0 +1,728 @@
+use std::collections::HashMap;
+
+use laravel::auth::{Auth, Authorizable};
+use laravel::db;
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
+use laravel::numeric::Decimal;
+use laravel::prelude::Params;
+use laravel::str::Uuid;
+use laravel::time::{Timestamp, civil::Date};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::accounting::{
+    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationService,
+    StatementLineInput, UpdateFinancialAccountInput, parse_strict_decimal,
+};
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
+use crate::models::{User, WorkspacePolicy};
+use crate::tenancy::with_workspace_context;
+
+#[derive(Deserialize)]
+pub struct WorkspaceIdParam {
+    #[allow(dead_code)]
+    slug: String,
+    id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceRecLineParam {
+    #[allow(dead_code)]
+    slug: String,
+    id: Uuid,
+    line_id: Uuid,
+}
+
+#[derive(Deserialize)]
+struct CreateFinancialAccountPayload {
+    account_id: Uuid,
+    name: String,
+    #[serde(default)]
+    institution_name: Option<String>,
+    #[serde(default)]
+    account_mask: Option<String>,
+    account_kind: String,
+    #[serde(default)]
+    currency_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateFinancialAccountPayload {
+    #[serde(default)]
+    account_id: Option<Uuid>,
+    name: String,
+    #[serde(default)]
+    institution_name: Option<String>,
+    #[serde(default)]
+    account_mask: Option<String>,
+    #[serde(default)]
+    is_active: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CreateReconciliationPayload {
+    financial_account_id: Uuid,
+    statement_start_date: String,
+    statement_end_date: String,
+    #[serde(default)]
+    beginning_balance: Option<String>,
+    statement_ending_balance: String,
+}
+
+#[derive(Deserialize)]
+struct StatementLinePayload {
+    transaction_date: String,
+    description: String,
+    #[serde(default)]
+    reference: Option<String>,
+    amount: String,
+    #[serde(default)]
+    external_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AddStatementLinesPayload {
+    lines: Vec<StatementLinePayload>,
+}
+
+#[derive(Deserialize)]
+struct MatchLinePayload {
+    journal_line_ids: Vec<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct IgnoreLinePayload {
+    ignored: bool,
+}
+
+#[derive(Deserialize)]
+struct ReopenReconciliationPayload {
+    reason: String,
+}
+
+fn parse_date(raw: &str, field: &str) -> laravel::Result<Date> {
+    raw.trim()
+        .parse::<Date>()
+        .map_err(|e| laravel::Error::msg(format!("Invalid {field} '{raw}': {e}")))
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Result<T> {
+    let raw: Value = request.json()?;
+    match serde_json::from_value(raw) {
+        Ok(v) => Ok(v),
+        Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
+    }
+}
+
+fn map_domain_err<T>(res: laravel::Result<T>) -> laravel::Result<T> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("not found") || msg.contains("Not found") {
+                laravel::abort!(404, "{msg}");
+            }
+            laravel::abort!(422, "{msg}");
+        }
+    }
+}
+
+pub async fn financial_accounts_index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let accounts = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        FinancialAccountService::list(ws_id).await
+    })
+    .await?;
+
+    Ok(Json(json!({ "financial_accounts": accounts })))
+}
+
+pub async fn financial_accounts_store(
+    auth: Auth<User>,
+    request: Request,
+) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+    let payload: CreateFinancialAccountPayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let func_ccy = current.workspace.functional_currency.clone();
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let input = CreateFinancialAccountInput {
+        account_id: payload.account_id,
+        name: payload.name,
+        institution_name: payload.institution_name,
+        account_mask: payload.account_mask,
+        account_kind: payload.account_kind,
+        currency_code: payload.currency_code,
+    };
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        FinancialAccountService::create(ws_id, &func_ccy, input).await
+    })
+    .await;
+
+    let created = map_domain_err(res)?;
+    Ok((StatusCode::CREATED, Json(json!({ "financial_account": created }))))
+}
+
+pub async fn financial_accounts_update(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+    let payload: UpdateFinancialAccountPayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let input = UpdateFinancialAccountInput {
+        account_id: payload.account_id,
+        name: payload.name,
+        institution_name: payload.institution_name,
+        account_mask: payload.account_mask,
+        is_active: payload.is_active,
+    };
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        FinancialAccountService::update(ws_id, id, input).await
+    })
+    .await;
+
+    let updated = map_domain_err(res)?;
+    Ok(Json(json!({ "financial_account": updated })))
+}
+
+fn wants_inertia_or_html(request: &Request) -> bool {
+    if request.headers().contains_key("x-inertia") {
+        return true;
+    }
+    request
+        .headers()
+        .get(laravel::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let is_inertia = wants_inertia_or_html(&request);
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let (reconciliations, financial_accounts, live_balances) =
+        with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+            let recs = ReconciliationService::list(ws_id, None).await?;
+            let fas = FinancialAccountService::list(ws_id).await?;
+            let mut live: HashMap<Uuid, (Decimal, Decimal)> = HashMap::new();
+            for r in &recs {
+                if r.status == "in_progress"
+                    && let Ok(detail) = ReconciliationService::get_detail(ws_id, r.id).await
+                {
+                    live.insert(r.id, (detail.cleared_balance, detail.difference));
+                }
+            }
+            Ok((recs, fas, live))
+        })
+        .await?;
+
+    if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        let fa_map: HashMap<Uuid, &crate::models::FinancialAccount> =
+            financial_accounts.iter().map(|fa| (fa.id, fa)).collect();
+        let rec_summaries: Vec<Value> = reconciliations
+            .iter()
+            .map(|r| {
+                let fa = fa_map.get(&r.financial_account_id);
+                let (cleared, diff) = if let Some((c, d)) = live_balances.get(&r.id) {
+                    (c.clone(), d.clone())
+                } else {
+                    let c = r.cleared_balance.clone().unwrap_or_else(|| r.beginning_balance.clone());
+                    let d = r.statement_ending_balance.clone() - c.clone();
+                    (c, d)
+                };
+                json!({
+                    "id": r.id,
+                    "financial_account_id": r.financial_account_id,
+                    "financial_account_name": fa.map(|f| f.name.as_str()).unwrap_or("Account"),
+                    "account_kind": fa.map(|f| f.account_kind.as_str()).unwrap_or("bank"),
+                    "currency_code": fa.map(|f| f.currency_code.as_str()).unwrap_or(&current.workspace.functional_currency),
+                    "statement_start_date": r.statement_start_date.to_string(),
+                    "statement_end_date": r.statement_end_date.to_string(),
+                    "statement_ending_balance": r.statement_ending_balance,
+                    "cleared_balance": cleared,
+                    "difference": diff,
+                    "status": r.status,
+                    "completed_at": r.completed_at.map(|t| t.to_string()),
+                })
+            })
+            .collect();
+
+        let fa_options: Vec<Value> = financial_accounts
+            .iter()
+            .filter(|fa| fa.is_active)
+            .map(|fa| {
+                json!({
+                    "id": fa.id,
+                    "account_id": fa.account_id,
+                    "name": fa.name,
+                    "institution_name": fa.institution_name,
+                    "account_mask": fa.account_mask,
+                    "account_kind": fa.account_kind,
+                    "currency_code": fa.currency_code,
+                })
+            })
+            .collect();
+
+        let year: i32 = Timestamp::now().to_string()[..4].parse().unwrap_or(2026);
+        return Ok(inertia
+            .render(
+                "Reconciliations/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    reconciliations => rec_summaries,
+                    financialAccounts => fa_options,
+                    year => year,
+                },
+            )
+            .into_response());
+    }
+
+    Ok(Json(json!({ "reconciliations": reconciliations })).into_response())
+}
+
+pub async fn show(
+    auth: Auth<User>,
+    inertia: Inertia,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let is_inertia = wants_inertia_or_html(&request);
+    let ws_id = current.workspace.id;
+    let ws_currency = current.workspace.functional_currency.clone();
+    let ws_currency_inner = ws_currency.clone();
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    #[derive(db::FromRow)]
+    struct ReconLedgerRow {
+        journal_line_id: Uuid,
+        journal_id: Uuid,
+        entry_number: String,
+        entry_date: Date,
+        description: String,
+        reference: Option<String>,
+        party_name: Option<String>,
+        debit: Decimal,
+        credit: Decimal,
+        foreign_debit: Decimal,
+        foreign_credit: Decimal,
+    }
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        let detail = ReconciliationService::get_detail(ws_id, id).await?;
+        let fa_id = detail.reconciliation.financial_account_id;
+        let fa: crate::models::FinancialAccount = db::query!(
+            "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
+                    account_kind, currency_code, is_active, created_at, updated_at
+             FROM financial_accounts
+             WHERE id = {fa_id} AND workspace_id = {ws_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Financial account not found"))?;
+
+        let acct_id = fa.account_id;
+        let normal_balance: String =
+            db::query!("SELECT normal_balance FROM accounts WHERE id = {acct_id} AND workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or_else(|| "debit".into());
+
+        let end_date = detail.reconciliation.statement_end_date;
+        let rec_id = detail.reconciliation.id;
+        let foreign_ccy_filter = (fa.currency_code != ws_currency_inner).then(|| fa.currency_code.clone());
+        let ledger_rows: Vec<ReconLedgerRow> = if let Some(ccy) = foreign_ccy_filter {
+            db::query!(
+                "SELECT jl.id AS journal_line_id,
+                        jh.id AS journal_id,
+                        jh.entry_number,
+                        jh.entry_date,
+                        COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
+                        jh.reference,
+                        p.name AS party_name,
+                        jl.debit,
+                        jl.credit,
+                        jl.foreign_debit,
+                        jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {ws_id}
+                   AND jl.account_id = {acct_id}
+                   AND jl.currency_code = {ccy}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {end_date}
+                   AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
+                 ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
+            )
+            .select_as()
+            .await?
+        } else {
+            db::query!(
+                "SELECT jl.id AS journal_line_id,
+                        jh.id AS journal_id,
+                        jh.entry_number,
+                        jh.entry_date,
+                        COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
+                        jh.reference,
+                        p.name AS party_name,
+                        jl.debit,
+                        jl.credit,
+                        jl.foreign_debit,
+                        jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {ws_id}
+                   AND jl.account_id = {acct_id}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {end_date}
+                   AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
+                 ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
+            )
+            .select_as()
+            .await?
+        };
+
+        Ok((detail, fa, normal_balance, ledger_rows))
+    })
+    .await;
+
+    let (detail, fa, normal_balance, ledger_rows) = map_domain_err(res)?;
+    let use_foreign = fa.currency_code != ws_currency;
+
+    let ledger_lines: Vec<Value> = ledger_rows
+        .into_iter()
+        .map(|row| {
+            let (d, c) = if use_foreign {
+                (row.foreign_debit, row.foreign_credit)
+            } else {
+                (row.debit, row.credit)
+            };
+            let signed = if normal_balance == "credit" {
+                c.clone() - d.clone()
+            } else {
+                d.clone() - c.clone()
+            };
+            json!({
+                "journal_line_id": row.journal_line_id,
+                "journal_id": row.journal_id,
+                "entry_number": row.entry_number,
+                "entry_date": row.entry_date.to_string(),
+                "description": row.description,
+                "reference": row.reference,
+                "party_name": row.party_name,
+                "debit": d,
+                "credit": c,
+                "signed_amount": signed,
+            })
+        })
+        .collect();
+
+    if is_inertia {
+        let matched_stmt_ids: std::collections::HashSet<Uuid> =
+            detail.matches.iter().map(|m| m.statement_line_id).collect();
+        let stmt_lines: Vec<Value> = detail
+            .statement_lines
+            .iter()
+            .map(|sl| {
+                let status = if sl.is_ignored {
+                    "ignored"
+                } else if matched_stmt_ids.contains(&sl.id) {
+                    "matched"
+                } else {
+                    "unmatched"
+                };
+                json!({
+                    "id": sl.id,
+                    "reconciliation_id": sl.reconciliation_id,
+                    "transaction_date": sl.transaction_date.to_string(),
+                    "description": sl.description,
+                    "reference": sl.reference,
+                    "amount": sl.amount,
+                    "external_id": sl.external_id,
+                    "status": status,
+                })
+            })
+            .collect();
+
+        let rec = &detail.reconciliation;
+        let reconciliation_prop = json!({
+            "id": rec.id,
+            "financial_account_id": rec.financial_account_id,
+            "financial_account_name": fa.name,
+            "account_kind": fa.account_kind,
+            "currency_code": fa.currency_code,
+            "statement_start_date": rec.statement_start_date.to_string(),
+            "statement_end_date": rec.statement_end_date.to_string(),
+            "opening_balance": rec.beginning_balance,
+            "statement_ending_balance": rec.statement_ending_balance,
+            "cleared_balance": detail.cleared_balance,
+            "difference": detail.difference,
+            "status": rec.status,
+            "completed_at": rec.completed_at.map(|t| t.to_string()),
+            "statement_lines": stmt_lines,
+            "ledger_lines": ledger_lines,
+            "matches": detail.matches,
+        });
+
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Reconciliations/Show",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    reconciliation => reconciliation_prop,
+                },
+            )
+            .into_response());
+    }
+
+    let mut payload = json!(detail);
+    payload["ledger_lines"] = Value::Array(ledger_lines);
+    Ok(Json(payload).into_response())
+}
+
+pub async fn store(auth: Auth<User>, request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+    let payload: CreateReconciliationPayload = parse_json(&request)?;
+
+    let start = map_domain_err(parse_date(&payload.statement_start_date, "statement_start_date"))?;
+    let end = map_domain_err(parse_date(&payload.statement_end_date, "statement_end_date"))?;
+    let beginning = match payload.beginning_balance.as_deref() {
+        Some(raw) => Some(map_domain_err(parse_strict_decimal(raw))?),
+        None => None,
+    };
+    let ending = map_domain_err(parse_strict_decimal(&payload.statement_ending_balance))?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+    let input = CreateReconciliationInput {
+        financial_account_id: payload.financial_account_id,
+        statement_start_date: start,
+        statement_end_date: end,
+        beginning_balance: beginning,
+        statement_ending_balance: ending,
+    };
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::create(ws_id, input).await
+    })
+    .await;
+
+    let created = map_domain_err(res)?;
+    Ok((StatusCode::CREATED, Json(json!({ "reconciliation": created }))))
+}
+
+pub async fn add_statement_lines(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+    let payload: AddStatementLinesPayload = parse_json(&request)?;
+
+    let mut lines = Vec::with_capacity(payload.lines.len());
+    for l in payload.lines {
+        lines.push(StatementLineInput {
+            transaction_date: map_domain_err(parse_date(&l.transaction_date, "transaction_date"))?,
+            description: l.description,
+            reference: l.reference,
+            amount: map_domain_err(parse_strict_decimal(&l.amount))?,
+            external_id: l.external_id,
+        });
+    }
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::add_statement_lines(ws_id, id, lines).await
+    })
+    .await;
+
+    let inserted = map_domain_err(res)?;
+    Ok((StatusCode::CREATED, Json(json!({ "statement_lines": inserted }))))
+}
+
+pub async fn match_line(
+    auth: Auth<User>,
+    Params(WorkspaceRecLineParam { id, line_id, .. }): Params<WorkspaceRecLineParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+    let payload: MatchLinePayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::match_statement_line(ws_id, actor_id, id, line_id, payload.journal_line_ids).await
+    })
+    .await;
+
+    let matches = map_domain_err(res)?;
+    Ok(Json(json!({ "matches": matches })))
+}
+
+pub async fn unmatch_line(
+    auth: Auth<User>,
+    Params(WorkspaceRecLineParam { id, line_id, .. }): Params<WorkspaceRecLineParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::unmatch_statement_line(ws_id, id, line_id).await
+    })
+    .await;
+
+    let removed = map_domain_err(res)?;
+    Ok(Json(json!({ "removed": removed })))
+}
+
+pub async fn ignore_line(
+    auth: Auth<User>,
+    Params(WorkspaceRecLineParam { id, line_id, .. }): Params<WorkspaceRecLineParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+    let payload: IgnoreLinePayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::set_statement_line_ignored(ws_id, id, line_id, payload.ignored).await
+    })
+    .await;
+
+    let updated = map_domain_err(res)?;
+    Ok(Json(json!({ "statement_line": updated })))
+}
+
+pub async fn finalize(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::finalize(ws_id, actor_id, id).await
+    })
+    .await;
+
+    let finalized = map_domain_err(res)?;
+    Ok(Json(json!({ "reconciliation": finalized })))
+}
+
+pub async fn reopen(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::close_periods, &current.workspace)
+        .await?;
+    let payload: ReopenReconciliationPayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::reopen(ws_id, actor_id, id, &payload.reason).await
+    })
+    .await;
+
+    let reopened = map_domain_err(res)?;
+    Ok(Json(json!({ "reconciliation": reopened })))
+}

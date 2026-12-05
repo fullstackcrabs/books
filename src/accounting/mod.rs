@@ -5,6 +5,8 @@ pub mod exchange_rate;
 pub mod journal;
 pub mod money;
 pub mod period_close;
+pub mod reconciliation;
+pub mod reports;
 pub mod sequences;
 
 pub use accounts_service::{
@@ -21,4 +23,12 @@ pub use journal::{
 };
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;
+pub use reconciliation::{
+    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationDetail,
+    ReconciliationService, StatementLineInput, UpdateFinancialAccountInput,
+};
+pub use reports::{
+    BalanceSheetReport, CanonicalSubtype, CashFlowReport, CashFlowSection, GeneralLedgerReport, ProfitAndLossReport,
+    ReportService, TaxExportService, TaxSummaryReport, TrialBalanceReport, classify_cash_flow_section,
+};
 pub use sequences::NumberSequenceService;
