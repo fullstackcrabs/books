@@ -334,12 +334,11 @@ impl JournalService {
 
         // Lock the workspace row FOR SHARE so a concurrent settings currency change
         // (which locks FOR UPDATE) cannot interleave with journal creation.
-        let live_functional_currency: String = db::query!(
-            "SELECT functional_currency FROM workspaces WHERE id = {workspace_id} FOR SHARE"
-        )
-        .scalar()
-        .await?
-        .unwrap_or_else(|| functional_currency.to_string());
+        let live_functional_currency: String =
+            db::query!("SELECT functional_currency FROM workspaces WHERE id = {workspace_id} FOR SHARE")
+                .scalar()
+                .await?
+                .unwrap_or_else(|| functional_currency.to_string());
 
         let resolved_lines = Self::validate_and_resolve_lines(
             workspace_id,
