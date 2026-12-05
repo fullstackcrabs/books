@@ -33,9 +33,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const [mode, setModeState] = useState<ThemeMode>('light');
 
     useEffect(() => {
-        const stored = window.localStorage.getItem(STORAGE_KEY) as ThemeMode | null;
-        if (stored === 'light' || stored === 'dark' || stored === 'system') {
-            setModeState(stored);
+        try {
+            const stored = window.localStorage.getItem(STORAGE_KEY) as ThemeMode | null;
+            if (stored === 'light' || stored === 'dark' || stored === 'system') {
+                setModeState(stored);
+            }
+        } catch {
+            // Storage may be blocked in private/sandboxed contexts.
         }
     }, []);
 
@@ -67,7 +71,11 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
     const setMode = useCallback((m: ThemeMode) => {
         setModeState(m);
-        window.localStorage.setItem(STORAGE_KEY, m);
+        try {
+            window.localStorage.setItem(STORAGE_KEY, m);
+        } catch {
+            // Storage may be blocked in private/sandboxed contexts.
+        }
     }, []);
 
     const cycle = useCallback(() => {
