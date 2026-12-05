@@ -1,8 +1,13 @@
+use std::collections::HashMap;
+
 use laravel::auth::{Auth, Authorizable};
-use laravel::http::{Json, Request, StatusCode};
+use laravel::db;
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
+use laravel::numeric::Decimal;
 use laravel::prelude::Params;
 use laravel::str::Uuid;
-use laravel::time::civil::Date;
+use laravel::time::{Timestamp, civil::Date};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -209,47 +214,265 @@ pub async fn financial_accounts_update(
     Ok(Json(json!({ "financial_account": updated })))
 }
 
-pub async fn index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+fn wants_inertia_or_html(request: &Request) -> bool {
+    if request.headers().contains_key("x-inertia") {
+        return true;
+    }
+    request
+        .headers()
+        .get(laravel::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
+    let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
-    let reconciliations = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        ReconciliationService::list(ws_id, None).await
+    let (reconciliations, financial_accounts) = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        let recs = ReconciliationService::list(ws_id, None).await?;
+        let fas = FinancialAccountService::list(ws_id).await?;
+        Ok((recs, fas))
     })
     .await?;
 
-    Ok(Json(json!({ "reconciliations": reconciliations })))
+    if is_inertia {
+        let fa_map: HashMap<Uuid, &crate::models::FinancialAccount> =
+            financial_accounts.iter().map(|fa| (fa.id, fa)).collect();
+        let rec_summaries: Vec<Value> = reconciliations
+            .iter()
+            .map(|r| {
+                let fa = fa_map.get(&r.financial_account_id);
+                let cleared = r.cleared_balance.clone().unwrap_or_else(|| r.beginning_balance.clone());
+                let diff = r.statement_ending_balance.clone() - cleared.clone();
+                json!({
+                    "id": r.id,
+                    "financial_account_id": r.financial_account_id,
+                    "financial_account_name": fa.map(|f| f.name.as_str()).unwrap_or("Account"),
+                    "account_kind": fa.map(|f| f.account_kind.as_str()).unwrap_or("bank"),
+                    "currency_code": fa.map(|f| f.currency_code.as_str()).unwrap_or(&current.workspace.functional_currency),
+                    "statement_start_date": r.statement_start_date.to_string(),
+                    "statement_end_date": r.statement_end_date.to_string(),
+                    "statement_ending_balance": r.statement_ending_balance,
+                    "cleared_balance": cleared,
+                    "difference": diff,
+                    "status": r.status,
+                    "completed_at": r.completed_at.map(|t| t.to_string()),
+                })
+            })
+            .collect();
+
+        let fa_options: Vec<Value> = financial_accounts
+            .iter()
+            .filter(|fa| fa.is_active)
+            .map(|fa| {
+                json!({
+                    "id": fa.id,
+                    "account_id": fa.account_id,
+                    "name": fa.name,
+                    "institution_name": fa.institution_name,
+                    "account_mask": fa.account_mask,
+                    "account_kind": fa.account_kind,
+                    "currency_code": fa.currency_code,
+                })
+            })
+            .collect();
+
+        let year: i32 = Timestamp::now().to_string()[..4].parse().unwrap_or(2026);
+        return Ok(inertia
+            .render(
+                "Reconciliations/Index",
+                props! {
+                    reconciliations => rec_summaries,
+                    financialAccounts => fa_options,
+                    year => year,
+                },
+            )
+            .into_response());
+    }
+
+    Ok(Json(json!({ "reconciliations": reconciliations })).into_response())
 }
 
 pub async fn show(
     auth: Auth<User>,
+    inertia: Inertia,
     Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
     request: Request,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
+    let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
+    let ws_currency = current.workspace.functional_currency.clone();
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
+    #[derive(db::FromRow)]
+    struct ReconLedgerRow {
+        journal_line_id: Uuid,
+        journal_id: Uuid,
+        entry_number: String,
+        entry_date: Date,
+        description: String,
+        reference: Option<String>,
+        party_name: Option<String>,
+        debit: Decimal,
+        credit: Decimal,
+        foreign_debit: Decimal,
+        foreign_credit: Decimal,
+    }
+
     let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        ReconciliationService::get_detail(ws_id, id).await
+        let detail = ReconciliationService::get_detail(ws_id, id).await?;
+        let fa_id = detail.reconciliation.financial_account_id;
+        let fa: crate::models::FinancialAccount = db::query!(
+            "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
+                    account_kind, currency_code, is_active, created_at, updated_at
+             FROM financial_accounts
+             WHERE id = {fa_id} AND workspace_id = {ws_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Financial account not found"))?;
+
+        let acct_id = fa.account_id;
+        let normal_balance: String =
+            db::query!("SELECT normal_balance FROM accounts WHERE id = {acct_id} AND workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or_else(|| "debit".into());
+
+        let end_date = detail.reconciliation.statement_end_date;
+        let rec_id = detail.reconciliation.id;
+        let ledger_rows: Vec<ReconLedgerRow> = db::query!(
+            "SELECT jl.id AS journal_line_id,
+                    jh.id AS journal_id,
+                    jh.entry_number,
+                    jh.entry_date,
+                    COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
+                    jh.reference,
+                    p.name AS party_name,
+                    jl.debit,
+                    jl.credit,
+                    jl.foreign_debit,
+                    jl.foreign_credit
+             FROM journal_lines jl
+             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+             LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+             LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+             WHERE jl.workspace_id = {ws_id}
+               AND jl.account_id = {acct_id}
+               AND jh.status = 'posted'
+               AND jh.entry_date <= {end_date}
+               AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
+             ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
+        )
+        .select_as()
+        .await?;
+
+        Ok((detail, fa, normal_balance, ledger_rows))
     })
     .await;
 
-    let detail = map_domain_err(res)?;
-    Ok(Json(json!(detail)))
+    let (detail, fa, normal_balance, ledger_rows) = map_domain_err(res)?;
+    let use_foreign = fa.currency_code != ws_currency;
+
+    let ledger_lines: Vec<Value> = ledger_rows
+        .into_iter()
+        .map(|row| {
+            let (d, c) = if use_foreign {
+                (row.foreign_debit, row.foreign_credit)
+            } else {
+                (row.debit, row.credit)
+            };
+            let signed = if normal_balance == "credit" {
+                c.clone() - d.clone()
+            } else {
+                d.clone() - c.clone()
+            };
+            json!({
+                "journal_line_id": row.journal_line_id,
+                "journal_id": row.journal_id,
+                "entry_number": row.entry_number,
+                "entry_date": row.entry_date.to_string(),
+                "description": row.description,
+                "reference": row.reference,
+                "party_name": row.party_name,
+                "debit": d,
+                "credit": c,
+                "signed_amount": signed,
+            })
+        })
+        .collect();
+
+    if is_inertia {
+        let matched_stmt_ids: std::collections::HashSet<Uuid> =
+            detail.matches.iter().map(|m| m.statement_line_id).collect();
+        let stmt_lines: Vec<Value> = detail
+            .statement_lines
+            .iter()
+            .map(|sl| {
+                let status = if sl.is_ignored {
+                    "ignored"
+                } else if matched_stmt_ids.contains(&sl.id) {
+                    "matched"
+                } else {
+                    "unmatched"
+                };
+                json!({
+                    "id": sl.id,
+                    "reconciliation_id": sl.reconciliation_id,
+                    "transaction_date": sl.transaction_date.to_string(),
+                    "description": sl.description,
+                    "reference": sl.reference,
+                    "amount": sl.amount,
+                    "external_id": sl.external_id,
+                    "status": status,
+                })
+            })
+            .collect();
+
+        let rec = &detail.reconciliation;
+        let reconciliation_prop = json!({
+            "id": rec.id,
+            "financial_account_id": rec.financial_account_id,
+            "financial_account_name": fa.name,
+            "account_kind": fa.account_kind,
+            "currency_code": fa.currency_code,
+            "statement_start_date": rec.statement_start_date.to_string(),
+            "statement_end_date": rec.statement_end_date.to_string(),
+            "opening_balance": rec.beginning_balance,
+            "statement_ending_balance": rec.statement_ending_balance,
+            "cleared_balance": detail.cleared_balance,
+            "difference": detail.difference,
+            "status": rec.status,
+            "completed_at": rec.completed_at.map(|t| t.to_string()),
+            "statement_lines": stmt_lines,
+            "ledger_lines": ledger_lines,
+            "matches": detail.matches,
+        });
+
+        return Ok(inertia
+            .render("Reconciliations/Show", props! { reconciliation => reconciliation_prop })
+            .into_response());
+    }
+
+    let mut payload = json!(detail);
+    payload["ledger_lines"] = Value::Array(ledger_lines);
+    Ok(Json(payload).into_response())
 }
 
 pub async fn store(auth: Auth<User>, request: Request) -> laravel::Result<(StatusCode, Json<Value>)> {
