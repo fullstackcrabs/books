@@ -1,6 +1,8 @@
+use std::str::FromStr;
+
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, header};
 use laravel::inertia::{Inertia, props};
 use laravel::prelude::Params;
 use laravel::str::Uuid;
@@ -8,7 +10,10 @@ use laravel::validation::{ValidRequest, Validate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::accounting::{AccountService, CategoryMappingService, CreateAccountInput, UpdateAccountInput};
+use crate::accounting::{
+    AccountService, CategoryMappingService, CoaPreset, CreateAccountInput, ImportAccountRowInput, UpdateAccountInput,
+    apply_coa_preset_with_options, preset_catalog, preview_coa_preset,
+};
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props, wants_inertia_or_html};
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
@@ -68,6 +73,39 @@ pub struct UpdateAccountPayload {
     pub default_atc_code: Option<String>,
 }
 
+#[derive(Deserialize, Default, Validate)]
+pub struct CoaPresetOptionsPayload {
+    #[serde(default)]
+    pub on_conflict: Option<String>,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+pub struct PreviewPresetPayload {
+    #[validate(required)]
+    pub preset_id: String,
+    #[serde(default)]
+    pub options: Option<CoaPresetOptionsPayload>,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+pub struct ApplyPresetPayload {
+    #[validate(required)]
+    pub preset_id: String,
+    #[serde(default)]
+    pub expected_plan_hash: Option<String>,
+    #[serde(default)]
+    pub options: Option<CoaPresetOptionsPayload>,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+pub struct ImportAccountsPayload {
+    #[serde(default)]
+    pub rows: Vec<ImportAccountRowInput>,
+}
+
 #[derive(Deserialize, Validate)]
 #[validate(authenticated)]
 pub struct UpdateCategoryMappingPayload {
@@ -92,32 +130,10 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
 
     if is_inertia {
         let (ws_prop, rt_prop) = shared_workspace_props(&current);
-        let preset_catalog = json!({
-            "applied_preset_id": current.workspace.coa_preset,
-            "recommended_preset_id": if current.workspace.functional_currency == "PHP" {
-                "philippines_smb"
-            } else {
-                "general_small_business"
-            },
-            "presets": [
-                {
-                    "id": "philippines_smb",
-                    "version": 1,
-                    "label": "Philippines SMB (BIR Ready)",
-                    "description": "5-digit Philippine SMB chart of accounts with BIR VAT, EWT, and Percentage Tax mappings.",
-                    "industries": ["Services", "Retail", "Consulting", "Agency"],
-                    "account_count": 29
-                },
-                {
-                    "id": "general_small_business",
-                    "version": 1,
-                    "label": "General Small Business",
-                    "description": "Clean international small-business chart of accounts for any functional currency.",
-                    "industries": ["General", "SaaS", "Services"],
-                    "account_count": 22
-                }
-            ]
-        });
+        let catalog = preset_catalog(
+            current.workspace.coa_preset.as_deref(),
+            &current.workspace.functional_currency,
+        );
         return Ok(inertia
             .render(
                 "Accounts/Index",
@@ -125,7 +141,7 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
                     workspace => ws_prop,
                     realtime => rt_prop,
                     accounts => accounts,
-                    presetCatalog => preset_catalog,
+                    presetCatalog => catalog,
                 },
             )
             .into_response());
@@ -282,4 +298,140 @@ pub async fn mappings_update(
     };
 
     Ok(Json(json!({ "category_mapping": mapping })))
+}
+
+pub async fn presets_index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+
+    let catalog = preset_catalog(
+        current.workspace.coa_preset.as_deref(),
+        &current.workspace.functional_currency,
+    );
+    Ok(Json(serde_json::to_value(catalog)?))
+}
+
+pub async fn presets_preview(
+    auth: Auth<User>,
+    input: ValidRequest<PreviewPresetPayload>,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(input.request())?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+
+    let preset = match CoaPreset::from_str(input.preset_id.trim()) {
+        Ok(p) => p,
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
+    let on_conflict = input
+        .options
+        .as_ref()
+        .and_then(|o| o.on_conflict.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("renumber")
+        .to_string();
+
+    let ws_id = current.workspace.id;
+    let res = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+        preview_coa_preset(ws_id, preset, &on_conflict).await
+    })
+    .await;
+
+    let preview = match res {
+        Ok(p) => p,
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
+
+    Ok(Json(serde_json::to_value(preview)?))
+}
+
+pub async fn presets_apply(auth: Auth<User>, input: ValidRequest<ApplyPresetPayload>) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(input.request())?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+
+    let is_inertia = input.request().headers().contains_key("x-inertia");
+    let preset = match CoaPreset::from_str(input.preset_id.trim()) {
+        Ok(p) => p,
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
+    let expected_plan_hash = input.expected_plan_hash.clone();
+    let on_conflict = input
+        .options
+        .as_ref()
+        .and_then(|o| o.on_conflict.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("renumber")
+        .to_string();
+
+    let ws_id = current.workspace.id;
+    let func_ccy = current.workspace.functional_currency.clone();
+    let res = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+        apply_coa_preset_with_options(ws_id, &func_ccy, preset, expected_plan_hash.as_deref(), &on_conflict).await
+    })
+    .await;
+
+    let applied = match res {
+        Ok(a) => a,
+        Err(err) if err.to_string().contains("plan_hash mismatch") => laravel::abort!(409, "{err}"),
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
+
+    if is_inertia {
+        let location = format!("/w/{}/accounts", current.workspace.slug);
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok(Json(serde_json::to_value(applied)?).into_response())
+}
+
+pub async fn import(auth: Auth<User>, input: ValidRequest<ImportAccountsPayload>) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(input.request())?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
+
+    let is_inertia = input.request().headers().contains_key("x-inertia");
+    let ws_id = current.workspace.id;
+    let func_ccy = current.workspace.functional_currency.clone();
+    let rows = input.rows.clone();
+
+    let res = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+        AccountService::import_atomic(ws_id, &func_ccy, rows).await
+    })
+    .await;
+
+    let imported_accounts = match res {
+        Ok(list) => list,
+        Err(err) if db::is_unique_violation(&err) => {
+            laravel::abort!(422, "An account with a duplicate account_number already exists");
+        }
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
+
+    if is_inertia {
+        let location = format!("/w/{}/accounts", current.workspace.slug);
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "imported": imported_accounts.len(),
+            "skipped": 0,
+            "failed": 0,
+            "accounts": imported_accounts,
+        })),
+    )
+        .into_response())
 }

@@ -82,6 +82,10 @@ pub fn routes(route: &mut Router) {
             route.post("/transactions/{id}/amend", transactions::amend);
 
             route.get("/accounts", accounts::index);
+            route.get("/accounts/presets", accounts::presets_index);
+            route.post("/accounts/presets/preview", accounts::presets_preview);
+            route.post("/accounts/presets/apply", accounts::presets_apply);
+            route.post("/accounts/import", accounts::import);
             route.post("/accounts", accounts::store);
             route.put("/accounts/{id}", accounts::update);
             route.delete("/accounts/{id}", accounts::destroy);

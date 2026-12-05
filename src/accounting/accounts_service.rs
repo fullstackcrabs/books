@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use laravel::db;
 use laravel::str::{self, Uuid};
@@ -22,6 +22,36 @@ pub struct CreateAccountInput {
     pub bir_income_category: Option<String>,
     pub vat_classification: Option<String>,
     pub is_vat_exempt: bool,
+    pub default_atc_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, laravel::validation::Validate)]
+pub struct ImportAccountRowInput {
+    pub name: String,
+    #[serde(default)]
+    pub account_number: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<Uuid>,
+    #[serde(default)]
+    pub parent_name: Option<String>,
+    #[serde(default)]
+    pub parent_account_number: Option<String>,
+    pub account_type: String,
+    #[serde(default)]
+    pub subtype: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub currency_code: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub bir_income_category: Option<String>,
+    #[serde(default)]
+    pub vat_classification: Option<String>,
+    #[serde(default)]
+    pub is_vat_exempt: bool,
+    #[serde(default)]
     pub default_atc_code: Option<String>,
 }
 
@@ -138,6 +168,319 @@ impl AccountService {
         .await?;
 
         Ok(account)
+    }
+
+    pub async fn import_atomic(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        rows: Vec<ImportAccountRowInput>,
+    ) -> laravel::Result<Vec<Account>> {
+        if rows.is_empty() {
+            return Err(laravel::Error::msg("At least one account row is required"));
+        }
+
+        // Serialize concurrent chart-of-accounts mutations for this workspace.
+        let _: Option<Uuid> = db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+            .scalar()
+            .await?;
+
+        #[derive(laravel::db::FromRow)]
+        struct ExistingRow {
+            id: Uuid,
+            account_number: String,
+            name: String,
+            account_type: String,
+            is_active: bool,
+        }
+
+        let existing: Vec<ExistingRow> = db::query!(
+            "SELECT id, account_number, name, account_type, is_active
+             FROM accounts
+             WHERE workspace_id = {workspace_id}"
+        )
+        .select_as()
+        .await?;
+
+        let mut known_by_number: HashMap<String, Uuid> =
+            existing.iter().map(|a| (a.account_number.clone(), a.id)).collect();
+        let mut known_by_name_and_type: HashMap<(String, String), Vec<(Uuid, bool)>> = HashMap::new();
+        let mut known_by_name: HashMap<String, Vec<(Uuid, bool)>> = HashMap::new();
+        for acc in &existing {
+            known_by_name_and_type
+                .entry((acc.name.to_lowercase(), acc.account_type.clone()))
+                .or_default()
+                .push((acc.id, acc.is_active));
+            known_by_name
+                .entry(acc.name.to_lowercase())
+                .or_default()
+                .push((acc.id, acc.is_active));
+        }
+
+        struct ValidatedRow {
+            row_num: usize,
+            account_number: String,
+            name: String,
+            account_type: String,
+            normal_balance: &'static str,
+            subtype: Option<String>,
+            currency: String,
+            description: Option<String>,
+            is_active: bool,
+            bir_income_category: Option<String>,
+            vat_classification: Option<String>,
+            is_vat_exempt: bool,
+            default_atc_code: Option<String>,
+            parent_id: Option<Uuid>,
+            parent_account_number: Option<String>,
+            parent_name: Option<String>,
+        }
+
+        let mut batch_numbers: HashSet<String> = HashSet::new();
+        let mut pending: Vec<ValidatedRow> = Vec::with_capacity(rows.len());
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            let row_num = idx + 1;
+            let name = row.name.trim().to_string();
+            if name.is_empty() || name.chars().count() > 160 {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: account name is required and must be at most 160 characters"
+                )));
+            }
+
+            let account_number = row.account_number.as_deref().map(str::trim).unwrap_or("").to_string();
+            if account_number.is_empty() || account_number.chars().count() > 20 {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: account_number is required and must be at most 20 characters"
+                )));
+            }
+            if known_by_number.contains_key(&account_number) {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: account_number '{account_number}' already exists"
+                )));
+            }
+            if !batch_numbers.insert(account_number.clone()) {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: duplicate account_number '{account_number}' in import batch"
+                )));
+            }
+
+            let account_type = row.account_type.trim().to_lowercase();
+            let normal_balance = normal_balance_for_type(&account_type)
+                .map_err(|e| laravel::Error::msg(format!("Row {row_num}: {e}")))?;
+
+            let currency = normalize_currency(row.currency_code.as_deref().unwrap_or(functional_currency))
+                .map_err(|e| laravel::Error::msg(format!("Row {row_num}: {e}")))?;
+
+            let is_active = match row.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => true,
+                Some(s) if s.eq_ignore_ascii_case("active") => true,
+                Some(s) if s.eq_ignore_ascii_case("deactivated") => false,
+                Some(other) => {
+                    return Err(laravel::Error::msg(format!(
+                        "Row {row_num}: invalid status '{other}'; expected active or deactivated"
+                    )));
+                }
+            };
+
+            let vat_classification = row
+                .vat_classification
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            if let Some(ref vc) = vat_classification
+                && !matches!(vc.as_str(), "vatable" | "vat_exempt" | "zero_rated" | "non_vat")
+            {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: invalid vat_classification '{vc}'"
+                )));
+            }
+
+            let default_atc_code = row
+                .default_atc_code
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            if let Some(ref atc) = default_atc_code
+                && atc.chars().count() > 20
+            {
+                return Err(laravel::Error::msg(format!(
+                    "Row {row_num}: default_atc_code must be at most 20 characters"
+                )));
+            }
+
+            pending.push(ValidatedRow {
+                row_num,
+                account_number,
+                name,
+                account_type,
+                normal_balance,
+                subtype: row
+                    .subtype
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                currency,
+                description: row
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                is_active,
+                bir_income_category: row
+                    .bir_income_category
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                vat_classification,
+                is_vat_exempt: row.is_vat_exempt,
+                default_atc_code,
+                parent_id: row.parent_id,
+                parent_account_number: row
+                    .parent_account_number
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                parent_name: row
+                    .parent_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            });
+        }
+
+        // Insert in dependency passes so in-batch parent/child rows resolve in any order.
+        let mut created: Vec<Account> = Vec::with_capacity(pending.len());
+        let mut remaining = pending;
+
+        while !remaining.is_empty() {
+            let mut next_remaining = Vec::new();
+            let mut progressed = false;
+
+            for item in remaining {
+                let resolved_parent = if let Some(pid) = item.parent_id {
+                    Some(pid)
+                } else if let Some(ref pnum) = item.parent_account_number {
+                    match known_by_number.get(pnum) {
+                        Some(&pid) => Some(pid),
+                        None => {
+                            next_remaining.push(item);
+                            continue;
+                        }
+                    }
+                } else if let Some(ref pname) = item.parent_name {
+                    let lower = pname.to_lowercase();
+                    let resolve_unique = |candidates: &[(Uuid, bool)]| -> Option<Uuid> {
+                        if candidates.len() == 1 {
+                            return Some(candidates[0].0);
+                        }
+                        let active: Vec<Uuid> = candidates
+                            .iter()
+                            .filter(|(_, active)| *active)
+                            .map(|(id, _)| *id)
+                            .collect();
+                        if active.len() == 1 { Some(active[0]) } else { None }
+                    };
+                    if let Some(ids) = known_by_name_and_type.get(&(lower.clone(), item.account_type.clone())) {
+                        let Some(pid) = resolve_unique(ids) else {
+                            return Err(laravel::Error::msg(format!(
+                                "Row {}: ambiguous parent_name '{}'; multiple {} accounts share this name, specify parent_account_number",
+                                item.row_num, pname, item.account_type
+                            )));
+                        };
+                        Some(pid)
+                    } else if let Some(ids) = known_by_name.get(&lower) {
+                        let Some(pid) = resolve_unique(ids) else {
+                            return Err(laravel::Error::msg(format!(
+                                "Row {}: ambiguous parent_name '{}'; multiple accounts share this name, specify parent_account_number",
+                                item.row_num, pname
+                            )));
+                        };
+                        Some(pid)
+                    } else {
+                        next_remaining.push(item);
+                        continue;
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(pid) = resolved_parent {
+                    Self::validate_parent(workspace_id, None, pid, &item.account_type)
+                        .await
+                        .map_err(|e| laravel::Error::msg(format!("Row {}: {e}", item.row_num)))?;
+                }
+
+                let id = str::uuid();
+                let account: Account = db::query!(
+                    "INSERT INTO accounts (
+                         id, workspace_id, parent_id, account_number, name, account_type, subtype,
+                         normal_balance, currency_code, description, is_system, is_active,
+                         bir_income_category, vat_classification, is_vat_exempt, default_atc_code
+                     )
+                     VALUES (
+                         {id}, {workspace_id}, {resolved_parent}, {item.account_number}, {item.name},
+                         {item.account_type}, {item.subtype}, {item.normal_balance}, {item.currency},
+                         {item.description}, FALSE, {item.is_active}, {item.bir_income_category},
+                         {item.vat_classification}, {item.is_vat_exempt}, {item.default_atc_code}
+                     )
+                     RETURNING id, workspace_id, parent_id, account_number, name, account_type, subtype,
+                               normal_balance, currency_code, description, is_system, is_active,
+                               bir_income_category, vat_classification, is_vat_exempt, default_atc_code,
+                               created_at, updated_at"
+                )
+                .insert_returning_as()
+                .await?
+                .ok_or_else(|| laravel::Error::msg(format!("Row {}: failed to create account", item.row_num)))?;
+
+                known_by_number.insert(account.account_number.clone(), account.id);
+                known_by_name_and_type
+                    .entry((account.name.to_lowercase(), account.account_type.clone()))
+                    .or_default()
+                    .push((account.id, account.is_active));
+                known_by_name
+                    .entry(account.name.to_lowercase())
+                    .or_default()
+                    .push((account.id, account.is_active));
+
+                created.push(account);
+                progressed = true;
+            }
+
+            if !progressed {
+                let first = &next_remaining[0];
+                let parent_ref = first
+                    .parent_account_number
+                    .as_deref()
+                    .or(first.parent_name.as_deref())
+                    .unwrap_or("(unknown)");
+                return Err(laravel::Error::msg(format!(
+                    "Row {}: parent account '{}' could not be resolved (missing or cyclic)",
+                    first.row_num, parent_ref
+                )));
+            }
+
+            remaining = next_remaining;
+        }
+
+        if let Some(first) = created.first() {
+            AccountUpdated {
+                workspace_id,
+                account_id: first.id,
+                action: "imported".into(),
+                occurred_at: now_iso8601(),
+            }
+            .dispatch()
+            .await?;
+        }
+
+        Ok(created)
     }
 
     pub async fn update(workspace_id: Uuid, account_id: Uuid, input: UpdateAccountInput) -> laravel::Result<Account> {
