@@ -38,7 +38,7 @@ const CURRENCY_OPTIONS = Object.values(CURRENCY_MAP);
 const ACCOUNT_KINDS: Array<{ value: FinancialAccountKind; label: string }> = [
     { value: 'bank', label: 'Bank Account' },
     { value: 'cash', label: 'Cash on Hand' },
-    { value: 'e_wallet', label: 'E-Wallet' },
+    { value: 'ewallet', label: 'E-Wallet' },
     { value: 'credit_card', label: 'Credit Card' },
     { value: 'other', label: 'Other' },
 ];
@@ -83,6 +83,16 @@ export default function ReconciliationsIndex({
     }, [accounts]);
 
     useEffect(() => {
+        if (financialAccounts.length === 0) {
+            setAccountId('');
+            return;
+        }
+        if (!accountId || !financialAccounts.some((a) => a.id === accountId)) {
+            setAccountId(financialAccounts[0].id);
+        }
+    }, [financialAccounts, accountId]);
+
+    useEffect(() => {
         if (!faModalOpen || editingFa || !slug || coaOptions.length > 0) return;
         let cancelled = false;
         void fetch(workspacePath(slug, '/accounts'), {
@@ -101,9 +111,28 @@ export default function ReconciliationsIndex({
         };
     }, [faModalOpen, editingFa, slug, coaOptions.length]);
 
+    const linkedCoaIds = useMemo(
+        () => new Set(financialAccounts.map((f) => f.account_id).filter((id): id is string => Boolean(id))),
+        [financialAccounts],
+    );
+
+    const expectedCoaType = faKind === 'credit_card' ? 'liability' : 'asset';
+
     const linkableCoaAccounts = useMemo(
-        () => coaOptions.filter((a) => a.account_type === 'asset' || a.account_type === 'liability'),
-        [coaOptions],
+        () => coaOptions.filter((a) => a.is_active && !linkedCoaIds.has(a.id) && a.account_type === expectedCoaType),
+        [coaOptions, linkedCoaIds, expectedCoaType],
+    );
+
+    useEffect(() => {
+        if (!faModalOpen || editingFa) return;
+        if (!linkableCoaAccounts.some((a) => a.id === faAccountId)) {
+            setFaAccountId(linkableCoaAccounts[0]?.id ?? '');
+        }
+    }, [faModalOpen, editingFa, linkableCoaAccounts, faAccountId]);
+
+    const selectedAccountOpenRecon = useMemo(
+        () => reconciliations.find((r) => r.financial_account_id === accountId && r.status === 'in_progress') ?? null,
+        [reconciliations, accountId],
     );
 
     const openCreateFinancialAccount = () => {
@@ -186,7 +215,16 @@ export default function ReconciliationsIndex({
 
     const handleStartReconciliation = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!allowReconcile || !accountId || !startDate || !endDate || !endingBalance.trim()) return;
+        if (
+            !allowReconcile ||
+            !accountId ||
+            selectedAccountOpenRecon ||
+            !startDate ||
+            !endDate ||
+            !endingBalance.trim()
+        ) {
+            return;
+        }
         setIsBusy(true);
         try {
             const res = await fetch(workspacePath(slug, '/reconciliations'), {
@@ -553,6 +591,13 @@ export default function ReconciliationsIndex({
                             className={`${inputClass} tabular-figures font-mono`}
                         />
                     </div>
+                    {selectedAccountOpenRecon && (
+                        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
+                            Finalize the open reconciliation ({selectedAccountOpenRecon.statement_start_date} →{' '}
+                            {selectedAccountOpenRecon.statement_end_date}) before starting a new statement period so the
+                            opening balance carries forward accurately.
+                        </div>
+                    )}
                     <div className="flex justify-end gap-2 pt-2">
                         <button
                             type="button"
@@ -563,7 +608,9 @@ export default function ReconciliationsIndex({
                         </button>
                         <button
                             type="submit"
-                            disabled={isBusy || !accountId || !endingBalance.trim()}
+                            disabled={
+                                isBusy || !accountId || Boolean(selectedAccountOpenRecon) || !endingBalance.trim()
+                            }
                             className="cursor-pointer rounded-lg bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold text-white hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             {isBusy ? 'Starting…' : 'Start Session'}
@@ -592,7 +639,11 @@ export default function ReconciliationsIndex({
                                 required
                                 className={inputClass}
                             >
-                                <option value="">Select asset or liability account…</option>
+                                <option value="">
+                                    {linkableCoaAccounts.length === 0
+                                        ? `No active unlinked ${expectedCoaType} accounts available`
+                                        : `Select active ${expectedCoaType} account…`}
+                                </option>
                                 {linkableCoaAccounts.map((acc) => (
                                     <option key={acc.id} value={acc.id}>
                                         {acc.account_number ? `${acc.account_number} · ` : ''}
