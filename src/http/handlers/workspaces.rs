@@ -5,7 +5,7 @@ use laravel::inertia::{Inertia, props};
 use laravel::prelude::{Params, Query};
 use laravel::str::{self, Uuid};
 use laravel::time::Timestamp;
-use laravel::validation::{Valid, ValidRequest, Validate};
+use laravel::validation::{ValidRequest, Validate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -99,10 +99,7 @@ pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
     Ok(Json(json!({ "workspaces": workspaces })))
 }
 
-pub async fn store(
-    auth: Auth<User>,
-    input: ValidRequest<CreateWorkspaceInput>,
-) -> laravel::Result<Response> {
+pub async fn store(auth: Auth<User>, input: ValidRequest<CreateWorkspaceInput>) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
@@ -182,11 +179,7 @@ pub async fn store(
 
     if is_inertia {
         let location = format!("/w/{}", workspace.slug);
-        return Ok((
-            StatusCode::SEE_OTHER,
-            [(laravel::http::header::LOCATION, location)],
-        )
-            .into_response());
+        return Ok((StatusCode::SEE_OTHER, [(laravel::http::header::LOCATION, location)]).into_response());
     }
 
     Ok((
@@ -618,35 +611,33 @@ pub async fn update_settings(
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
-    let res: laravel::Result<Workspace> =
-        with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-            let current_currency: String = db::query!(
-                "SELECT functional_currency FROM workspaces WHERE id = {ws_id} FOR UPDATE"
-            )
-            .scalar()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("Workspace not found"))?;
+    let res: laravel::Result<Workspace> = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        let current_currency: String =
+            db::query!("SELECT functional_currency FROM workspaces WHERE id = {ws_id} FOR UPDATE")
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("Workspace not found"))?;
 
-            if let Some(ref requested_currency) = next_currency
-                && requested_currency != &current_currency
-            {
-                let has_journals: bool = db::query!(
-                    "SELECT EXISTS(
+        if let Some(ref requested_currency) = next_currency
+            && requested_currency != &current_currency
+        {
+            let has_journals: bool = db::query!(
+                "SELECT EXISTS(
                          SELECT 1 FROM journal_headers WHERE workspace_id = {ws_id}
                      )"
-                )
-                .scalar::<bool>()
-                .await?
-                .unwrap_or(false);
-                if has_journals {
-                    return Err(laravel::Error::msg(
-                        "Functional currency cannot be changed after journal entries exist",
-                    ));
-                }
+            )
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false);
+            if has_journals {
+                return Err(laravel::Error::msg(
+                    "Functional currency cannot be changed after journal entries exist",
+                ));
             }
+        }
 
-            db::query!(
-                "UPDATE workspaces
+        db::query!(
+            "UPDATE workspaces
                  SET name = COALESCE({next_name}, name),
                      timezone = COALESCE({next_timezone}, timezone),
                      fiscal_year_start_month = COALESCE({next_fiscal_year_start_month}, fiscal_year_start_month),
@@ -655,12 +646,12 @@ pub async fn update_settings(
                  WHERE id = {ws_id}
                  RETURNING id, name, slug, functional_currency, timezone, fiscal_year_start_month,
                            coa_preset, tax_id, books_closed_through, created_by, created_at, updated_at"
-            )
-            .update_returning_as()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("Workspace not found"))
-        })
-        .await;
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Workspace not found"))
+    })
+    .await;
 
     let updated = match res {
         Ok(ws) => ws,
@@ -675,11 +666,7 @@ pub async fn update_settings(
 
     if is_inertia {
         let location = format!("/w/{}/settings", updated.slug);
-        return Ok((
-            StatusCode::SEE_OTHER,
-            [(laravel::http::header::LOCATION, location)],
-        )
-            .into_response());
+        return Ok((StatusCode::SEE_OTHER, [(laravel::http::header::LOCATION, location)]).into_response());
     }
 
     Ok(Json(json!({ "workspace": updated })).into_response())

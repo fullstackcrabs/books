@@ -478,5 +478,293 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
     let inv_json = app.get("/invitations/nonexistent-token").await;
     inv_json.assert_status(404);
 
+    // Verify HandleInertiaRequests shares auth and workspaces
+    assert_eq!(inv_inertia.json()["props"]["auth"]["user"], Value::Null);
+    assert_eq!(
+        settings_page.json()["props"]["auth"]["user"]["email"],
+        "smoke@example.com"
+    );
+    assert_eq!(
+        settings_page.json()["props"]["workspaces"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Application) -> laravel::Result<()> {
+    let owner = make_user("M7 Owner", "m7-owner@example.com").await?;
+    let viewer = make_user("M7 Viewer", "m7-viewer@example.com").await?;
+
+    let ws_resp = app
+        .post("/workspaces")
+        .acting_as(&owner)
+        .json(json!({
+            "name": "M7 Books",
+            "slug": "m7-books",
+            "functional_currency": "PHP",
+            "timezone": "Asia/Manila"
+        }))
+        .await;
+    ws_resp.assert_status(201);
+    let ws_id: Uuid = ws_resp.json()["workspace"]["id"].as_str().unwrap().parse().unwrap();
+    add_member(ws_id, &viewer, WorkspaceRole::Viewer).await?;
+
+    // Create a webhook and an API token as owner
+    let wh_resp = app
+        .post("/w/m7-books/webhooks")
+        .acting_as(&owner)
+        .json(json!({
+            "url": "https://hooks.example.com/books",
+            "description": "Accounting hook",
+            "events": ["journal.posted"]
+        }))
+        .await;
+    wh_resp.assert_status(201);
+
+    let tok_resp = app
+        .post("/w/m7-books/api-tokens")
+        .acting_as(&owner)
+        .json(json!({ "name": "buwiz-forms", "scopes": ["tax:read"] }))
+        .await;
+    tok_resp.assert_status(201);
+
+    // Owner sees tab=tokens and apiTokens metadata (no plaintext/hash)
+    let owner_settings = app
+        .get("/w/m7-books/settings?tab=tokens")
+        .acting_as(&owner)
+        .header("X-Inertia", "true")
+        .await;
+    owner_settings.assert_status(200);
+    let os_json = owner_settings.json();
+    assert_eq!(os_json["props"]["initialTab"], "tokens");
+    let tokens = os_json["props"]["apiTokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 1);
+    assert_eq!(tokens[0]["name"], "buwiz-forms");
+    assert!(tokens[0]["token_last4"].is_string());
+    assert!(tokens[0].get("plaintext_token").is_none());
+    assert!(tokens[0].get("token_hash").is_none());
+    assert_eq!(os_json["props"]["webhooks"].as_array().unwrap().len(), 1);
+
+    // Viewer gets empty webhooks, invitations, and apiTokens
+    let viewer_settings = app
+        .get("/w/m7-books/settings?tab=tokens")
+        .acting_as(&viewer)
+        .header("X-Inertia", "true")
+        .await;
+    viewer_settings.assert_status(200);
+    let vs_json = viewer_settings.json();
+    assert_eq!(vs_json["props"]["initialTab"], "general");
+    assert!(vs_json["props"]["apiTokens"].as_array().unwrap().is_empty());
+    assert!(vs_json["props"]["webhooks"].as_array().unwrap().is_empty());
+    assert!(vs_json["props"]["invitations"].as_array().unwrap().is_empty());
+
+    // PATCH /settings validates fiscal_year_start_month (1..=12)
+    let bad_fy = app
+        .patch("/w/m7-books/settings")
+        .acting_as(&owner)
+        .json(json!({ "fiscal_year_start_month": 13 }))
+        .await;
+    bad_fy.assert_status(422);
+
+    // PATCH /settings with X-Inertia returns 303 See Other -> /w/m7-books/settings
+    // and persists fiscal_year_start_month + currency change before any journals exist
+    let inertia_patch = app
+        .patch("/w/m7-books/settings")
+        .acting_as(&owner)
+        .header("X-Inertia", "true")
+        .json(json!({
+            "name": "M7 Books Renamed",
+            "timezone": "Asia/Manila",
+            "fiscal_year_start_month": 4,
+            "functional_currency": "USD"
+        }))
+        .await;
+    inertia_patch.assert_status(303);
+    assert_eq!(
+        inertia_patch.header("location").unwrap_or_default(),
+        "/w/m7-books/settings"
+    );
+
+    // Partial update preserves fiscal_year_start_month and timezone
+    let partial_patch = app
+        .patch("/w/m7-books/settings")
+        .acting_as(&owner)
+        .json(json!({ "name": "M7 Books Final" }))
+        .await;
+    partial_patch.assert_status(200);
+    assert_eq!(partial_patch.json()["workspace"]["fiscal_year_start_month"], 4);
+    assert_eq!(partial_patch.json()["workspace"]["functional_currency"], "USD");
+
+    // Once a journal exists, changing functional_currency returns 422, while sending unchanged USD succeeds
+    let accounts_resp = app.get("/w/m7-books/accounts").acting_as(&owner).await;
+    let accounts = accounts_resp.json()["accounts"].as_array().unwrap().clone();
+    let cash_id = accounts.iter().find(|a| a["account_number"] == "10100").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev_id = accounts.iter().find(|a| a["account_type"] == "revenue").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tx_resp = app
+        .post("/w/m7-books/transactions")
+        .acting_as(&owner)
+        .json(json!({
+            "entry_date": "2026-03-10",
+            "transaction_type": "journal",
+            "description": "First USD entry",
+            "post": true,
+            "lines": [
+                { "account_id": cash_id, "debit": "100.00", "credit": "0" },
+                { "account_id": rev_id, "debit": "0", "credit": "100.00" }
+            ]
+        }))
+        .await;
+    tx_resp.assert_status(201);
+
+    let locked_ccy = app
+        .patch("/w/m7-books/settings")
+        .acting_as(&owner)
+        .json(json!({ "functional_currency": "PHP" }))
+        .await;
+    locked_ccy.assert_status(422);
+
+    let same_ccy = app
+        .patch("/w/m7-books/settings")
+        .acting_as(&owner)
+        .json(json!({
+            "name": "M7 Books Final",
+            "timezone": "Asia/Manila",
+            "fiscal_year_start_month": 4,
+            "functional_currency": "USD"
+        }))
+        .await;
+    same_ccy.assert_status(200);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: Application) -> laravel::Result<()> {
+    let owner = make_user("FX Owner", "fx-owner@example.com").await?;
+    let teammate = make_user("FX Teammate", "fx-teammate@example.com").await?;
+
+    // 1. Inertia OTP request re-renders Auth/Login with otpSent=true
+    let _mail_fake = laravel::mail::fake();
+    let otp_inertia = app
+        .post("/login/otp")
+        .header("X-Inertia", "true")
+        .json(json!({ "email": "fx-owner@example.com" }))
+        .await;
+    otp_inertia.assert_status(200);
+    assert_eq!(otp_inertia.json()["component"], "Auth/Login");
+    assert_eq!(otp_inertia.json()["props"]["otpSent"], true);
+    assert_eq!(otp_inertia.json()["props"]["initialTab"], "otp");
+
+    // 2. Foreign-currency browser submission does not double-convert and Inertia totals match foreign currency
+    let ws_resp = app
+        .post("/workspaces")
+        .acting_as(&owner)
+        .json(json!({
+            "name": "FX Co",
+            "slug": "fx-co",
+            "functional_currency": "PHP",
+            "timezone": "Asia/Manila"
+        }))
+        .await;
+    ws_resp.assert_status(201);
+    let ws_id: Uuid = ws_resp.json()["workspace"]["id"].as_str().unwrap().parse().unwrap();
+
+    let accounts_resp = app.get("/w/fx-co/accounts").acting_as(&owner).await;
+    let accounts = accounts_resp.json()["accounts"].as_array().unwrap().clone();
+    let cash_id = accounts.iter().find(|a| a["account_number"] == "10100").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rev_id = accounts.iter().find(|a| a["account_type"] == "revenue").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Browser sends pre-converted PHP base in debit/credit (5600) AND original USD in foreign_debit/foreign_credit (100)
+    let fx_tx = app
+        .post("/w/fx-co/transactions")
+        .acting_as(&owner)
+        .json(json!({
+            "entry_date": "2026-03-15",
+            "transaction_type": "journal",
+            "description": "USD consulting invoice",
+            "currency_code": "USD",
+            "exchange_rate": "56",
+            "post": true,
+            "lines": [
+                {
+                    "account_id": cash_id,
+                    "debit": "5600.00",
+                    "credit": "0.00",
+                    "foreign_debit": "100.00",
+                    "foreign_credit": "0.00"
+                },
+                {
+                    "account_id": rev_id,
+                    "debit": "0.00",
+                    "credit": "5600.00",
+                    "foreign_debit": "0.00",
+                    "foreign_credit": "100.00"
+                }
+            ]
+        }))
+        .await;
+    fx_tx.assert_status(201);
+    let saved_lines = fx_tx.json()["transaction"]["lines"].as_array().unwrap().clone();
+    assert_eq!(saved_lines[0]["foreign_debit"], "100.00000000");
+    assert_eq!(saved_lines[0]["debit"], "5600.00000000");
+
+    // Inertia Transactions/Index shows 100.00000000 USD (not 5600 USD)
+    let idx_page = app
+        .get("/w/fx-co/transactions")
+        .acting_as(&owner)
+        .header("X-Inertia", "true")
+        .await;
+    idx_page.assert_status(200);
+    assert_eq!(idx_page.json()["props"]["entries"][0]["currency_code"], "USD");
+    assert_eq!(idx_page.json()["props"]["entries"][0]["total_debit"], "100.00000000");
+
+    // 3. Realtime channel access is checked live and revoked immediately on member removal
+    add_member(ws_id, &teammate, WorkspaceRole::Accountant).await?;
+    assert!(app::routes::channels::can_subscribe_workspace(teammate.id as i64, ws_id).await?);
+
+    let members_resp = app.get("/w/fx-co/members").acting_as(&owner).await;
+    let member_id = members_resp.json()["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["email"] == "fx-teammate@example.com")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Role change keeps live workspace membership while broadcasting member.updated
+    let _bcast = laravel::broadcast::fake();
+    let role_resp = app
+        .patch(format!("/w/fx-co/members/{member_id}"))
+        .acting_as(&owner)
+        .json(json!({ "role": "viewer" }))
+        .await;
+    role_resp.assert_status(200);
+    assert!(app::routes::channels::can_subscribe_workspace(teammate.id as i64, ws_id).await?);
+
+    // Removing the member immediately revokes private-workspaces.{ws_id} channel authorization
+    let del_resp = app
+        .delete(format!("/w/fx-co/members/{member_id}"))
+        .acting_as(&owner)
+        .await;
+    del_resp.assert_status(200);
+    assert!(!app::routes::channels::can_subscribe_workspace(teammate.id as i64, ws_id).await?);
+
     Ok(())
 }

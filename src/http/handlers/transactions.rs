@@ -814,10 +814,7 @@ fn parse_optional_decimal(raw: Option<&str>) -> laravel::Result<Option<laravel::
     }
 }
 
-fn parse_lines(
-    raw_lines: &[TransactionLinePayload],
-    is_foreign: bool,
-) -> laravel::Result<Vec<JournalLineInput>> {
+fn parse_lines(raw_lines: &[TransactionLinePayload], is_foreign: bool) -> laravel::Result<Vec<JournalLineInput>> {
     let zero = laravel::numeric::Decimal::from(0_i64);
     let mut out = Vec::with_capacity(raw_lines.len());
     for l in raw_lines {

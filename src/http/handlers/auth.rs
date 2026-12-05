@@ -113,10 +113,7 @@ async fn post_auth_destination(user_id: i64) -> laravel::Result<String> {
     })
 }
 
-pub async fn register(
-    auth: Auth<User>,
-    input: ValidRequest<RegisterInput>,
-) -> laravel::Result<Response> {
+pub async fn register(auth: Auth<User>, input: ValidRequest<RegisterInput>) -> laravel::Result<Response> {
     let is_inertia = input.request().headers().contains_key("x-inertia");
     let user = create!(User {
         name: &input.name,
@@ -193,10 +190,7 @@ pub async fn me(auth: Auth<User>) -> laravel::Result<Json<Value>> {
     })))
 }
 
-pub async fn request_otp(
-    inertia: Inertia,
-    input: ValidRequest<OtpRequestInput>,
-) -> laravel::Result<Response> {
+pub async fn request_otp(inertia: Inertia, input: ValidRequest<OtpRequestInput>) -> laravel::Result<Response> {
     let is_inertia = input.request().headers().contains_key("x-inertia");
     let email = input.email.trim().to_lowercase();
     let code = generate_six_digit_otp();
@@ -259,10 +253,7 @@ struct OtpLookupRow {
     consumed_at: Option<Timestamp>,
 }
 
-pub async fn verify_otp(
-    auth: Auth<User>,
-    input: ValidRequest<OtpVerifyInput>,
-) -> laravel::Result<Response> {
+pub async fn verify_otp(auth: Auth<User>, input: ValidRequest<OtpVerifyInput>) -> laravel::Result<Response> {
     let is_inertia = input.request().headers().contains_key("x-inertia");
     let email = input.email.trim().to_lowercase();
     let submitted_hash = sha256_hex(&format!("{email}:{}", input.code.trim()));
