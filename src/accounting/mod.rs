@@ -1,9 +1,24 @@
+pub mod accounts_service;
 pub mod category_resolver;
 pub mod coa;
 pub mod exchange_rate;
+pub mod journal;
 pub mod money;
+pub mod period_close;
+pub mod sequences;
 
+pub use accounts_service::{
+    AccountService, CategoryMappingService, CreateAccountInput, UpdateAccountInput, expected_account_type_for_mapping,
+    normal_balance_for_type,
+};
 pub use category_resolver::CategoryResolver;
 pub use coa::{CoaPreset, apply_coa_preset, seed_ph_bir_tax_codes};
 pub use exchange_rate::{ConvertedAmount, ExchangeRateService};
-pub use money::{MONEY_SCALE, Money, normalize_currency};
+pub use journal::{
+    AmendJournalInput, AmendJournalResult, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
+    JournalWithLines, PostedLineMetadataUpdate, SugarLine, TransactionKind, UpdateDraftInput,
+    UpdatePostedMetadataInput,
+};
+pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
+pub use period_close::PeriodCloseService;
+pub use sequences::NumberSequenceService;

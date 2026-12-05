@@ -27,12 +27,7 @@ impl Money {
     }
 
     pub fn parse(amount: &str, currency: impl Into<String>) -> laravel::Result<Self> {
-        let trimmed = amount.trim();
-        if trimmed.is_empty() {
-            return Err(laravel::Error::msg("Money amount cannot be empty"));
-        }
-        let parsed = Decimal::from_str(trimmed)
-            .map_err(|e| laravel::Error::msg(format!("Invalid decimal amount '{amount}': {e}")))?;
+        let parsed = parse_strict_decimal(amount)?;
         Self::new(parsed, currency)
     }
 
@@ -114,6 +109,28 @@ const VALID_ISO_4217_CURRENCIES: &[&str] = &[
     "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "UZS", "VED", "VES", "VND",
     "VUV", "WST", "XAF", "XCD", "XCG", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWG",
 ];
+
+pub fn parse_strict_decimal(raw: &str) -> laravel::Result<Decimal> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(laravel::Error::msg("Decimal amount cannot be empty"));
+    }
+    if trimmed.contains(['e', 'E']) {
+        return Err(laravel::Error::msg(format!(
+            "Scientific notation is not allowed for monetary amounts: '{raw}'"
+        )));
+    }
+    let body = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('+'))
+        .unwrap_or(trimmed);
+    if body.is_empty() || !body.chars().all(|c| c.is_ascii_digit() || c == '.') || body.matches('.').count() > 1 {
+        return Err(laravel::Error::msg(format!("Invalid decimal amount '{raw}'")));
+    }
+    let parsed =
+        Decimal::from_str(trimmed).map_err(|e| laravel::Error::msg(format!("Invalid decimal amount '{raw}': {e}")))?;
+    Ok(parsed.round(MONEY_SCALE))
+}
 
 pub fn normalize_currency(code: &str) -> laravel::Result<String> {
     let normalized = code.trim().to_ascii_uppercase();
