@@ -488,6 +488,82 @@ export interface DashboardSummaryData {
     recent_transactions: DashboardRecentTransaction[];
 }
 
+export type PartyType = 'customer' | 'vendor' | 'employee' | 'other';
+
+export interface PartyItem {
+    id: string;
+    name: string;
+    party_type: PartyType;
+    tax_id?: string | null;
+    email?: string | null;
+    phone?: string | null;
+    address?: string | null;
+    is_active: boolean;
+}
+
+export type DimensionType = 'department' | 'location' | 'class' | 'project';
+
+export interface DimensionItem {
+    id: string;
+    dimension_type: DimensionType;
+    code: string;
+    name: string;
+    is_active: boolean;
+}
+
+export interface ExchangeRateItem {
+    id: string;
+    from_currency: string;
+    to_currency: string;
+    rate: string;
+    effective_date: string;
+    source: 'manual' | 'api' | (string & {});
+}
+
+export interface TaxIncomeSource {
+    bir_income_category: string;
+    vat_classification: string;
+    is_vat_exempt: boolean;
+    atc_code?: string | null;
+    gross_amount: string;
+}
+
+export interface TaxCodeAggregate {
+    tax_code_id: string;
+    code: string;
+    name: string;
+    tax_type: string;
+    atc_code?: string | null;
+    rate: string;
+    party_tin?: string | null;
+    net_tax_amount: string;
+}
+
+export interface TaxControlDelta {
+    source_key: string;
+    account_id: string;
+    account_number: string;
+    account_name: string;
+    period_delta: string;
+}
+
+export interface TaxSummaryReport {
+    workspace_id: string;
+    workspace_name: string;
+    tin?: string | null;
+    currency_code: string;
+    period_start: string;
+    period_end: string;
+    income_sources: TaxIncomeSource[];
+    tax_code_aggregates: TaxCodeAggregate[];
+    creditable_withholdings: string;
+    ewt_payable_total: string;
+    output_vat_total: string;
+    input_vat_total: string;
+    net_vat_payable: string;
+    control_account_deltas: TaxControlDelta[];
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;

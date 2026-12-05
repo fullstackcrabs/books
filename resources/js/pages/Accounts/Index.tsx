@@ -8,7 +8,9 @@ import { DeleteCategoryModal } from '@/components/accounts/DeleteCategoryModal';
 import { emptyFilters, type FilterState } from '@/components/accounts/FilterPanel';
 import { ImportCategoriesModal } from '@/components/accounts/ImportCategoriesModal';
 import { PresetPickerModal } from '@/components/accounts/PresetPickerModal';
+import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import { useToast } from '@/components/ui/Toast';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import {
     canManageAccounts,
@@ -133,6 +135,11 @@ export default function AccountsIndex({
         if (initialMode === 'create' && canEdit) return 'create';
         if (initialSelectedId) return 'view';
         return 'empty';
+    });
+
+    const { hasPendingUpdate, lastEvent, refreshNow, dismissUpdate } = useWorkspaceRealtime({
+        events: ['account.updated', 'category_mapping.updated'],
+        isDirty: panelMode === 'edit' || panelMode === 'create',
     });
     const [createParentId, setCreateParentId] = useState<string | undefined>(undefined);
     const [deleteTarget, setDeleteTarget] = useState<AccountItem | null>(null);
@@ -427,6 +434,12 @@ export default function AccountsIndex({
                     onClearAll={() => setSearch('')}
                     availableSubtypes={availableSubtypes}
                 >
+                    <RealtimeBanner
+                        visible={hasPendingUpdate}
+                        lastEvent={lastEvent}
+                        onRefresh={refreshNow}
+                        onDismiss={dismissUpdate}
+                    />
                     <CategoryTree
                         categories={treeNodes}
                         selectedId={selectedId}

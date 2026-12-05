@@ -2,6 +2,7 @@ import { Head, Link, router, usePage } from '@inertiajs/react';
 import { ArrowLeft, Ban, Lock, RotateCcw, Save, Send, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
+import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import {
     inputClass,
     labelClass,
@@ -22,6 +23,7 @@ import {
 import { JournalForm } from '@/components/transactions/JournalForm';
 import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/Toast';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import {
     canDraftJournals,
@@ -112,6 +114,11 @@ export default function TransactionsShow({
     const periodLocked = isInClosedPeriod(entryDate, workspace?.closed_through);
     const canVoid = isPosted && canPost && !periodLocked && !entry.reverses_journal_id && !entry.reversed_by_journal_id;
     const balance = useMemo(() => computeJournalBalance(lines, currency), [lines, currency]);
+
+    const { hasPendingUpdate, lastEvent, refreshNow, dismissUpdate } = useWorkspaceRealtime({
+        events: ['journal.posted', 'journal.voided', 'journal.amended', 'period.closed', 'period.reopened'],
+        isDirty,
+    });
 
     const handleSaveDraft = () => {
         if (!editable || !description.trim() || periodLocked) return;
@@ -226,6 +233,13 @@ export default function TransactionsShow({
                             Back to Ledger
                         </Link>
                     </div>
+
+                    <RealtimeBanner
+                        visible={hasPendingUpdate}
+                        lastEvent={lastEvent}
+                        onRefresh={refreshNow}
+                        onDismiss={dismissUpdate}
+                    />
 
                     <div className="overflow-hidden rounded-2xl bg-[var(--color-app-card)] shadow-[0_4px_24px_rgba(0,0,0,0.08)]">
                         {/* Header */}
