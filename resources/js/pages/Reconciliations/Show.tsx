@@ -14,6 +14,7 @@ import { ReconSummary } from '@/components/reconciliations/ReconSummary';
 import { StatementLinesList } from '@/components/reconciliations/StatementLinesList';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
 import { useToast } from '@/components/ui/Toast';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import { canReconcile, workspacePath, type ReconciliationDetail, type SharedProps } from '@/types/books';
 
@@ -37,6 +38,17 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     const [importOpen, setImportOpen] = useState(false);
     const [finalizeOpen, setFinalizeOpen] = useState(false);
     const [isBusy, setIsBusy] = useState(false);
+
+    useWorkspaceRealtime({
+        events: [
+            'reconciliation.updated',
+            'reconciliation.finalized',
+            'journal.posted',
+            'journal.voided',
+            'journal.amended',
+        ],
+        isDirty: false,
+    });
 
     const summary = useMemo(
         () =>
@@ -112,11 +124,9 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
 
         setIsBusy(true);
         router.post(
-            workspacePath(slug, `/reconciliations/${reconciliation.id}/matches`),
+            workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${sl.id}/match`),
             {
-                statement_line_id: sl.id,
-                journal_line_id: ll.journal_line_id,
-                matched_amount: check.matchedAmount,
+                journal_line_ids: [ll.journal_line_id],
             },
             {
                 preserveScroll: true,
@@ -132,13 +142,21 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
 
     const handleUnmatch = (matchId: string) => {
         if (readOnly) return;
+        const match = reconciliation.matches.find((m) => m.id === matchId);
+        if (!match) return;
         setIsBusy(true);
-        router.delete(workspacePath(slug, `/reconciliations/${reconciliation.id}/matches/${matchId}`), {
-            preserveScroll: true,
-            onSuccess: () => showToast('Match removed', { icon: 'success' }),
-            onError: () => showToast('Could not remove match', { icon: 'error' }),
-            onFinish: () => setIsBusy(false),
-        });
+        router.delete(
+            workspacePath(
+                slug,
+                `/reconciliations/${reconciliation.id}/statement-lines/${match.statement_line_id}/match`,
+            ),
+            {
+                preserveScroll: true,
+                onSuccess: () => showToast('Match removed', { icon: 'success' }),
+                onError: () => showToast('Could not remove match', { icon: 'error' }),
+                onFinish: () => setIsBusy(false),
+            },
+        );
     };
 
     const handleImportCsv = (rows: ParsedStatementCsvRow[]) => {

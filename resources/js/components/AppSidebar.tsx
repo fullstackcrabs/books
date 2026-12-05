@@ -5,6 +5,7 @@ import {
     BookOpen,
     ChevronLeft,
     ChevronRight,
+    FileJson,
     FileSpreadsheet,
     FolderTree,
     LayoutDashboard,
@@ -16,6 +17,7 @@ import {
     Scale,
     Settings,
     Sun,
+    Users,
     X,
 } from 'lucide-react';
 import { OrganizationSwitcher } from '@/components/OrganizationSwitcher';
@@ -81,11 +83,25 @@ export function AppSidebar() {
                   icon: FileSpreadsheet,
                   matchPrefix: workspacePath(slug, '/financials'),
               },
+              {
+                  key: 'tax-summary',
+                  label: 'BIR Tax Export',
+                  href: workspacePath(slug, '/reports/tax-summary'),
+                  icon: FileJson,
+                  matchPrefix: workspacePath(slug, '/reports/tax-summary'),
+              },
           ]
         : [];
 
     const workspaceItems: NavItem[] = slug
         ? [
+              {
+                  key: 'reference',
+                  label: 'Directory & FX',
+                  href: workspacePath(slug, '/reference'),
+                  icon: Users,
+                  matchPrefix: workspacePath(slug, '/reference'),
+              },
               {
                   key: 'settings',
                   label: 'Workspace Settings',

@@ -9,6 +9,7 @@ import { emptyFilters, type FilterState } from '@/components/accounts/FilterPane
 import { ImportCategoriesModal } from '@/components/accounts/ImportCategoriesModal';
 import { PresetPickerModal } from '@/components/accounts/PresetPickerModal';
 import { useToast } from '@/components/ui/Toast';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import {
     canManageAccounts,
@@ -133,6 +134,11 @@ export default function AccountsIndex({
         if (initialMode === 'create' && canEdit) return 'create';
         if (initialSelectedId) return 'view';
         return 'empty';
+    });
+
+    useWorkspaceRealtime({
+        events: ['account.updated', 'category_mapping.updated'],
+        isDirty: panelMode === 'edit' || panelMode === 'create',
     });
     const [createParentId, setCreateParentId] = useState<string | undefined>(undefined);
     const [deleteTarget, setDeleteTarget] = useState<AccountItem | null>(null);

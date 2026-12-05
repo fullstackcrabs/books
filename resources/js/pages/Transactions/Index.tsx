@@ -11,6 +11,7 @@ import {
 import { SmartDateFilter } from '@/components/smart-date-filter/SmartDateFilter';
 import type { DateRangeValue } from '@/components/smart-date-filter/types';
 import { hasPositiveMoney, safeMoneyToMinorUnits } from '@/components/transactions/helpers';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import { formatMoney, getCurrencyMeta, minorUnitsToMoney } from '@/lib/money';
 import {
@@ -56,6 +57,11 @@ export default function TransactionsIndex({
     const [accountFilter, setAccountFilter] = useState<string>('');
     const [dateRange, setDateRange] = useState<DateRangeValue>(ALL_DATES);
     const searchInputRef = useRef<HTMLInputElement>(null);
+
+    useWorkspaceRealtime({
+        events: ['journal.posted', 'journal.voided', 'journal.amended', 'period.closed', 'period.reopened'],
+        isDirty: false,
+    });
 
     // Bookkeeper keyboard shortcuts: '/' focuses search, 'n' opens New Transaction
     useEffect(() => {
