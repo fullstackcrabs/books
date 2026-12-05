@@ -230,8 +230,21 @@ async fn accounts_presets_preview_conflict_renumber_plan_hash_and_apply(app: App
         .await;
     noop_preview.assert_status(200);
     let noop_body: Value = noop_preview.json();
+    assert_eq!(noop_body["is_noop"], true);
+    assert_eq!(noop_body["will_create"].as_array().unwrap().len(), 0);
     assert_eq!(noop_body["will_map"].as_array().unwrap().len(), 0);
     assert_eq!(noop_body["will_fill_subtype"].as_array().unwrap().len(), 0);
+
+    // Applying philippines_smb also seeds PH BIR tax codes on non-PHP workspaces
+    let tax_code_count: i64 = with_admin_context(async move || {
+        let cnt: i64 = db::query!("SELECT COUNT(*) FROM tax_codes WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+        Ok(cnt)
+    })
+    .await?;
+    assert!(tax_code_count > 0);
 
     // X-Inertia apply returns 303 See Other -> /w/{slug}/accounts
     let inertia_apply = app
@@ -418,6 +431,33 @@ async fn accounts_import_is_atomic_and_matches_single_account_validation(app: Ap
         .await;
     inertia_import.assert_status(303);
     assert_eq!(inertia_import.header("location"), Some("/w/import-co/accounts"));
+    assert_eq!(count_accounts().await?, initial_count + 4);
+
+    // Ambiguous parent_name (two accounts with same name + type) -> 422, 0 rows added
+    app.post("/w/import-co/accounts/import")
+        .acting_as(&owner)
+        .json(json!({
+            "rows": [
+                {
+                    "name": "Duplicate Parent Name",
+                    "account_number": "68701",
+                    "account_type": "expense"
+                },
+                {
+                    "name": "Duplicate Parent Name",
+                    "account_number": "68702",
+                    "account_type": "expense"
+                },
+                {
+                    "name": "Ambiguous Child",
+                    "account_number": "68703",
+                    "parent_name": "Duplicate Parent Name",
+                    "account_type": "expense"
+                }
+            ]
+        }))
+        .await
+        .assert_status(422);
     assert_eq!(count_accounts().await?, initial_count + 4);
 
     Ok(())
