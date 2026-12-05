@@ -36,10 +36,10 @@ export function LedgerTransactionsList({
         <div className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5 dark:border-slate-700 dark:bg-slate-800">
                 <span className="text-xs font-bold tracking-wider text-slate-600 uppercase dark:text-slate-300">
-                    Posted Ledger Lines
+                    Journal Entries
                 </span>
                 <span className="tabular-figures text-xs text-slate-500 dark:text-slate-400">
-                    {matchByLedgerId.size} / {lines.length} cleared
+                    {matchByLedgerId.size} / {lines.length} matched
                 </span>
             </div>
 

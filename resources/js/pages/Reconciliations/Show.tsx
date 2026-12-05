@@ -50,7 +50,10 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null);
     const [hoveredStatementLineId, setHoveredStatementLineId] = useState<string | null>(null);
     const [hoverSource, setHoverSource] = useState<'viewer' | 'statement' | 'ledger' | 'sidebar' | null>(null);
-    const [pendingScrollLineId, setPendingScrollLineId] = useState<string | null>(null);
+    const [pendingScrollTarget, setPendingScrollTarget] = useState<{
+        type: 'statement' | 'ledger';
+        id: string;
+    } | null>(null);
     const [hoveredMatchId, setHoveredMatchId] = useState<string | null>(null);
     const [showLeftPanel, setShowLeftPanel] = useState(true);
     const [showRightPanel, setShowRightPanel] = useState(true);
@@ -120,10 +123,11 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                     : matchedStatementIds.has(b.statement_line_id)
                       ? 'matched'
                       : 'unmatched';
+            const rawAmount = b.amount ?? sl?.amount;
             byLineId.set(b.statement_line_id, {
                 statementLineId: b.statement_line_id,
                 label: b.label ?? sl?.description ?? 'Statement line',
-                amount: b.amount ?? (sl ? formatMoney(sl.amount, currency) : undefined),
+                amount: rawAmount ? formatMoney(rawAmount, currency) : undefined,
                 bbox: b.bbox,
                 page: b.page ?? 0,
                 status,
@@ -147,6 +151,18 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         return Array.from(byLineId.values());
     }, [reconciliation.statement_line_bounding_boxes, reconciliation.statement_lines, matchedStatementIds, currency]);
 
+    const hasStatementSnapshot = Boolean(
+        reconciliation.statement_preview_image_url ||
+        (reconciliation.statement_page_image_urls && reconciliation.statement_page_image_urls.length > 0),
+    );
+
+    const statementLineById = useMemo(
+        () => new Map(reconciliation.statement_lines.map((l) => [l.id, l])),
+        [reconciliation.statement_lines],
+    );
+
+    const selectedStatementLine = selectedStatementId ? (statementLineById.get(selectedStatementId) ?? null) : null;
+
     const statementPageCount = Math.max(
         reconciliation.statement_page_count ?? 1,
         reconciliation.statement_page_image_urls?.length ?? 1,
@@ -158,8 +174,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         return null;
     }, [hoveredStatementLineId, hoveredMatchId, matchById]);
 
-    // Bidirectional hover: auto-switch statement viewer page; only auto-scroll statement row when hovering from viewer/sidebar
-    // so hovering a statement or ledger row directly never yanks the row out from under the cursor.
+    // Bidirectional hover: auto-switch statement viewer page; when hovering a bounding box on the left statement,
+    // smoothly auto-scroll its matched Journal Entry (or statement line in CSV-only fallback) into view.
     useEffect(() => {
         if (!activeStatementLineId) return;
         const box = boundingBoxes.find((b) => b.statementLineId === activeStatementLineId);
@@ -170,22 +186,44 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
             }
         }
         if (hoverSource === 'viewer') {
-            const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
-            if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
-                stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            if (hasStatementSnapshot) {
+                const matched = matchByStatementId.get(activeStatementLineId);
+                if (matched) {
+                    const ledgerRow = document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`);
+                    if (ledgerRow && typeof ledgerRow.scrollIntoView === 'function') {
+                        ledgerRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    }
+                }
+            } else {
+                const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
+                if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
+                    stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                }
             }
         }
-    }, [activeStatementLineId, hoverSource, boundingBoxes, statementPage, statementPageCount]);
+    }, [
+        activeStatementLineId,
+        hoverSource,
+        hasStatementSnapshot,
+        boundingBoxes,
+        statementPage,
+        statementPageCount,
+        matchByStatementId,
+    ]);
 
-    // Deferred scroll after revealing a previously filtered-out statement row
+    // Deferred scroll after revealing a previously filtered-out row
     useEffect(() => {
-        if (!pendingScrollLineId) return;
-        const row = document.querySelector(`[data-statement-line-id="${pendingScrollLineId}"]`);
+        if (!pendingScrollTarget) return;
+        const selector =
+            pendingScrollTarget.type === 'ledger'
+                ? `[data-journal-line-id="${pendingScrollTarget.id}"]`
+                : `[data-statement-line-id="${pendingScrollTarget.id}"]`;
+        const row = document.querySelector(selector);
         if (row && typeof row.scrollIntoView === 'function') {
             row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            setPendingScrollLineId(null);
+            setPendingScrollTarget(null);
         }
-    }, [pendingScrollLineId, matchFilter, search]);
+    }, [pendingScrollTarget, matchFilter, search]);
 
     const handleHoverFromViewer = (lineId: string | null) => {
         setHoverSource(lineId ? 'viewer' : null);
@@ -210,11 +248,36 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     };
 
     const handleSelectFromViewer = (lineId: string) => {
+        if (hasStatementSnapshot) {
+            const matched = matchByStatementId.get(lineId);
+            if (matched) {
+                const isLedgerVisible = filteredLedgerLines.some((l) => l.journal_line_id === matched.journal_line_id);
+                if (!isLedgerVisible) {
+                    setMatchFilter('all');
+                    setSearch('');
+                    setPendingScrollTarget({ type: 'ledger', id: matched.journal_line_id });
+                } else {
+                    const row = document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`);
+                    if (row && typeof row.scrollIntoView === 'function') {
+                        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }
+                }
+                return;
+            }
+            if (readOnly) return;
+            // Selecting an unmatched statement box: ensure unmatched journal entries are visible to pair with
+            if (matchFilter === 'matched') {
+                setMatchFilter('all');
+            }
+            setSelectedStatementId((prev) => (prev === lineId ? null : lineId));
+            return;
+        }
+
         const isCurrentlyVisible = filteredStatementLines.some((l) => l.id === lineId);
         if (!isCurrentlyVisible) {
             setMatchFilter('all');
             setSearch('');
-            setPendingScrollLineId(lineId);
+            setPendingScrollTarget({ type: 'statement', id: lineId });
         } else {
             const row = document.querySelector(`[data-statement-line-id="${lineId}"]`);
             if (row && typeof row.scrollIntoView === 'function') {
@@ -563,33 +626,44 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                             </div>
                         )}
 
-                        {/* Center Column: Statement Lines & Posted Ledger Lines */}
-                        <div className="min-w-0 space-y-4">
-                            <div
-                                className={`grid grid-cols-1 gap-4 ${
-                                    !showLeftPanel && !showRightPanel ? 'lg:grid-cols-2' : ''
-                                }`}
-                            >
-                                <StatementLinesList
-                                    lines={filteredStatementLines}
-                                    matches={reconciliation.matches}
-                                    currency={currency}
-                                    selectedStatementId={selectedStatementId}
-                                    hoveredStatementLineId={activeStatementLineId}
-                                    hoveredMatchId={hoveredMatchId}
-                                    readOnly={readOnly}
-                                    onSelect={(id) => setSelectedStatementId((prev) => (prev === id ? null : id))}
-                                    onHoverStatementLine={(id) => {
-                                        setHoverSource(id ? 'statement' : null);
-                                        setHoveredStatementLineId(id);
-                                    }}
-                                    onHoverMatch={(id) => {
-                                        if (id) setHoverSource('statement');
-                                        setHoveredMatchId(id);
-                                    }}
-                                    onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                    onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
-                                />
+                        {/* Center Column: Journal Entries (matched directly against left Statement bounding boxes) */}
+                        <div className="min-w-0 space-y-3">
+                            {hasStatementSnapshot && selectedStatementLine && !readOnly && (
+                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-app-header-teal)]/40 bg-teal-50/90 px-3.5 py-2.5 text-xs dark:bg-teal-950/50">
+                                    <div className="min-w-0">
+                                        <span className="font-semibold text-[var(--color-app-header-teal)] dark:text-teal-300">
+                                            Select a Journal Entry to match:{' '}
+                                        </span>
+                                        <span className="font-medium text-slate-900 dark:text-slate-100">
+                                            {selectedStatementLine.description}
+                                        </span>{' '}
+                                        <span className="tabular-figures font-mono font-semibold text-slate-700 dark:text-slate-200">
+                                            ({formatMoney(selectedStatementLine.amount, currency)})
+                                        </span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                void handleToggleIgnore(selectedStatementLine.id, true);
+                                                setSelectedStatementId(null);
+                                            }}
+                                            className="cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                                        >
+                                            Ignore line
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setSelectedStatementId(null)}
+                                            className="cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                                        >
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+
+                            {hasStatementSnapshot ? (
                                 <LedgerTransactionsList
                                     lines={filteredLedgerLines}
                                     matches={reconciliation.matches}
@@ -604,7 +678,48 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     }}
                                     onUnmatch={(matchId) => void handleUnmatch(matchId)}
                                 />
-                            </div>
+                            ) : (
+                                <div
+                                    className={`grid grid-cols-1 gap-4 ${
+                                        !showLeftPanel && !showRightPanel ? 'lg:grid-cols-2' : ''
+                                    }`}
+                                >
+                                    <StatementLinesList
+                                        lines={filteredStatementLines}
+                                        matches={reconciliation.matches}
+                                        currency={currency}
+                                        selectedStatementId={selectedStatementId}
+                                        hoveredStatementLineId={activeStatementLineId}
+                                        hoveredMatchId={hoveredMatchId}
+                                        readOnly={readOnly}
+                                        onSelect={(id) => setSelectedStatementId((prev) => (prev === id ? null : id))}
+                                        onHoverStatementLine={(id) => {
+                                            setHoverSource(id ? 'statement' : null);
+                                            setHoveredStatementLineId(id);
+                                        }}
+                                        onHoverMatch={(id) => {
+                                            if (id) setHoverSource('statement');
+                                            setHoveredMatchId(id);
+                                        }}
+                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                        onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
+                                    />
+                                    <LedgerTransactionsList
+                                        lines={filteredLedgerLines}
+                                        matches={reconciliation.matches}
+                                        currency={currency}
+                                        selectedStatementId={selectedStatementId}
+                                        hoveredMatchId={hoveredMatchId}
+                                        readOnly={readOnly}
+                                        onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
+                                        onHoverMatch={(id) => {
+                                            setHoverSource(id ? 'ledger' : null);
+                                            setHoveredMatchId(id);
+                                        }}
+                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                    />
+                                </div>
+                            )}
                         </div>
 
                         {/* Right Column: Reconciliation Sidebar (Summary / Flags / Activity) */}
