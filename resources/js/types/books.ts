@@ -204,6 +204,21 @@ export interface WebhookEndpointItem {
     created_at: string;
 }
 
+export interface WebhookDeliveryItem {
+    id: string;
+    workspace_id?: string;
+    webhook_endpoint_id: string;
+    event_name: string;
+    status: string;
+    attempt_count: number;
+    last_http_status?: number | null;
+    last_error?: string | null;
+    next_retry_at?: string | null;
+    delivered_at?: string | null;
+    created_at: string;
+    updated_at?: string;
+}
+
 export type TransactionType = 'pay_in' | 'pay_out' | 'transfer' | 'journal';
 
 export type JournalStatus = 'draft' | 'posted' | 'void';
