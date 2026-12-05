@@ -85,7 +85,11 @@ struct AuthUserResponse {
 
 fn sanitize_redirect(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains('\\') {
+    if trimmed.starts_with('/')
+        && !trimmed.starts_with("//")
+        && !trimmed.contains('\\')
+        && !trimmed.chars().any(|c| c.is_control())
+    {
         Some(trimmed.to_string())
     } else {
         None
