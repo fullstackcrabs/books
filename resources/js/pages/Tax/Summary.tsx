@@ -43,6 +43,7 @@ export default function TaxSummaryPage({
     });
 
     const dateRangeInvalid = Boolean(dateFrom && dateTo && dateFrom > dateTo);
+    const isStalePeriod = Boolean(summary && (summary.period_start !== dateFrom || summary.period_end !== dateTo));
 
     const fetchSummary = useCallback(
         async (from: string, to: string) => {
@@ -67,7 +68,7 @@ export default function TaxSummaryPage({
     );
 
     const handleDownloadJson = () => {
-        if (!summary || typeof window === 'undefined') return;
+        if (!summary || isStalePeriod || dateRangeInvalid || typeof window === 'undefined') return;
         const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json;charset=utf-8;' });
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -147,7 +148,10 @@ export default function TaxSummaryPage({
                         </button>
                         <button
                             type="button"
-                            disabled={!summary}
+                            disabled={!summary || isStalePeriod || dateRangeInvalid}
+                            title={
+                                isStalePeriod ? 'Refresh to load the selected date range before exporting' : undefined
+                            }
                             onClick={handleDownloadJson}
                             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#248f82] disabled:opacity-50"
                         >
@@ -163,6 +167,16 @@ export default function TaxSummaryPage({
                         className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
                     >
                         Start date ({dateFrom}) cannot be after end date ({dateTo}).
+                    </div>
+                )}
+
+                {!dateRangeInvalid && isStalePeriod && summary && (
+                    <div
+                        role="status"
+                        className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
+                    >
+                        Showing tax summary for {summary.period_start} → {summary.period_end}. Click Refresh to load{' '}
+                        {dateFrom} → {dateTo} before exporting.
                     </div>
                 )}
 
