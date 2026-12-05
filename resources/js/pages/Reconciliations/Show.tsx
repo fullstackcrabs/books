@@ -49,6 +49,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
 
     const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null);
     const [hoveredStatementLineId, setHoveredStatementLineId] = useState<string | null>(null);
+    const [hoverSource, setHoverSource] = useState<'viewer' | 'statement' | 'ledger' | 'sidebar' | null>(null);
+    const [pendingScrollLineId, setPendingScrollLineId] = useState<string | null>(null);
     const [hoveredMatchId, setHoveredMatchId] = useState<string | null>(null);
     const [showLeftPanel, setShowLeftPanel] = useState(true);
     const [showRightPanel, setShowRightPanel] = useState(true);
@@ -156,7 +158,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         return null;
     }, [hoveredStatementLineId, hoveredMatchId, matchById]);
 
-    // Bidirectional hover: auto-switch statement page + auto-scroll matching statement & ledger rows
+    // Bidirectional hover: auto-switch statement viewer page; only auto-scroll statement row when hovering from viewer/sidebar
+    // so hovering a statement or ledger row directly never yanks the row out from under the cursor.
     useEffect(() => {
         if (!activeStatementLineId) return;
         const box = boundingBoxes.find((b) => b.statementLineId === activeStatementLineId);
@@ -166,20 +169,37 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                 setStatementPage(targetPage);
             }
         }
-        const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
-        if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
-            stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }
-        const matched = matchByStatementId.get(activeStatementLineId);
-        if (matched) {
-            const ledgerRow = document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`);
-            if (ledgerRow && typeof ledgerRow.scrollIntoView === 'function') {
-                ledgerRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (hoverSource === 'viewer' || hoverSource === 'sidebar') {
+            const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
+            if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
+                stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
             }
         }
-    }, [activeStatementLineId, boundingBoxes, statementPage, statementPageCount, matchByStatementId]);
+    }, [activeStatementLineId, hoverSource, boundingBoxes, statementPage, statementPageCount]);
+
+    // Deferred scroll after revealing a previously filtered-out statement row
+    useEffect(() => {
+        if (!pendingScrollLineId) return;
+        const row = document.querySelector(`[data-statement-line-id="${pendingScrollLineId}"]`);
+        if (row && typeof row.scrollIntoView === 'function') {
+            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setPendingScrollLineId(null);
+        }
+    }, [pendingScrollLineId, matchFilter, search]);
 
     const handleHoverFromViewer = (lineId: string | null) => {
+        setHoverSource(lineId ? 'viewer' : null);
+        setHoveredStatementLineId(lineId);
+        if (lineId) {
+            const m = matchByStatementId.get(lineId);
+            setHoveredMatchId(m ? m.id : null);
+        } else {
+            setHoveredMatchId(null);
+        }
+    };
+
+    const handleHoverFromSidebar = (lineId: string | null) => {
+        setHoverSource(lineId ? 'sidebar' : null);
         setHoveredStatementLineId(lineId);
         if (lineId) {
             const m = matchByStatementId.get(lineId);
@@ -190,9 +210,16 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     };
 
     const handleSelectFromViewer = (lineId: string) => {
-        const row = document.querySelector(`[data-statement-line-id="${lineId}"]`);
-        if (row && typeof row.scrollIntoView === 'function') {
-            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const isCurrentlyVisible = filteredStatementLines.some((l) => l.id === lineId);
+        if (!isCurrentlyVisible) {
+            setMatchFilter('all');
+            setSearch('');
+            setPendingScrollLineId(lineId);
+        } else {
+            const row = document.querySelector(`[data-statement-line-id="${lineId}"]`);
+            if (row && typeof row.scrollIntoView === 'function') {
+                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
         }
         if (readOnly || matchedStatementIds.has(lineId)) return;
         setSelectedStatementId((prev) => (prev === lineId ? null : lineId));
@@ -552,8 +579,14 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     hoveredMatchId={hoveredMatchId}
                                     readOnly={readOnly}
                                     onSelect={(id) => setSelectedStatementId((prev) => (prev === id ? null : id))}
-                                    onHoverStatementLine={setHoveredStatementLineId}
-                                    onHoverMatch={setHoveredMatchId}
+                                    onHoverStatementLine={(id) => {
+                                        setHoverSource(id ? 'statement' : null);
+                                        setHoveredStatementLineId(id);
+                                    }}
+                                    onHoverMatch={(id) => {
+                                        if (id) setHoverSource('statement');
+                                        setHoveredMatchId(id);
+                                    }}
                                     onUnmatch={(matchId) => void handleUnmatch(matchId)}
                                     onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
                                 />
@@ -565,7 +598,10 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     hoveredMatchId={hoveredMatchId}
                                     readOnly={readOnly}
                                     onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
-                                    onHoverMatch={setHoveredMatchId}
+                                    onHoverMatch={(id) => {
+                                        setHoverSource(id ? 'ledger' : null);
+                                        setHoveredMatchId(id);
+                                    }}
                                     onUnmatch={(matchId) => void handleUnmatch(matchId)}
                                 />
                             </div>
@@ -583,7 +619,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     allowReopen={allowReopen}
                                     isBusy={isBusy}
                                     onFocusStatementLine={handleSelectFromViewer}
-                                    onHoverStatementLine={handleHoverFromViewer}
+                                    onHoverStatementLine={handleHoverFromSidebar}
                                     onOpenImportCsv={() => setImportOpen(true)}
                                     onOpenFinalize={() => setFinalizeOpen(true)}
                                     onOpenReopen={() => setReopenOpen(true)}
