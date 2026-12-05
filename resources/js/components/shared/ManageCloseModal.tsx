@@ -1,6 +1,6 @@
 import { router, usePage } from '@inertiajs/react';
 import { CalendarClock, Lock, LockOpen } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { inputClass, labelClass } from '@/components/transactions/constants';
 import { todayInTimezone } from '@/components/transactions/helpers';
 import { Modal } from '@/components/ui/Modal';
@@ -10,6 +10,13 @@ import { canClosePeriod, canReopenPeriod, workspacePath, type SharedProps } from
 interface ManageCloseModalProps {
     open: boolean;
     onClose: () => void;
+}
+
+function previousDayIso(isoDate: string): string | undefined {
+    const parts = isoDate.split('-').map((p) => Number.parseInt(p, 10));
+    if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) return undefined;
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] - 1));
+    return d.toISOString().slice(0, 10);
 }
 
 export function ManageCloseModal({ open, onClose }: ManageCloseModalProps) {
@@ -28,6 +35,19 @@ export function ManageCloseModal({ open, onClose }: ManageCloseModalProps) {
     const [newClosedThrough, setNewClosedThrough] = useState('');
     const [reopenReason, setReopenReason] = useState('');
     const [isBusy, setIsBusy] = useState(false);
+
+    useEffect(() => {
+        if (!open) return;
+        setMode('close');
+        setClosedThrough(currentClosedThrough || todayInTimezone(workspace?.timezone));
+        setNewClosedThrough('');
+        setReopenReason('');
+    }, [open, currentClosedThrough, workspace?.timezone]);
+
+    const maxReopenDate = currentClosedThrough ? previousDayIso(currentClosedThrough) : undefined;
+    const reopenDateInvalid = Boolean(
+        newClosedThrough.trim() && currentClosedThrough && newClosedThrough.trim() >= currentClosedThrough,
+    );
 
     const handleClosePeriod = (e: React.FormEvent) => {
         e.preventDefault();
@@ -50,7 +70,7 @@ export function ManageCloseModal({ open, onClose }: ManageCloseModalProps) {
 
     const handleReopenPeriod = (e: React.FormEvent) => {
         e.preventDefault();
-        if (!allowReopen || !reopenReason.trim()) return;
+        if (!allowReopen || !reopenReason.trim() || reopenDateInvalid) return;
         setIsBusy(true);
         router.post(
             workspacePath(slug, '/periods/reopen'),
@@ -177,10 +197,15 @@ export function ManageCloseModal({ open, onClose }: ManageCloseModalProps) {
                                 id="reopen-date"
                                 type="date"
                                 value={newClosedThrough}
-                                max={currentClosedThrough ?? undefined}
+                                max={maxReopenDate}
                                 onChange={(e) => setNewClosedThrough(e.target.value)}
                                 className={`${inputClass} tabular-figures font-mono`}
                             />
+                            {reopenDateInvalid && (
+                                <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">
+                                    New close date must be strictly earlier than {currentClosedThrough}.
+                                </p>
+                            )}
                         </div>
                         <div>
                             <label htmlFor="reopen-reason" className={labelClass}>
@@ -207,7 +232,7 @@ export function ManageCloseModal({ open, onClose }: ManageCloseModalProps) {
                             </button>
                             <button
                                 type="submit"
-                                disabled={isBusy || !allowReopen || !reopenReason.trim()}
+                                disabled={isBusy || !allowReopen || !reopenReason.trim() || reopenDateInvalid}
                                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
                             >
                                 <LockOpen className="h-4 w-4" />

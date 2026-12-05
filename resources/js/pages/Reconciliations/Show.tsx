@@ -96,6 +96,13 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         const sl = reconciliation.statement_lines.find((l) => l.id === selectedStatementId);
         const ll = reconciliation.ledger_lines.find((l) => l.journal_line_id === journalLineId);
         if (!sl || !ll) return;
+        if (
+            matchedLedgerIds.has(journalLineId) ||
+            matchedStatementIds.has(selectedStatementId) ||
+            sl.status === 'ignored'
+        ) {
+            return;
+        }
 
         const check = canPairLines(sl, ll, currency);
         if (!check.ok || !check.matchedAmount) {

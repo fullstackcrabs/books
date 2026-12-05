@@ -51,7 +51,8 @@ export function StatementLinesList({
                 <div className="divide-y divide-slate-100 dark:divide-slate-700/60">
                     {lines.map((line) => {
                         const match = matchByStatementId.get(line.id);
-                        const isSelected = selectedStatementId === line.id;
+                        const isIgnored = line.status === 'ignored';
+                        const isSelected = !isIgnored && selectedStatementId === line.id;
                         const isHighlighted = Boolean(match && hoveredMatchId === match.id);
                         const isPositive = safeMoneyToMinorUnits(line.amount, minor) >= 0n;
 
@@ -60,17 +61,19 @@ export function StatementLinesList({
                                 key={line.id}
                                 onMouseEnter={() => match && onHoverMatch(match.id)}
                                 onMouseLeave={() => match && onHoverMatch(null)}
-                                onClick={() => !readOnly && !match && onSelect(line.id)}
+                                onClick={() => !readOnly && !match && !isIgnored && onSelect(line.id)}
                                 className={`flex items-center justify-between gap-3 px-4 py-3 text-sm transition-colors ${
-                                    isHighlighted
-                                        ? 'bg-emerald-50 ring-1 ring-emerald-400 dark:bg-emerald-950/40'
-                                        : isSelected
-                                          ? 'bg-[var(--color-app-header-teal)]/10 ring-1 ring-[var(--color-app-header-teal)]'
-                                          : match
-                                            ? 'bg-emerald-50/40 dark:bg-emerald-950/15'
-                                            : !readOnly
-                                              ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-700/30'
-                                              : ''
+                                    isIgnored
+                                        ? 'bg-slate-50/70 opacity-60 dark:bg-slate-900/30'
+                                        : isHighlighted
+                                          ? 'bg-emerald-50 ring-1 ring-emerald-400 dark:bg-emerald-950/40'
+                                          : isSelected
+                                            ? 'bg-[var(--color-app-header-teal)]/10 ring-1 ring-[var(--color-app-header-teal)]'
+                                            : match
+                                              ? 'bg-emerald-50/40 dark:bg-emerald-950/15'
+                                              : !readOnly
+                                                ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-700/30'
+                                                : ''
                                 }`}
                             >
                                 <div className="min-w-0 flex-1">
@@ -78,7 +81,11 @@ export function StatementLinesList({
                                         <span className="tabular-figures font-mono text-xs text-slate-500 dark:text-slate-400">
                                             {line.transaction_date}
                                         </span>
-                                        {match ? (
+                                        {isIgnored ? (
+                                            <span className="inline-flex items-center rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-300">
+                                                Ignored
+                                            </span>
+                                        ) : match ? (
                                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
                                                 <CheckCircle2 className="h-3 w-3" />
                                                 Matched

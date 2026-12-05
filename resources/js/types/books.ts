@@ -306,6 +306,7 @@ export interface StatementLineItem {
     reference?: string | null;
     amount: string;
     external_id?: string | null;
+    status?: 'unmatched' | 'matched' | 'ignored' | (string & {});
 }
 
 export interface ReconciliationMatchItem {

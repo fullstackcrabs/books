@@ -47,6 +47,7 @@ export function computeReconciliationSummary(params: {
     let bankDepMinor = 0n;
     let bankWithMinor = 0n;
     for (const sl of statementLines) {
+        if (sl.status === 'ignored') continue;
         const amt = safeMoneyToMinorUnits(sl.amount, minor);
         if (amt > 0n) bankDepMinor += amt;
         else if (amt < 0n) bankWithMinor += -amt;
@@ -91,6 +92,9 @@ export function canPairLines(
     ledgerLine: ReconciliationLedgerLine,
     currency: string,
 ): { ok: boolean; reason?: string; matchedAmount?: string } {
+    if (statementLine.status === 'ignored') {
+        return { ok: false, reason: 'Cannot match an ignored statement line.' };
+    }
     const minor = getCurrencyMeta(currency).minorUnits;
     const slMinor = safeMoneyToMinorUnits(statementLine.amount, minor);
     const llMinor = safeMoneyToMinorUnits(ledgerLine.signed_amount, minor);
