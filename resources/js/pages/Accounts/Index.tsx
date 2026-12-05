@@ -315,6 +315,7 @@ export default function AccountsIndex({
     if (panelMode === 'create' && canEdit) {
         sidePanel = (
             <CategoryForm
+                key={createParentId ? `create-${createParentId}` : 'create-root'}
                 parentCategories={parentOptions}
                 initialData={
                     createParent
@@ -338,6 +339,7 @@ export default function AccountsIndex({
     } else if (panelMode === 'edit' && selectedAccount && canEdit) {
         sidePanel = (
             <CategoryForm
+                key={`edit-${selectedAccount.id}`}
                 parentCategories={parentOptions}
                 initialData={{
                     id: selectedAccount.id,
