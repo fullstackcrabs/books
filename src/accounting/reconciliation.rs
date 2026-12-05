@@ -359,7 +359,7 @@ impl ReconciliationService {
                 fa.account_id,
                 rec.statement_end_date,
                 &acct.normal_balance,
-                use_foreign,
+                use_foreign.then_some(fa.currency_code.as_str()),
             )
             .await?;
             (rec.beginning_balance.clone() + cleared_delta, uncleared)
@@ -814,7 +814,7 @@ impl ReconciliationService {
             fa.account_id,
             rec.statement_end_date,
             &acct.normal_balance,
-            use_foreign,
+            use_foreign.then_some(fa.currency_code.as_str()),
         )
         .await?;
 
@@ -1046,7 +1046,7 @@ impl ReconciliationService {
         account_id: Uuid,
         as_of: Date,
         normal_balance: &str,
-        use_foreign: bool,
+        foreign_currency_filter: Option<&str>,
     ) -> laravel::Result<Decimal> {
         #[derive(db::FromRow)]
         struct DebitCreditRow {
@@ -1056,20 +1056,38 @@ impl ReconciliationService {
             foreign_credit: Decimal,
         }
 
-        let rows: Vec<DebitCreditRow> = db::query!(
-            "SELECT jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit
-             FROM journal_lines jl
-             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
-             LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
-             WHERE jl.workspace_id = {workspace_id}
-               AND jl.account_id = {account_id}
-               AND jh.status = 'posted'
-               AND jh.entry_date <= {as_of}
-               AND rm.id IS NULL"
-        )
-        .select_as()
-        .await?;
+        let rows: Vec<DebitCreditRow> = if let Some(ccy) = foreign_currency_filter {
+            db::query!(
+                "SELECT jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {workspace_id}
+                   AND jl.account_id = {account_id}
+                   AND jl.currency_code = {ccy}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {as_of}
+                   AND rm.id IS NULL"
+            )
+            .select_as()
+            .await?
+        } else {
+            db::query!(
+                "SELECT jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {workspace_id}
+                   AND jl.account_id = {account_id}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {as_of}
+                   AND rm.id IS NULL"
+            )
+            .select_as()
+            .await?
+        };
 
+        let use_foreign = foreign_currency_filter.is_some();
         let mut total = Decimal::from(0);
         for row in rows {
             total += if use_foreign {

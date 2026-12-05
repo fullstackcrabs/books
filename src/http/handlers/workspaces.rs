@@ -173,6 +173,22 @@ fn wants_inertia_or_html(request: &Request) -> bool {
         .is_some_and(|accept| accept.contains("text/html"))
 }
 
+pub fn shared_workspace_props(current: &CurrentWorkspace) -> (Value, Value) {
+    let workspace = json!({
+        "id": current.workspace.id,
+        "name": current.workspace.name,
+        "slug": current.workspace.slug,
+        "functional_currency": current.workspace.functional_currency,
+        "timezone": current.workspace.timezone,
+        "role": current.role,
+        "closed_through": current.workspace.books_closed_through,
+    });
+    let realtime = json!({
+        "channel": format!("private-workspaces.{}", current.workspace.id),
+    });
+    (workspace, realtime)
+}
+
 pub async fn show(inertia: Inertia, request: Request) -> laravel::Result<Response> {
     let current = current_workspace(&request)?;
     let ws_id = current.workspace.id;
@@ -194,8 +210,16 @@ pub async fn show(inertia: Inertia, request: Request) -> laravel::Result<Respons
     .await?;
 
     if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         return Ok(inertia
-            .render("Dashboard/Index", props! { summary => summary })
+            .render(
+                "Dashboard/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    summary => summary,
+                },
+            )
             .into_response());
     }
 

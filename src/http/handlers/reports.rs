@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{ReportService, TaxExportService};
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{User, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::with_workspace_context;
 use crate::webhooks::WorkspaceApiTokenService;
@@ -278,12 +278,15 @@ pub async fn tax_summary(
     };
 
     if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         let from_str = from.to_string();
         let to_str = to.to_string();
         return Ok(inertia
             .render(
                 "Tax/Summary",
                 props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
                     from => from_str,
                     to => to_str,
                     taxSummary => report,
@@ -515,10 +518,13 @@ pub async fn financials(
     let to_str = to.to_string();
 
     if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         return Ok(inertia
             .render(
                 "Financials/Index",
                 props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
                     activeTab => active_tab,
                     from => from_str,
                     to => to_str,

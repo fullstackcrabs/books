@@ -15,7 +15,7 @@ use crate::accounting::{
     CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationService,
     StatementLineInput, UpdateFinancialAccountInput, parse_strict_decimal,
 };
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -237,22 +237,37 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
-    let (reconciliations, financial_accounts) = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        let recs = ReconciliationService::list(ws_id, None).await?;
-        let fas = FinancialAccountService::list(ws_id).await?;
-        Ok((recs, fas))
-    })
-    .await?;
+    let (reconciliations, financial_accounts, live_balances) =
+        with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+            let recs = ReconciliationService::list(ws_id, None).await?;
+            let fas = FinancialAccountService::list(ws_id).await?;
+            let mut live: HashMap<Uuid, (Decimal, Decimal)> = HashMap::new();
+            for r in &recs {
+                if r.status == "in_progress"
+                    && let Ok(detail) = ReconciliationService::get_detail(ws_id, r.id).await
+                {
+                    live.insert(r.id, (detail.cleared_balance, detail.difference));
+                }
+            }
+            Ok((recs, fas, live))
+        })
+        .await?;
 
     if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         let fa_map: HashMap<Uuid, &crate::models::FinancialAccount> =
             financial_accounts.iter().map(|fa| (fa.id, fa)).collect();
         let rec_summaries: Vec<Value> = reconciliations
             .iter()
             .map(|r| {
                 let fa = fa_map.get(&r.financial_account_id);
-                let cleared = r.cleared_balance.clone().unwrap_or_else(|| r.beginning_balance.clone());
-                let diff = r.statement_ending_balance.clone() - cleared.clone();
+                let (cleared, diff) = if let Some((c, d)) = live_balances.get(&r.id) {
+                    (c.clone(), d.clone())
+                } else {
+                    let c = r.cleared_balance.clone().unwrap_or_else(|| r.beginning_balance.clone());
+                    let d = r.statement_ending_balance.clone() - c.clone();
+                    (c, d)
+                };
                 json!({
                     "id": r.id,
                     "financial_account_id": r.financial_account_id,
@@ -291,6 +306,8 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
             .render(
                 "Reconciliations/Index",
                 props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
                     reconciliations => rec_summaries,
                     financialAccounts => fa_options,
                     year => year,
@@ -317,6 +334,7 @@ pub async fn show(
     let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
     let ws_currency = current.workspace.functional_currency.clone();
+    let ws_currency_inner = ws_currency.clone();
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
@@ -357,31 +375,61 @@ pub async fn show(
 
         let end_date = detail.reconciliation.statement_end_date;
         let rec_id = detail.reconciliation.id;
-        let ledger_rows: Vec<ReconLedgerRow> = db::query!(
-            "SELECT jl.id AS journal_line_id,
-                    jh.id AS journal_id,
-                    jh.entry_number,
-                    jh.entry_date,
-                    COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
-                    jh.reference,
-                    p.name AS party_name,
-                    jl.debit,
-                    jl.credit,
-                    jl.foreign_debit,
-                    jl.foreign_credit
-             FROM journal_lines jl
-             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
-             LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
-             LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
-             WHERE jl.workspace_id = {ws_id}
-               AND jl.account_id = {acct_id}
-               AND jh.status = 'posted'
-               AND jh.entry_date <= {end_date}
-               AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
-             ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
-        )
-        .select_as()
-        .await?;
+        let foreign_ccy_filter = (fa.currency_code != ws_currency_inner).then(|| fa.currency_code.clone());
+        let ledger_rows: Vec<ReconLedgerRow> = if let Some(ccy) = foreign_ccy_filter {
+            db::query!(
+                "SELECT jl.id AS journal_line_id,
+                        jh.id AS journal_id,
+                        jh.entry_number,
+                        jh.entry_date,
+                        COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
+                        jh.reference,
+                        p.name AS party_name,
+                        jl.debit,
+                        jl.credit,
+                        jl.foreign_debit,
+                        jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {ws_id}
+                   AND jl.account_id = {acct_id}
+                   AND jl.currency_code = {ccy}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {end_date}
+                   AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
+                 ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
+            )
+            .select_as()
+            .await?
+        } else {
+            db::query!(
+                "SELECT jl.id AS journal_line_id,
+                        jh.id AS journal_id,
+                        jh.entry_number,
+                        jh.entry_date,
+                        COALESCE(NULLIF(jl.description, ''), jh.description) AS description,
+                        jh.reference,
+                        p.name AS party_name,
+                        jl.debit,
+                        jl.credit,
+                        jl.foreign_debit,
+                        jl.foreign_credit
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+                 LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+                 WHERE jl.workspace_id = {ws_id}
+                   AND jl.account_id = {acct_id}
+                   AND jh.status = 'posted'
+                   AND jh.entry_date <= {end_date}
+                   AND (rm.id IS NULL OR rm.reconciliation_id = {rec_id})
+                 ORDER BY jh.entry_date ASC, jh.entry_number ASC, jl.line_number ASC"
+            )
+            .select_as()
+            .await?
+        };
 
         Ok((detail, fa, normal_balance, ledger_rows))
     })
@@ -465,8 +513,16 @@ pub async fn show(
             "matches": detail.matches,
         });
 
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         return Ok(inertia
-            .render("Reconciliations/Show", props! { reconciliation => reconciliation_prop })
+            .render(
+                "Reconciliations/Show",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    reconciliation => reconciliation_prop,
+                },
+            )
             .into_response());
     }
 

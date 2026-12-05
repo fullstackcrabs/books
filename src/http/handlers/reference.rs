@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{ExchangeRateService, parse_strict_decimal};
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{Dimension, ExchangeRate, Party, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -130,10 +130,13 @@ pub async fn page(
         .await?;
 
     if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
         return Ok(inertia
             .render(
                 "Reference/Index",
                 props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
                     initialTab => initial_tab,
                     parties => parties,
                     dimensions => dimensions,
