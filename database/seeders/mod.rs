@@ -167,6 +167,34 @@ impl SeedContext {
         lines: Vec<JournalLineInput>,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
+        let workspace_id = self.workspace_id;
+        if let Some(ref_str) = reference
+            && let Some(existing_id) = db::query!(
+                "SELECT id FROM journal_headers
+                 WHERE workspace_id = {workspace_id}
+                   AND entry_date = {entry_date}
+                   AND reference = {ref_str}
+                 LIMIT 1"
+            )
+            .scalar::<Uuid>()
+            .await?
+        {
+            return JournalService::get_journal(workspace_id, existing_id).await;
+        }
+
+        if let Some(existing_id) = db::query!(
+            "SELECT id FROM journal_headers
+             WHERE workspace_id = {workspace_id}
+               AND entry_date = {entry_date}
+               AND description = {description}
+             LIMIT 1"
+        )
+        .scalar::<Uuid>()
+        .await?
+        {
+            return JournalService::get_journal(workspace_id, existing_id).await;
+        }
+
         let rate = match exchange_rate {
             Some(r) => Some(dec(r)?),
             None => None,
@@ -468,6 +496,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("CAP-2026-01".to_string()),
                     amount: dec("500000.00")?,
                     external_id: Some("bpi-202610-01".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_cap, bank_acct_id)?),
             ),
@@ -478,6 +508,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("TRF-2026-01".to_string()),
                     amount: dec("-25000.00")?,
                     external_id: Some("bpi-202610-02".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_petty, bank_acct_id)?),
             ),
@@ -488,6 +520,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("SI-2026-1001".to_string()),
                     amount: dec("168000.00")?,
                     external_id: Some("bpi-202610-03".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_sales, bank_acct_id)?),
             ),
@@ -498,6 +532,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("OR-2026-4410".to_string()),
                     amount: dec("-42800.00")?,
                     external_id: Some("bpi-202610-04".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_rent, bank_acct_id)?),
             ),
@@ -508,6 +544,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("INV-US-104".to_string()),
                     amount: dec("86700.00")?,
                     external_id: Some("bpi-202610-05".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_usd, bank_acct_id)?),
             ),
@@ -635,6 +673,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("SI-2026-1102".to_string()),
                     amount: dec("224000.00")?,
                     external_id: Some("bpi-202611-01".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&nov_retainer, bank_acct_id)?),
             ),
@@ -645,6 +685,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("OR-2026-4519".to_string()),
                     amount: dec("-42800.00")?,
                     external_id: Some("bpi-202611-02".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&nov_rent, bank_acct_id)?),
             ),
@@ -655,6 +697,8 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                     reference: Some("OR-2026-8821".to_string()),
                     amount: dec("-32100.00")?,
                     external_id: Some("bpi-202611-03".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 None,
             ),
@@ -985,6 +1029,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("CAP-US-01".to_string()),
                     amount: dec("25000.00")?,
                     external_id: Some("merc-202610-01".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_cap, bank_acct_id)?),
             ),
@@ -995,6 +1041,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("INV-2026-1010".to_string()),
                     amount: dec("8500.00")?,
                     external_id: Some("merc-202610-02".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_sub, bank_acct_id)?),
             ),
@@ -1005,6 +1053,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("AWS-2026-10".to_string()),
                     amount: dec("-2100.00")?,
                     external_id: Some("merc-202610-03".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&oct_aws, bank_acct_id)?),
             ),
@@ -1086,6 +1136,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("INV-2026-1105".to_string()),
                     amount: dec("12000.00")?,
                     external_id: Some("merc-202611-01".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&nov_sub, bank_acct_id)?),
             ),
@@ -1096,6 +1148,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("PH-RET-11".to_string()),
                     amount: dec("-2580.00")?,
                     external_id: Some("merc-202611-02".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 Some(find_line_id(&nov_php, bank_acct_id)?),
             ),
@@ -1106,6 +1160,8 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
                     reference: Some("AWS-2026-11".to_string()),
                     amount: dec("-2350.00")?,
                     external_id: Some("merc-202611-03".to_string()),
+                    bbox: None,
+                    page: None,
                 },
                 None,
             ),
@@ -1265,7 +1321,36 @@ async fn ensure_reconciliation_with_matches(
     lines_and_matches: Vec<(StatementLineInput, Option<Uuid>)>,
     finalize: bool,
 ) -> laravel::Result<Uuid> {
-    if let Some(id) = db::query!(
+    #[derive(db::FromRow)]
+    struct FaMeta {
+        name: String,
+        institution_name: Option<String>,
+        account_mask: Option<String>,
+        currency_code: String,
+    }
+    let fa_meta: FaMeta = db::query!(
+        "SELECT name, institution_name, account_mask, currency_code
+         FROM financial_accounts
+         WHERE id = {financial_account_id} AND workspace_id = {workspace_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("Missing financial account for demo reconciliation"))?;
+
+    let raw_lines: Vec<StatementLineInput> = lines_and_matches.iter().map(|(l, _)| l.clone()).collect();
+    let (rendered_pages, line_boxes) = render_demo_statement_pages(
+        fa_meta.institution_name.as_deref().unwrap_or(&fa_meta.name),
+        &fa_meta.name,
+        fa_meta.account_mask.as_deref().unwrap_or("0000"),
+        &fa_meta.currency_code,
+        statement_start_date,
+        statement_end_date,
+        &beginning_balance,
+        &statement_ending_balance,
+        &raw_lines,
+    );
+
+    if let Some(existing_id) = db::query!(
         "SELECT id FROM reconciliations
          WHERE workspace_id = {workspace_id}
            AND financial_account_id = {financial_account_id}
@@ -1276,7 +1361,17 @@ async fn ensure_reconciliation_with_matches(
     .scalar::<Uuid>()
     .await?
     {
-        return Ok(id);
+        for (page_idx, svg_bytes) in rendered_pages.into_iter().enumerate() {
+            ReconciliationService::upsert_statement_page(
+                workspace_id,
+                existing_id,
+                page_idx as i32,
+                "image/svg+xml",
+                svg_bytes,
+            )
+            .await?;
+        }
+        return Ok(existing_id);
     }
 
     let rec = ReconciliationService::create(
@@ -1291,8 +1386,21 @@ async fn ensure_reconciliation_with_matches(
     )
     .await?;
 
-    let stmt_inputs: Vec<StatementLineInput> = lines_and_matches.iter().map(|(l, _)| l.clone()).collect();
+    let stmt_inputs: Vec<StatementLineInput> = raw_lines
+        .into_iter()
+        .zip(line_boxes)
+        .map(|(mut l, (bbox, page))| {
+            l.bbox = Some(bbox);
+            l.page = Some(page);
+            l
+        })
+        .collect();
     let inserted = ReconciliationService::add_statement_lines(workspace_id, rec.id, stmt_inputs).await?;
+
+    for (page_idx, svg_bytes) in rendered_pages.into_iter().enumerate() {
+        ReconciliationService::upsert_statement_page(workspace_id, rec.id, page_idx as i32, "image/svg+xml", svg_bytes)
+            .await?;
+    }
 
     for (stmt_line, (_, match_journal_line_id)) in inserted.iter().zip(lines_and_matches.iter()) {
         if let Some(jl_id) = match_journal_line_id {
@@ -1312,6 +1420,260 @@ async fn ensure_reconciliation_with_matches(
     }
 
     Ok(rec.id)
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn fmt_money_svg(amount: &Decimal, currency_code: &str, signed: bool) -> String {
+    let symbol = match currency_code {
+        "PHP" => "PHP ",
+        "USD" => "$",
+        other => other,
+    };
+    let s = amount.to_string();
+    let is_neg = s.starts_with('-');
+    let unsigned = s.strip_prefix('-').unwrap_or(&s);
+    let (int_part, frac_part) = match unsigned.split_once('.') {
+        Some((i, f)) => {
+            let mut f2 = f.chars().take(2).collect::<String>();
+            while f2.len() < 2 {
+                f2.push('0');
+            }
+            (i, f2)
+        }
+        None => (unsigned, "00".to_string()),
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let formatted_int: String = grouped.chars().rev().collect();
+    let prefix = if is_neg {
+        "-"
+    } else if signed {
+        "+"
+    } else {
+        ""
+    };
+    format!("{prefix}{symbol}{formatted_int}.{frac_part}")
+}
+
+type RenderedStatementPages = (Vec<Vec<u8>>, Vec<([i32; 4], i32)>);
+
+#[allow(clippy::too_many_arguments)]
+fn render_demo_statement_pages(
+    institution_name: &str,
+    account_name: &str,
+    account_mask: &str,
+    currency_code: &str,
+    statement_start_date: Date,
+    statement_end_date: Date,
+    beginning_balance: &Decimal,
+    statement_ending_balance: &Decimal,
+    lines: &[StatementLineInput],
+) -> RenderedStatementPages {
+    let page_w = 1000_i32;
+    let page_h = 1414_i32;
+
+    let mut total_credits = Decimal::from(0_i64);
+    let mut total_debits = Decimal::from(0_i64);
+    let mut running = beginning_balance.clone();
+    let mut running_balances = Vec::with_capacity(lines.len());
+    for l in lines {
+        if l.amount >= Decimal::from(0_i64) {
+            total_credits += l.amount.clone();
+        } else {
+            total_debits += -l.amount.clone();
+        }
+        running += l.amount.clone();
+        running_balances.push(running.clone());
+    }
+
+    let split_at = if lines.len() >= 2 {
+        lines.len().div_ceil(2)
+    } else {
+        lines.len()
+    };
+    let page_slices: Vec<(usize, usize)> = if split_at < lines.len() {
+        vec![(0, split_at), (split_at, lines.len())]
+    } else {
+        vec![(0, lines.len())]
+    };
+    let total_pages = page_slices.len();
+
+    let mut pages_svg = Vec::with_capacity(total_pages);
+    let mut boxes = vec![([0, 0, 0, 0], 0_i32); lines.len()];
+
+    for (page_idx, &(start, end)) in page_slices.iter().enumerate() {
+        let mut svg = String::with_capacity(8192);
+        svg.push_str(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {page_w} {page_h}" width="{page_w}" height="{page_h}">
+<rect width="1000" height="1414" fill="#ffffff" />"##
+        ));
+
+        let table_header_y = if page_idx == 0 {
+            svg.push_str(&format!(
+                r##"
+<rect x="0" y="0" width="1000" height="176" fill="#0f172a" />
+<rect x="0" y="170" width="1000" height="6" fill="#10b981" />
+<text x="48" y="64" font-family="ui-sans-serif, system-ui, sans-serif" font-size="26" font-weight="700" fill="#ffffff">{}</text>
+<text x="48" y="96" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" letter-spacing="2" fill="#94a3b8">MONTHLY STATEMENT OF ACCOUNT</text>
+<text x="48" y="142" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" fill="#e2e8f0">{} · Account ••••{}</text>
+<text x="952" y="64" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" fill="#94a3b8">STATEMENT PERIOD</text>
+<text x="952" y="92" text-anchor="end" font-family="ui-monospace, monospace" font-size="18" font-weight="600" fill="#ffffff">{} to {}</text>
+<text x="952" y="142" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" fill="#34d399">Currency: {}</text>
+
+<rect x="48" y="206" width="214" height="84" rx="10" fill="#f8fafc" stroke="#e2e8f0" />
+<text x="64" y="234" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#64748b">BEGINNING BALANCE</text>
+<text x="64" y="270" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#0f172a">{}</text>
+
+<rect x="278" y="206" width="214" height="84" rx="10" fill="#f0fdf4" stroke="#bbf7d0" />
+<text x="294" y="234" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#15803d">TOTAL CREDITS</text>
+<text x="294" y="270" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#166534">{}</text>
+
+<rect x="508" y="206" width="214" height="84" rx="10" fill="#fef2f2" stroke="#fecaca" />
+<text x="524" y="234" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#b91c1c">TOTAL DEBITS</text>
+<text x="524" y="270" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#991b1b">{}</text>
+
+<rect x="738" y="206" width="214" height="84" rx="10" fill="#f8fafc" stroke="#cbd5e1" />
+<text x="754" y="234" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#475569">ENDING BALANCE</text>
+<text x="754" y="270" font-family="ui-monospace, monospace" font-size="18" font-weight="700" fill="#0f172a">{}</text>
+"##,
+                xml_escape(institution_name),
+                xml_escape(account_name),
+                xml_escape(account_mask),
+                statement_start_date,
+                statement_end_date,
+                xml_escape(currency_code),
+                xml_escape(&fmt_money_svg(beginning_balance, currency_code, false)),
+                xml_escape(&fmt_money_svg(&total_credits, currency_code, true)),
+                xml_escape(&fmt_money_svg(&(-total_debits.clone()), currency_code, true)),
+                xml_escape(&fmt_money_svg(statement_ending_balance, currency_code, false)),
+            ));
+            330_i32
+        } else {
+            svg.push_str(&format!(
+                r##"
+<rect x="0" y="0" width="1000" height="120" fill="#0f172a" />
+<rect x="0" y="114" width="1000" height="6" fill="#10b981" />
+<text x="48" y="54" font-family="ui-sans-serif, system-ui, sans-serif" font-size="22" font-weight="700" fill="#ffffff">{} — Statement (Continued)</text>
+<text x="48" y="88" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" fill="#cbd5e1">{} ••••{} · Period {} to {}</text>
+"##,
+                xml_escape(institution_name),
+                xml_escape(account_name),
+                xml_escape(account_mask),
+                statement_start_date,
+                statement_end_date,
+            ));
+            160_i32
+        };
+
+        svg.push_str(&format!(
+            r##"
+<rect x="44" y="{table_header_y}" width="912" height="44" rx="6" fill="#f1f5f9" />
+<text x="60" y="{}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#475569">DATE</text>
+<text x="176" y="{}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#475569">DESCRIPTION &amp; REFERENCE</text>
+<text x="748" y="{}" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#475569">AMOUNT</text>
+<text x="940" y="{}" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700" fill="#475569">RUNNING BAL</text>
+"##,
+            table_header_y + 27,
+            table_header_y + 27,
+            table_header_y + 27,
+            table_header_y + 27,
+        ));
+
+        let rows_start_y = table_header_y + 54;
+        let row_step = 82_i32;
+        let row_h = 72_i32;
+
+        for (local_idx, global_idx) in (start..end).enumerate() {
+            let line = &lines[global_idx];
+            let run_bal = &running_balances[global_idx];
+            let row_top = rows_start_y + (local_idx as i32) * row_step;
+            let row_bottom = row_top + row_h;
+
+            let ymin = ((row_top as f64 / page_h as f64) * 1000.0).round() as i32;
+            let ymax = ((row_bottom as f64 / page_h as f64) * 1000.0).round() as i32;
+            boxes[global_idx] = ([ymin, 44, ymax, 956], page_idx as i32);
+
+            let bg = if local_idx % 2 == 0 { "#ffffff" } else { "#f8fafc" };
+            let amt_color = if line.amount >= Decimal::from(0_i64) {
+                "#15803d"
+            } else {
+                "#b91c1c"
+            };
+            let ref_label = line
+                .reference
+                .as_deref()
+                .map(|r| format!("Ref: {r}"))
+                .unwrap_or_else(|| "Electronic Entry".to_string());
+
+            svg.push_str(&format!(
+                r##"
+<rect x="44" y="{row_top}" width="912" height="{row_h}" rx="6" fill="{bg}" stroke="#e2e8f0" />
+<text x="60" y="{}" font-family="ui-monospace, monospace" font-size="14" fill="#334155">{}</text>
+<text x="176" y="{}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="600" fill="#0f172a">{}</text>
+<text x="176" y="{}" font-family="ui-monospace, monospace" font-size="12" fill="#64748b">{}</text>
+<text x="748" y="{}" text-anchor="end" font-family="ui-monospace, monospace" font-size="15" font-weight="700" fill="{amt_color}">{}</text>
+<text x="940" y="{}" text-anchor="end" font-family="ui-monospace, monospace" font-size="14" font-weight="600" fill="#0f172a">{}</text>
+"##,
+                row_top + 41,
+                line.transaction_date,
+                row_top + 31,
+                xml_escape(&line.description),
+                row_top + 53,
+                xml_escape(&ref_label),
+                row_top + 41,
+                xml_escape(&fmt_money_svg(&line.amount, currency_code, true)),
+                row_top + 41,
+                xml_escape(&fmt_money_svg(run_bal, currency_code, false)),
+            ));
+        }
+
+        if page_idx + 1 == total_pages {
+            let summary_y = rows_start_y + ((end - start) as i32) * row_step + 24;
+            svg.push_str(&format!(
+                r##"
+<rect x="44" y="{summary_y}" width="912" height="72" rx="8" fill="#ecfdf5" stroke="#6ee7b7" />
+<text x="64" y="{}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700" fill="#065f46">STATEMENT ENDING BALANCE AS OF {}</text>
+<text x="64" y="{}" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#047857">{} transactions · Ties to ledger account balance</text>
+<text x="940" y="{}" text-anchor="end" font-family="ui-monospace, monospace" font-size="22" font-weight="700" fill="#065f46">{}</text>
+"##,
+                summary_y + 30,
+                statement_end_date,
+                summary_y + 52,
+                lines.len(),
+                summary_y + 44,
+                xml_escape(&fmt_money_svg(statement_ending_balance, currency_code, false)),
+            ));
+        }
+
+        let footer_note = if page_idx + 1 < total_pages {
+            format!("Page {} of {total_pages} · Continued on next page", page_idx + 1)
+        } else {
+            format!("Page {} of {total_pages} · End of Statement", page_idx + 1)
+        };
+        svg.push_str(&format!(
+            r##"
+<line x1="48" y1="1336" x2="952" y2="1336" stroke="#e2e8f0" />
+<text x="48" y="1366" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" fill="#94a3b8">Generated for Books Demo Reconciliation Viewer</text>
+<text x="952" y="1366" text-anchor="end" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#64748b">{footer_note}</text>
+</svg>"##
+        ));
+
+        pages_svg.push(svg.into_bytes());
+    }
+
+    (pages_svg, boxes)
 }
 
 async fn ensure_period_closed(workspace_id: Uuid, closed_through: Date, actor_user_id: i64) -> laravel::Result<()> {

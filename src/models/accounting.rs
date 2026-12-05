@@ -188,6 +188,8 @@ pub struct StatementLine {
     pub amount: Decimal,
     pub external_id: Option<String>,
     pub is_ignored: bool,
+    pub bbox: Option<serde_json::Value>,
+    pub page: Option<i32>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

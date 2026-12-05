@@ -112,6 +112,14 @@ pub fn routes(route: &mut Router) {
             route.get("/reconciliations", reconciliations::index);
             route.post("/reconciliations", reconciliations::store);
             route.get("/reconciliations/{id}", reconciliations::show);
+            route.get(
+                "/reconciliations/{id}/statement-pages/{page}",
+                reconciliations::statement_page,
+            );
+            route.get(
+                "/reconciliations/{id}/statement-document",
+                reconciliations::statement_document,
+            );
             route.post(
                 "/reconciliations/{id}/statement-lines",
                 reconciliations::add_statement_lines,

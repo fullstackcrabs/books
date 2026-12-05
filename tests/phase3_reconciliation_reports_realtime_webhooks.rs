@@ -210,6 +210,8 @@ async fn reconciliation_clearing_exclusivity_split_sign_guard_ignore_and_finaliz
                     reference: None,
                     amount: d("1000"),
                     external_id: None,
+                    bbox: None,
+                    page: None,
                 },
                 StatementLineInput {
                     transaction_date: dt("2026-02-05"),
@@ -217,6 +219,8 @@ async fn reconciliation_clearing_exclusivity_split_sign_guard_ignore_and_finaliz
                     reference: None,
                     amount: d("1000"),
                     external_id: None,
+                    bbox: None,
+                    page: None,
                 },
                 StatementLineInput {
                     transaction_date: dt("2026-02-10"),
@@ -224,6 +228,8 @@ async fn reconciliation_clearing_exclusivity_split_sign_guard_ignore_and_finaliz
                     reference: None,
                     amount: d("400"),
                     external_id: None,
+                    bbox: None,
+                    page: None,
                 },
             ],
         )
@@ -274,6 +280,8 @@ async fn reconciliation_clearing_exclusivity_split_sign_guard_ignore_and_finaliz
                 reference: None,
                 amount: d("1000"),
                 external_id: None,
+                bbox: None,
+                page: None,
             }],
         )
         .await?;
