@@ -255,6 +255,7 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
                     line_id: fx_posted.lines[0].id,
                     description: Some("Updated deposit note".into()),
                     dimension_id: Some(dim_id),
+                    clear_dimension: false,
                 }],
             },
         )
@@ -266,6 +267,32 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
     assert!(
         updated_meta.lines.iter().all(|l| l.dimension_id == Some(dim_id)),
         "pay_in inline dimension update must cascade to all sibling lines"
+    );
+
+    // Description-only metadata edit omitting dimension_id must preserve existing dimensions
+    let posted_id = updated_meta.header.id;
+    let first_line_id = updated_meta.lines[0].id;
+    let desc_only = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::update_posted_metadata(
+            ws_id,
+            owner_id,
+            posted_id,
+            UpdatePostedMetadataInput {
+                reference: None,
+                line_updates: vec![PostedLineMetadataUpdate {
+                    line_id: first_line_id,
+                    description: Some("Second note".into()),
+                    dimension_id: None,
+                    clear_dimension: false,
+                }],
+            },
+        )
+        .await
+    })
+    .await?;
+    assert!(
+        desc_only.lines.iter().all(|l| l.dimension_id == Some(dim_id)),
+        "Description-only posted metadata edit must not erase existing dimensions"
     );
 
     // Transfer to an expense account must be rejected
@@ -402,6 +429,42 @@ async fn amend_by_reversal_period_close_and_finalized_reconciliation_guards(_app
     })
     .await;
     assert!(double_rev.is_err(), "Double-reversal must be rejected");
+
+    // Voiding a reversal journal must be rejected so original + replacement cannot both remain posted
+    let rev_id_to_void = amended.reversal.header.id;
+    let void_reversal = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::void_journal(ws_id, owner_id, rev_id_to_void).await
+    })
+    .await;
+    assert!(void_reversal.is_err(), "Voiding a reversal journal must be rejected");
+
+    // Closing period through Dec 5 blocks posted metadata edits on Dec 5 journals
+    let orig_id = orig.header.id;
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        PeriodCloseService::close_period(ws_id, dec_05, owner_id).await
+    })
+    .await?;
+    let closed_meta = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::update_posted_metadata(
+            ws_id,
+            owner_id,
+            orig_id,
+            UpdatePostedMetadataInput {
+                reference: Some("CLOSED-EDIT".into()),
+                line_updates: vec![],
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(
+        closed_meta.is_err(),
+        "Posted metadata edit inside a closed period must be rejected"
+    );
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        PeriodCloseService::reopen_period(ws_id, None, "Reopen after closed metadata check", owner_id).await
+    })
+    .await?;
 
     // 2. Draft dated Nov 10 + period close through Nov 30 blocks moving draft OUT of closed period
     let nov_draft = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Bookkeeper, async move |_ctx| {
@@ -669,13 +732,32 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         .await;
     bk_close.assert_status(403);
 
-    // 3. Accountant can post (200) and close period (200), but CANNOT reopen period (403, owner-only)
+    // 3. Accountant can post (200), update posted reference-only metadata (200), and close period (200),
+    //    while Bookkeeper is blocked (403) from mutating posted metadata, and Accountant CANNOT reopen (403).
     let acct_post = app
         .post(format!("/w/phase2-http/transactions/{draft_id}/post"))
         .with_cookies_from(&acct_reg)
         .await;
     acct_post.assert_status(200);
     assert_eq!(acct_post.json()["transaction"]["header"]["status"], "posted");
+
+    let bk_posted_edit = app
+        .put(format!("/w/phase2-http/transactions/{draft_id}"))
+        .with_cookies_from(&bk_reg)
+        .json(json!({ "reference": "BK-SHOULD-FAIL" }))
+        .await;
+    bk_posted_edit.assert_status(403);
+
+    let acct_ref_only = app
+        .put(format!("/w/phase2-http/transactions/{draft_id}"))
+        .with_cookies_from(&acct_reg)
+        .json(json!({ "reference": "REF-ONLY-OK" }))
+        .await;
+    acct_ref_only.assert_status(200);
+    assert_eq!(
+        acct_ref_only.json()["transaction"]["header"]["reference"],
+        "REF-ONLY-OK"
+    );
 
     let acct_close = app
         .post("/w/phase2-http/periods/close")
@@ -770,7 +852,21 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
             "Error must name the blocking mapping key, got: {err_msg}"
         );
 
-        // Repointing a mapping to an account of the wrong type must fail
+        // Deactivating an unmapped system account must still be blocked
+        let unmapped_sys_id = str::uuid();
+        db::query!(
+            "INSERT INTO accounts (id, workspace_id, account_number, name, account_type, normal_balance, currency_code, is_system, is_active)
+             VALUES ({unmapped_sys_id}, {ws_id}, '10999', 'Unmapped System Asset', 'asset', 'debit', 'PHP', TRUE, TRUE)"
+        )
+        .insert()
+        .await?;
+        let sys_deact = AccountService::deactivate(ws_id, unmapped_sys_id).await;
+        assert!(
+            sys_deact.is_err(),
+            "Deactivating a system account must be rejected even when unmapped"
+        );
+
+        // Repointing a mapping to an account of the wrong type must fail (including seeded fx/equity/tax keys)
         let mappings = CategoryMappingService::list(ws_id).await?;
         let bank_mapping = mappings
             .iter()
@@ -780,6 +876,81 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         assert!(
             wrong_type.is_err(),
             "Mapping core.default_bank to a revenue account must be rejected"
+        );
+
+        let fx_gain_mapping = mappings
+            .iter()
+            .find(|m| m.mapping_type == "fx" && m.source_key == "fx_gain")
+            .expect("fx.fx_gain mapping");
+        let wrong_fx = CategoryMappingService::update_mapping(ws_id, fx_gain_mapping.id, bank_id, None).await;
+        assert!(
+            wrong_fx.is_err(),
+            "Mapping fx.fx_gain to an asset account must be rejected"
+        );
+
+        let owner_eq_mapping = mappings
+            .iter()
+            .find(|m| m.mapping_type == "core" && m.source_key == "owner_equity")
+            .expect("core.owner_equity mapping");
+        let wrong_eq = CategoryMappingService::update_mapping(ws_id, owner_eq_mapping.id, bank_id, None).await;
+        assert!(
+            wrong_eq.is_err(),
+            "Mapping core.owner_equity to an asset account must be rejected"
+        );
+
+        let wht_mapping = mappings
+            .iter()
+            .find(|m| m.mapping_type == "tax" && m.source_key == "withholding_tax_payable")
+            .expect("tax.withholding_tax_payable mapping");
+        let wrong_wht = CategoryMappingService::update_mapping(ws_id, wht_mapping.id, bank_id, None).await;
+        assert!(
+            wrong_wht.is_err(),
+            "Mapping tax.withholding_tax_payable to an asset account must be rejected"
+        );
+
+        // Deactivating a custom account after draft creation blocks post_draft
+        let draft_for_deact = JournalService::create_journal(
+            ws_id,
+            "PHP",
+            acct_id,
+            CreateJournalInput {
+                entry_date: Date::new(2026, 12, 5).expect("valid"),
+                transaction_type: TransactionKind::Journal,
+                description: "Draft using child account".into(),
+                reference: None,
+                currency_code: "PHP".into(),
+                exchange_rate: None,
+                party_id: None,
+                idempotency_key: None,
+                lines: vec![
+                    app::accounting::JournalLineInput {
+                        account_id: child.id,
+                        description: None,
+                        debit: Decimal::from(100_i64),
+                        credit: Decimal::from(0_i64),
+                        party_id: None,
+                        tax_code_id: None,
+                        dimension_id: None,
+                    },
+                    app::accounting::JournalLineInput {
+                        account_id: rev_id,
+                        description: None,
+                        debit: Decimal::from(0_i64),
+                        credit: Decimal::from(100_i64),
+                        party_id: None,
+                        tax_code_id: None,
+                        dimension_id: None,
+                    },
+                ],
+            },
+            false,
+        )
+        .await?;
+        AccountService::deactivate(ws_id, child.id).await?;
+        let post_inactive = JournalService::post_draft(ws_id, acct_id, draft_for_deact.header.id).await;
+        assert!(
+            post_inactive.is_err(),
+            "Posting a draft that references a now-inactive account must fail"
         );
 
         Ok(())

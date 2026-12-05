@@ -100,8 +100,12 @@ pub struct UpdateDraftInput {
 #[derive(Debug, Clone, Serialize, Deserialize, laravel::validation::Validate)]
 pub struct PostedLineMetadataUpdate {
     pub line_id: Uuid,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub dimension_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_dimension: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,11 +591,26 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdatePostedMetadataInput,
     ) -> laravel::Result<JournalWithLines> {
-        let existing = Self::fetch_header(workspace_id, journal_id).await?;
+        let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "posted" {
             return Err(laravel::Error::msg(
                 "Metadata inline edit applies only to posted journals",
             ));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, existing.entry_date).await?;
+
+        let dim_ids: HashSet<Uuid> = input.line_updates.iter().filter_map(|u| u.dimension_id).collect();
+        for dim_id in dim_ids {
+            let exists: Option<i64> =
+                db::query!("SELECT 1::BIGINT FROM dimensions WHERE workspace_id = {workspace_id} AND id = {dim_id}")
+                    .scalar()
+                    .await?;
+            if exists.is_none() {
+                return Err(laravel::Error::msg(
+                    "One or more dimension references do not belong to this workspace",
+                ));
+            }
         }
 
         let kind: TransactionKind = existing.transaction_type.parse().map_err(laravel::Error::msg)?;
@@ -619,17 +638,33 @@ impl JournalService {
         for line_upd in &input.line_updates {
             let line_id = line_upd.line_id;
             let desc = line_upd.description.clone();
-            let dim_id = line_upd.dimension_id;
+            let update_dim = line_upd.dimension_id.is_some() || line_upd.clear_dimension;
+            let dim_id = if line_upd.clear_dimension {
+                None
+            } else {
+                line_upd.dimension_id
+            };
 
-            let updated = db::query!(
-                "UPDATE journal_lines
-                 SET description = COALESCE({desc}, description),
-                     dimension_id = {dim_id},
-                     updated_at = now()
-                 WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
-            )
-            .update()
-            .await?;
+            let updated = if update_dim {
+                db::query!(
+                    "UPDATE journal_lines
+                     SET description = COALESCE({desc}, description),
+                         dimension_id = {dim_id},
+                         updated_at = now()
+                     WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                )
+                .update()
+                .await?
+            } else {
+                db::query!(
+                    "UPDATE journal_lines
+                     SET description = COALESCE({desc}, description),
+                         updated_at = now()
+                     WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                )
+                .update()
+                .await?
+            };
 
             if updated == 0 {
                 return Err(laravel::Error::msg(format!(
@@ -637,7 +672,7 @@ impl JournalService {
                 )));
             }
 
-            if kind.cascades_analytical_tags() {
+            if update_dim && kind.cascades_analytical_tags() {
                 db::query!(
                     "UPDATE journal_lines
                      SET dimension_id = {dim_id}, updated_at = now()
@@ -1152,32 +1187,28 @@ impl JournalService {
     }
 
     async fn assert_line_accounts_active(workspace_id: Uuid, lines: &[JournalLine]) -> laravel::Result<()> {
-        let unique_ids: Vec<Uuid> = lines
-            .iter()
-            .map(|l| l.account_id)
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
+        let unique_ids: HashSet<Uuid> = lines.iter().map(|l| l.account_id).collect();
+        for account_id in unique_ids {
+            let is_active: Option<bool> = db::query!(
+                "SELECT is_active
+                 FROM accounts
+                 WHERE workspace_id = {workspace_id} AND id = {account_id}"
+            )
+            .scalar()
+            .await?;
 
-        let rows: Vec<AccountCheckRow> = db::query!(
-            "SELECT id, account_type, is_active
-             FROM accounts
-             WHERE workspace_id = {workspace_id} AND id = ANY({unique_ids})"
-        )
-        .select_as()
-        .await?;
-
-        if rows.len() != unique_ids.len() {
-            return Err(laravel::Error::msg(
-                "One or more journal line accounts do not belong to this workspace",
-            ));
-        }
-        for acct in rows {
-            if !acct.is_active {
-                return Err(laravel::Error::msg(format!(
-                    "Cannot post to inactive account {}",
-                    acct.id
-                )));
+            match is_active {
+                None => {
+                    return Err(laravel::Error::msg(
+                        "One or more journal line accounts do not belong to this workspace",
+                    ));
+                }
+                Some(false) => {
+                    return Err(laravel::Error::msg(format!(
+                        "Cannot post to inactive account {account_id}"
+                    )));
+                }
+                Some(true) => {}
             }
         }
         Ok(())
@@ -1207,45 +1238,36 @@ impl JournalService {
             }
         }
 
-        if !party_ids.is_empty() {
-            let ids: Vec<Uuid> = party_ids.into_iter().collect();
-            let count: i64 = db::query!(
-                "SELECT COUNT(*)::BIGINT FROM parties WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
-            )
-            .scalar()
-            .await?
-            .unwrap_or(0);
-            if count as usize != ids.len() {
+        for pid in party_ids {
+            let exists: Option<i64> =
+                db::query!("SELECT 1::BIGINT FROM parties WHERE workspace_id = {workspace_id} AND id = {pid}")
+                    .scalar()
+                    .await?;
+            if exists.is_none() {
                 return Err(laravel::Error::msg(
                     "One or more party references do not belong to this workspace",
                 ));
             }
         }
 
-        if !tax_code_ids.is_empty() {
-            let ids: Vec<Uuid> = tax_code_ids.into_iter().collect();
-            let count: i64 = db::query!(
-                "SELECT COUNT(*)::BIGINT FROM tax_codes WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
-            )
-            .scalar()
-            .await?
-            .unwrap_or(0);
-            if count as usize != ids.len() {
+        for tcid in tax_code_ids {
+            let exists: Option<i64> =
+                db::query!("SELECT 1::BIGINT FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {tcid}")
+                    .scalar()
+                    .await?;
+            if exists.is_none() {
                 return Err(laravel::Error::msg(
                     "One or more tax code references do not belong to this workspace",
                 ));
             }
         }
 
-        if !dimension_ids.is_empty() {
-            let ids: Vec<Uuid> = dimension_ids.into_iter().collect();
-            let count: i64 = db::query!(
-                "SELECT COUNT(*)::BIGINT FROM dimensions WHERE workspace_id = {workspace_id} AND id = ANY({ids})"
-            )
-            .scalar()
-            .await?
-            .unwrap_or(0);
-            if count as usize != ids.len() {
+        for did in dimension_ids {
+            let exists: Option<i64> =
+                db::query!("SELECT 1::BIGINT FROM dimensions WHERE workspace_id = {workspace_id} AND id = {did}")
+                    .scalar()
+                    .await?;
+            if exists.is_none() {
                 return Err(laravel::Error::msg(
                     "One or more dimension references do not belong to this workspace",
                 ));

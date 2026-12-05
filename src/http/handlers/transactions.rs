@@ -211,17 +211,22 @@ pub async fn update(
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(input.request())?;
-    user.authorize(WorkspacePolicy::draft_journals, &current.workspace)
-        .await?;
-
     let ws_id = current.workspace.id;
     let func_ccy = current.workspace.functional_currency.clone();
     let actor_id = user.id as i64;
 
-    if let Some(ref line_updates) = input.line_updates {
+    let current_status = with_workspace_context(ws_id, Some(actor_id), current.role, async move |_ctx| {
+        Ok(JournalService::get_journal(ws_id, id).await?.header.status)
+    })
+    .await;
+    let current_status = map_domain_err(current_status)?;
+
+    if current_status == "posted" {
+        user.authorize(WorkspacePolicy::post_journals, &current.workspace)
+            .await?;
         let meta_input = UpdatePostedMetadataInput {
             reference: input.reference.clone(),
-            line_updates: line_updates.clone(),
+            line_updates: input.line_updates.clone().unwrap_or_default(),
         };
         let res = with_workspace_context(ws_id, Some(actor_id), current.role, async move |_ctx| {
             JournalService::update_posted_metadata(ws_id, actor_id, id, meta_input).await
@@ -230,6 +235,13 @@ pub async fn update(
         let updated = map_domain_err(res)?;
         return Ok(Json(json!({ "transaction": updated })));
     }
+
+    if current_status != "draft" {
+        laravel::abort!(422, "Void journal entries are immutable");
+    }
+
+    user.authorize(WorkspacePolicy::draft_journals, &current.workspace)
+        .await?;
 
     let Some(ref raw_date) = input.entry_date else {
         laravel::abort!(422, "entry_date is required to update a draft transaction");
