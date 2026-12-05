@@ -9,8 +9,9 @@ import {
 } from '@/components/transactions/constants';
 import { SmartDateFilter } from '@/components/smart-date-filter/SmartDateFilter';
 import type { DateRangeValue } from '@/components/smart-date-filter/types';
+import { hasPositiveMoney, safeMoneyToMinorUnits } from '@/components/transactions/helpers';
 import { AppLayout } from '@/layouts/AppLayout';
-import { formatMoney, getCurrencyMeta, minorUnitsToMoney, moneyToMinorUnits } from '@/lib/money';
+import { formatMoney, getCurrencyMeta, minorUnitsToMoney } from '@/lib/money';
 import {
     canDraftJournals,
     workspacePath,
@@ -122,6 +123,7 @@ export default function TransactionsIndex({
         >();
 
         for (const entry of filteredEntries) {
+            if (entry.status !== 'posted') continue;
             for (const line of entry.lines ?? []) {
                 if (accountFilter && line.account_id !== accountFilter) continue;
                 const existing = groups.get(line.account_id) ?? {
@@ -132,8 +134,8 @@ export default function TransactionsIndex({
                     creditMinor: 0n,
                     rows: [],
                 };
-                existing.debitMinor += moneyToMinorUnits(line.debit || '0', minor);
-                existing.creditMinor += moneyToMinorUnits(line.credit || '0', minor);
+                existing.debitMinor += safeMoneyToMinorUnits(line.debit, minor);
+                existing.creditMinor += safeMoneyToMinorUnits(line.credit, minor);
                 existing.rows.push({
                     entryId: entry.id,
                     entryNumber: entry.entry_number,
@@ -466,12 +468,12 @@ export default function TransactionsIndex({
                                                                     {r.description}
                                                                 </td>
                                                                 <td className="tabular-figures px-3 py-2 text-right font-mono text-slate-800 dark:text-slate-100">
-                                                                    {Number(r.debit) > 0
+                                                                    {hasPositiveMoney(r.debit, currency)
                                                                         ? formatMoney(r.debit, currency)
                                                                         : '—'}
                                                                 </td>
                                                                 <td className="tabular-figures px-3 py-2 text-right font-mono text-slate-800 dark:text-slate-100">
-                                                                    {Number(r.credit) > 0
+                                                                    {hasPositiveMoney(r.credit, currency)
                                                                         ? formatMoney(r.credit, currency)
                                                                         : '—'}
                                                                 </td>
