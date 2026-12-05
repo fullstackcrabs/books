@@ -1248,8 +1248,8 @@ impl TaxExportService {
                     a.account_number,
                     a.name AS account_name,
                     a.normal_balance,
-                    COALESCE(SUM(jl.debit), 0) AS total_debit,
-                    COALESCE(SUM(jl.credit), 0) AS total_credit
+                    COALESCE(SUM(CASE WHEN jh.id IS NOT NULL THEN jl.debit ELSE 0 END), 0) AS total_debit,
+                    COALESCE(SUM(CASE WHEN jh.id IS NOT NULL THEN jl.credit ELSE 0 END), 0) AS total_credit
              FROM category_mappings cm
              INNER JOIN accounts a ON a.id = cm.account_id
              LEFT JOIN journal_lines jl ON jl.account_id = a.id AND jl.workspace_id = {workspace_id}
@@ -1259,7 +1259,6 @@ impl TaxExportService {
                   AND jh.entry_date <= {to}
              WHERE cm.workspace_id = {workspace_id}
                AND cm.mapping_type = 'tax'
-               AND (jl.id IS NULL OR jh.id IS NOT NULL)
              GROUP BY cm.source_key, a.id, a.account_number, a.name, a.normal_balance
              ORDER BY cm.source_key ASC"
         )

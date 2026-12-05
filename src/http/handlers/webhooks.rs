@@ -274,32 +274,25 @@ pub async fn tokens_revoke(
 /// `(provider, event_id)`, enqueues `ProcessInboundWebhookJob`, and returns `202 Accepted`.
 pub async fn inbound(
     Params(InboundProviderParam { provider }): Params<InboundProviderParam>,
-    request: Request,
+    headers: laravel::http::HeaderMap,
+    raw_body: String,
 ) -> laravel::Result<(StatusCode, Json<Value>)> {
     let secret = std::env::var("BOOKS_INBOUND_WEBHOOK_SECRET").unwrap_or_default();
     if secret.is_empty() {
         laravel::abort!(503, "Inbound webhook signing secret is not configured");
     }
 
-    let Some(signature) = request.header("x-books-signature").map(str::to_string) else {
+    let Some(signature) = headers.get("x-books-signature").and_then(|v| v.to_str().ok()) else {
         laravel::abort!(401, "Missing X-Books-Signature header");
     };
 
-    let raw_val: Value = request.json()?;
-    let canonical_raw = serde_json::to_string(&raw_val)?;
     let now_unix = Timestamp::now().as_second();
 
-    if let Err(err) = verify_signature(
-        &secret,
-        &signature,
-        &canonical_raw,
-        now_unix,
-        DEFAULT_REPLAY_WINDOW_SECS,
-    ) {
+    if let Err(err) = verify_signature(&secret, signature, &raw_body, now_unix, DEFAULT_REPLAY_WINDOW_SECS) {
         laravel::abort!(401, "{err}");
     }
 
-    let envelope: InboundWebhookEnvelope = match serde_json::from_value(raw_val) {
+    let envelope: InboundWebhookEnvelope = match serde_json::from_str(&raw_body) {
         Ok(e) => e,
         Err(e) => laravel::abort!(422, "Invalid inbound webhook envelope: {e}"),
     };

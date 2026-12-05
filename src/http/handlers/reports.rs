@@ -344,7 +344,7 @@ pub async fn financials(
     let role = current.role;
 
     let (tb, pnl, bs, gl, cf) = with_workspace_context(ws_id, uid, role, async move |_ctx| {
-        let tb = ReportService::trial_balance(ws_id, Some(from), to).await?;
+        let tb = ReportService::trial_balance(ws_id, None, to).await?;
         let pnl = ReportService::profit_and_loss(ws_id, from, to).await?;
         let bs = ReportService::balance_sheet(ws_id, to).await?;
         let gl = ReportService::general_ledger(ws_id, None, from, to).await?;
