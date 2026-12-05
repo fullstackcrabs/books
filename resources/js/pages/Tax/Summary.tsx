@@ -34,6 +34,14 @@ export default function TaxSummaryPage({
     const [loading, setLoading] = useState(false);
 
     useEffect(() => {
+        if (initialFrom) setDateFrom(initialFrom);
+    }, [initialFrom]);
+
+    useEffect(() => {
+        if (initialTo) setDateTo(initialTo);
+    }, [initialTo]);
+
+    useEffect(() => {
         if (initialSummary) setSummary(initialSummary);
     }, [initialSummary]);
 
