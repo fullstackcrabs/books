@@ -1198,8 +1198,14 @@ impl TaxExportService {
         let mut tax_code_aggregates = Vec::with_capacity(tax_rows.len());
 
         for r in tax_rows {
+            if r.tax_type == "vat" && r.account_type != "asset" && r.account_type != "liability" {
+                // Only balance-sheet VAT tax accounts (asset = Input VAT, liability = Output VAT)
+                // represent actual VAT amounts; revenue/expense lines tagged with a VAT code carry
+                // the taxable base, not tax.
+                continue;
+            }
             let is_input_vat = r.tax_type == "vat" && r.account_type == "asset";
-            let is_output_vat = r.tax_type == "vat" && r.account_type != "asset";
+            let is_output_vat = r.tax_type == "vat" && r.account_type == "liability";
             let net_tax = if is_input_vat || r.tax_type == "cwt" {
                 r.total_debit - r.total_credit
             } else {
