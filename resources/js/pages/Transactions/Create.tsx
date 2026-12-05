@@ -3,12 +3,16 @@ import { ArrowLeft, Lock, Save, Send } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { inputClass, labelClass, TRANSACTION_TABS, TYPE_LABELS } from '@/components/transactions/constants';
 import {
+    arePaySplitsComplete,
+    buildJournalPayloadLines,
     buildPayJournalLines,
     buildTransferJournalLines,
     computeJournalBalance,
     computePaySplitsTotal,
     createDraftKey,
     isInClosedPeriod,
+    safeMoneyToMinorUnits,
+    sanitizeDecimalInput,
     type JournalDraftLine,
     type PaySplitLine,
 } from '@/components/transactions/helpers';
@@ -17,7 +21,7 @@ import { PayForm } from '@/components/transactions/PayForm';
 import { TransferForm } from '@/components/transactions/TransferForm';
 import { useToast } from '@/components/ui/Toast';
 import { AppLayout } from '@/layouts/AppLayout';
-import { getCurrencyMeta, minorUnitsToMoney, moneyToMinorUnits } from '@/lib/money';
+import { getCurrencyMeta } from '@/lib/money';
 import {
     canDraftJournals,
     canPostJournals,
@@ -131,22 +135,23 @@ export default function TransactionsCreate({
 
     const canSubmitBalanced = useMemo(() => {
         if (!description.trim() || !entryDate || periodLocked) return false;
+        if (isForeignCurrency && safeMoneyToMinorUnits(exchangeRate, 8) <= 0n) return false;
         const minor = getCurrencyMeta(currencyCode).minorUnits;
         if (activeTab === 'journal') {
             return journalBalance.isBalanced;
         }
         if (activeTab === 'pay_in' || activeTab === 'pay_out') {
-            const hasValidSplit = paySplits.some(
-                (s) => s.account_id && s.amount.trim() && moneyToMinorUnits(s.amount.trim(), minor) > 0n,
+            return Boolean(
+                bankAccountId &&
+                arePaySplitsComplete(paySplits, currencyCode) &&
+                safeMoneyToMinorUnits(payTotal, minor) > 0n,
             );
-            return Boolean(bankAccountId && hasValidSplit && moneyToMinorUnits(payTotal, minor) > 0n);
         }
         return Boolean(
             fromAccountId &&
             toAccountId &&
             fromAccountId !== toAccountId &&
-            transferAmount.trim() &&
-            moneyToMinorUnits(transferAmount.trim(), minor) > 0n,
+            safeMoneyToMinorUnits(transferAmount, minor) > 0n,
         );
     }, [
         activeTab,
@@ -154,7 +159,9 @@ export default function TransactionsCreate({
         currencyCode,
         description,
         entryDate,
+        exchangeRate,
         fromAccountId,
+        isForeignCurrency,
         journalBalance.isBalanced,
         paySplits,
         payTotal,
@@ -231,27 +238,14 @@ export default function TransactionsCreate({
     };
 
     const buildPayloadLines = (): JournalLineItem[] => {
-        const minor = getCurrencyMeta(currencyCode).minorUnits;
-        const zero = minorUnitsToMoney(0n, minor);
+        const rate = isForeignCurrency ? exchangeRate.trim() || '1' : '1';
         if (activeTab === 'journal') {
-            return journalLines
-                .filter((l) => l.account_id && (l.debit.trim() || l.credit.trim()))
-                .map((l, idx) => ({
-                    line_number: idx + 1,
-                    account_id: l.account_id,
-                    description: l.description.trim() || null,
-                    debit: l.debit.trim() ? minorUnitsToMoney(moneyToMinorUnits(l.debit.trim(), minor), minor) : zero,
-                    credit: l.credit.trim()
-                        ? minorUnitsToMoney(moneyToMinorUnits(l.credit.trim(), minor), minor)
-                        : zero,
-                    currency_code: currencyCode,
-                    exchange_rate: isForeignCurrency ? exchangeRate || '1' : '1',
-                    foreign_debit: zero,
-                    foreign_credit: zero,
-                    party_id: l.party_id || null,
-                    tax_code_id: l.tax_code_id || null,
-                    dimension_id: l.dimension_id || null,
-                }));
+            return buildJournalPayloadLines({
+                lines: journalLines,
+                entryCurrency: currencyCode,
+                functionalCurrency,
+                exchangeRate: rate,
+            });
         }
         if (activeTab === 'pay_in' || activeTab === 'pay_out') {
             return buildPayJournalLines({
@@ -261,7 +255,8 @@ export default function TransactionsCreate({
                 description: description.trim(),
                 splits: paySplits,
                 currency: currencyCode,
-                exchangeRate: isForeignCurrency ? exchangeRate || '1' : '1',
+                functionalCurrency,
+                exchangeRate: rate,
             });
         }
         return buildTransferJournalLines({
@@ -270,7 +265,8 @@ export default function TransactionsCreate({
             amount: transferAmount,
             description: description.trim(),
             currency: currencyCode,
-            exchangeRate: isForeignCurrency ? exchangeRate || '1' : '1',
+            functionalCurrency,
+            exchangeRate: rate,
         });
     };
 
@@ -285,10 +281,11 @@ export default function TransactionsCreate({
             {
                 entry_date: entryDate,
                 transaction_type: activeTab,
-                status,
+                post: status === 'posted',
                 description: description.trim(),
                 reference: reference.trim() || null,
                 currency_code: currencyCode,
+                exchange_rate: isForeignCurrency ? exchangeRate.trim() || null : null,
                 party_id: activeTab === 'pay_in' || activeTab === 'pay_out' ? payPartyId || null : null,
                 lines: buildPayloadLines().map((l) => ({ ...l })),
             },
@@ -433,7 +430,7 @@ export default function TransactionsCreate({
                                                 type="text"
                                                 inputMode="decimal"
                                                 value={exchangeRate}
-                                                onChange={(e) => setExchangeRate(e.target.value)}
+                                                onChange={(e) => setExchangeRate(sanitizeDecimalInput(e.target.value))}
                                                 placeholder="56.2500"
                                                 className={`${inputClass} tabular-figures font-mono`}
                                             />
