@@ -16,6 +16,7 @@ import {
     createDraftKey,
     hasPositiveMoney,
     isInClosedPeriod,
+    todayInTimezone,
     type JournalDraftLine,
 } from '@/components/transactions/helpers';
 import { JournalForm } from '@/components/transactions/JournalForm';
@@ -47,10 +48,6 @@ const EMPTY_PARTIES: PartyOption[] = [];
 const EMPTY_TAX_CODES: TaxCodeOption[] = [];
 const EMPTY_DIMENSIONS: DimensionOption[] = [];
 
-function todayIso(): string {
-    return new Date().toISOString().slice(0, 10);
-}
-
 function toDraftLines(entry: JournalEntryDetail, functionalCurrency: string): JournalDraftLine[] {
     const entryCurrency = entry.currency_code || functionalCurrency;
     const isForeign = entryCurrency !== functionalCurrency;
@@ -72,6 +69,8 @@ function toDraftLines(entry: JournalEntryDetail, functionalCurrency: string): Jo
             exchange_rate: l.exchange_rate || '1',
             foreign_debit: l.foreign_debit,
             foreign_credit: l.foreign_credit,
+            original_debit: l.debit,
+            original_credit: l.credit,
         };
     });
 }
@@ -107,7 +106,7 @@ export default function TransactionsShow({
     const [isBusy, setIsBusy] = useState(false);
     const [confirmAction, setConfirmAction] = useState<'delete' | 'void' | null>(null);
     const [amendOpen, setAmendOpen] = useState(false);
-    const [amendmentDate, setAmendmentDate] = useState(todayIso);
+    const [amendmentDate, setAmendmentDate] = useState(() => todayInTimezone(workspace?.timezone));
     const [amendReason, setAmendReason] = useState('');
 
     const periodLocked = isInClosedPeriod(entryDate, workspace?.closed_through);

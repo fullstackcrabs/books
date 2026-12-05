@@ -3,6 +3,7 @@ import { ArrowLeft, Lock, Save, Send } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { inputClass, labelClass, TRANSACTION_TABS, TYPE_LABELS } from '@/components/transactions/constants';
 import {
+    arePayloadLinesFunctionalBalanced,
     arePaySplitsComplete,
     buildJournalPayloadLines,
     buildPayJournalLines,
@@ -11,8 +12,10 @@ import {
     computePaySplitsTotal,
     createDraftKey,
     isInClosedPeriod,
+    normalizeDecimalString,
     safeMoneyToMinorUnits,
     sanitizeDecimalInput,
+    todayInTimezone,
     type JournalDraftLine,
     type PaySplitLine,
 } from '@/components/transactions/helpers';
@@ -49,10 +52,6 @@ const EMPTY_PARTIES: PartyOption[] = [];
 const EMPTY_TAX_CODES: TaxCodeOption[] = [];
 const EMPTY_DIMENSIONS: DimensionOption[] = [];
 
-function todayIso(): string {
-    return new Date().toISOString().slice(0, 10);
-}
-
 export default function TransactionsCreate({
     accounts = EMPTY_ACCOUNTS,
     parties = EMPTY_PARTIES,
@@ -70,7 +69,7 @@ export default function TransactionsCreate({
     const canPost = canPostJournals(workspace?.role);
 
     const [activeTab, setActiveTab] = useState<TransactionType>(initialTab);
-    const [entryDate, setEntryDate] = useState(todayIso);
+    const [entryDate, setEntryDate] = useState(() => todayInTimezone(workspace?.timezone));
     const [reference, setReference] = useState('');
     const [description, setDescription] = useState('');
     const [currencyCode, setCurrencyCode] = useState(functionalCurrency);
@@ -137,22 +136,56 @@ export default function TransactionsCreate({
         if (!description.trim() || !entryDate || periodLocked) return false;
         if (isForeignCurrency && safeMoneyToMinorUnits(exchangeRate, 8) <= 0n) return false;
         const minor = getCurrencyMeta(currencyCode).minorUnits;
+        let basicValid = false;
         if (activeTab === 'journal') {
-            return journalBalance.isBalanced;
-        }
-        if (activeTab === 'pay_in' || activeTab === 'pay_out') {
-            return Boolean(
+            basicValid = journalBalance.isBalanced;
+        } else if (activeTab === 'pay_in' || activeTab === 'pay_out') {
+            basicValid = Boolean(
                 bankAccountId &&
                 arePaySplitsComplete(paySplits, currencyCode) &&
                 safeMoneyToMinorUnits(payTotal, minor) > 0n,
             );
+        } else {
+            basicValid = Boolean(
+                fromAccountId &&
+                toAccountId &&
+                fromAccountId !== toAccountId &&
+                safeMoneyToMinorUnits(transferAmount, minor) > 0n,
+            );
         }
-        return Boolean(
-            fromAccountId &&
-            toAccountId &&
-            fromAccountId !== toAccountId &&
-            safeMoneyToMinorUnits(transferAmount, minor) > 0n,
-        );
+        if (!basicValid) return false;
+        if (!isForeignCurrency) return true;
+
+        const rate = normalizeDecimalString(exchangeRate) || '1';
+        const converted =
+            activeTab === 'journal'
+                ? buildJournalPayloadLines({
+                      lines: journalLines,
+                      entryCurrency: currencyCode,
+                      functionalCurrency,
+                      exchangeRate: rate,
+                  })
+                : activeTab === 'pay_in' || activeTab === 'pay_out'
+                  ? buildPayJournalLines({
+                        mode: activeTab,
+                        bankAccountId,
+                        partyId: payPartyId,
+                        description: description.trim(),
+                        splits: paySplits,
+                        currency: currencyCode,
+                        functionalCurrency,
+                        exchangeRate: rate,
+                    })
+                  : buildTransferJournalLines({
+                        fromAccountId,
+                        toAccountId,
+                        amount: transferAmount,
+                        description: description.trim(),
+                        currency: currencyCode,
+                        functionalCurrency,
+                        exchangeRate: rate,
+                    });
+        return arePayloadLinesFunctionalBalanced(converted, functionalCurrency);
     }, [
         activeTab,
         bankAccountId,
@@ -161,8 +194,11 @@ export default function TransactionsCreate({
         entryDate,
         exchangeRate,
         fromAccountId,
+        functionalCurrency,
         isForeignCurrency,
         journalBalance.isBalanced,
+        journalLines,
+        payPartyId,
         paySplits,
         payTotal,
         periodLocked,
@@ -285,7 +321,7 @@ export default function TransactionsCreate({
                 description: description.trim(),
                 reference: reference.trim() || null,
                 currency_code: currencyCode,
-                exchange_rate: isForeignCurrency ? exchangeRate.trim() || null : null,
+                exchange_rate: isForeignCurrency ? normalizeDecimalString(exchangeRate) : null,
                 party_id: activeTab === 'pay_in' || activeTab === 'pay_out' ? payPartyId || null : null,
                 lines: buildPayloadLines().map((l) => ({ ...l })),
             },

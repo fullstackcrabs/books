@@ -23,6 +23,8 @@ export interface JournalDraftLine {
     exchange_rate?: string;
     foreign_debit?: string;
     foreign_credit?: string;
+    original_debit?: string;
+    original_credit?: string;
 }
 
 export interface PaySplitLine {
@@ -98,15 +100,11 @@ export function sanitizeDecimalInput(raw: string): string {
     return `${cleaned.slice(0, dotIndex + 1)}${cleaned.slice(dotIndex + 1).replace(/\./g, '')}`;
 }
 
-/**
- * Safe BigInt minor-unit parser for live form typing (e.g. "12.", ".5", "").
- * Never uses floating-point arithmetic and never throws during partial typing.
- */
-export function safeMoneyToMinorUnits(value: string | null | undefined, minorUnits = 2): bigint {
-    if (!value) return 0n;
+export function normalizeDecimalString(value: string | null | undefined): string {
+    if (!value) return '0';
     let normalized = value.trim().replace(/,/g, '');
     if (normalized === '' || normalized === '.' || normalized === '-' || normalized === '-.') {
-        return 0n;
+        return '0';
     }
     if (normalized.endsWith('.')) {
         normalized = normalized.slice(0, -1);
@@ -116,6 +114,32 @@ export function safeMoneyToMinorUnits(value: string | null | undefined, minorUni
     } else if (normalized.startsWith('-.')) {
         normalized = `-0${normalized.slice(1)}`;
     }
+    return normalized;
+}
+
+export function todayInTimezone(timeZone?: string | null): string {
+    try {
+        return new Intl.DateTimeFormat('en-CA', {
+            timeZone: timeZone || undefined,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+        }).format(new Date());
+    } catch {
+        const now = new Date();
+        const y = now.getFullYear();
+        const m = String(now.getMonth() + 1).padStart(2, '0');
+        const d = String(now.getDate()).padStart(2, '0');
+        return `${y}-${m}-${d}`;
+    }
+}
+
+/**
+ * Safe BigInt minor-unit parser for live form typing (e.g. "12.", ".5", "").
+ * Never uses floating-point arithmetic and never throws during partial typing.
+ */
+export function safeMoneyToMinorUnits(value: string | null | undefined, minorUnits = 2): bigint {
+    const normalized = normalizeDecimalString(value);
     try {
         return moneyToMinorUnits(normalized, minorUnits);
     } catch {
@@ -220,7 +244,7 @@ function toBaseAndForeignAmounts(params: {
         };
     }
 
-    const safeRate = exchangeRate.trim() || '1';
+    const safeRate = normalizeDecimalString(exchangeRate) || '1';
     let baseAmount = normalizedEntered;
     try {
         baseAmount = convertWithRate(normalizedEntered, safeRate, funcMinor);
@@ -267,13 +291,30 @@ export function buildJournalPayloadLines(params: {
                 exchangeRate: lineRate,
             });
             const isForeign = lineCurrency !== functionalCurrency;
+            const unchangedForeignDebit =
+                isForeign &&
+                isDebit &&
+                l.original_debit &&
+                l.foreign_debit &&
+                safeMoneyToMinorUnits(entered, entryMinor) === safeMoneyToMinorUnits(l.foreign_debit, entryMinor);
+            const unchangedForeignCredit =
+                isForeign &&
+                !isDebit &&
+                l.original_credit &&
+                l.foreign_credit &&
+                safeMoneyToMinorUnits(entered, entryMinor) === safeMoneyToMinorUnits(l.foreign_credit, entryMinor);
+            const finalBase = unchangedForeignDebit
+                ? l.original_debit!
+                : unchangedForeignCredit
+                  ? l.original_credit!
+                  : baseAmount;
 
             return {
                 line_number: idx + 1,
                 account_id: l.account_id,
                 description: l.description.trim() || null,
-                debit: isDebit ? baseAmount : zeroBase,
-                credit: isDebit ? zeroBase : baseAmount,
+                debit: isDebit ? finalBase : zeroBase,
+                credit: isDebit ? zeroBase : finalBase,
                 currency_code: lineCurrency,
                 exchange_rate: isForeign ? rate : '1',
                 foreign_debit: isForeign && isDebit ? foreignAmount : zeroForeign,
@@ -407,6 +448,23 @@ export function buildTransferJournalLines(params: {
             dimension_id: null,
         },
     ];
+}
+
+export function arePayloadLinesFunctionalBalanced(lines: JournalLineItem[], functionalCurrency: string): boolean {
+    if (lines.length < 2) return false;
+    const funcMinor = getCurrencyMeta(functionalCurrency).minorUnits;
+    let debitSum = 0n;
+    let creditSum = 0n;
+    for (const line of lines) {
+        const d = safeMoneyToMinorUnits(line.debit, funcMinor);
+        const c = safeMoneyToMinorUnits(line.credit, funcMinor);
+        if ((d > 0n && c > 0n) || (d <= 0n && c <= 0n)) {
+            return false;
+        }
+        debitSum += d;
+        creditSum += c;
+    }
+    return debitSum > 0n && debitSum === creditSum;
 }
 
 export function isInClosedPeriod(entryDate: string, closedThrough: string | null | undefined): boolean {
