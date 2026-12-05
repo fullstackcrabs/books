@@ -475,6 +475,11 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
             return sl && safeMoneyToMinorUnits(sl.amount, minor) === targetMinor;
         });
         if (matchingBox) {
+            const isBoxVisible = visibleBoundingBoxes.some((b) => b.statementLineId === matchingBox.statementLineId);
+            if (!isBoxVisible) {
+                if (search.trim()) setSearch('');
+                if (matchFilter === 'matched') setMatchFilter('all');
+            }
             const targetPage = matchingBox.page + 1;
             if (targetPage >= 1 && targetPage <= statementPageCount) {
                 setStatementPage(targetPage);
