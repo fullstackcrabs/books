@@ -1,0 +1,1044 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { FormEvent } from 'react';
+import { Head, router, useForm, usePage } from '@inertiajs/react';
+import {
+    Building2,
+    Check,
+    Copy,
+    Eye,
+    EyeOff,
+    FolderGit2,
+    KeyRound,
+    Plus,
+    RefreshCw,
+    Settings,
+    ShieldCheck,
+    Trash2,
+    UserPlus,
+    Users,
+    Webhook,
+} from 'lucide-react';
+import { ConfirmModal } from '@/components/shared/ConfirmModal';
+import { Combobox } from '@/components/ui/Combobox';
+import { Modal } from '@/components/ui/Modal';
+import { MultiCheckboxCombobox } from '@/components/ui/MultiCheckboxCombobox';
+import { useToast } from '@/components/ui/Toast';
+import { AppLayout } from '@/layouts/AppLayout';
+import { COMMON_TIMEZONES, SUPPORTED_CURRENCIES, WEBHOOK_EVENT_OPTIONS, WORKSPACE_ROLE_META } from '@/lib/constants';
+import { WORKSPACE_ROLES, canManageWorkspace, workspacePath } from '@/types/books';
+import type {
+    AccountOptionSummary,
+    CategoryMappingItem,
+    SharedProps,
+    WebhookEndpointItem,
+    WorkspaceInvitation,
+    WorkspaceMember,
+    WorkspaceRole,
+} from '@/types/books';
+
+export type SettingsTab = 'general' | 'members' | 'mappings' | 'webhooks';
+
+export interface WorkspaceSettingsProps {
+    initialTab?: SettingsTab;
+    hasPostedJournals?: boolean;
+    fiscalYearStartMonth?: number;
+    members?: WorkspaceMember[];
+    invitations?: WorkspaceInvitation[];
+    categoryMappings?: CategoryMappingItem[];
+    accounts?: AccountOptionSummary[];
+    webhooks?: WebhookEndpointItem[];
+}
+
+const MONTHS = [
+    { value: '1', label: 'January' },
+    { value: '2', label: 'February' },
+    { value: '3', label: 'March' },
+    { value: '4', label: 'April' },
+    { value: '5', label: 'May' },
+    { value: '6', label: 'June' },
+    { value: '7', label: 'July' },
+    { value: '8', label: 'August' },
+    { value: '9', label: 'September' },
+    { value: '10', label: 'October' },
+    { value: '11', label: 'November' },
+    { value: '12', label: 'December' },
+];
+
+const EMPTY_MEMBERS: WorkspaceMember[] = [];
+const EMPTY_INVITATIONS: WorkspaceInvitation[] = [];
+const EMPTY_MAPPINGS: CategoryMappingItem[] = [];
+const EMPTY_ACCOUNTS: AccountOptionSummary[] = [];
+const EMPTY_WEBHOOKS: WebhookEndpointItem[] = [];
+
+export default function WorkspaceSettings({
+    initialTab = 'general',
+    hasPostedJournals = false,
+    fiscalYearStartMonth = 1,
+    members = EMPTY_MEMBERS,
+    invitations = EMPTY_INVITATIONS,
+    categoryMappings = EMPTY_MAPPINGS,
+    accounts = EMPTY_ACCOUNTS,
+    webhooks = EMPTY_WEBHOOKS,
+}: WorkspaceSettingsProps) {
+    const { auth, workspace } = usePage<SharedProps>().props;
+    const { showToast } = useToast();
+    const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
+
+    const [inviteModalOpen, setInviteModalOpen] = useState(false);
+    const [memberToRemove, setMemberToRemove] = useState<WorkspaceMember | null>(null);
+    const [inviteToRevoke, setInviteToRevoke] = useState<WorkspaceInvitation | null>(null);
+    const [webhookModalOpen, setWebhookModalOpen] = useState(false);
+    const [webhookToDelete, setWebhookToDelete] = useState<WebhookEndpointItem | null>(null);
+    const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+    const [copiedId, setCopiedId] = useState<string | null>(null);
+
+    const slug = workspace?.slug ?? '';
+    const canManage = workspace ? canManageWorkspace(workspace.role) : false;
+
+    const generalForm = useForm({
+        name: workspace?.name ?? '',
+        functional_currency: workspace?.functional_currency ?? 'PHP',
+        timezone: workspace?.timezone ?? 'Asia/Manila',
+        fiscal_year_start_month: String(fiscalYearStartMonth),
+    });
+
+    const inviteForm = useForm({
+        email: '',
+        role: 'bookkeeper' as WorkspaceRole,
+    });
+
+    const [mappingDrafts, setMappingDrafts] = useState<Record<string, string>>(() => {
+        const init: Record<string, string> = {};
+        for (const item of categoryMappings) {
+            init[item.mapping_key] = item.account_id ?? '';
+        }
+        return init;
+    });
+
+    useEffect(() => {
+        const next: Record<string, string> = {};
+        for (const item of categoryMappings) {
+            next[item.mapping_key] = item.account_id ?? '';
+        }
+        setMappingDrafts(next);
+    }, [categoryMappings]);
+    const [savingMappings, setSavingMappings] = useState(false);
+
+    const webhookForm = useForm({
+        url: '',
+        events: ['journal.posted', 'reconciliation.finalized'] as string[],
+        active: true,
+    });
+
+    const currencyOptions = useMemo(
+        () =>
+            SUPPORTED_CURRENCIES.map((c) => ({
+                value: c.code,
+                label: `${c.code} — ${c.name}`,
+                sublabel: `${c.symbol} · ${c.minorUnits} decimals`,
+            })),
+        [],
+    );
+
+    const timezoneOptions = COMMON_TIMEZONES;
+
+    const accountOptions = useMemo(
+        () =>
+            accounts.map((acc) => ({
+                value: acc.id,
+                label: acc.account_number ? `${acc.account_number} · ${acc.name}` : acc.name,
+                sublabel: acc.account_type,
+            })),
+        [accounts],
+    );
+
+    const webhookEventOptions = useMemo(
+        () =>
+            WEBHOOK_EVENT_OPTIONS.map((ev) => ({
+                value: ev.value,
+                label: ev.label,
+                sublabel: ev.value,
+            })),
+        [],
+    );
+
+    const roleSelectOptions = useMemo(
+        () =>
+            WORKSPACE_ROLES.filter((r) => r !== 'owner' || workspace?.role === 'owner').map((r) => ({
+                value: r,
+                label: WORKSPACE_ROLE_META[r].label,
+                sublabel: WORKSPACE_ROLE_META[r].description,
+            })),
+        [workspace?.role],
+    );
+
+    const handleSaveGeneral = (e: FormEvent) => {
+        e.preventDefault();
+        if (!slug) return;
+        generalForm.patch(workspacePath(slug, '/settings'), {
+            preserveScroll: true,
+            onSuccess: () => showToast('Workspace settings saved', { icon: 'success' }),
+        });
+    };
+
+    const handleInviteSubmit = (e: FormEvent) => {
+        e.preventDefault();
+        if (!slug) return;
+        inviteForm.post(workspacePath(slug, '/invitations'), {
+            preserveScroll: true,
+            onSuccess: () => {
+                inviteForm.reset();
+                setInviteModalOpen(false);
+                showToast('Invitation sent', { icon: 'send' });
+            },
+        });
+    };
+
+    const handleRoleChange = (member: WorkspaceMember, nextRole: WorkspaceRole) => {
+        if (!slug || member.role === nextRole) return;
+        router.patch(
+            workspacePath(slug, `/members/${member.id}`),
+            { role: nextRole },
+            {
+                preserveScroll: true,
+                onSuccess: () => showToast(`Updated ${member.name}'s role`, { icon: 'success' }),
+            },
+        );
+    };
+
+    const handleRemoveMember = () => {
+        if (!slug || !memberToRemove) return;
+        router.delete(workspacePath(slug, `/members/${memberToRemove.id}`), {
+            preserveScroll: true,
+            onSuccess: () => {
+                setMemberToRemove(null);
+                showToast('Member removed from workspace', { icon: 'info' });
+            },
+        });
+    };
+
+    const handleRevokeInvite = () => {
+        if (!slug || !inviteToRevoke) return;
+        router.delete(workspacePath(slug, `/invitations/${inviteToRevoke.id}`), {
+            preserveScroll: true,
+            onSuccess: () => {
+                setInviteToRevoke(null);
+                showToast('Invitation revoked', { icon: 'info' });
+            },
+        });
+    };
+
+    const handleCopyText = async (id: string, text: string, label: string) => {
+        try {
+            await navigator.clipboard.writeText(text);
+            setCopiedId(id);
+            showToast(`${label} copied`, { icon: 'success', duration: 2500 });
+            window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
+        } catch {
+            showToast('Unable to copy to clipboard', { icon: 'error' });
+        }
+    };
+
+    const handleSaveMappings = () => {
+        if (!slug) return;
+        setSavingMappings(true);
+        router.put(
+            workspacePath(slug, '/settings/category-mappings'),
+            { mappings: mappingDrafts },
+            {
+                preserveScroll: true,
+                onFinish: () => setSavingMappings(false),
+                onSuccess: () => showToast('Category mappings saved', { icon: 'success' }),
+            },
+        );
+    };
+
+    const handleCreateWebhook = (e: FormEvent) => {
+        e.preventDefault();
+        if (!slug) return;
+        webhookForm.post(workspacePath(slug, '/settings/webhooks'), {
+            preserveScroll: true,
+            onSuccess: () => {
+                webhookForm.reset();
+                setWebhookModalOpen(false);
+                showToast('Webhook endpoint created', { icon: 'success' });
+            },
+        });
+    };
+
+    const handleToggleWebhook = (hook: WebhookEndpointItem) => {
+        if (!slug) return;
+        router.patch(
+            workspacePath(slug, `/settings/webhooks/${hook.id}`),
+            { is_active: !hook.is_active },
+            {
+                preserveScroll: true,
+                onSuccess: () => showToast(hook.is_active ? 'Webhook paused' : 'Webhook activated', { icon: 'info' }),
+            },
+        );
+    };
+
+    const handleDeleteWebhook = () => {
+        if (!slug || !webhookToDelete) return;
+        router.delete(workspacePath(slug, `/settings/webhooks/${webhookToDelete.id}`), {
+            preserveScroll: true,
+            onSuccess: () => {
+                setWebhookToDelete(null);
+                showToast('Webhook deleted', { icon: 'info' });
+            },
+        });
+    };
+
+    const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Settings; count?: number }> = [
+        { id: 'general', label: 'General', icon: Settings },
+        { id: 'members', label: 'Members & Invites', icon: Users, count: members.length },
+        { id: 'mappings', label: 'Category Mappings', icon: FolderGit2, count: categoryMappings.length },
+        { id: 'webhooks', label: 'Webhooks', icon: Webhook, count: webhooks.length },
+    ];
+
+    const roleMeta = workspace ? WORKSPACE_ROLE_META[workspace.role] : null;
+
+    return (
+        <AppLayout>
+            <Head title={`Settings — ${workspace?.name ?? 'Workspace'} — Books`} />
+
+            <div className="books-header-gradient px-6 py-6 text-white">
+                <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5">
+                        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-white/15 backdrop-blur-xs">
+                            <Building2 className="h-6 w-6 text-white" />
+                        </div>
+                        <div>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <h1 className="text-xl font-bold tracking-tight">
+                                    {workspace?.name ?? 'Workspace'} Settings
+                                </h1>
+                                {workspace && (
+                                    <span className="rounded-full bg-white/20 px-2.5 py-0.5 font-mono text-xs font-semibold">
+                                        {workspace.functional_currency}
+                                    </span>
+                                )}
+                                {roleMeta && (
+                                    <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-medium">
+                                        {roleMeta.label}
+                                    </span>
+                                )}
+                            </div>
+                            <p className="mt-0.5 font-mono text-xs text-white/80">
+                                {slug ? `/w/${slug}` : ''} · {workspace?.timezone ?? 'Asia/Manila'}
+                            </p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
+                <div
+                    role="tablist"
+                    aria-label="Workspace settings sections"
+                    className="scroll-x mb-6 flex gap-1 rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-800 dark:bg-slate-900"
+                >
+                    {tabs.map((tab) => {
+                        const Icon = tab.icon;
+                        const active = activeTab === tab.id;
+                        return (
+                            <button
+                                key={tab.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={active}
+                                onClick={() => setActiveTab(tab.id)}
+                                className={`flex shrink-0 items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-all ${
+                                    active
+                                        ? 'bg-emerald-50 text-[#1f7a6f] shadow-2xs dark:bg-emerald-950/60 dark:text-emerald-300'
+                                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                                }`}
+                            >
+                                <Icon className="h-4 w-4" />
+                                <span>{tab.label}</span>
+                                {tab.count !== undefined && (
+                                    <span className="rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 tabular-figures dark:bg-slate-800 dark:text-slate-300">
+                                        {tab.count}
+                                    </span>
+                                )}
+                            </button>
+                        );
+                    })}
+                </div>
+
+                {activeTab === 'general' && (
+                    <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                        <div className="mb-5">
+                            <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                                General Workspace Profile
+                            </h2>
+                            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                Configure workspace identity, reporting currency, timezone, and fiscal calendar.
+                            </p>
+                        </div>
+
+                        <form onSubmit={handleSaveGeneral} className="space-y-5">
+                            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                                <div>
+                                    <label
+                                        htmlFor="settings-name"
+                                        className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                                    >
+                                        Workspace Name
+                                    </label>
+                                    <input
+                                        id="settings-name"
+                                        type="text"
+                                        disabled={!canManage}
+                                        value={generalForm.data.name}
+                                        onChange={(e) => generalForm.setData('name', e.target.value)}
+                                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                                    />
+                                    {generalForm.errors.name && (
+                                        <p className="mt-1 text-xs text-red-600">{generalForm.errors.name}</p>
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        URL Scope
+                                    </label>
+                                    <div className="flex h-10 items-center rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
+                                        /w/{slug}
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                                <div>
+                                    <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        Functional Currency
+                                    </label>
+                                    <Combobox
+                                        options={currencyOptions}
+                                        value={generalForm.data.functional_currency}
+                                        onChange={(val) => generalForm.setData('functional_currency', val)}
+                                        disabled={!canManage || hasPostedJournals}
+                                    />
+                                    {hasPostedJournals && (
+                                        <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">
+                                            Locked once journal entries have been posted.
+                                        </p>
+                                    )}
+                                </div>
+
+                                <div>
+                                    <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        Timezone
+                                    </label>
+                                    <Combobox
+                                        options={timezoneOptions}
+                                        value={generalForm.data.timezone}
+                                        onChange={(val) => generalForm.setData('timezone', val)}
+                                        disabled={!canManage}
+                                    />
+                                </div>
+
+                                <div>
+                                    <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        Fiscal Year Start
+                                    </label>
+                                    <Combobox
+                                        options={MONTHS}
+                                        value={generalForm.data.fiscal_year_start_month}
+                                        onChange={(val) => generalForm.setData('fiscal_year_start_month', val)}
+                                        disabled={!canManage}
+                                    />
+                                </div>
+                            </div>
+
+                            {canManage && (
+                                <div className="flex justify-end border-t border-slate-100 pt-4 dark:border-slate-800">
+                                    <button
+                                        type="submit"
+                                        disabled={generalForm.processing}
+                                        className="flex h-10 items-center justify-center rounded-xl bg-[#2a9d8f] px-5 text-sm font-semibold text-white transition-colors hover:bg-[#23867a] disabled:opacity-60"
+                                    >
+                                        {generalForm.processing ? 'Saving...' : 'Save Changes'}
+                                    </button>
+                                </div>
+                            )}
+                        </form>
+                    </section>
+                )}
+
+                {activeTab === 'members' && (
+                    <div className="space-y-6">
+                        <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+                                <div>
+                                    <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                                        Team Members
+                                    </h2>
+                                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                        5 workspace roles: Owner, Admin, Accountant, Bookkeeper, and Viewer.
+                                    </p>
+                                </div>
+                                {canManage && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setInviteModalOpen(true)}
+                                        className="flex h-9 items-center gap-2 rounded-xl bg-[#2a9d8f] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#23867a]"
+                                    >
+                                        <UserPlus className="h-4 w-4" />
+                                        Invite Member
+                                    </button>
+                                )}
+                            </div>
+
+                            <div className="scroll-x-shadow">
+                                <table className="w-full min-w-[600px] text-left text-sm">
+                                    <thead>
+                                        <tr className="border-b border-slate-100 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:border-slate-800">
+                                            <th className="px-6 py-3">Member</th>
+                                            <th className="px-4 py-3">Role</th>
+                                            <th className="px-4 py-3">Joined</th>
+                                            {canManage && <th className="px-6 py-3 text-right">Actions</th>}
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                        {members.map((member) => {
+                                            const meta = WORKSPACE_ROLE_META[member.role];
+                                            const isSelf = auth.user?.id === member.user_id;
+                                            const isOwner = member.role === 'owner';
+                                            return (
+                                                <tr
+                                                    key={member.id}
+                                                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                                                >
+                                                    <td className="px-6 py-3.5">
+                                                        <div className="flex items-center gap-3">
+                                                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-xs font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                                                                {member.name.charAt(0).toUpperCase()}
+                                                            </div>
+                                                            <div className="min-w-0">
+                                                                <div className="flex items-center gap-1.5 font-medium text-slate-900 dark:text-slate-100">
+                                                                    <span className="truncate">{member.name}</span>
+                                                                    {isSelf && (
+                                                                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                                                                            You
+                                                                        </span>
+                                                                    )}
+                                                                </div>
+                                                                <div className="truncate text-xs text-slate-500 dark:text-slate-400">
+                                                                    {member.email}
+                                                                </div>
+                                                            </div>
+                                                        </div>
+                                                    </td>
+                                                    <td className="px-4 py-3.5">
+                                                        {canManage &&
+                                                        !isSelf &&
+                                                        (!isOwner || workspace?.role === 'owner') ? (
+                                                            <div className="w-44">
+                                                                <Combobox
+                                                                    options={roleSelectOptions}
+                                                                    value={member.role}
+                                                                    onChange={(val) =>
+                                                                        handleRoleChange(member, val as WorkspaceRole)
+                                                                    }
+                                                                    triggerClassName="h-8 text-xs"
+                                                                />
+                                                            </div>
+                                                        ) : (
+                                                            <span
+                                                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${meta.badgeClass}`}
+                                                            >
+                                                                <ShieldCheck className="h-3 w-3" />
+                                                                {meta.label}
+                                                            </span>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-4 py-3.5 text-xs text-slate-500 tabular-figures dark:text-slate-400">
+                                                        {member.joined_at}
+                                                    </td>
+                                                    {canManage && (
+                                                        <td className="px-6 py-3.5 text-right">
+                                                            {!isSelf && !isOwner && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setMemberToRemove(member)}
+                                                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                                                                    aria-label={`Remove ${member.name}`}
+                                                                >
+                                                                    <Trash2 className="h-4 w-4" />
+                                                                </button>
+                                                            )}
+                                                        </td>
+                                                    )}
+                                                </tr>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </section>
+
+                        <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                            <div className="border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+                                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                                    Pending Invitations ({invitations.length})
+                                </h3>
+                            </div>
+                            {invitations.length === 0 ? (
+                                <div className="px-6 py-8 text-center text-xs text-slate-400">
+                                    No pending invitations.
+                                </div>
+                            ) : (
+                                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {invitations.map((invite) => {
+                                        const meta = WORKSPACE_ROLE_META[invite.role];
+                                        const inviteUrl =
+                                            invite.invite_url ??
+                                            (invite.token
+                                                ? typeof window !== 'undefined'
+                                                    ? `${window.location.origin}/invitations/${invite.token}`
+                                                    : `/invitations/${invite.token}`
+                                                : null);
+                                        return (
+                                            <div
+                                                key={invite.id}
+                                                className="flex flex-wrap items-center justify-between gap-3 px-6 py-3.5"
+                                            >
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2">
+                                                        <span className="truncate text-sm font-medium text-slate-900 dark:text-slate-100">
+                                                            {invite.email}
+                                                        </span>
+                                                        <span
+                                                            className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${meta.badgeClass}`}
+                                                        >
+                                                            {meta.label}
+                                                        </span>
+                                                    </div>
+                                                    <p className="mt-0.5 text-xs text-slate-500 tabular-figures dark:text-slate-400">
+                                                        Expires {invite.expires_at}
+                                                    </p>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    {inviteUrl && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                                void handleCopyText(invite.id, inviteUrl, 'Invite link')
+                                                            }
+                                                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                        >
+                                                            {copiedId === invite.id ? (
+                                                                <Check className="h-3.5 w-3.5 text-emerald-600" />
+                                                            ) : (
+                                                                <Copy className="h-3.5 w-3.5" />
+                                                            )}
+                                                            Copy link
+                                                        </button>
+                                                    )}
+                                                    {canManage && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setInviteToRevoke(invite)}
+                                                            className="inline-flex h-8 items-center rounded-lg px-2.5 text-xs font-medium text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                                                        >
+                                                            Revoke
+                                                        </button>
+                                                    )}
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </section>
+                    </div>
+                )}
+
+                {activeTab === 'mappings' && (
+                    <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+                            <div>
+                                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                                    Category Mappings
+                                </h2>
+                                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                    Explicit posting-account mappings for default expenses, income, clearing, and
+                                    retained earnings.
+                                </p>
+                            </div>
+                            {canManage && (
+                                <button
+                                    type="button"
+                                    disabled={savingMappings}
+                                    onClick={handleSaveMappings}
+                                    className="flex h-9 items-center gap-2 rounded-xl bg-[#2a9d8f] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#23867a] disabled:opacity-60"
+                                >
+                                    {savingMappings ? (
+                                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                        <Check className="h-3.5 w-3.5" />
+                                    )}
+                                    Save Mappings
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {categoryMappings.length === 0 ? (
+                                <div className="px-6 py-10 text-center text-xs text-slate-400">
+                                    No category mappings configured yet. Apply a Chart of Accounts preset to seed
+                                    default mappings.
+                                </div>
+                            ) : (
+                                categoryMappings.map((mapping) => (
+                                    <div
+                                        key={mapping.mapping_key}
+                                        className="flex flex-col gap-3 px-6 py-4 sm:flex-row sm:items-center sm:justify-between"
+                                    >
+                                        <div className="min-w-0 flex-1">
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                                    {mapping.label}
+                                                </span>
+                                                <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                                    {mapping.mapping_key}
+                                                </code>
+                                            </div>
+                                            {mapping.description && (
+                                                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                                    {mapping.description}
+                                                </p>
+                                            )}
+                                        </div>
+                                        <div className="w-full sm:w-72">
+                                            <Combobox
+                                                options={accountOptions}
+                                                value={mappingDrafts[mapping.mapping_key] ?? ''}
+                                                onChange={(val) =>
+                                                    setMappingDrafts((prev) => ({
+                                                        ...prev,
+                                                        [mapping.mapping_key]: val,
+                                                    }))
+                                                }
+                                                disabled={!canManage}
+                                                placeholder="Select posting account..."
+                                                searchPlaceholder="Search account code or name..."
+                                            />
+                                        </div>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                    </section>
+                )}
+
+                {activeTab === 'webhooks' && (
+                    <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+                            <div>
+                                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+                                    Outbound Webhooks
+                                </h2>
+                                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                    Receive signed HTTP notifications when journals, reconciliations, or periods change.
+                                </p>
+                            </div>
+                            {canManage && (
+                                <button
+                                    type="button"
+                                    onClick={() => setWebhookModalOpen(true)}
+                                    className="flex h-9 items-center gap-2 rounded-xl bg-[#2a9d8f] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#23867a]"
+                                >
+                                    <Plus className="h-4 w-4" />
+                                    Add Endpoint
+                                </button>
+                            )}
+                        </div>
+
+                        {webhooks.length === 0 ? (
+                            <div className="px-6 py-10 text-center text-xs text-slate-400">
+                                No webhook endpoints configured for this workspace.
+                            </div>
+                        ) : (
+                            <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                                {webhooks.map((hook) => {
+                                    const revealed = Boolean(revealedSecrets[hook.id]);
+                                    return (
+                                        <div key={hook.id} className="space-y-2.5 px-6 py-4">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                <div className="flex min-w-0 items-center gap-2">
+                                                    <span
+                                                        className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                                                            hook.is_active
+                                                                ? 'bg-emerald-500'
+                                                                : 'bg-slate-300 dark:bg-slate-600'
+                                                        }`}
+                                                    />
+                                                    <code className="truncate font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                                        {hook.url}
+                                                    </code>
+                                                    <span
+                                                        className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                                            hook.is_active
+                                                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                                                : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                                        }`}
+                                                    >
+                                                        {hook.is_active ? 'Active' : 'Paused'}
+                                                    </span>
+                                                </div>
+                                                {canManage && (
+                                                    <div className="flex items-center gap-2">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleToggleWebhook(hook)}
+                                                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                        >
+                                                            {hook.is_active ? 'Pause' : 'Resume'}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setWebhookToDelete(hook)}
+                                                            aria-label="Delete webhook"
+                                                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                                                        >
+                                                            <Trash2 className="h-3.5 w-3.5" />
+                                                        </button>
+                                                    </div>
+                                                )}
+                                            </div>
+
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {hook.events.map((ev) => (
+                                                    <span
+                                                        key={ev}
+                                                        className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                                                    >
+                                                        {ev}
+                                                    </span>
+                                                ))}
+                                            </div>
+
+                                            {hook.secret_preview && (
+                                                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                                                    <KeyRound className="h-3.5 w-3.5" />
+                                                    <span className="font-mono">
+                                                        {revealed ? hook.secret_preview : 'whsec_••••••••••••••••'}
+                                                    </span>
+                                                    <button
+                                                        type="button"
+                                                        aria-label={
+                                                            revealed ? 'Hide signing secret' : 'Reveal signing secret'
+                                                        }
+                                                        onClick={() =>
+                                                            setRevealedSecrets((prev) => ({
+                                                                ...prev,
+                                                                [hook.id]: !prev[hook.id],
+                                                            }))
+                                                        }
+                                                        className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                                                    >
+                                                        {revealed ? (
+                                                            <EyeOff className="h-3.5 w-3.5" />
+                                                        ) : (
+                                                            <Eye className="h-3.5 w-3.5" />
+                                                        )}
+                                                    </button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </section>
+                )}
+            </div>
+
+            <Modal
+                open={inviteModalOpen}
+                onClose={() => setInviteModalOpen(false)}
+                title="Invite Team Member"
+                description={`Send an email invitation to join ${workspace?.name ?? 'this workspace'}.`}
+                size="sm"
+                mobile="sheet"
+                footer={
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => setInviteModalOpen(false)}
+                            className="h-10 rounded-lg border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            disabled={inviteForm.processing || !inviteForm.data.email.trim()}
+                            onClick={handleInviteSubmit}
+                            className="h-10 rounded-lg bg-[#2a9d8f] px-4 text-sm font-semibold text-white hover:bg-[#23867a] disabled:opacity-60"
+                        >
+                            {inviteForm.processing ? 'Sending...' : 'Send Invite'}
+                        </button>
+                    </>
+                }
+            >
+                <form onSubmit={handleInviteSubmit} className="space-y-4">
+                    <div>
+                        <label
+                            htmlFor="invite-email"
+                            className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                        >
+                            Email address
+                        </label>
+                        <input
+                            id="invite-email"
+                            type="email"
+                            required
+                            data-autofocus
+                            value={inviteForm.data.email}
+                            onChange={(e) => inviteForm.setData('email', e.target.value)}
+                            placeholder="accountant@company.com"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        {inviteForm.errors.email && (
+                            <p className="mt-1 text-xs text-red-600">{inviteForm.errors.email}</p>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                            Workspace Role
+                        </label>
+                        <Combobox
+                            options={roleSelectOptions}
+                            value={inviteForm.data.role}
+                            onChange={(val) => inviteForm.setData('role', val as WorkspaceRole)}
+                        />
+                        <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                            {WORKSPACE_ROLE_META[inviteForm.data.role].description}
+                        </p>
+                    </div>
+                </form>
+            </Modal>
+
+            <Modal
+                open={webhookModalOpen}
+                onClose={() => setWebhookModalOpen(false)}
+                title="Add Webhook Endpoint"
+                description="Books signs every delivery with HMAC-SHA256."
+                size="md"
+                mobile="sheet"
+                footer={
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => setWebhookModalOpen(false)}
+                            className="h-10 rounded-lg border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            disabled={
+                                webhookForm.processing ||
+                                !webhookForm.data.url.trim() ||
+                                webhookForm.data.events.length === 0
+                            }
+                            onClick={handleCreateWebhook}
+                            className="h-10 rounded-lg bg-[#2a9d8f] px-4 text-sm font-semibold text-white hover:bg-[#23867a] disabled:opacity-60"
+                        >
+                            {webhookForm.processing ? 'Creating...' : 'Create Webhook'}
+                        </button>
+                    </>
+                }
+            >
+                <form onSubmit={handleCreateWebhook} className="space-y-4">
+                    <div>
+                        <label
+                            htmlFor="webhook-url"
+                            className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                        >
+                            Endpoint URL (HTTPS)
+                        </label>
+                        <input
+                            id="webhook-url"
+                            type="url"
+                            required
+                            data-autofocus
+                            value={webhookForm.data.url}
+                            onChange={(e) => webhookForm.setData('url', e.target.value)}
+                            placeholder="https://api.example.com/webhooks/books"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        {webhookForm.errors.url && (
+                            <p className="mt-1 text-xs text-red-600">{webhookForm.errors.url}</p>
+                        )}
+                    </div>
+
+                    <div>
+                        <label className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                            Subscribed Events
+                        </label>
+                        <MultiCheckboxCombobox
+                            options={webhookEventOptions}
+                            values={webhookForm.data.events}
+                            onChange={(vals) => webhookForm.setData('events', vals)}
+                            placeholder="Select events..."
+                        />
+                    </div>
+                </form>
+            </Modal>
+
+            <ConfirmModal
+                open={Boolean(memberToRemove)}
+                title="Remove team member?"
+                subtitle="Access to this workspace will be revoked immediately"
+                message={
+                    memberToRemove ? (
+                        <p>
+                            Remove <strong>{memberToRemove.name}</strong> ({memberToRemove.email}) from{' '}
+                            <strong>{workspace?.name}</strong>? Their historical audit trail remains intact.
+                        </p>
+                    ) : null
+                }
+                confirmLabel="Remove Member"
+                onConfirm={handleRemoveMember}
+                onCancel={() => setMemberToRemove(null)}
+            />
+
+            <ConfirmModal
+                open={Boolean(inviteToRevoke)}
+                title="Revoke invitation?"
+                subtitle="The invitation link will stop working"
+                message={
+                    inviteToRevoke ? (
+                        <p>
+                            Revoke the pending invitation for <strong>{inviteToRevoke.email}</strong>?
+                        </p>
+                    ) : null
+                }
+                confirmLabel="Revoke Invitation"
+                onConfirm={handleRevokeInvite}
+                onCancel={() => setInviteToRevoke(null)}
+            />
+
+            <ConfirmModal
+                open={Boolean(webhookToDelete)}
+                title="Delete webhook endpoint?"
+                subtitle="Deliveries to this URL will stop immediately"
+                message={
+                    webhookToDelete ? (
+                        <p>
+                            Delete webhook <code className="font-mono text-xs">{webhookToDelete.url}</code>?
+                        </p>
+                    ) : null
+                }
+                confirmLabel="Delete Webhook"
+                onConfirm={handleDeleteWebhook}
+                onCancel={() => setWebhookToDelete(null)}
+            />
+        </AppLayout>
+    );
+}
