@@ -117,9 +117,11 @@ export type AccountType =
 
 export type AccountStatus = 'active' | 'inactive' | 'deactivated' | 'archived';
 
+export type VatClassification = 'vatable' | 'vat_exempt' | 'zero_rated' | 'non_vat';
+
 export interface BirTaxMetadata {
     bir_income_category?: string | null;
-    vat_classification?: string | null;
+    vat_classification?: VatClassification | null;
     is_vat_exempt?: boolean;
     default_atc_code?: string | null;
 }

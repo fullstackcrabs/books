@@ -1,4 +1,4 @@
-import type { AccountType } from '@/types/books';
+import type { AccountType, VatClassification } from '@/types/books';
 
 export const ACCOUNT_TYPES = [
     'asset',
@@ -202,15 +202,11 @@ export const BIR_INCOME_CATEGORY_OPTIONS: ReadonlyArray<{ value: string; label: 
     { value: 'capital_asset', label: 'Capital / Depreciable Asset' },
 ];
 
-export const VAT_CLASSIFICATION_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
-    { value: 'vatable_sales', label: 'VATable Sales (12%)' },
-    { value: 'zero_rated_sales', label: 'Zero-Rated Sales (0%)' },
-    { value: 'vat_exempt_sales', label: 'VAT-Exempt Sales' },
-    { value: 'sales_to_government', label: 'Sales to Government (5%)' },
-    { value: 'input_vat_goods', label: 'Input VAT — Domestic Goods' },
-    { value: 'input_vat_services', label: 'Input VAT — Domestic Services' },
-    { value: 'input_vat_capital_goods', label: 'Input VAT — Capital Goods' },
-    { value: 'non_vat', label: 'Non-VAT / Out of Scope' },
+export const VAT_CLASSIFICATION_OPTIONS: ReadonlyArray<{ value: VatClassification; label: string }> = [
+    { value: 'vatable', label: 'VATable (12%)' },
+    { value: 'vat_exempt', label: 'VAT-Exempt' },
+    { value: 'zero_rated', label: 'Zero-Rated (0%)' },
+    { value: 'non_vat', label: 'Non-VAT' },
 ];
 
 export function birIncomeCategoryLabel(value: string | null | undefined): string {

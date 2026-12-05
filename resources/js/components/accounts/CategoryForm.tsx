@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from '@/components/ThemeContext';
 import { BIR_INCOME_CATEGORY_OPTIONS, SUBTYPE_OPTIONS_BY_TYPE, VAT_CLASSIFICATION_OPTIONS } from '@/lib/coa';
-import type { AccountType, BirTaxMetadata } from '@/types/books';
+import type { AccountType, BirTaxMetadata, VatClassification } from '@/types/books';
 import { ICON_NAMES, ICON_PATHS } from './icons';
 
 export interface ParentCategoryOption {
@@ -751,7 +751,9 @@ export const CategoryForm: React.FC<CategoryFormProps> = ({
     const [icon, setIcon] = useState(initialData?.icon ?? 'Bank');
 
     const [birIncomeCategory, setBirIncomeCategory] = useState(initialData?.bir_income_category ?? '');
-    const [vatClassification, setVatClassification] = useState(initialData?.vat_classification ?? '');
+    const [vatClassification, setVatClassification] = useState<VatClassification | ''>(
+        initialData?.vat_classification ?? '',
+    );
     const [isVatExempt, setIsVatExempt] = useState(Boolean(initialData?.is_vat_exempt));
     const [defaultAtcCode, setDefaultAtcCode] = useState(initialData?.default_atc_code ?? '');
     const [showBirSection, setShowBirSection] = useState(() =>
@@ -987,9 +989,9 @@ export const CategoryForm: React.FC<CategoryFormProps> = ({
                                         id="coa-vat-classification"
                                         value={vatClassification}
                                         onChange={(e) => {
-                                            const val = e.target.value;
+                                            const val = e.target.value as VatClassification | '';
                                             setVatClassification(val);
-                                            if (val === 'vat_exempt_sales') {
+                                            if (val === 'vat_exempt') {
                                                 setIsVatExempt(true);
                                             }
                                         }}
