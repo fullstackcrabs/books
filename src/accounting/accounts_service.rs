@@ -5,6 +5,7 @@ use laravel::str::{self, Uuid};
 use serde::{Deserialize, Serialize};
 
 use crate::accounting::money::normalize_currency;
+use crate::events::{AccountUpdated, CategoryMappingUpdated, now_iso8601};
 use crate::models::{Account, CategoryMapping};
 
 const MAX_ACCOUNT_HIERARCHY_DEPTH: usize = 10;
@@ -107,7 +108,7 @@ impl AccountService {
         let vat_classification = input.vat_classification;
         let is_vat_exempt = input.is_vat_exempt;
         let default_atc_code = input.default_atc_code;
-        db::query!(
+        let account: Account = db::query!(
             "INSERT INTO accounts (
                  id, workspace_id, parent_id, account_number, name, account_type, subtype,
                  normal_balance, currency_code, description, is_system, is_active,
@@ -125,7 +126,18 @@ impl AccountService {
         )
         .insert_returning_as()
         .await?
-        .ok_or_else(|| laravel::Error::msg("Failed to create account"))
+        .ok_or_else(|| laravel::Error::msg("Failed to create account"))?;
+
+        AccountUpdated {
+            workspace_id,
+            account_id: account.id,
+            action: "created".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(account)
     }
 
     pub async fn update(workspace_id: Uuid, account_id: Uuid, input: UpdateAccountInput) -> laravel::Result<Account> {
@@ -160,7 +172,7 @@ impl AccountService {
         let vat_classification = input.vat_classification;
         let is_vat_exempt = input.is_vat_exempt;
         let default_atc_code = input.default_atc_code;
-        db::query!(
+        let account: Account = db::query!(
             "UPDATE accounts
              SET parent_id = {parent_id},
                  name = {name},
@@ -179,7 +191,18 @@ impl AccountService {
         )
         .update_returning_as()
         .await?
-        .ok_or_else(|| laravel::Error::msg("Account not found"))
+        .ok_or_else(|| laravel::Error::msg("Account not found"))?;
+
+        AccountUpdated {
+            workspace_id,
+            account_id: account.id,
+            action: "updated".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(account)
     }
 
     /// Deactivates an account, refusing if it is a system account or if any live `category_mappings` row targets it.
@@ -226,7 +249,7 @@ impl AccountService {
             return Err(laravel::Error::msg("System accounts cannot be deactivated"));
         }
 
-        db::query!(
+        let account: Account = db::query!(
             "UPDATE accounts
              SET is_active = FALSE, updated_at = now()
              WHERE id = {account_id} AND workspace_id = {workspace_id}
@@ -237,7 +260,18 @@ impl AccountService {
         )
         .update_returning_as()
         .await?
-        .ok_or_else(|| laravel::Error::msg("Account not found"))
+        .ok_or_else(|| laravel::Error::msg("Account not found"))?;
+
+        AccountUpdated {
+            workspace_id,
+            account_id: account.id,
+            action: "deactivated".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(account)
     }
 
     async fn validate_parent(
@@ -376,7 +410,7 @@ impl CategoryMappingService {
             }
         }
 
-        db::query!(
+        let updated: CategoryMapping = db::query!(
             "UPDATE category_mappings
              SET account_id = {account_id}, tax_code_id = {tax_code_id}, updated_at = now()
              WHERE id = {mapping_id} AND workspace_id = {workspace_id}
@@ -385,6 +419,19 @@ impl CategoryMappingService {
         )
         .update_returning_as()
         .await?
-        .ok_or_else(|| laravel::Error::msg("Category mapping not found"))
+        .ok_or_else(|| laravel::Error::msg("Category mapping not found"))?;
+
+        CategoryMappingUpdated {
+            workspace_id,
+            mapping_id: updated.id,
+            mapping_type: updated.mapping_type.clone(),
+            source_key: updated.source_key.clone(),
+            account_id: updated.account_id,
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(updated)
     }
 }

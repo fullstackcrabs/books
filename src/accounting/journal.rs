@@ -585,6 +585,15 @@ impl JournalService {
         )
         .await?;
 
+        crate::events::JournalVoided {
+            workspace_id,
+            journal_id: header.id,
+            entry_number: header.entry_number.clone(),
+            occurred_at: crate::events::now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
         Ok(JournalWithLines { header, lines })
     }
 
@@ -853,6 +862,16 @@ impl JournalService {
         )
         .await?;
 
+        crate::events::JournalAmended {
+            workspace_id,
+            original_journal_id: original_id,
+            reversal_journal_id: rev_header.id,
+            replacement_journal_id: replacement.as_ref().map(|r| r.header.id),
+            occurred_at: crate::events::now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
         Ok(AmendJournalResult {
             original_id,
             reversal: JournalWithLines {
@@ -1111,6 +1130,17 @@ impl JournalService {
             journal_id,
             json!({ "entry_number": header.entry_number }),
         )
+        .await?;
+
+        crate::events::JournalPosted {
+            workspace_id,
+            journal_id: header.id,
+            entry_number: header.entry_number.clone(),
+            entry_date: header.entry_date.to_string(),
+            transaction_type: header.transaction_type.clone(),
+            occurred_at: crate::events::now_iso8601(),
+        }
+        .dispatch()
         .await?;
 
         Ok(header)

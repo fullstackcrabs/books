@@ -1,0 +1,970 @@
+use std::collections::HashSet;
+
+use laravel::db;
+use laravel::numeric::Decimal;
+use laravel::str::{self, Uuid};
+use laravel::time::civil::Date;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::accounting::money::normalize_currency;
+use crate::accounting::period_close::PeriodCloseService;
+use crate::events::{ReconciliationFinalized, ReconciliationUpdated, now_iso8601};
+use crate::models::{FinancialAccount, Reconciliation, ReconciliationMatch, StatementLine};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateFinancialAccountInput {
+    pub account_id: Uuid,
+    pub name: String,
+    pub institution_name: Option<String>,
+    pub account_mask: Option<String>,
+    pub account_kind: String,
+    pub currency_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateFinancialAccountInput {
+    pub account_id: Option<Uuid>,
+    pub name: String,
+    pub institution_name: Option<String>,
+    pub account_mask: Option<String>,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateReconciliationInput {
+    pub financial_account_id: Uuid,
+    pub statement_start_date: Date,
+    pub statement_end_date: Date,
+    pub beginning_balance: Option<Decimal>,
+    pub statement_ending_balance: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatementLineInput {
+    pub transaction_date: Date,
+    pub description: String,
+    pub reference: Option<String>,
+    pub amount: Decimal,
+    pub external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconciliationDetail {
+    pub reconciliation: Reconciliation,
+    pub statement_lines: Vec<StatementLine>,
+    pub matches: Vec<ReconciliationMatch>,
+    pub cleared_balance: Decimal,
+    pub uncleared_total: Decimal,
+    pub difference: Decimal,
+}
+
+#[derive(db::FromRow)]
+struct LinkedAccountInfo {
+    account_type: String,
+    normal_balance: String,
+    is_active: bool,
+}
+
+#[derive(db::FromRow)]
+struct CandidateJournalLine {
+    id: Uuid,
+    account_id: Uuid,
+    debit: Decimal,
+    credit: Decimal,
+    status: String,
+}
+
+#[derive(db::FromRow)]
+struct ClearedLineRow {
+    debit: Decimal,
+    credit: Decimal,
+    status: String,
+}
+
+fn expected_account_type_for_kind(account_kind: &str) -> laravel::Result<&'static str> {
+    match account_kind {
+        "bank" | "cash" | "e_wallet" | "other" => Ok("asset"),
+        "credit_card" => Ok("liability"),
+        other => Err(laravel::Error::msg(format!(
+            "Invalid financial account_kind '{other}'; expected bank, cash, credit_card, e_wallet, or other"
+        ))),
+    }
+}
+
+fn signed_impact(normal_balance: &str, debit: Decimal, credit: Decimal) -> Decimal {
+    if normal_balance == "credit" {
+        credit - debit
+    } else {
+        debit - credit
+    }
+}
+
+pub struct FinancialAccountService;
+
+impl FinancialAccountService {
+    pub async fn list(workspace_id: Uuid) -> laravel::Result<Vec<FinancialAccount>> {
+        db::query!(
+            "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
+                    account_kind, currency_code, is_active, created_at, updated_at
+             FROM financial_accounts
+             WHERE workspace_id = {workspace_id}
+             ORDER BY name ASC"
+        )
+        .select_as()
+        .await
+    }
+
+    pub async fn create(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        input: CreateFinancialAccountInput,
+    ) -> laravel::Result<FinancialAccount> {
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(laravel::Error::msg("Financial account name cannot be empty"));
+        }
+        let expected_type = expected_account_type_for_kind(&input.account_kind)?;
+        Self::validate_linked_account(workspace_id, input.account_id, expected_type).await?;
+        let currency = normalize_currency(input.currency_code.as_deref().unwrap_or(functional_currency))?;
+
+        let id = str::uuid();
+        let account_id = input.account_id;
+        let institution_name = input.institution_name;
+        let account_mask = input.account_mask;
+        let account_kind = input.account_kind;
+
+        db::query!(
+            "INSERT INTO financial_accounts (
+                 id, workspace_id, account_id, name, institution_name, account_mask,
+                 account_kind, currency_code, is_active
+             )
+             VALUES (
+                 {id}, {workspace_id}, {account_id}, {name}, {institution_name}, {account_mask},
+                 {account_kind}, {currency}, TRUE
+             )
+             RETURNING id, workspace_id, account_id, name, institution_name, account_mask,
+                       account_kind, currency_code, is_active, created_at, updated_at"
+        )
+        .insert_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Failed to create financial account"))
+    }
+
+    pub async fn update(
+        workspace_id: Uuid,
+        financial_account_id: Uuid,
+        input: UpdateFinancialAccountInput,
+    ) -> laravel::Result<FinancialAccount> {
+        let existing: Option<FinancialAccount> = db::query!(
+            "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
+                    account_kind, currency_code, is_active, created_at, updated_at
+             FROM financial_accounts
+             WHERE id = {financial_account_id} AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+
+        let Some(existing) = existing else {
+            return Err(laravel::Error::msg("Financial account not found"));
+        };
+
+        let name = input.name.trim().to_string();
+        if name.is_empty() {
+            return Err(laravel::Error::msg("Financial account name cannot be empty"));
+        }
+
+        let next_account_id = input.account_id.unwrap_or(existing.account_id);
+        let next_active = input.is_active.unwrap_or(existing.is_active);
+        let repointing = next_account_id != existing.account_id;
+        let deactivating = existing.is_active && !next_active;
+
+        if repointing || deactivating {
+            let has_finalized: bool = db::query!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM reconciliations
+                    WHERE workspace_id = {workspace_id}
+                      AND financial_account_id = {financial_account_id}
+                      AND status = 'completed'
+                )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+
+            if has_finalized {
+                return Err(laravel::Error::msg(
+                    "Cannot repoint or deactivate financial account while finalized reconciliations reference it",
+                ));
+            }
+        }
+
+        if repointing {
+            let expected_type = expected_account_type_for_kind(&existing.account_kind)?;
+            Self::validate_linked_account(workspace_id, next_account_id, expected_type).await?;
+        }
+
+        let institution_name = input.institution_name;
+        let account_mask = input.account_mask;
+
+        db::query!(
+            "UPDATE financial_accounts
+             SET account_id = {next_account_id},
+                 name = {name},
+                 institution_name = {institution_name},
+                 account_mask = {account_mask},
+                 is_active = {next_active},
+                 updated_at = now()
+             WHERE id = {financial_account_id} AND workspace_id = {workspace_id}
+             RETURNING id, workspace_id, account_id, name, institution_name, account_mask,
+                       account_kind, currency_code, is_active, created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Financial account not found"))
+    }
+
+    async fn validate_linked_account(
+        workspace_id: Uuid,
+        account_id: Uuid,
+        expected_type: &str,
+    ) -> laravel::Result<LinkedAccountInfo> {
+        let info: Option<LinkedAccountInfo> = db::query!(
+            "SELECT account_type, normal_balance, is_active
+             FROM accounts
+             WHERE id = {account_id} AND workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?;
+
+        let Some(info) = info else {
+            return Err(laravel::Error::msg("Linked ledger account not found in workspace"));
+        };
+        if !info.is_active {
+            return Err(laravel::Error::msg("Linked ledger account is inactive"));
+        }
+        if info.account_type != expected_type {
+            return Err(laravel::Error::msg(format!(
+                "Financial account must link to an active '{expected_type}' account, got '{}'",
+                info.account_type
+            )));
+        }
+        Ok(info)
+    }
+}
+
+pub struct ReconciliationService;
+
+impl ReconciliationService {
+    pub async fn list(workspace_id: Uuid, financial_account_id: Option<Uuid>) -> laravel::Result<Vec<Reconciliation>> {
+        if let Some(fa_id) = financial_account_id {
+            db::query!(
+                "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                        beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                        status, completed_at, completed_by, reopened_at, reopened_by,
+                        created_at, updated_at
+                 FROM reconciliations
+                 WHERE workspace_id = {workspace_id} AND financial_account_id = {fa_id}
+                 ORDER BY statement_end_date DESC, created_at DESC"
+            )
+            .select_as()
+            .await
+        } else {
+            db::query!(
+                "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                        beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                        status, completed_at, completed_by, reopened_at, reopened_by,
+                        created_at, updated_at
+                 FROM reconciliations
+                 WHERE workspace_id = {workspace_id}
+                 ORDER BY statement_end_date DESC, created_at DESC"
+            )
+            .select_as()
+            .await
+        }
+    }
+
+    pub async fn get_detail(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<ReconciliationDetail> {
+        let rec = Self::fetch_reconciliation(workspace_id, reconciliation_id).await?;
+        let statement_lines: Vec<StatementLine> = db::query!(
+            "SELECT id, workspace_id, reconciliation_id, transaction_date, description, reference,
+                    amount, external_id, is_ignored, created_at, updated_at
+             FROM statement_lines
+             WHERE workspace_id = {workspace_id} AND reconciliation_id = {reconciliation_id}
+             ORDER BY transaction_date ASC, created_at ASC"
+        )
+        .select_as()
+        .await?;
+
+        let matches: Vec<ReconciliationMatch> = db::query!(
+            "SELECT id, workspace_id, reconciliation_id, statement_line_id, journal_line_id,
+                    matched_amount, matched_by, created_at
+             FROM reconciliation_matches
+             WHERE workspace_id = {workspace_id} AND reconciliation_id = {reconciliation_id}
+             ORDER BY created_at ASC"
+        )
+        .select_as()
+        .await?;
+
+        let (cleared_balance, uncleared_total) = if rec.status == "completed" {
+            (
+                rec.cleared_balance
+                    .clone()
+                    .unwrap_or_else(|| rec.beginning_balance.clone()),
+                rec.uncleared_total.clone().unwrap_or_else(|| Decimal::from(0)),
+            )
+        } else {
+            let fa = Self::fetch_financial_account(workspace_id, rec.financial_account_id).await?;
+            let acct = Self::fetch_linked_account_info(workspace_id, fa.account_id).await?;
+            let cleared_delta =
+                Self::compute_cleared_delta(workspace_id, reconciliation_id, &acct.normal_balance).await?;
+            let uncleared = Self::compute_uncleared_total(
+                workspace_id,
+                fa.account_id,
+                rec.statement_end_date,
+                &acct.normal_balance,
+            )
+            .await?;
+            (rec.beginning_balance.clone() + cleared_delta, uncleared)
+        };
+
+        let difference = rec.statement_ending_balance.clone() - cleared_balance.clone();
+        Ok(ReconciliationDetail {
+            reconciliation: rec,
+            statement_lines,
+            matches,
+            cleared_balance,
+            uncleared_total,
+            difference,
+        })
+    }
+
+    pub async fn create(workspace_id: Uuid, input: CreateReconciliationInput) -> laravel::Result<Reconciliation> {
+        if input.statement_end_date < input.statement_start_date {
+            return Err(laravel::Error::msg(
+                "statement_end_date must be on or after statement_start_date",
+            ));
+        }
+
+        let fa = Self::fetch_financial_account(workspace_id, input.financial_account_id).await?;
+        if !fa.is_active {
+            return Err(laravel::Error::msg(
+                "Cannot start a reconciliation on an inactive financial account",
+            ));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, input.statement_end_date).await?;
+
+        let beginning_balance = match input.beginning_balance {
+            Some(bal) => bal,
+            None => {
+                let fa_id = input.financial_account_id;
+                let prev: Option<Decimal> = db::query!(
+                    "SELECT statement_ending_balance
+                     FROM reconciliations
+                     WHERE workspace_id = {workspace_id}
+                       AND financial_account_id = {fa_id}
+                       AND status = 'completed'
+                     ORDER BY statement_end_date DESC, completed_at DESC
+                     LIMIT 1"
+                )
+                .scalar()
+                .await?;
+                prev.unwrap_or(Decimal::from(0))
+            }
+        };
+
+        let id = str::uuid();
+        let fa_id = input.financial_account_id;
+        let start = input.statement_start_date;
+        let end = input.statement_end_date;
+        let ending_balance = input.statement_ending_balance;
+
+        let rec: Reconciliation = db::query!(
+            "INSERT INTO reconciliations (
+                 id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                 beginning_balance, statement_ending_balance, status
+             )
+             VALUES (
+                 {id}, {workspace_id}, {fa_id}, {start}, {end},
+                 {beginning_balance}, {ending_balance}, 'in_progress'
+             )
+             RETURNING id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                       beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                       status, completed_at, completed_by, reopened_at, reopened_by,
+                       created_at, updated_at"
+        )
+        .insert_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Failed to create reconciliation"))?;
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: "created".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(rec)
+    }
+
+    pub async fn add_statement_lines(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        lines: Vec<StatementLineInput>,
+    ) -> laravel::Result<Vec<StatementLine>> {
+        if lines.is_empty() {
+            return Err(laravel::Error::msg("At least one statement line is required"));
+        }
+
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Statement lines can only be added to an in-progress reconciliation",
+            ));
+        }
+
+        let mut inserted = Vec::with_capacity(lines.len());
+        for line in lines {
+            PeriodCloseService::assert_date_open(workspace_id, line.transaction_date).await?;
+            let description = line.description.trim().to_string();
+            if description.is_empty() {
+                return Err(laravel::Error::msg("Statement line description cannot be empty"));
+            }
+            if line.amount == Decimal::from(0) {
+                return Err(laravel::Error::msg("Statement line amount cannot be zero"));
+            }
+
+            let id = str::uuid();
+            let tx_date = line.transaction_date;
+            let reference = line.reference;
+            let amount = line.amount;
+            let external_id = line.external_id;
+
+            let row: StatementLine = db::query!(
+                "INSERT INTO statement_lines (
+                     id, workspace_id, reconciliation_id, transaction_date, description,
+                     reference, amount, external_id, is_ignored
+                 )
+                 VALUES (
+                     {id}, {workspace_id}, {reconciliation_id}, {tx_date}, {description},
+                     {reference}, {amount}, {external_id}, FALSE
+                 )
+                 RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
+                           reference, amount, external_id, is_ignored, created_at, updated_at"
+            )
+            .insert_returning_as()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Failed to insert statement line"))?;
+
+            inserted.push(row);
+        }
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: "statement_lines_added".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(inserted)
+    }
+
+    /// Matches a statement line to 1 (1:1) or N (split) posted journal lines on the linked
+    /// ledger account. Rejects mixed-sign splits, ignored lines, and already-cleared journal lines.
+    pub async fn match_statement_line(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+        statement_line_id: Uuid,
+        journal_line_ids: Vec<Uuid>,
+    ) -> laravel::Result<Vec<ReconciliationMatch>> {
+        if journal_line_ids.is_empty() {
+            return Err(laravel::Error::msg("At least one journal_line_id is required to match"));
+        }
+        let unique_ids: HashSet<Uuid> = journal_line_ids.iter().copied().collect();
+        if unique_ids.len() != journal_line_ids.len() {
+            return Err(laravel::Error::msg("Duplicate journal_line_id in split match"));
+        }
+
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg("Only in-progress reconciliations can be matched"));
+        }
+
+        let fa = Self::fetch_financial_account(workspace_id, rec.financial_account_id).await?;
+        let acct = Self::fetch_linked_account_info(workspace_id, fa.account_id).await?;
+
+        let stmt_line: Option<StatementLine> = db::query!(
+            "SELECT id, workspace_id, reconciliation_id, transaction_date, description,
+                    reference, amount, external_id, is_ignored, created_at, updated_at
+             FROM statement_lines
+             WHERE id = {statement_line_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+
+        let Some(stmt_line) = stmt_line else {
+            return Err(laravel::Error::msg("Statement line not found in reconciliation"));
+        };
+        if stmt_line.is_ignored {
+            return Err(laravel::Error::msg(
+                "Cannot match an ignored statement line; unignore it first",
+            ));
+        }
+
+        // Release any previous matches on this statement line so re-matching is atomic.
+        db::query!(
+            "DELETE FROM reconciliation_matches
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND statement_line_id = {statement_line_id}"
+        )
+        .delete()
+        .await?;
+
+        let expected_positive = stmt_line.amount > Decimal::from(0);
+        let mut matched_signed_sum = Decimal::from(0);
+        let mut resolved: Vec<(Uuid, Decimal)> = Vec::with_capacity(journal_line_ids.len());
+
+        for jl_id in &journal_line_ids {
+            let jl: Option<CandidateJournalLine> = db::query!(
+                "SELECT jl.id, jl.account_id, jl.debit, jl.credit, jh.status
+                 FROM journal_lines jl
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 WHERE jl.id = {jl_id} AND jl.workspace_id = {workspace_id}"
+            )
+            .select_one_as()
+            .await?;
+
+            let Some(jl) = jl else {
+                return Err(laravel::Error::msg(format!(
+                    "Journal line {jl_id} not found in workspace"
+                )));
+            };
+            if jl.status != "posted" {
+                return Err(laravel::Error::msg("Only posted journal lines can be reconciled"));
+            }
+            if jl.account_id != fa.account_id {
+                return Err(laravel::Error::msg(
+                    "Journal line account does not match the financial account's linked ledger account",
+                ));
+            }
+
+            let already_claimed: bool = db::query!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM reconciliation_matches
+                    WHERE journal_line_id = {jl_id}
+                )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if already_claimed {
+                return Err(laravel::Error::msg(format!(
+                    "Journal line {jl_id} is already cleared by another reconciliation match"
+                )));
+            }
+
+            let impact = signed_impact(&acct.normal_balance, jl.debit, jl.credit);
+            if impact == Decimal::from(0) {
+                return Err(laravel::Error::msg("Journal line has zero net impact"));
+            }
+            let line_positive = impact > Decimal::from(0);
+            if line_positive != expected_positive {
+                return Err(laravel::Error::msg(
+                    "Mixed-sign split or opposite-direction match rejected: every matched journal line must share the statement line's sign",
+                ));
+            }
+
+            matched_signed_sum += impact.clone();
+            resolved.push((jl.id, impact.abs()));
+        }
+
+        if matched_signed_sum != stmt_line.amount {
+            return Err(laravel::Error::msg(format!(
+                "Matched journal lines total ({matched_signed_sum}) does not equal statement line amount ({})",
+                stmt_line.amount
+            )));
+        }
+
+        let mut created = Vec::with_capacity(resolved.len());
+        for (jl_id, abs_amount) in resolved {
+            let id = str::uuid();
+            let row: ReconciliationMatch = db::query!(
+                "INSERT INTO reconciliation_matches (
+                     id, workspace_id, reconciliation_id, statement_line_id, journal_line_id,
+                     matched_amount, matched_by
+                 )
+                 VALUES (
+                     {id}, {workspace_id}, {reconciliation_id}, {statement_line_id}, {jl_id},
+                     {abs_amount}, {actor_user_id}
+                 )
+                 RETURNING id, workspace_id, reconciliation_id, statement_line_id, journal_line_id,
+                           matched_amount, matched_by, created_at"
+            )
+            .insert_returning_as()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Failed to record reconciliation match"))?;
+            created.push(row);
+        }
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: "matched".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(created)
+    }
+
+    pub async fn unmatch_statement_line(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        statement_line_id: Uuid,
+    ) -> laravel::Result<u64> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg("Only in-progress reconciliations can be unmatched"));
+        }
+
+        let removed = db::query!(
+            "DELETE FROM reconciliation_matches
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND statement_line_id = {statement_line_id}"
+        )
+        .delete()
+        .await?;
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: "unmatched".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(removed)
+    }
+
+    /// Marks a statement line ignored/unignored. Ignoring releases any existing clearing claims
+    /// in the same transaction so the journal line(s) are immediately available again.
+    pub async fn set_statement_line_ignored(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        statement_line_id: Uuid,
+        ignored: bool,
+    ) -> laravel::Result<StatementLine> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Only in-progress reconciliations can ignore or unignore statement lines",
+            ));
+        }
+
+        if ignored {
+            db::query!(
+                "DELETE FROM reconciliation_matches
+                 WHERE workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}
+                   AND statement_line_id = {statement_line_id}"
+            )
+            .delete()
+            .await?;
+        }
+
+        let updated: StatementLine = db::query!(
+            "UPDATE statement_lines
+             SET is_ignored = {ignored}, updated_at = now()
+             WHERE id = {statement_line_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND workspace_id = {workspace_id}
+             RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
+                       reference, amount, external_id, is_ignored, created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Statement line not found in reconciliation"))?;
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: if ignored { "ignored" } else { "unignored" }.into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(updated)
+    }
+
+    /// Finalizes a reconciliation iff `beginning_balance + SUM(cleared_ledger_lines) == statement_ending_balance`.
+    pub async fn finalize(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<Reconciliation> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg("Only in-progress reconciliations can be finalized"));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
+
+        let fa = Self::fetch_financial_account(workspace_id, rec.financial_account_id).await?;
+        let acct = Self::fetch_linked_account_info(workspace_id, fa.account_id).await?;
+
+        let cleared_delta = Self::compute_cleared_delta(workspace_id, reconciliation_id, &acct.normal_balance).await?;
+        let cleared_balance = rec.beginning_balance.clone() + cleared_delta;
+        let difference = rec.statement_ending_balance.clone() - cleared_balance.clone();
+
+        if difference != Decimal::from(0) {
+            return Err(laravel::Error::msg(format!(
+                "Reconciliation does not balance: cleared_balance ({cleared_balance}) != statement_ending_balance ({}) (difference: {difference})",
+                rec.statement_ending_balance
+            )));
+        }
+
+        let uncleared_total = Self::compute_uncleared_total(
+            workspace_id,
+            fa.account_id,
+            rec.statement_end_date,
+            &acct.normal_balance,
+        )
+        .await?;
+
+        let finalized: Reconciliation = db::query!(
+            "UPDATE reconciliations
+             SET status = 'completed',
+                 cleared_balance = {cleared_balance},
+                 uncleared_total = {uncleared_total},
+                 completed_at = now(),
+                 completed_by = {actor_user_id},
+                 updated_at = now()
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}
+             RETURNING id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                       beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                       status, completed_at, completed_by, reopened_at, reopened_by,
+                       created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))?;
+
+        let log_id = str::uuid();
+        let meta = json!({
+            "financial_account_id": finalized.financial_account_id,
+            "statement_end_date": finalized.statement_end_date.to_string(),
+            "cleared_balance": cleared_balance.to_string(),
+            "uncleared_total": uncleared_total.to_string(),
+        });
+        db::query!(
+            "INSERT INTO activity_logs (id, workspace_id, actor_user_id, action, entity_type, entity_id, metadata)
+             VALUES ({log_id}, {workspace_id}, {actor_user_id}, 'reconciliation.finalized', 'reconciliation', {reconciliation_id}, {meta})"
+        )
+        .insert()
+        .await?;
+
+        ReconciliationFinalized {
+            workspace_id,
+            reconciliation_id: finalized.id,
+            financial_account_id: finalized.financial_account_id,
+            statement_end_date: finalized.statement_end_date.to_string(),
+            cleared_balance: cleared_balance.to_string(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(finalized)
+    }
+
+    pub async fn reopen(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+        reason: &str,
+    ) -> laravel::Result<Reconciliation> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(laravel::Error::msg("A reason is required to reopen a reconciliation"));
+        }
+
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "completed" {
+            return Err(laravel::Error::msg("Only finalized reconciliations can be reopened"));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
+
+        let reopened: Reconciliation = db::query!(
+            "UPDATE reconciliations
+             SET status = 'in_progress',
+                 reopened_at = now(),
+                 reopened_by = {actor_user_id},
+                 updated_at = now()
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}
+             RETURNING id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                       beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                       status, completed_at, completed_by, reopened_at, reopened_by,
+                       created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))?;
+
+        let log_id = str::uuid();
+        let meta = json!({ "reason": reason });
+        db::query!(
+            "INSERT INTO activity_logs (id, workspace_id, actor_user_id, action, entity_type, entity_id, metadata)
+             VALUES ({log_id}, {workspace_id}, {actor_user_id}, 'reconciliation.reopened', 'reconciliation', {reconciliation_id}, {meta})"
+        )
+        .insert()
+        .await?;
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: reopened.id,
+            financial_account_id: reopened.financial_account_id,
+            action: "reopened".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(reopened)
+    }
+
+    async fn fetch_reconciliation(workspace_id: Uuid, id: Uuid) -> laravel::Result<Reconciliation> {
+        db::query!(
+            "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                    beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                    status, completed_at, completed_by, reopened_at, reopened_by,
+                    created_at, updated_at
+             FROM reconciliations
+             WHERE id = {id} AND workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))
+    }
+
+    async fn fetch_reconciliation_for_update(workspace_id: Uuid, id: Uuid) -> laravel::Result<Reconciliation> {
+        db::query!(
+            "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                    beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                    status, completed_at, completed_by, reopened_at, reopened_by,
+                    created_at, updated_at
+             FROM reconciliations
+             WHERE id = {id} AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))
+    }
+
+    async fn fetch_financial_account(workspace_id: Uuid, id: Uuid) -> laravel::Result<FinancialAccount> {
+        db::query!(
+            "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
+                    account_kind, currency_code, is_active, created_at, updated_at
+             FROM financial_accounts
+             WHERE id = {id} AND workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Financial account not found"))
+    }
+
+    async fn fetch_linked_account_info(workspace_id: Uuid, account_id: Uuid) -> laravel::Result<LinkedAccountInfo> {
+        db::query!(
+            "SELECT account_type, normal_balance, is_active
+             FROM accounts
+             WHERE id = {account_id} AND workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Linked ledger account not found"))
+    }
+
+    async fn compute_cleared_delta(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        normal_balance: &str,
+    ) -> laravel::Result<Decimal> {
+        let rows: Vec<ClearedLineRow> = db::query!(
+            "SELECT jl.debit, jl.credit, jh.status
+             FROM reconciliation_matches rm
+             INNER JOIN statement_lines sl ON sl.id = rm.statement_line_id
+             INNER JOIN journal_lines jl ON jl.id = rm.journal_line_id
+             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+             WHERE rm.workspace_id = {workspace_id}
+               AND rm.reconciliation_id = {reconciliation_id}
+               AND sl.is_ignored = FALSE"
+        )
+        .select_as()
+        .await?;
+
+        let mut total = Decimal::from(0);
+        for row in rows {
+            if row.status != "posted" {
+                return Err(laravel::Error::msg(
+                    "Reconciliation references a non-posted journal line; unmatch it before finalizing",
+                ));
+            }
+            total += signed_impact(normal_balance, row.debit, row.credit);
+        }
+        Ok(total)
+    }
+
+    async fn compute_uncleared_total(
+        workspace_id: Uuid,
+        account_id: Uuid,
+        as_of: Date,
+        normal_balance: &str,
+    ) -> laravel::Result<Decimal> {
+        #[derive(db::FromRow)]
+        struct DebitCreditRow {
+            debit: Decimal,
+            credit: Decimal,
+        }
+
+        let rows: Vec<DebitCreditRow> = db::query!(
+            "SELECT jl.debit, jl.credit
+             FROM journal_lines jl
+             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+             LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
+             WHERE jl.workspace_id = {workspace_id}
+               AND jl.account_id = {account_id}
+               AND jh.status = 'posted'
+               AND jh.entry_date <= {as_of}
+               AND rm.id IS NULL"
+        )
+        .select_as()
+        .await?;
+
+        let mut total = Decimal::from(0);
+        for row in rows {
+            total += signed_impact(normal_balance, row.debit, row.credit);
+        }
+        Ok(total)
+    }
+}

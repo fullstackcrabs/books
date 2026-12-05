@@ -2,7 +2,10 @@ use laravel::auth::Authenticate;
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
-use crate::http::handlers::{accounts, auth, invitations, periods, reference, transactions, welcome, workspaces};
+use crate::http::handlers::{
+    accounts, auth, invitations, periods, reconciliations, reference, reports, transactions, webhooks, welcome,
+    workspaces,
+};
 use crate::http::middleware::resolve_workspace;
 
 pub fn routes(route: &mut Router) {
@@ -73,5 +76,52 @@ pub fn routes(route: &mut Router) {
             route.post("/dimensions", reference::dimensions_store);
             route.get("/exchange-rates", reference::exchange_rates_index);
             route.post("/exchange-rates", reference::exchange_rates_store);
+
+            // Financial accounts & Bank Reconciliation (Phase 3)
+            route.get("/financial-accounts", reconciliations::financial_accounts_index);
+            route.post("/financial-accounts", reconciliations::financial_accounts_store);
+            route.put("/financial-accounts/{id}", reconciliations::financial_accounts_update);
+
+            route.get("/reconciliations", reconciliations::index);
+            route.post("/reconciliations", reconciliations::store);
+            route.get("/reconciliations/{id}", reconciliations::show);
+            route.post(
+                "/reconciliations/{id}/statement-lines",
+                reconciliations::add_statement_lines,
+            );
+            route.post(
+                "/reconciliations/{id}/statement-lines/{line_id}/match",
+                reconciliations::match_line,
+            );
+            route.delete(
+                "/reconciliations/{id}/statement-lines/{line_id}/match",
+                reconciliations::unmatch_line,
+            );
+            route.post(
+                "/reconciliations/{id}/statement-lines/{line_id}/ignore",
+                reconciliations::ignore_line,
+            );
+            route.post("/reconciliations/{id}/finalize", reconciliations::finalize);
+            route.post("/reconciliations/{id}/reopen", reconciliations::reopen);
+
+            // Core financial reports & buwiz-forms tax summary (Phase 3)
+            route.get("/financials", reports::financials);
+            route.get("/reports/trial-balance", reports::trial_balance);
+            route.get("/reports/profit-and-loss", reports::profit_and_loss);
+            route.get("/reports/balance-sheet", reports::balance_sheet);
+            route.get("/reports/general-ledger", reports::general_ledger);
+            route.get("/reports/cash-flow", reports::cash_flow);
+            route.get("/reports/tax-summary", reports::tax_summary);
+
+            // Outbound webhooks & workspace API tokens (Phase 3)
+            route.get("/webhooks", webhooks::index);
+            route.post("/webhooks", webhooks::store);
+            route.delete("/webhooks/{id}", webhooks::destroy);
+            route.get("/webhooks/{id}/deliveries", webhooks::deliveries);
+            route.post("/webhooks/{id}/deliveries/{delivery_id}/replay", webhooks::replay);
+
+            route.get("/api-tokens", webhooks::tokens_index);
+            route.post("/api-tokens", webhooks::tokens_store);
+            route.delete("/api-tokens/{id}", webhooks::tokens_revoke);
         });
 }
