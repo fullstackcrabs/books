@@ -4,8 +4,33 @@ use std::str::FromStr;
 use laravel::db;
 use laravel::numeric::Decimal;
 use laravel::str::Uuid;
-use laravel::time::civil::Date;
+use laravel::time::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
+
+/// Validate that a workspace timezone string is a recognized IANA timezone.
+pub fn is_valid_timezone(tz_name: &str) -> bool {
+    let trimmed = tz_name.trim();
+    !trimmed.is_empty() && TimeZone::get(trimmed).is_ok()
+}
+
+/// Resolve the calendar date for `now` in the workspace's IANA timezone, falling back to UTC.
+pub fn date_in_timezone(now: Timestamp, tz_name: &str) -> Date {
+    now.in_tz(tz_name.trim())
+        .or_else(|_| now.in_tz("UTC"))
+        .map(|z| z.date())
+        .unwrap_or_else(|_| {
+            now.to_string()[..10]
+                .parse::<Date>()
+                .expect("Timestamp ISO-8601 prefix is a valid civil::Date")
+        })
+}
+
+/// Compute the default month-to-date `(from, to)` civil date range in the workspace's IANA timezone.
+pub fn mtd_range_in_timezone(now: Timestamp, tz_name: &str) -> (Date, Date) {
+    let today = date_in_timezone(now, tz_name);
+    let first_of_month = Date::new(today.year(), today.month(), 1).unwrap_or(today);
+    (first_of_month, today)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

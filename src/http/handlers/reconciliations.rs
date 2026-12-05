@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::{
     CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationService,
-    StatementLineInput, UpdateFinancialAccountInput, parse_strict_decimal,
+    StatementLineInput, UpdateFinancialAccountInput, date_in_timezone, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{User, WorkspacePolicy};
@@ -301,7 +301,7 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
             })
             .collect();
 
-        let year: i32 = Timestamp::now().to_string()[..4].parse().unwrap_or(2026);
+        let year = i32::from(date_in_timezone(Timestamp::now(), &current.workspace.timezone).year());
         return Ok(inertia
             .render(
                 "Reconciliations/Index",
