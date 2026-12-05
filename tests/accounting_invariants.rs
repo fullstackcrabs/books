@@ -1,0 +1,466 @@
+use laravel::testing::prelude::*;
+
+use std::str::FromStr;
+
+use app::accounting::{
+    CategoryResolver, CoaPreset, ExchangeRateService, Money, apply_coa_preset, seed_ph_bir_tax_codes,
+};
+use app::seeders::seed_demo_workspaces;
+use laravel::db;
+use laravel::numeric::Decimal;
+use laravel::str::{self, Uuid};
+use laravel::time::civil::Date;
+
+async fn setup_workspace(slug: &str, currency: &str) -> laravel::Result<Uuid> {
+    let ws_id = str::uuid();
+    db::query!(
+        "INSERT INTO workspaces (id, name, slug, functional_currency, timezone)
+         VALUES ({ws_id}, 'Accounting Test Co', {slug}, {currency}, 'Asia/Manila')"
+    )
+    .insert()
+    .await?;
+    apply_coa_preset(ws_id, currency, CoaPreset::PhilippinesSmb).await?;
+    seed_ph_bir_tax_codes(ws_id).await?;
+    Ok(ws_id)
+}
+
+async fn account_id_by_number(workspace_id: Uuid, number: &str) -> laravel::Result<Uuid> {
+    db::query!(
+        "SELECT id FROM accounts
+         WHERE workspace_id = {workspace_id} AND account_number = {number}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg(format!("missing account {number}")))
+}
+
+#[laravel::test]
+async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_strict(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ws_id = setup_workspace("coa-idempotent", "PHP").await?;
+
+    let first_accounts: i64 = db::query!("SELECT COUNT(*) FROM accounts WHERE workspace_id = {ws_id}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let first_tax_codes: i64 = db::query!("SELECT COUNT(*) FROM tax_codes WHERE workspace_id = {ws_id}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+
+    // Re-applying COA preset & tax codes must not duplicate rows
+    apply_coa_preset(ws_id, "PHP", CoaPreset::PhilippinesSmb).await?;
+    seed_ph_bir_tax_codes(ws_id).await?;
+
+    let second_accounts: i64 = db::query!("SELECT COUNT(*) FROM accounts WHERE workspace_id = {ws_id}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    let second_tax_codes: i64 = db::query!("SELECT COUNT(*) FROM tax_codes WHERE workspace_id = {ws_id}")
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+
+    assert_eq!(first_accounts, second_accounts);
+    assert_eq!(first_tax_codes, second_tax_codes);
+    assert!(first_accounts >= 21);
+    assert!(first_tax_codes >= 9);
+
+    // CategoryResolver resolves FX gain/loss strictly via category_mappings
+    let fx_gain = CategoryResolver::resolve_fx_gain(ws_id).await?;
+    let fx_loss = CategoryResolver::resolve_fx_loss(ws_id).await?;
+    assert_eq!(fx_gain.account_number, "70100");
+    assert_eq!(fx_loss.account_number, "80100");
+
+    // CategoryResolver rejects incompatible account types (e.g., AR mapped to expense)
+    let wrong_type = CategoryResolver::resolve(ws_id, "core", "accounts_receivable", &["expense"]).await;
+    assert!(wrong_type.is_err());
+
+    // CategoryResolver fails loudly for unmapped keys
+    let unmapped = CategoryResolver::resolve(ws_id, "core", "nonexistent_key", &["expense"]).await;
+    assert!(unmapped.is_err());
+
+    // Demo seeder is idempotent and seeds both PHP and USD workspaces
+    seed_demo_workspaces().await?;
+    seed_demo_workspaces().await?;
+
+    let demo_ws_count: i64 =
+        db::query!("SELECT COUNT(*) FROM workspaces WHERE slug IN ('manila-trading', 'pacific-digital')")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(demo_ws_count, 2);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn money_and_exchange_rate_service_use_exact_decimals_with_inverse_lookup(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ws_id = setup_workspace("fx-test", "PHP").await?;
+
+    let rate_date = Date::new(2026, 12, 1).expect("valid date");
+    let usd_to_php = Decimal::from_str("58.50000000").expect("valid decimal");
+    ExchangeRateService::upsert_rate(ws_id, "USD", "PHP", usd_to_php, rate_date, "manual").await?;
+
+    let usd = Money::parse("100.25", "usd")?;
+    let converted = ExchangeRateService::convert_to_functional(ws_id, &usd, "PHP", rate_date).await?;
+    assert_eq!(converted.functional.currency(), "PHP");
+    assert_eq!(
+        *converted.functional.amount(),
+        Decimal::from_str("5864.62500000").expect("exact product")
+    );
+
+    // Inverse lookup works when only USD->PHP is stored
+    let inverse = ExchangeRateService::resolve_rate(ws_id, "PHP", "USD", rate_date).await?;
+    assert!(inverse > Decimal::from(0_i64));
+
+    // Currency mismatch on Money::checked_add fails
+    let php = Money::parse("10.00", "PHP")?;
+    assert!(usd.checked_add(&php).is_err());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_multicurrency(
+    _app: Application,
+) -> laravel::Result<()> {
+    let ws_id = setup_workspace("ledger-triggers", "PHP").await?;
+
+    let bank_id = account_id_by_number(ws_id, "10200").await?;
+    let rev_id = account_id_by_number(ws_id, "40100").await?;
+    let entry_date = Date::new(2026, 12, 5).expect("valid date");
+
+    // 1. Unbalanced posted journal rejected by deferred functional-currency trigger
+    let unbalanced_res = db::transaction(async move |tx| {
+        let header_id = str::uuid();
+        db::query!(
+            tx,
+            "INSERT INTO journal_headers (
+                 id, workspace_id, entry_number, entry_date, transaction_type, status,
+                 description, currency_code
+             )
+             VALUES ({header_id}, {ws_id}, 'JE-UNBAL-1', {entry_date}, 'journal', 'draft', 'Bad', 'PHP')"
+        )
+        .insert()
+        .await?;
+
+        let l1 = str::uuid();
+        let l2 = str::uuid();
+        let d1 = Decimal::from_str("100.00000000").unwrap();
+        let c2 = Decimal::from_str("99.99000000").unwrap();
+        let zero = Decimal::from(0_i64);
+        let one = Decimal::from(1_i64);
+
+        db::query!(
+            tx,
+            "INSERT INTO journal_lines (
+                 id, workspace_id, journal_header_id, line_number, account_id,
+                 debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit
+             )
+             VALUES
+                 ({l1}, {ws_id}, {header_id}, 1, {bank_id}, {d1}, {zero}, 'PHP', {one}, {d1}, {zero}),
+                 ({l2}, {ws_id}, {header_id}, 2, {rev_id}, {zero}, {c2}, 'PHP', {one}, {zero}, {c2})"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {header_id}"
+        )
+        .update()
+        .await?;
+
+        Ok(())
+    })
+    .await;
+    assert!(
+        unbalanced_res.is_err(),
+        "Unbalanced posted journal must be rejected at commit"
+    );
+
+    // 2. Multi-currency balanced posted journal (USD -> PHP @ 58.50) succeeds
+    let posted_header_id = str::uuid();
+    let posted_line_id = str::uuid();
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO journal_headers (
+                 id, workspace_id, entry_number, entry_date, transaction_type, status,
+                 description, currency_code
+             )
+             VALUES ({posted_header_id}, {ws_id}, 'JE-FX-1', {entry_date}, 'pay_in', 'draft', 'USD Sale', 'USD')"
+        )
+        .insert()
+        .await?;
+
+        let l2 = str::uuid();
+        let func = Decimal::from_str("5850.00000000").unwrap();
+        let fgn = Decimal::from_str("100.00000000").unwrap();
+        let rate = Decimal::from_str("58.50000000").unwrap();
+        let zero = Decimal::from(0_i64);
+
+        db::query!(
+            tx,
+            "INSERT INTO journal_lines (
+                 id, workspace_id, journal_header_id, line_number, account_id,
+                 debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit
+             )
+             VALUES
+                 ({posted_line_id}, {ws_id}, {posted_header_id}, 1, {bank_id}, {func}, {zero}, 'USD', {rate}, {fgn}, {zero}),
+                 ({l2}, {ws_id}, {posted_header_id}, 2, {rev_id}, {zero}, {func}, 'USD', {rate}, {zero}, {fgn})"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {posted_header_id}"
+        )
+        .update()
+        .await?;
+
+        Ok(())
+    })
+    .await?;
+
+    // 3. Posted immutability: modifying description, deleting header, or modifying lines is rejected
+    assert!(
+        db::query!("UPDATE journal_headers SET description = 'Tampered' WHERE id = {posted_header_id}")
+            .update()
+            .await
+            .is_err()
+    );
+    assert!(
+        db::query!("DELETE FROM journal_headers WHERE id = {posted_header_id}")
+            .delete()
+            .await
+            .is_err()
+    );
+    assert!(
+        db::query!("DELETE FROM journal_lines WHERE id = {posted_line_id}")
+            .delete()
+            .await
+            .is_err()
+    );
+
+    // 4. Void-rewrite guard (0051): voiding while rewriting financial fields is blocked
+    assert!(
+        db::query!(
+            "UPDATE journal_headers
+             SET status = 'void', description = 'Rewritten during void', voided_at = now()
+             WHERE id = {posted_header_id}"
+        )
+        .update()
+        .await
+        .is_err()
+    );
+
+    // Clean void without financial field mutation succeeds, and subsequent edits are blocked
+    db::query!("UPDATE journal_headers SET status = 'void', voided_at = now() WHERE id = {posted_header_id}")
+        .update()
+        .await?;
+
+    assert!(
+        db::query!("UPDATE journal_headers SET status = 'posted' WHERE id = {posted_header_id}")
+            .update()
+            .await
+            .is_err()
+    );
+
+    // 5. Period lock: post a journal on 2026-11-15 while period is open, then close through 2026-11-30
+    let prior_date = Date::new(2026, 11, 15).expect("valid date");
+    let closed_period_header_id = str::uuid();
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO journal_headers (
+                 id, workspace_id, entry_number, entry_date, transaction_type, status,
+                 description, currency_code
+             )
+             VALUES ({closed_period_header_id}, {ws_id}, 'JE-NOV-1', {prior_date}, 'pay_in', 'draft', 'Nov Sale', 'PHP')"
+        )
+        .insert()
+        .await?;
+
+        let l1 = str::uuid();
+        let l2 = str::uuid();
+        let amt = Decimal::from_str("250.00000000").unwrap();
+        let zero = Decimal::from(0_i64);
+        let one = Decimal::from(1_i64);
+
+        db::query!(
+            tx,
+            "INSERT INTO journal_lines (
+                 id, workspace_id, journal_header_id, line_number, account_id,
+                 debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit
+             )
+             VALUES
+                 ({l1}, {ws_id}, {closed_period_header_id}, 1, {bank_id}, {amt}, {zero}, 'PHP', {one}, {amt}, {zero}),
+                 ({l2}, {ws_id}, {closed_period_header_id}, 2, {rev_id}, {zero}, {amt}, 'PHP', {one}, {zero}, {amt})"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {closed_period_header_id}"
+        )
+        .update()
+        .await?;
+
+        Ok(())
+    })
+    .await?;
+
+    let closed_date = Date::new(2026, 11, 30).expect("valid date");
+    db::query!("UPDATE workspaces SET books_closed_through = {closed_date} WHERE id = {ws_id}")
+        .update()
+        .await?;
+
+    let locked_id = str::uuid();
+    let locked_post = db::query!(
+        "INSERT INTO journal_headers (
+             id, workspace_id, entry_number, entry_date, transaction_type, status,
+             description, currency_code, posted_at
+         )
+         VALUES ({locked_id}, {ws_id}, 'JE-LOCKED-1', {closed_date}, 'journal', 'posted', 'Locked', 'PHP', now())"
+    )
+    .insert()
+    .await;
+    assert!(
+        locked_post.is_err(),
+        "Posting on or before books_closed_through must be rejected"
+    );
+
+    let locked_void = db::query!(
+        "UPDATE journal_headers SET status = 'void', voided_at = now() WHERE id = {closed_period_header_id}"
+    )
+    .update()
+    .await;
+    assert!(
+        locked_void.is_err(),
+        "Voiding a posted journal dated on or before books_closed_through must be rejected"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn reconciliation_matches_enforces_journal_line_uniqueness(_app: Application) -> laravel::Result<()> {
+    let ws_id = setup_workspace("recon-unique", "PHP").await?;
+
+    let bank_id = account_id_by_number(ws_id, "10200").await?;
+    let rev_id = account_id_by_number(ws_id, "40100").await?;
+    let entry_date = Date::new(2026, 12, 2).expect("valid date");
+
+    let fin_acct_id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+         VALUES ({fin_acct_id}, {ws_id}, {bank_id}, 'BPI Checking', 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+
+    let header_id = str::uuid();
+    let bank_line_id = str::uuid();
+    let rev_line_id = str::uuid();
+    let amount = Decimal::from_str("1000.00000000").unwrap();
+    let amount_tx = amount.clone();
+    let zero = Decimal::from(0_i64);
+    let one = Decimal::from(1_i64);
+
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO journal_headers (
+                 id, workspace_id, entry_number, entry_date, transaction_type, status,
+                 description, currency_code
+             )
+             VALUES ({header_id}, {ws_id}, 'JE-REC-1', {entry_date}, 'pay_in', 'draft', 'Deposit', 'PHP')"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "INSERT INTO journal_lines (
+                 id, workspace_id, journal_header_id, line_number, account_id,
+                 debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit
+             )
+             VALUES
+                 ({bank_line_id}, {ws_id}, {header_id}, 1, {bank_id}, {amount_tx}, {zero}, 'PHP', {one}, {amount_tx}, {zero}),
+                 ({rev_line_id}, {ws_id}, {header_id}, 2, {rev_id}, {zero}, {amount_tx}, 'PHP', {one}, {zero}, {amount_tx})"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {header_id}"
+        )
+        .update()
+        .await?;
+
+        Ok(())
+    })
+    .await?;
+
+    let recon_id = str::uuid();
+    let start = Date::new(2026, 12, 1).expect("valid date");
+    let end = Date::new(2026, 12, 31).expect("valid date");
+    db::query!(
+        "INSERT INTO reconciliations (
+             id, workspace_id, financial_account_id, statement_start_date,
+             statement_end_date, statement_ending_balance
+         )
+         VALUES ({recon_id}, {ws_id}, {fin_acct_id}, {start}, {end}, {amount})"
+    )
+    .insert()
+    .await?;
+
+    let stmt_line_1 = str::uuid();
+    let stmt_line_2 = str::uuid();
+    db::query!(
+        "INSERT INTO statement_lines (id, workspace_id, reconciliation_id, transaction_date, description, amount)
+         VALUES
+             ({stmt_line_1}, {ws_id}, {recon_id}, {entry_date}, 'Deposit #1', {amount}),
+             ({stmt_line_2}, {ws_id}, {recon_id}, {entry_date}, 'Deposit #2', {amount})"
+    )
+    .insert()
+    .await?;
+
+    // First match succeeds
+    let match_1 = str::uuid();
+    db::query!(
+        "INSERT INTO reconciliation_matches (
+             id, workspace_id, reconciliation_id, statement_line_id, journal_line_id, matched_amount
+         )
+         VALUES ({match_1}, {ws_id}, {recon_id}, {stmt_line_1}, {bank_line_id}, {amount})"
+    )
+    .insert()
+    .await?;
+
+    // Matching the same journal_line_id to another statement_line_id MUST fail
+    let match_2 = str::uuid();
+    let duplicate = db::query!(
+        "INSERT INTO reconciliation_matches (
+             id, workspace_id, reconciliation_id, statement_line_id, journal_line_id, matched_amount
+         )
+         VALUES ({match_2}, {ws_id}, {recon_id}, {stmt_line_2}, {bank_line_id}, {amount})"
+    )
+    .insert()
+    .await;
+
+    assert!(
+        duplicate.is_err(),
+        "UNIQUE (journal_line_id) must prevent double-clearing a journal line"
+    );
+    assert!(db::is_unique_violation(&duplicate.unwrap_err()));
+
+    Ok(())
+}

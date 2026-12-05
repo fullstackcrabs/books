@@ -738,10 +738,13 @@ dependencies = [
 name = "books"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "laravel-rust",
  "mimalloc",
+ "rand 0.10.4",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
