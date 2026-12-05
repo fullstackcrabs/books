@@ -5,6 +5,7 @@ use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, header};
 use laravel::inertia::{Inertia, props};
 use laravel::mail;
 use laravel::model::create;
+use laravel::prelude::Query;
 use laravel::str;
 use laravel::time::Timestamp;
 use laravel::validation::{ValidRequest, Validate};
@@ -19,6 +20,12 @@ use crate::tenancy::with_admin_context;
 
 const OTP_TTL_MINUTES: i64 = 10;
 
+#[laravel::query]
+pub struct AuthPageQuery {
+    #[serde(default)]
+    pub redirect: Option<String>,
+}
+
 #[derive(Deserialize, Validate)]
 #[validate(anyone)]
 pub struct RegisterInput {
@@ -29,6 +36,8 @@ pub struct RegisterInput {
     pub email: String,
     #[validate(required, min_length(8))]
     pub password: Password,
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Deserialize, Validate)]
@@ -41,6 +50,8 @@ pub struct LoginInput {
     pub password: Password,
     #[serde(default)]
     pub remember: bool,
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Deserialize, Validate)]
@@ -61,6 +72,8 @@ pub struct OtpVerifyInput {
     pub code: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub redirect: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -70,7 +83,42 @@ struct AuthUserResponse {
     email: String,
 }
 
-pub async fn show_login(inertia: Inertia) -> laravel::Result<Response> {
+fn sanitize_redirect(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") && !trimmed.contains('\\') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn stash_redirect(request: &Request, redirect: Option<&str>) {
+    if let Some(safe) = sanitize_redirect(redirect)
+        && let Ok(session) = request.session()
+    {
+        session.put("auth.redirect", safe);
+    }
+}
+
+fn take_redirect(request: &Request, explicit: Option<&str>) -> Option<String> {
+    if let Some(safe) = sanitize_redirect(explicit) {
+        if let Ok(session) = request.session() {
+            session.forget("auth.redirect");
+        }
+        return Some(safe);
+    }
+    let session = request.session().ok()?;
+    let stored: Option<String> = session.get("auth.redirect");
+    session.forget("auth.redirect");
+    sanitize_redirect(stored.as_deref())
+}
+
+pub async fn show_login(
+    inertia: Inertia,
+    Query(q): Query<AuthPageQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
+    stash_redirect(&request, q.redirect.as_deref());
     Ok(inertia
         .render(
             "Auth/Login",
@@ -84,7 +132,12 @@ pub async fn show_login(inertia: Inertia) -> laravel::Result<Response> {
         .into_response())
 }
 
-pub async fn show_register(inertia: Inertia) -> laravel::Result<Response> {
+pub async fn show_register(
+    inertia: Inertia,
+    Query(q): Query<AuthPageQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
+    stash_redirect(&request, q.redirect.as_deref());
     Ok(inertia.render("Auth/Register", props! {}).into_response())
 }
 
@@ -125,7 +178,9 @@ pub async fn register(auth: Auth<User>, input: ValidRequest<RegisterInput>) -> l
     auth.login(&user).await?;
 
     if is_inertia {
-        return Ok(see_other("/workspaces/create"));
+        let dest = take_redirect(input.request(), input.redirect.as_deref())
+            .unwrap_or_else(|| "/workspaces/create".to_string());
+        return Ok(see_other(dest));
     }
 
     Ok((
@@ -153,7 +208,10 @@ pub async fn login(auth: Auth<User>, input: ValidRequest<LoginInput>) -> laravel
         .ok_or_else(|| laravel::Error::msg("Authenticated user missing after login"))?;
 
     if is_inertia {
-        let dest = post_auth_destination(user.id as i64).await?;
+        let dest = match take_redirect(input.request(), input.redirect.as_deref()) {
+            Some(path) => path,
+            None => post_auth_destination(user.id as i64).await?,
+        };
         return Ok(see_other(dest));
     }
 
@@ -345,7 +403,10 @@ pub async fn verify_otp(auth: Auth<User>, input: ValidRequest<OtpVerifyInput>) -
     auth.login(&user).await?;
 
     if is_inertia {
-        let dest = post_auth_destination(user.id as i64).await?;
+        let dest = match take_redirect(input.request(), input.redirect.as_deref()) {
+            Some(path) => path,
+            None => post_auth_destination(user.id as i64).await?,
+        };
         return Ok(see_other(dest));
     }
 
