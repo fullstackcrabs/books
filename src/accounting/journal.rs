@@ -332,9 +332,18 @@ impl JournalService {
         PeriodCloseService::assert_date_open(workspace_id, input.entry_date).await?;
         Self::validate_workspace_references(workspace_id, input.party_id, &input.lines).await?;
 
+        // Lock the workspace row FOR SHARE so a concurrent settings currency change
+        // (which locks FOR UPDATE) cannot interleave with journal creation.
+        let live_functional_currency: String = db::query!(
+            "SELECT functional_currency FROM workspaces WHERE id = {workspace_id} FOR SHARE"
+        )
+        .scalar()
+        .await?
+        .unwrap_or_else(|| functional_currency.to_string());
+
         let resolved_lines = Self::validate_and_resolve_lines(
             workspace_id,
-            functional_currency,
+            &live_functional_currency,
             input.transaction_type,
             input.entry_date,
             &input.currency_code,
