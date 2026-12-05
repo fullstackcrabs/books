@@ -70,15 +70,22 @@ struct LinkedAccountInfo {
 struct CandidateJournalLine {
     id: Uuid,
     account_id: Uuid,
+    currency_code: String,
     debit: Decimal,
     credit: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    entry_date: Date,
     status: String,
 }
 
 #[derive(db::FromRow)]
 struct ClearedLineRow {
+    account_id: Uuid,
     debit: Decimal,
     credit: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
     status: String,
 }
 
@@ -180,7 +187,26 @@ impl FinancialAccountService {
         let repointing = next_account_id != existing.account_id;
         let deactivating = existing.is_active && !next_active;
 
-        if repointing || deactivating {
+        if repointing {
+            let has_any_reconciliation: bool = db::query!(
+                "SELECT EXISTS (
+                    SELECT 1 FROM reconciliations
+                    WHERE workspace_id = {workspace_id}
+                      AND financial_account_id = {financial_account_id}
+                )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+
+            if has_any_reconciliation {
+                return Err(laravel::Error::msg(
+                    "Cannot repoint financial account while reconciliations reference it",
+                ));
+            }
+        }
+
+        if deactivating {
             let has_finalized: bool = db::query!(
                 "SELECT EXISTS (
                     SELECT 1 FROM reconciliations
@@ -195,7 +221,7 @@ impl FinancialAccountService {
 
             if has_finalized {
                 return Err(laravel::Error::msg(
-                    "Cannot repoint or deactivate financial account while finalized reconciliations reference it",
+                    "Cannot deactivate financial account while finalized reconciliations reference it",
                 ));
             }
         }
@@ -317,13 +343,23 @@ impl ReconciliationService {
         } else {
             let fa = Self::fetch_financial_account(workspace_id, rec.financial_account_id).await?;
             let acct = Self::fetch_linked_account_info(workspace_id, fa.account_id).await?;
-            let cleared_delta =
-                Self::compute_cleared_delta(workspace_id, reconciliation_id, &acct.normal_balance).await?;
+            let ws_currency = Self::fetch_workspace_functional_currency(workspace_id).await?;
+            let use_foreign = fa.currency_code != ws_currency;
+            let cleared_delta = Self::compute_cleared_delta(
+                workspace_id,
+                reconciliation_id,
+                fa.account_id,
+                &acct.normal_balance,
+                use_foreign,
+                false,
+            )
+            .await?;
             let uncleared = Self::compute_uncleared_total(
                 workspace_id,
                 fa.account_id,
                 rec.statement_end_date,
                 &acct.normal_balance,
+                use_foreign,
             )
             .await?;
             (rec.beginning_balance.clone() + cleared_delta, uncleared)
@@ -533,13 +569,17 @@ impl ReconciliationService {
         .delete()
         .await?;
 
+        let ws_currency = Self::fetch_workspace_functional_currency(workspace_id).await?;
+        let use_foreign = fa.currency_code != ws_currency;
+
         let expected_positive = stmt_line.amount > Decimal::from(0);
         let mut matched_signed_sum = Decimal::from(0);
         let mut resolved: Vec<(Uuid, Decimal)> = Vec::with_capacity(journal_line_ids.len());
 
         for jl_id in &journal_line_ids {
             let jl: Option<CandidateJournalLine> = db::query!(
-                "SELECT jl.id, jl.account_id, jl.debit, jl.credit, jh.status
+                "SELECT jl.id, jl.account_id, jl.currency_code, jl.debit, jl.credit,
+                        jl.foreign_debit, jl.foreign_credit, jh.entry_date, jh.status
                  FROM journal_lines jl
                  INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
                  WHERE jl.id = {jl_id} AND jl.workspace_id = {workspace_id}"
@@ -555,10 +595,22 @@ impl ReconciliationService {
             if jl.status != "posted" {
                 return Err(laravel::Error::msg("Only posted journal lines can be reconciled"));
             }
+            if jl.entry_date > rec.statement_end_date {
+                return Err(laravel::Error::msg(format!(
+                    "Journal line entry date ({}) is after the reconciliation statement end date ({})",
+                    jl.entry_date, rec.statement_end_date
+                )));
+            }
             if jl.account_id != fa.account_id {
                 return Err(laravel::Error::msg(
                     "Journal line account does not match the financial account's linked ledger account",
                 ));
+            }
+            if use_foreign && jl.currency_code != fa.currency_code {
+                return Err(laravel::Error::msg(format!(
+                    "Journal line currency ({}) does not match foreign financial account currency ({})",
+                    jl.currency_code, fa.currency_code
+                )));
             }
 
             let already_claimed: bool = db::query!(
@@ -576,7 +628,11 @@ impl ReconciliationService {
                 )));
             }
 
-            let impact = signed_impact(&acct.normal_balance, jl.debit, jl.credit);
+            let impact = if use_foreign {
+                signed_impact(&acct.normal_balance, jl.foreign_debit, jl.foreign_credit)
+            } else {
+                signed_impact(&acct.normal_balance, jl.debit, jl.credit)
+            };
             if impact == Decimal::from(0) {
                 return Err(laravel::Error::msg("Journal line has zero net impact"));
             }
@@ -731,8 +787,18 @@ impl ReconciliationService {
 
         let fa = Self::fetch_financial_account(workspace_id, rec.financial_account_id).await?;
         let acct = Self::fetch_linked_account_info(workspace_id, fa.account_id).await?;
+        let ws_currency = Self::fetch_workspace_functional_currency(workspace_id).await?;
+        let use_foreign = fa.currency_code != ws_currency;
 
-        let cleared_delta = Self::compute_cleared_delta(workspace_id, reconciliation_id, &acct.normal_balance).await?;
+        let cleared_delta = Self::compute_cleared_delta(
+            workspace_id,
+            reconciliation_id,
+            fa.account_id,
+            &acct.normal_balance,
+            use_foreign,
+            true,
+        )
+        .await?;
         let cleared_balance = rec.beginning_balance.clone() + cleared_delta;
         let difference = rec.statement_ending_balance.clone() - cleared_balance.clone();
 
@@ -748,6 +814,7 @@ impl ReconciliationService {
             fa.account_id,
             rec.statement_end_date,
             &acct.normal_balance,
+            use_foreign,
         )
         .await?;
 
@@ -905,32 +972,71 @@ impl ReconciliationService {
         .ok_or_else(|| laravel::Error::msg("Linked ledger account not found"))
     }
 
+    async fn fetch_workspace_functional_currency(workspace_id: Uuid) -> laravel::Result<String> {
+        db::query!(
+            "SELECT functional_currency
+             FROM workspaces
+             WHERE id = {workspace_id}"
+        )
+        .scalar::<String>()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Workspace not found"))
+    }
+
     async fn compute_cleared_delta(
         workspace_id: Uuid,
         reconciliation_id: Uuid,
+        expected_account_id: Uuid,
         normal_balance: &str,
+        use_foreign: bool,
+        lock_journals: bool,
     ) -> laravel::Result<Decimal> {
-        let rows: Vec<ClearedLineRow> = db::query!(
-            "SELECT jl.debit, jl.credit, jh.status
-             FROM reconciliation_matches rm
-             INNER JOIN statement_lines sl ON sl.id = rm.statement_line_id
-             INNER JOIN journal_lines jl ON jl.id = rm.journal_line_id
-             INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
-             WHERE rm.workspace_id = {workspace_id}
-               AND rm.reconciliation_id = {reconciliation_id}
-               AND sl.is_ignored = FALSE"
-        )
-        .select_as()
-        .await?;
+        let rows: Vec<ClearedLineRow> = if lock_journals {
+            db::query!(
+                "SELECT jl.account_id, jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit, jh.status
+                 FROM reconciliation_matches rm
+                 INNER JOIN statement_lines sl ON sl.id = rm.statement_line_id
+                 INNER JOIN journal_lines jl ON jl.id = rm.journal_line_id
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 WHERE rm.workspace_id = {workspace_id}
+                   AND rm.reconciliation_id = {reconciliation_id}
+                   AND sl.is_ignored = FALSE
+                 FOR UPDATE OF jh"
+            )
+            .select_as()
+            .await?
+        } else {
+            db::query!(
+                "SELECT jl.account_id, jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit, jh.status
+                 FROM reconciliation_matches rm
+                 INNER JOIN statement_lines sl ON sl.id = rm.statement_line_id
+                 INNER JOIN journal_lines jl ON jl.id = rm.journal_line_id
+                 INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 WHERE rm.workspace_id = {workspace_id}
+                   AND rm.reconciliation_id = {reconciliation_id}
+                   AND sl.is_ignored = FALSE"
+            )
+            .select_as()
+            .await?
+        };
 
         let mut total = Decimal::from(0);
         for row in rows {
+            if row.account_id != expected_account_id {
+                return Err(laravel::Error::msg(
+                    "Reconciliation contains a match for a different ledger account than the financial account",
+                ));
+            }
             if row.status != "posted" {
                 return Err(laravel::Error::msg(
                     "Reconciliation references a non-posted journal line; unmatch it before finalizing",
                 ));
             }
-            total += signed_impact(normal_balance, row.debit, row.credit);
+            total += if use_foreign {
+                signed_impact(normal_balance, row.foreign_debit, row.foreign_credit)
+            } else {
+                signed_impact(normal_balance, row.debit, row.credit)
+            };
         }
         Ok(total)
     }
@@ -940,15 +1046,18 @@ impl ReconciliationService {
         account_id: Uuid,
         as_of: Date,
         normal_balance: &str,
+        use_foreign: bool,
     ) -> laravel::Result<Decimal> {
         #[derive(db::FromRow)]
         struct DebitCreditRow {
             debit: Decimal,
             credit: Decimal,
+            foreign_debit: Decimal,
+            foreign_credit: Decimal,
         }
 
         let rows: Vec<DebitCreditRow> = db::query!(
-            "SELECT jl.debit, jl.credit
+            "SELECT jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit
              FROM journal_lines jl
              INNER JOIN journal_headers jh ON jh.id = jl.journal_header_id
              LEFT JOIN reconciliation_matches rm ON rm.journal_line_id = jl.id
@@ -963,7 +1072,11 @@ impl ReconciliationService {
 
         let mut total = Decimal::from(0);
         for row in rows {
-            total += signed_impact(normal_balance, row.debit, row.credit);
+            total += if use_foreign {
+                signed_impact(normal_balance, row.foreign_debit, row.foreign_credit)
+            } else {
+                signed_impact(normal_balance, row.debit, row.credit)
+            };
         }
         Ok(total)
     }
