@@ -36,7 +36,7 @@ async fn account_id_by_number(workspace_id: Uuid, number: &str) -> laravel::Resu
 
 #[laravel::test]
 async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_strict(
-    _app: Application,
+    app: Application,
 ) -> laravel::Result<()> {
     let ws_id = setup_workspace("coa-idempotent", "PHP").await?;
 
@@ -81,8 +81,14 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
     let unmapped = CategoryResolver::resolve(ws_id, "core", "nonexistent_key", &["expense"]).await;
     assert!(unmapped.is_err());
 
-    // Demo seeder is idempotent and seeds both PHP and USD workspaces
+    // Demo seeder is idempotent and seeds both PHP and USD workspaces (even after 24h operation_idempotency
+    // expiry or when upgrading preexisting statement lines whose bbox/page coordinates were NULL)
     seed_demo_workspaces().await?;
+    seed_demo_workspaces().await?;
+    db::query!("DELETE FROM operation_idempotency").delete().await?;
+    db::query!("UPDATE statement_lines SET bbox = NULL, page = NULL")
+        .update()
+        .await?;
     seed_demo_workspaces().await?;
 
     let demo_ws_count: i64 =
@@ -91,6 +97,136 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
             .await?
             .unwrap_or(0);
     assert_eq!(demo_ws_count, 2);
+
+    // Verify enriched demo data for both workspaces (posted entries, draft, linked accounts,
+    // finalized + in-progress reconciliations, closed October period, and non-zero PH VAT/EWT)
+    for (slug, expected_posted) in [("manila-trading", 13_i64), ("pacific-digital", 9_i64)] {
+        let ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = {slug}")
+            .scalar()
+            .await?
+            .expect("demo workspace exists");
+        let closed_through: Option<Date> = db::query!("SELECT books_closed_through FROM workspaces WHERE id = {ws_id}")
+            .scalar()
+            .await?
+            .flatten();
+        assert_eq!(closed_through, Some(Date::new(2026, 10, 31).expect("valid date")));
+
+        let posted_count: i64 =
+            db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id} AND status = 'posted'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(posted_count, expected_posted, "posted count for {slug}");
+
+        let draft_count: i64 =
+            db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id} AND status = 'draft'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(draft_count, 1, "draft count for {slug}");
+
+        let fa_count: i64 = db::query!("SELECT COUNT(*) FROM financial_accounts WHERE workspace_id = {ws_id}")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(fa_count, 2, "financial account count for {slug}");
+
+        let finalized_recs: i64 =
+            db::query!("SELECT COUNT(*) FROM reconciliations WHERE workspace_id = {ws_id} AND status = 'completed'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        let in_progress_recs: i64 =
+            db::query!("SELECT COUNT(*) FROM reconciliations WHERE workspace_id = {ws_id} AND status = 'in_progress'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(finalized_recs, 1, "finalized rec count for {slug}");
+        assert_eq!(in_progress_recs, 1, "in_progress rec count for {slug}");
+
+        // Every seeded reconciliation has 2 rendered SVG pages and every statement line has a valid bbox + page
+        let page_count: i64 =
+            db::query!("SELECT COUNT(*) FROM reconciliation_statement_pages WHERE workspace_id = {ws_id}")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(page_count, 4, "2 pages x 2 reconciliations for {slug}");
+
+        let missing_bbox_count: i64 = db::query!(
+            "SELECT COUNT(*) FROM statement_lines
+             WHERE workspace_id = {ws_id} AND (bbox IS NULL OR page IS NULL)"
+        )
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+        assert_eq!(
+            missing_bbox_count, 0,
+            "all statement lines must have bbox & page for {slug}"
+        );
+    }
+
+    let ph_ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = 'manila-trading'")
+        .scalar()
+        .await?
+        .expect("manila-trading exists");
+    let tax = app::accounting::TaxExportService::tax_summary(
+        ph_ws_id,
+        Date::new(2026, 12, 1).expect("valid date"),
+        Date::new(2026, 12, 6).expect("valid date"),
+    )
+    .await?;
+    assert!(tax.output_vat_total > Decimal::from(0_i64));
+    assert!(tax.input_vat_total > Decimal::from(0_i64));
+    assert!(tax.ewt_payable_total > Decimal::from(0_i64));
+    assert!(!tax.tax_code_aggregates.is_empty());
+
+    // Verify workspace-scoped statement viewer props and page/document endpoints
+    let demo_user_id: i64 = db::query!("SELECT id FROM users WHERE email = 'demo@books.local'")
+        .scalar()
+        .await?
+        .expect("demo user exists");
+    let demo_user = app::models::User::find(demo_user_id).await?.expect("demo user model");
+    let rec_id: Uuid = db::query!(
+        "SELECT id FROM reconciliations WHERE workspace_id = {ph_ws_id} ORDER BY statement_start_date ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("seeded reconciliation exists");
+
+    let rec_json = app
+        .get(format!("/w/manila-trading/reconciliations/{rec_id}"))
+        .acting_as(&demo_user)
+        .header("accept", "application/json")
+        .await;
+    assert_eq!(rec_json.status(), 200);
+    let body = rec_json.json();
+    assert_eq!(body["statement_page_count"], 2);
+    assert_eq!(
+        body["statement_preview_image_url"],
+        format!("/w/manila-trading/reconciliations/{rec_id}/statement-pages/0")
+    );
+    assert_eq!(body["statement_page_image_urls"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        body["statement_document_url"],
+        format!("/w/manila-trading/reconciliations/{rec_id}/statement-document")
+    );
+    assert_eq!(body["statement_line_bounding_boxes"].as_array().map(Vec::len), Some(5));
+
+    let page0 = app
+        .get(format!("/w/manila-trading/reconciliations/{rec_id}/statement-pages/0"))
+        .acting_as(&demo_user)
+        .await;
+    assert_eq!(page0.status(), 200);
+    assert_eq!(page0.header("cache-control"), Some("private, no-store"));
+    assert!(page0.text().contains("<svg"));
+
+    let doc = app
+        .get(format!("/w/manila-trading/reconciliations/{rec_id}/statement-document"))
+        .acting_as(&demo_user)
+        .await;
+    assert_eq!(doc.status(), 200);
+    assert_eq!(doc.header("cache-control"), Some("private, no-store"));
+    assert!(doc.text().contains("statement-pages/1"));
 
     Ok(())
 }

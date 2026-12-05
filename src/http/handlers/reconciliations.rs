@@ -35,6 +35,14 @@ pub struct WorkspaceRecLineParam {
 }
 
 #[derive(Deserialize)]
+pub struct WorkspaceRecPageParam {
+    #[allow(dead_code)]
+    slug: String,
+    id: Uuid,
+    page: i32,
+}
+
+#[derive(Deserialize)]
 struct CreateFinancialAccountPayload {
     account_id: Uuid,
     name: String,
@@ -79,6 +87,10 @@ struct StatementLinePayload {
     amount: String,
     #[serde(default)]
     external_id: Option<String>,
+    #[serde(default)]
+    bbox: Option<[i32; 4]>,
+    #[serde(default)]
+    page: Option<i32>,
 }
 
 #[derive(Deserialize)]
@@ -431,12 +443,37 @@ pub async fn show(
             .await?
         };
 
-        Ok((detail, fa, normal_balance, ledger_rows))
+        let page_indices = ReconciliationService::list_statement_page_indices(ws_id, id).await?;
+
+        Ok((detail, fa, normal_balance, ledger_rows, page_indices))
     })
     .await;
 
-    let (detail, fa, normal_balance, ledger_rows) = map_domain_err(res)?;
+    let (detail, fa, normal_balance, ledger_rows, page_indices) = map_domain_err(res)?;
     let use_foreign = fa.currency_code != ws_currency;
+    let ws_slug = &current.workspace.slug;
+    let statement_page_image_urls: Vec<String> = page_indices
+        .iter()
+        .map(|p| format!("/w/{ws_slug}/reconciliations/{id}/statement-pages/{p}"))
+        .collect();
+    let statement_preview_image_url = statement_page_image_urls.first().cloned();
+    let statement_page_count = statement_page_image_urls.len();
+    let statement_document_url = (!statement_page_image_urls.is_empty())
+        .then(|| format!("/w/{ws_slug}/reconciliations/{id}/statement-document"));
+    let statement_line_bounding_boxes: Vec<Value> = detail
+        .statement_lines
+        .iter()
+        .filter_map(|sl| {
+            let bbox = sl.bbox.as_ref()?;
+            Some(json!({
+                "statement_line_id": sl.id,
+                "bbox": bbox,
+                "page": sl.page.unwrap_or(0),
+                "label": sl.description,
+                "amount": sl.amount,
+            }))
+        })
+        .collect();
 
     let ledger_lines: Vec<Value> = ledger_rows
         .into_iter()
@@ -489,6 +526,8 @@ pub async fn show(
                     "amount": sl.amount,
                     "external_id": sl.external_id,
                     "status": status,
+                    "bbox": sl.bbox,
+                    "page": sl.page,
                 })
             })
             .collect();
@@ -511,6 +550,11 @@ pub async fn show(
             "statement_lines": stmt_lines,
             "ledger_lines": ledger_lines,
             "matches": detail.matches,
+            "statement_preview_image_url": statement_preview_image_url,
+            "statement_page_image_urls": statement_page_image_urls,
+            "statement_page_count": statement_page_count,
+            "statement_document_url": statement_document_url,
+            "statement_line_bounding_boxes": statement_line_bounding_boxes,
         });
 
         let (ws_prop, rt_prop) = shared_workspace_props(&current);
@@ -528,6 +572,11 @@ pub async fn show(
 
     let mut payload = json!(detail);
     payload["ledger_lines"] = Value::Array(ledger_lines);
+    payload["statement_preview_image_url"] = json!(statement_preview_image_url);
+    payload["statement_page_image_urls"] = json!(statement_page_image_urls);
+    payload["statement_page_count"] = json!(statement_page_count);
+    payload["statement_document_url"] = json!(statement_document_url);
+    payload["statement_line_bounding_boxes"] = json!(statement_line_bounding_boxes);
     Ok(Json(payload).into_response())
 }
 
@@ -587,6 +636,8 @@ pub async fn add_statement_lines(
             reference: l.reference,
             amount: map_domain_err(parse_strict_decimal(&l.amount))?,
             external_id: l.external_id,
+            bbox: l.bbox,
+            page: l.page,
         });
     }
 
@@ -725,4 +776,109 @@ pub async fn reopen(
 
     let reopened = map_domain_err(res)?;
     Ok(Json(json!({ "reconciliation": reopened })))
+}
+
+pub async fn statement_page(
+    auth: Auth<User>,
+    Params(WorkspaceRecPageParam { id, page, .. }): Params<WorkspaceRecPageParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    if page < 0 {
+        laravel::abort!(404, "Statement page not found");
+    }
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let maybe_page = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::get_statement_page(ws_id, id, page).await
+    })
+    .await?;
+
+    let Some(page_img) = maybe_page else {
+        laravel::abort!(404, "Statement page not found");
+    };
+
+    let mut response = Response::new(page_img.image_data)
+        .with_status(StatusCode::OK)
+        .with_header("content-type", page_img.content_type.as_str())
+        .with_header("cache-control", "private, no-store")
+        .with_header("x-content-type-options", "nosniff");
+
+    if page_img.content_type.starts_with("image/svg") {
+        response = response.with_header(
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'",
+        );
+    }
+
+    Ok(response)
+}
+
+pub async fn statement_document(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let page_indices = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::list_statement_page_indices(ws_id, id).await
+    })
+    .await?;
+
+    if page_indices.is_empty() {
+        laravel::abort!(404, "Statement document not found");
+    }
+
+    let imgs: String = page_indices
+        .iter()
+        .map(|p| {
+            format!(
+                r#"<div class="page"><img src="/w/{ws_slug}/reconciliations/{id}/statement-pages/{p}" alt="Statement page {}" /></div>"#,
+                p + 1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Bank Statement</title>
+<style>
+  body {{ margin: 0; padding: 24px; background: #0f172a; font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; gap: 24px; }}
+  .page {{ background: #fff; box-shadow: 0 12px 32px rgba(0,0,0,0.35); max-width: 900px; width: 100%; border-radius: 6px; overflow: hidden; }}
+  .page img {{ display: block; width: 100%; height: auto; }}
+</style>
+</head>
+<body>
+{imgs}
+</body>
+</html>"#
+    );
+
+    Ok(Response::new(html)
+        .with_status(StatusCode::OK)
+        .with_header("content-type", "text/html; charset=utf-8")
+        .with_header("cache-control", "private, no-store")
+        .with_header("x-content-type-options", "nosniff"))
 }

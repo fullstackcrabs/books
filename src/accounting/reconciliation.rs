@@ -47,6 +47,17 @@ pub struct StatementLineInput {
     pub reference: Option<String>,
     pub amount: Decimal,
     pub external_id: Option<String>,
+    #[serde(default)]
+    pub bbox: Option<[i32; 4]>,
+    #[serde(default)]
+    pub page: Option<i32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatementPageImage {
+    pub page_index: i32,
+    pub content_type: String,
+    pub image_data: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,7 +326,7 @@ impl ReconciliationService {
         let rec = Self::fetch_reconciliation(workspace_id, reconciliation_id).await?;
         let statement_lines: Vec<StatementLine> = db::query!(
             "SELECT id, workspace_id, reconciliation_id, transaction_date, description, reference,
-                    amount, external_id, is_ignored, created_at, updated_at
+                    amount, external_id, is_ignored, bbox, page, created_at, updated_at
              FROM statement_lines
              WHERE workspace_id = {workspace_id} AND reconciliation_id = {reconciliation_id}
              ORDER BY transaction_date ASC, created_at ASC"
@@ -480,18 +491,25 @@ impl ReconciliationService {
             let reference = line.reference;
             let amount = line.amount;
             let external_id = line.external_id;
+            let bbox = line.bbox.map(|b| json!(b));
+            let page = line.page;
+            if let Some(p) = page
+                && p < 0
+            {
+                return Err(laravel::Error::msg("Statement line page must be >= 0"));
+            }
 
             let row: StatementLine = db::query!(
                 "INSERT INTO statement_lines (
                      id, workspace_id, reconciliation_id, transaction_date, description,
-                     reference, amount, external_id, is_ignored
+                     reference, amount, external_id, is_ignored, bbox, page
                  )
                  VALUES (
                      {id}, {workspace_id}, {reconciliation_id}, {tx_date}, {description},
-                     {reference}, {amount}, {external_id}, FALSE
+                     {reference}, {amount}, {external_id}, FALSE, {bbox}, {page}
                  )
                  RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
-                           reference, amount, external_id, is_ignored, created_at, updated_at"
+                           reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at"
             )
             .insert_returning_as()
             .await?
@@ -540,7 +558,7 @@ impl ReconciliationService {
 
         let stmt_line: Option<StatementLine> = db::query!(
             "SELECT id, workspace_id, reconciliation_id, transaction_date, description,
-                    reference, amount, external_id, is_ignored, created_at, updated_at
+                    reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at
              FROM statement_lines
              WHERE id = {statement_line_id}
                AND reconciliation_id = {reconciliation_id}
@@ -753,7 +771,7 @@ impl ReconciliationService {
                AND reconciliation_id = {reconciliation_id}
                AND workspace_id = {workspace_id}
              RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
-                       reference, amount, external_id, is_ignored, created_at, updated_at"
+                       reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at"
         )
         .update_returning_as()
         .await?
@@ -1097,5 +1115,76 @@ impl ReconciliationService {
             };
         }
         Ok(total)
+    }
+
+    pub async fn upsert_statement_page(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        page_index: i32,
+        content_type: &str,
+        image_data: Vec<u8>,
+    ) -> laravel::Result<()> {
+        if page_index < 0 {
+            return Err(laravel::Error::msg("Statement page_index must be >= 0"));
+        }
+        let id = str::uuid();
+        db::query!(
+            "INSERT INTO reconciliation_statement_pages (
+                 id, workspace_id, reconciliation_id, page_index, content_type, image_data
+             )
+             VALUES ({id}, {workspace_id}, {reconciliation_id}, {page_index}, {content_type}, {image_data})
+             ON CONFLICT (reconciliation_id, page_index)
+             DO UPDATE SET
+                 content_type = EXCLUDED.content_type,
+                 image_data = EXCLUDED.image_data,
+                 updated_at = now()"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_statement_page_indices(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<Vec<i32>> {
+        #[derive(db::FromRow)]
+        struct PageRow {
+            page_index: i32,
+        }
+        let rows: Vec<PageRow> = db::query!(
+            "SELECT page_index
+             FROM reconciliation_statement_pages
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+             ORDER BY page_index ASC"
+        )
+        .select_as()
+        .await?;
+        Ok(rows.into_iter().map(|r| r.page_index).collect())
+    }
+
+    pub async fn get_statement_page(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        page_index: i32,
+    ) -> laravel::Result<Option<StatementPageImage>> {
+        #[derive(db::FromRow)]
+        struct PageDataRow {
+            page_index: i32,
+            content_type: String,
+            image_data: Vec<u8>,
+        }
+        let row: Option<PageDataRow> = db::query!(
+            "SELECT page_index, content_type, image_data
+             FROM reconciliation_statement_pages
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND page_index = {page_index}"
+        )
+        .select_one_as()
+        .await?;
+        Ok(row.map(|r| StatementPageImage {
+            page_index: r.page_index,
+            content_type: r.content_type,
+            image_data: r.image_data,
+        }))
     }
 }
