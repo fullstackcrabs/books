@@ -1,7 +1,8 @@
 use laravel::auth::Auth;
 use laravel::db;
 use laravel::hash::{self, Password};
-use laravel::http::{Json, StatusCode};
+use laravel::http::{IntoResponse, Json, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
 use laravel::mail;
 use laravel::model::create;
 use laravel::str;
@@ -66,6 +67,24 @@ struct AuthUserResponse {
     id: u64,
     name: String,
     email: String,
+}
+
+pub async fn show_login(inertia: Inertia) -> laravel::Result<Response> {
+    Ok(inertia
+        .render(
+            "Auth/Login",
+            props! {
+                status => Value::Null,
+                otpSent => false,
+                otpEmail => "",
+                initialTab => "password",
+            },
+        )
+        .into_response())
+}
+
+pub async fn show_register(inertia: Inertia) -> laravel::Result<Response> {
+    Ok(inertia.render("Auth/Register", props! {}).into_response())
 }
 
 pub async fn register(

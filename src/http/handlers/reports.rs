@@ -7,8 +7,8 @@ use laravel::time::{Timestamp, civil::Date};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::accounting::{ReportService, TaxExportService};
-use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
+use crate::accounting::{ReportService, TaxExportService, mtd_range_in_timezone};
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props, wants_inertia_or_html};
 use crate::models::{User, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::with_workspace_context;
 use crate::webhooks::WorkspaceApiTokenService;
@@ -248,11 +248,7 @@ pub async fn tax_summary(
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
     let is_inertia = wants_inertia_or_html(&request);
-    let today = Timestamp::now().to_string()[..10]
-        .parse::<Date>()
-        .map_err(|e| laravel::Error::msg(format!("Failed to parse today date: {e}")))?;
-    let default_from = Date::new(today.year(), today.month(), 1)
-        .map_err(|e| laravel::Error::msg(format!("Invalid month start: {e}")))?;
+    let (default_from, default_to) = mtd_range_in_timezone(Timestamp::now(), &current.workspace.timezone);
 
     let from = match q.from.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => parse_date(raw, "from")?,
@@ -260,7 +256,7 @@ pub async fn tax_summary(
     };
     let to = match q.to.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => parse_date(raw, "to")?,
-        None => today,
+        None => default_to,
     };
 
     let ws_id = current.workspace.id;
@@ -328,17 +324,6 @@ pub async fn api_tax_summary(
     }
 }
 
-fn wants_inertia_or_html(request: &Request) -> bool {
-    if request.headers().contains_key("x-inertia") {
-        return true;
-    }
-    request
-        .headers()
-        .get(laravel::http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"))
-}
-
 /// Unified Inertia/JSON Financials page (`GET /w/{slug}/financials`) matching frontend M5's
 /// `FinancialsPageProps` contract across all 5 canonical posted-only financial reports.
 pub async fn financials(
@@ -363,11 +348,7 @@ pub async fn financials(
         _ => "profit-loss",
     };
 
-    let today = Timestamp::now().to_string()[..10]
-        .parse::<Date>()
-        .map_err(|e| laravel::Error::msg(format!("Failed to parse today date: {e}")))?;
-    let default_from = Date::new(today.year(), today.month(), 1)
-        .map_err(|e| laravel::Error::msg(format!("Invalid month start: {e}")))?;
+    let (default_from, default_to) = mtd_range_in_timezone(Timestamp::now(), &current.workspace.timezone);
 
     let from = match q.from.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => parse_date(raw, "from")?,
@@ -375,7 +356,7 @@ pub async fn financials(
     };
     let to = match q.to.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(raw) => parse_date(raw, "to")?,
-        None => today,
+        None => default_to,
     };
     if to < from {
         laravel::abort!(422, "Report end date must be on or after start date");

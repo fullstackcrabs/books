@@ -1,6 +1,11 @@
+use std::collections::HashMap;
+
 use laravel::auth::{Auth, Authorizable};
-use laravel::http::{Json, Request, StatusCode};
-use laravel::prelude::Params;
+use laravel::db;
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
+use laravel::numeric::Decimal;
+use laravel::prelude::{Params, Query};
 use laravel::str::Uuid;
 use laravel::time::civil::Date;
 use laravel::validation::{ValidRequest, Validate};
@@ -8,12 +13,31 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{
-    AmendJournalInput, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
-    PostedLineMetadataUpdate, TransactionKind, UpdateDraftInput, UpdatePostedMetadataInput, parse_strict_decimal,
+    AccountService, AmendJournalInput, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
+    JournalWithLines, PeriodCloseService, PostedLineMetadataUpdate, TransactionKind, UpdateDraftInput,
+    UpdatePostedMetadataInput, parse_strict_decimal,
 };
-use crate::http::handlers::workspaces::current_workspace;
-use crate::models::{User, WorkspacePolicy};
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props, wants_inertia_or_html};
+use crate::models::{Account, Dimension, JournalLine, Party, TaxCode, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
+
+#[laravel::query]
+pub struct TransactionsIndexQuery {
+    #[serde(default)]
+    pub view: Option<String>,
+}
+
+#[laravel::query]
+pub struct TransactionsCreateQuery {
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+pub struct BatchTransactionsPayload {
+    pub entries: Vec<CreateTransactionPayload>,
+}
 
 #[derive(Deserialize)]
 pub struct WorkspaceTransactionParam {
@@ -110,41 +134,377 @@ pub struct ReplacementTransactionPayload {
     pub lines: Vec<TransactionLinePayload>,
 }
 
-pub async fn index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+async fn load_transaction_form_options(
+    ws_id: Uuid,
+) -> laravel::Result<(Vec<Account>, Vec<Party>, Vec<TaxCode>, Vec<Dimension>)> {
+    let accounts = AccountService::list(ws_id).await?;
+    let parties: Vec<Party> = db::query!(
+        "SELECT id, workspace_id, name, party_type, tax_id, email, phone, address,
+                is_active, created_at, updated_at
+         FROM parties
+         WHERE workspace_id = {ws_id} AND is_active = TRUE
+         ORDER BY name ASC"
+    )
+    .select_as()
+    .await?;
+    let tax_codes: Vec<TaxCode> = db::query!(
+        "SELECT id, workspace_id, code, name, tax_type, atc_code, rate,
+                vat_classification, account_id, effective_from, effective_to,
+                is_active, created_at, updated_at
+         FROM tax_codes
+         WHERE workspace_id = {ws_id} AND is_active = TRUE
+         ORDER BY code ASC"
+    )
+    .select_as()
+    .await?;
+    let dimensions: Vec<Dimension> = db::query!(
+        "SELECT id, workspace_id, dimension_type, code, name, is_active, created_at, updated_at
+         FROM dimensions
+         WHERE workspace_id = {ws_id} AND is_active = TRUE
+         ORDER BY dimension_type ASC, code ASC"
+    )
+    .select_as()
+    .await?;
+    Ok((accounts, parties, tax_codes, dimensions))
+}
+
+fn serialize_journal_for_inertia(
+    jwl: &JournalWithLines,
+    accounts_by_id: &HashMap<Uuid, &Account>,
+    parties_by_id: &HashMap<Uuid, &Party>,
+    tax_codes_by_id: &HashMap<Uuid, &TaxCode>,
+    dimensions_by_id: &HashMap<Uuid, &Dimension>,
+) -> Value {
+    let mut total_debit = Decimal::from(0);
+    let mut total_credit = Decimal::from(0);
+    let lines: Vec<Value> = jwl
+        .lines
+        .iter()
+        .map(|l| {
+            total_debit += l.debit.clone();
+            total_credit += l.credit.clone();
+            let acct = accounts_by_id.get(&l.account_id);
+            let party = l.party_id.and_then(|id| parties_by_id.get(&id));
+            let tc = l.tax_code_id.and_then(|id| tax_codes_by_id.get(&id));
+            let dim = l.dimension_id.and_then(|id| dimensions_by_id.get(&id));
+            json!({
+                "id": l.id,
+                "line_number": l.line_number,
+                "account_id": l.account_id,
+                "account_name": acct.map(|a| a.name.as_str()),
+                "account_number": acct.map(|a| a.account_number.as_str()),
+                "account_type": acct.map(|a| a.account_type.as_str()),
+                "description": l.description,
+                "debit": l.debit,
+                "credit": l.credit,
+                "currency_code": l.currency_code,
+                "exchange_rate": l.exchange_rate,
+                "foreign_debit": l.foreign_debit,
+                "foreign_credit": l.foreign_credit,
+                "party_id": l.party_id,
+                "party_name": party.map(|p| p.name.as_str()),
+                "tax_code_id": l.tax_code_id,
+                "tax_code_label": tc.map(|t| t.code.as_str()),
+                "dimension_id": l.dimension_id,
+                "dimension_name": dim.map(|d| d.name.as_str()),
+            })
+        })
+        .collect();
+
+    let h = &jwl.header;
+    let header_party = h.party_id.and_then(|id| parties_by_id.get(&id));
+    json!({
+        "id": h.id,
+        "entry_number": h.entry_number,
+        "entry_date": h.entry_date.to_string(),
+        "transaction_type": h.transaction_type,
+        "status": h.status,
+        "description": h.description,
+        "reference": h.reference,
+        "currency_code": h.currency_code,
+        "party_id": h.party_id,
+        "party_name": header_party.map(|p| p.name.as_str()),
+        "total_debit": total_debit,
+        "total_credit": total_credit,
+        "line_count": lines.len(),
+        "reverses_journal_id": h.reverses_journal_id,
+        "reversed_by_journal_id": h.reversed_by_journal_id,
+        "posted_at": h.posted_at.map(|t| t.to_string()),
+        "voided_at": h.voided_at.map(|t| t.to_string()),
+        "idempotency_key": h.idempotency_key,
+        "created_at": h.created_at.to_string(),
+        "updated_at": h.updated_at.to_string(),
+        "lines": lines,
+    })
+}
+
+pub async fn index(
+    auth: Auth<User>,
+    inertia: Inertia,
+    Query(q): Query<TransactionsIndexQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
+    let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
+
+    if is_inertia {
+        let initial_view = match q.view.as_deref() {
+            Some("general_ledger") => "general_ledger",
+            _ => "ledger",
+        };
+        let (journals, all_lines, accounts, parties, tax_codes, dimensions) =
+            with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+                let journals = JournalService::list_journals(ws_id, JournalListFilter::default()).await?;
+                let all_lines: Vec<JournalLine> = db::query!(
+                    "SELECT id, workspace_id, journal_header_id, line_number, account_id, description,
+                            debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit,
+                            party_id, tax_code_id, dimension_id, created_at, updated_at
+                     FROM journal_lines
+                     WHERE workspace_id = {ws_id}
+                     ORDER BY line_number ASC"
+                )
+                .select_as()
+                .await?;
+                let (accounts, parties, tax_codes, dimensions) = load_transaction_form_options(ws_id).await?;
+                Ok((journals, all_lines, accounts, parties, tax_codes, dimensions))
+            })
+            .await?;
+
+        let mut lines_by_header: HashMap<Uuid, Vec<JournalLine>> = HashMap::new();
+        for line in all_lines {
+            lines_by_header.entry(line.journal_header_id).or_default().push(line);
+        }
+        let accounts_by_id: HashMap<Uuid, &Account> = accounts.iter().map(|a| (a.id, a)).collect();
+        let parties_by_id: HashMap<Uuid, &Party> = parties.iter().map(|p| (p.id, p)).collect();
+        let tax_codes_by_id: HashMap<Uuid, &TaxCode> = tax_codes.iter().map(|t| (t.id, t)).collect();
+        let dimensions_by_id: HashMap<Uuid, &Dimension> = dimensions.iter().map(|d| (d.id, d)).collect();
+        let entries: Vec<Value> = journals
+            .into_iter()
+            .map(|header| {
+                let lines = lines_by_header.remove(&header.id).unwrap_or_default();
+                let jwl = JournalWithLines { header, lines };
+                serialize_journal_for_inertia(
+                    &jwl,
+                    &accounts_by_id,
+                    &parties_by_id,
+                    &tax_codes_by_id,
+                    &dimensions_by_id,
+                )
+            })
+            .collect();
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Transactions/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    entries => entries,
+                    accounts => accounts,
+                    initialView => initial_view,
+                },
+            )
+            .into_response());
+    }
+
     let journals = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
         JournalService::list_journals(ws_id, JournalListFilter::default()).await
     })
     .await?;
 
-    Ok(Json(json!({ "transactions": journals })))
+    Ok(Json(json!({ "transactions": journals })).into_response())
+}
+
+pub async fn create(
+    auth: Auth<User>,
+    inertia: Inertia,
+    Query(q): Query<TransactionsCreateQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::draft_journals, &current.workspace)
+        .await?;
+
+    let is_inertia = wants_inertia_or_html(&request);
+    let initial_tab = match q.tab.as_deref() {
+        Some("pay_in") => "pay_in",
+        Some("pay_out") => "pay_out",
+        Some("transfer") => "transfer",
+        _ => "journal",
+    };
+
+    let ws_id = current.workspace.id;
+    let (accounts, parties, tax_codes, dimensions) =
+        with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+            load_transaction_form_options(ws_id).await
+        })
+        .await?;
+
+    if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Transactions/Create",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    accounts => accounts,
+                    parties => parties,
+                    taxCodes => tax_codes,
+                    dimensions => dimensions,
+                    initialTab => initial_tab,
+                },
+            )
+            .into_response());
+    }
+
+    Ok(Json(json!({
+        "accounts": accounts,
+        "parties": parties,
+        "taxCodes": tax_codes,
+        "dimensions": dimensions,
+        "initialTab": initial_tab,
+    }))
+    .into_response())
 }
 
 pub async fn show(
     auth: Auth<User>,
+    inertia: Inertia,
     Params(WorkspaceTransactionParam { id, .. }): Params<WorkspaceTransactionParam>,
     request: Request,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
+    let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
+
+    if is_inertia {
+        let res = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+            let journal = JournalService::get_journal(ws_id, id).await?;
+            let (accounts, parties, tax_codes, dimensions) = load_transaction_form_options(ws_id).await?;
+            Ok((journal, accounts, parties, tax_codes, dimensions))
+        })
+        .await;
+        let (journal, accounts, parties, tax_codes, dimensions) = map_domain_err(res)?;
+        let accounts_by_id: HashMap<Uuid, &Account> = accounts.iter().map(|a| (a.id, a)).collect();
+        let parties_by_id: HashMap<Uuid, &Party> = parties.iter().map(|p| (p.id, p)).collect();
+        let tax_codes_by_id: HashMap<Uuid, &TaxCode> = tax_codes.iter().map(|t| (t.id, t)).collect();
+        let dimensions_by_id: HashMap<Uuid, &Dimension> = dimensions.iter().map(|d| (d.id, d)).collect();
+        let entry = serialize_journal_for_inertia(
+            &journal,
+            &accounts_by_id,
+            &parties_by_id,
+            &tax_codes_by_id,
+            &dimensions_by_id,
+        );
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Transactions/Show",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    entry => entry,
+                    accounts => accounts,
+                    parties => parties,
+                    taxCodes => tax_codes,
+                    dimensions => dimensions,
+                },
+            )
+            .into_response());
+    }
+
     let res = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
         JournalService::get_journal(ws_id, id).await
     })
     .await;
 
     let journal = map_domain_err(res)?;
-    Ok(Json(json!({ "transaction": journal })))
+    Ok(Json(json!({ "transaction": journal })).into_response())
+}
+
+pub async fn batch(
+    auth: Auth<User>,
+    input: ValidRequest<BatchTransactionsPayload>,
+) -> laravel::Result<(StatusCode, Json<Value>)> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(input.request())?;
+    if input.entries.is_empty() {
+        laravel::abort!(422, "At least one transaction entry is required");
+    }
+
+    let any_post = input.entries.iter().any(|e| e.post);
+    if any_post {
+        user.authorize(WorkspacePolicy::post_journals, &current.workspace)
+            .await?;
+    } else {
+        user.authorize(WorkspacePolicy::draft_journals, &current.workspace)
+            .await?;
+    }
+
+    let mut parsed: Vec<(CreateJournalInput, bool)> = Vec::with_capacity(input.entries.len());
+    for entry in &input.entries {
+        let entry_date = parse_date(&entry.entry_date)?;
+        let tx_type: TransactionKind = match entry.transaction_type.parse() {
+            Ok(k) => k,
+            Err(e) => laravel::abort!(422, "{e}"),
+        };
+        let exchange_rate = parse_optional_decimal(entry.exchange_rate.as_deref())?;
+        let lines = parse_lines(&entry.lines)?;
+        let currency_code = entry
+            .currency_code
+            .clone()
+            .unwrap_or_else(|| current.workspace.functional_currency.clone());
+        parsed.push((
+            CreateJournalInput {
+                entry_date,
+                transaction_type: tx_type,
+                description: entry.description.clone(),
+                reference: entry.reference.clone(),
+                currency_code,
+                exchange_rate,
+                party_id: entry.party_id,
+                idempotency_key: entry.idempotency_key.clone(),
+                lines,
+            },
+            entry.post,
+        ));
+    }
+
+    let ws_id = current.workspace.id;
+    let func_ccy = current.workspace.functional_currency.clone();
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        let mut created = Vec::with_capacity(parsed.len());
+        for (item, should_post) in parsed {
+            PeriodCloseService::assert_date_open(ws_id, item.entry_date).await?;
+            let jwl = JournalService::create_journal(ws_id, &func_ccy, actor_id, item, should_post).await?;
+            created.push(jwl);
+        }
+        Ok(created)
+    })
+    .await;
+
+    let created = map_domain_err(res)?;
+    Ok((StatusCode::CREATED, Json(json!({ "transactions": created }))))
 }
 
 pub async fn store(

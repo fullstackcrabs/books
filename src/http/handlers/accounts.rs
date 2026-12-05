@@ -1,6 +1,7 @@
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{Json, Request, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
 use laravel::prelude::Params;
 use laravel::str::Uuid;
 use laravel::validation::{ValidRequest, Validate};
@@ -8,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{AccountService, CategoryMappingService, CreateAccountInput, UpdateAccountInput};
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props, wants_inertia_or_html};
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -75,20 +76,62 @@ pub struct UpdateCategoryMappingPayload {
     pub tax_code_id: Option<Uuid>,
 }
 
-pub async fn index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
+    let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
     let accounts = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
         AccountService::list(ws_id).await
     })
     .await?;
 
-    Ok(Json(json!({ "accounts": accounts })))
+    if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        let preset_catalog = json!({
+            "applied_preset_id": current.workspace.coa_preset,
+            "recommended_preset_id": if current.workspace.functional_currency == "PHP" {
+                "philippines_smb"
+            } else {
+                "general_small_business"
+            },
+            "presets": [
+                {
+                    "id": "philippines_smb",
+                    "version": 1,
+                    "label": "Philippines SMB (BIR Ready)",
+                    "description": "5-digit Philippine SMB chart of accounts with BIR VAT, EWT, and Percentage Tax mappings.",
+                    "industries": ["Services", "Retail", "Consulting", "Agency"],
+                    "account_count": 29
+                },
+                {
+                    "id": "general_small_business",
+                    "version": 1,
+                    "label": "General Small Business",
+                    "description": "Clean international small-business chart of accounts for any functional currency.",
+                    "industries": ["General", "SaaS", "Services"],
+                    "account_count": 22
+                }
+            ]
+        });
+        return Ok(inertia
+            .render(
+                "Accounts/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    accounts => accounts,
+                    presetCatalog => preset_catalog,
+                },
+            )
+            .into_response());
+    }
+
+    Ok(Json(json!({ "accounts": accounts })).into_response())
 }
 
 pub async fn store(
