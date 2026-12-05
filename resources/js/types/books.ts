@@ -204,6 +204,98 @@ export interface WebhookEndpointItem {
     created_at: string;
 }
 
+export type TransactionType = 'pay_in' | 'pay_out' | 'transfer' | 'journal';
+
+export type JournalStatus = 'draft' | 'posted' | 'void';
+
+export interface PartyOption {
+    id: string;
+    name: string;
+    party_type: string;
+    tax_id?: string | null;
+    email?: string | null;
+}
+
+export interface TaxCodeOption {
+    id: string;
+    code: string;
+    name: string;
+    tax_type: string;
+    atc_code?: string | null;
+    rate: string;
+    vat_classification?: VatClassification | null;
+    account_id?: string | null;
+}
+
+export interface DimensionOption {
+    id: string;
+    dimension_type: string;
+    code: string;
+    name: string;
+}
+
+export interface FinancialAccountOption {
+    id: string;
+    account_id: string;
+    name: string;
+    institution_name?: string | null;
+    account_mask?: string | null;
+    account_kind: string;
+    currency_code: string;
+}
+
+export interface JournalLineItem {
+    id?: string;
+    line_number: number;
+    account_id: string;
+    account_name?: string | null;
+    account_number?: string | null;
+    account_type?: AccountType | null;
+    description?: string | null;
+    debit: string;
+    credit: string;
+    currency_code: string;
+    exchange_rate: string;
+    foreign_debit: string;
+    foreign_credit: string;
+    party_id?: string | null;
+    party_name?: string | null;
+    tax_code_id?: string | null;
+    tax_code_label?: string | null;
+    dimension_id?: string | null;
+    dimension_name?: string | null;
+}
+
+export interface JournalEntrySummary {
+    id: string;
+    entry_number: string;
+    entry_date: string;
+    transaction_type: TransactionType;
+    status: JournalStatus;
+    description: string;
+    reference?: string | null;
+    currency_code: string;
+    party_id?: string | null;
+    party_name?: string | null;
+    total_debit: string;
+    total_credit: string;
+    line_count: number;
+    reverses_journal_id?: string | null;
+    reversed_by_journal_id?: string | null;
+    posted_at?: string | null;
+    voided_at?: string | null;
+    lines?: JournalLineItem[];
+}
+
+export interface JournalEntryDetail extends JournalEntrySummary {
+    reverses_entry_number?: string | null;
+    reversed_by_entry_number?: string | null;
+    idempotency_key?: string | null;
+    created_at?: string;
+    updated_at?: string;
+    lines: JournalLineItem[];
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;
