@@ -1747,17 +1747,95 @@ async fn ensure_reconciliation_with_matches(
         &raw_lines,
     );
 
-    if let Some(existing_id) = db::query!(
-        "SELECT id FROM reconciliations
+    #[derive(db::FromRow)]
+    struct ExistingRecRow {
+        id: Uuid,
+        status: String,
+    }
+    if let Some(existing) = db::query!(
+        "SELECT id, status FROM reconciliations
          WHERE workspace_id = {workspace_id}
            AND financial_account_id = {financial_account_id}
            AND statement_start_date = {statement_start_date}
            AND statement_end_date = {statement_end_date}
          LIMIT 1"
     )
-    .scalar::<Uuid>()
+    .select_one_as::<ExistingRecRow>()
     .await?
     {
+        let existing_id = existing.id;
+        let existing_line_count: i64 = db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_lines
+             WHERE workspace_id = {workspace_id} AND reconciliation_id = {existing_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+
+        if existing.status == "in_progress" && existing_line_count != raw_lines.len() as i64 {
+            db::query!(
+                "DELETE FROM reconciliation_matches
+                 WHERE workspace_id = {workspace_id} AND reconciliation_id = {existing_id}"
+            )
+            .delete()
+            .await?;
+            db::query!(
+                "DELETE FROM statement_lines
+                 WHERE workspace_id = {workspace_id} AND reconciliation_id = {existing_id}"
+            )
+            .delete()
+            .await?;
+            db::query!(
+                "DELETE FROM reconciliation_statement_pages
+                 WHERE workspace_id = {workspace_id} AND reconciliation_id = {existing_id}"
+            )
+            .delete()
+            .await?;
+            db::query!(
+                "UPDATE reconciliations
+                 SET beginning_balance = {beginning_balance},
+                     statement_ending_balance = {statement_ending_balance},
+                     updated_at = now()
+                 WHERE id = {existing_id} AND workspace_id = {workspace_id}"
+            )
+            .update()
+            .await?;
+
+            let stmt_inputs: Vec<StatementLineInput> = raw_lines
+                .into_iter()
+                .zip(line_boxes)
+                .map(|(mut l, (bbox, page))| {
+                    l.bbox = Some(bbox);
+                    l.page = Some(page);
+                    l
+                })
+                .collect();
+            let inserted = ReconciliationService::add_statement_lines(workspace_id, existing_id, stmt_inputs).await?;
+            for (stmt, (_, maybe_jl)) in inserted.iter().zip(lines_and_matches.iter()) {
+                if let Some(jl_id) = maybe_jl {
+                    ReconciliationService::match_statement_line(
+                        workspace_id,
+                        actor_user_id,
+                        existing_id,
+                        stmt.id,
+                        vec![*jl_id],
+                    )
+                    .await?;
+                }
+            }
+            for (page_idx, svg_bytes) in rendered_pages.into_iter().enumerate() {
+                ReconciliationService::upsert_statement_page(
+                    workspace_id,
+                    existing_id,
+                    page_idx as i32,
+                    "image/svg+xml",
+                    svg_bytes,
+                )
+                .await?;
+            }
+            return Ok(existing_id);
+        }
+
         for (raw_line, (bbox, page)) in raw_lines.iter().zip(line_boxes.iter()) {
             let bbox_json = serde_json::json!(bbox);
             let page_val = *page;
