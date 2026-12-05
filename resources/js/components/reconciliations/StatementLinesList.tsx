@@ -8,9 +8,11 @@ interface StatementLinesListProps {
     matches: ReconciliationMatchItem[];
     currency: string;
     selectedStatementId: string | null;
+    hoveredStatementLineId?: string | null;
     hoveredMatchId: string | null;
     readOnly: boolean;
     onSelect: (statementLineId: string) => void;
+    onHoverStatementLine?: (statementLineId: string | null) => void;
     onHoverMatch: (matchId: string | null) => void;
     onUnmatch: (matchId: string) => void;
     onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
@@ -21,9 +23,11 @@ export function StatementLinesList({
     matches,
     currency,
     selectedStatementId,
+    hoveredStatementLineId = null,
     hoveredMatchId,
     readOnly,
     onSelect,
+    onHoverStatementLine,
     onHoverMatch,
     onUnmatch,
     onToggleIgnore,
@@ -55,14 +59,22 @@ export function StatementLinesList({
                         const match = matchByStatementId.get(line.id);
                         const isIgnored = line.status === 'ignored';
                         const isSelected = !isIgnored && selectedStatementId === line.id;
-                        const isHighlighted = Boolean(match && hoveredMatchId === match.id);
+                        const isHighlighted =
+                            hoveredStatementLineId === line.id || Boolean(match && hoveredMatchId === match.id);
                         const isPositive = safeMoneyToMinorUnits(line.amount, minor) >= 0n;
 
                         return (
                             <div
                                 key={line.id}
-                                onMouseEnter={() => match && onHoverMatch(match.id)}
-                                onMouseLeave={() => match && onHoverMatch(null)}
+                                data-statement-line-id={line.id}
+                                onMouseEnter={() => {
+                                    onHoverStatementLine?.(line.id);
+                                    if (match) onHoverMatch(match.id);
+                                }}
+                                onMouseLeave={() => {
+                                    onHoverStatementLine?.(null);
+                                    if (match) onHoverMatch(null);
+                                }}
                                 onClick={() => !readOnly && !match && !isIgnored && onSelect(line.id)}
                                 className={`flex items-center justify-between gap-3 px-4 py-3 text-sm transition-colors ${
                                     isIgnored

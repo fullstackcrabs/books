@@ -58,6 +58,7 @@ export function LedgerTransactionsList({
                         return (
                             <div
                                 key={line.journal_line_id}
+                                data-journal-line-id={line.journal_line_id}
                                 onMouseEnter={() => match && onHoverMatch(match.id)}
                                 onMouseLeave={() => match && onHoverMatch(null)}
                                 onClick={() => canClickToPair && onMatchWithSelected(line.journal_line_id)}
