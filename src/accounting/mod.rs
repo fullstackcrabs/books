@@ -10,11 +10,14 @@ pub mod reports;
 pub mod sequences;
 
 pub use accounts_service::{
-    AccountService, CategoryMappingService, CreateAccountInput, UpdateAccountInput, expected_account_type_for_mapping,
-    normal_balance_for_type,
+    AccountService, CategoryMappingService, CreateAccountInput, ImportAccountRowInput, UpdateAccountInput,
+    expected_account_type_for_mapping, normal_balance_for_type,
 };
 pub use category_resolver::CategoryResolver;
-pub use coa::{CoaPreset, apply_coa_preset, seed_ph_bir_tax_codes};
+pub use coa::{
+    CoaPreset, CoaPresetApplyResult, CoaPresetCatalog, CoaPresetPreview, apply_coa_preset,
+    apply_coa_preset_with_options, preset_catalog, preview_coa_preset, seed_ph_bir_tax_codes,
+};
 pub use exchange_rate::{ConvertedAmount, ExchangeRateService};
 pub use journal::{
     AmendJournalInput, AmendJournalResult, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
