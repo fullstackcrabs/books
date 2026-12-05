@@ -6,6 +6,7 @@ import { todayInTimezone } from '@/components/transactions/helpers';
 import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/Toast';
 import { AppLayout } from '@/layouts/AppLayout';
+import { getCsrfHeaders } from '@/lib/csrf';
 import { CURRENCY_MAP } from '@/lib/money';
 import {
     canDraftJournals,
@@ -45,15 +46,6 @@ const DIMENSION_TYPES: Array<{ value: DimensionType; label: string }> = [
 ];
 
 const CURRENCY_OPTIONS = Object.values(CURRENCY_MAP);
-
-function getCsrfHeaders(): Record<string, string> {
-    if (typeof document === 'undefined') return {};
-    const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content;
-    if (meta) return { 'X-CSRF-TOKEN': meta };
-    const match = document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/);
-    if (match?.[1]) return { 'X-XSRF-TOKEN': decodeURIComponent(match[1]) };
-    return {};
-}
 
 /** Strict positive decimal validator for FX rates: rejects commas (e.g. "58,25") instead of stripping them. */
 function parseStrictRateInput(raw: string): string | null {

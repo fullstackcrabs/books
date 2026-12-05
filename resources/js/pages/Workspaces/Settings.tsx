@@ -25,18 +25,20 @@ import { MultiCheckboxCombobox } from '@/components/ui/MultiCheckboxCombobox';
 import { useToast } from '@/components/ui/Toast';
 import { AppLayout } from '@/layouts/AppLayout';
 import { COMMON_TIMEZONES, SUPPORTED_CURRENCIES, WEBHOOK_EVENT_OPTIONS, WORKSPACE_ROLE_META } from '@/lib/constants';
+import { getCsrfHeaders } from '@/lib/csrf';
 import { WORKSPACE_ROLES, canManageWorkspace, workspacePath } from '@/types/books';
 import type {
     AccountOptionSummary,
     CategoryMappingItem,
     SharedProps,
     WebhookEndpointItem,
+    WorkspaceApiTokenItem,
     WorkspaceInvitation,
     WorkspaceMember,
     WorkspaceRole,
 } from '@/types/books';
 
-export type SettingsTab = 'general' | 'members' | 'mappings' | 'webhooks';
+export type SettingsTab = 'general' | 'members' | 'mappings' | 'webhooks' | 'tokens';
 
 export interface WorkspaceSettingsProps {
     initialTab?: SettingsTab;
@@ -47,6 +49,7 @@ export interface WorkspaceSettingsProps {
     categoryMappings?: CategoryMappingItem[];
     accounts?: AccountOptionSummary[];
     webhooks?: WebhookEndpointItem[];
+    apiTokens?: WorkspaceApiTokenItem[];
 }
 
 const MONTHS = [
@@ -69,6 +72,7 @@ const EMPTY_INVITATIONS: WorkspaceInvitation[] = [];
 const EMPTY_MAPPINGS: CategoryMappingItem[] = [];
 const EMPTY_ACCOUNTS: AccountOptionSummary[] = [];
 const EMPTY_WEBHOOKS: WebhookEndpointItem[] = [];
+const EMPTY_API_TOKENS: WorkspaceApiTokenItem[] = [];
 
 export default function WorkspaceSettings({
     initialTab = 'general',
@@ -79,6 +83,7 @@ export default function WorkspaceSettings({
     categoryMappings = EMPTY_MAPPINGS,
     accounts = EMPTY_ACCOUNTS,
     webhooks = EMPTY_WEBHOOKS,
+    apiTokens = EMPTY_API_TOKENS,
 }: WorkspaceSettingsProps) {
     const { auth, workspace } = usePage<SharedProps>().props;
     const { showToast } = useToast();
@@ -92,8 +97,39 @@ export default function WorkspaceSettings({
     const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
     const [copiedId, setCopiedId] = useState<string | null>(null);
 
+    // Workspace API Tokens (owner/admin only, scoped to tax:read for buwiz-forms)
+    const [tokenList, setTokenList] = useState<WorkspaceApiTokenItem[]>(apiTokens);
+    const [tokenModalOpen, setTokenModalOpen] = useState(false);
+    const [tokenName, setTokenName] = useState('');
+    const [tokenBusy, setTokenBusy] = useState(false);
+    const [newlyCreatedToken, setNewlyCreatedToken] = useState<{ name: string; plaintext: string } | null>(null);
+    const [tokenToRevoke, setTokenToRevoke] = useState<WorkspaceApiTokenItem | null>(null);
+
     const slug = workspace?.slug ?? '';
     const canManage = workspace ? canManageWorkspace(workspace.role) : false;
+
+    useEffect(() => {
+        setTokenList(apiTokens);
+    }, [apiTokens]);
+
+    useEffect(() => {
+        if (activeTab !== 'tokens' || !canManage || !slug || apiTokens.length > 0) return;
+        let cancelled = false;
+        void fetch(workspacePath(slug, '/api-tokens'), {
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' },
+        })
+            .then((res) => (res.ok ? (res.json() as Promise<{ api_tokens?: WorkspaceApiTokenItem[] }>) : null))
+            .then((data) => {
+                if (!cancelled && data?.api_tokens) {
+                    setTokenList(data.api_tokens);
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [activeTab, canManage, slug, apiTokens.length]);
 
     const generalForm = useForm({
         name: workspace?.name ?? '',
@@ -175,6 +211,15 @@ export default function WorkspaceSettings({
     const handleSaveGeneral = (e: FormEvent) => {
         e.preventDefault();
         if (!slug) return;
+        generalForm.transform((data) => {
+            const month = Number.parseInt(data.fiscal_year_start_month, 10);
+            return {
+                name: data.name,
+                functional_currency: data.functional_currency,
+                timezone: data.timezone,
+                ...(Number.isInteger(month) && month >= 1 && month <= 12 ? { fiscal_year_start_month: month } : {}),
+            };
+        });
         generalForm.patch(workspacePath(slug, '/settings'), {
             preserveScroll: true,
             onSuccess: () => showToast('Workspace settings saved', { icon: 'success' }),
@@ -289,11 +334,78 @@ export default function WorkspaceSettings({
         });
     };
 
+    const handleCreateApiToken = async (e: FormEvent) => {
+        e.preventDefault();
+        if (!slug || !canManage || !tokenName.trim()) return;
+        setTokenBusy(true);
+        try {
+            const res = await fetch(workspacePath(slug, '/api-tokens'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify({
+                    name: tokenName.trim(),
+                    scopes: ['tax:read'],
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { token?: WorkspaceApiTokenItem; plaintext_token?: string };
+            if (data.token) {
+                setTokenList((prev) => [data.token as WorkspaceApiTokenItem, ...prev]);
+            }
+            if (data.plaintext_token) {
+                setNewlyCreatedToken({ name: tokenName.trim(), plaintext: data.plaintext_token });
+            }
+            setTokenName('');
+            setTokenModalOpen(false);
+            showToast('API token created — copy it now', { icon: 'success' });
+        } catch {
+            showToast('Could not create API token', { icon: 'error' });
+        } finally {
+            setTokenBusy(false);
+        }
+    };
+
+    const handleRevokeApiToken = async () => {
+        if (!slug || !canManage || !tokenToRevoke) return;
+        setTokenBusy(true);
+        try {
+            const res = await fetch(workspacePath(slug, `/api-tokens/${tokenToRevoke.id}`), {
+                method: 'DELETE',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { api_token?: WorkspaceApiTokenItem };
+            setTokenList((prev) =>
+                prev.map((t) =>
+                    t.id === tokenToRevoke.id ? (data.api_token ?? { ...t, revoked_at: new Date().toISOString() }) : t,
+                ),
+            );
+            setTokenToRevoke(null);
+            showToast('API token revoked', { icon: 'info' });
+        } catch {
+            showToast('Could not revoke API token', { icon: 'error' });
+        } finally {
+            setTokenBusy(false);
+        }
+    };
+
+    const activeTokenCount = useMemo(() => tokenList.filter((t) => !t.revoked_at).length, [tokenList]);
+
     const tabs: Array<{ id: SettingsTab; label: string; icon: typeof Settings; count?: number }> = [
         { id: 'general', label: 'General', icon: Settings },
         { id: 'members', label: 'Members & Invites', icon: Users, count: members.length },
         { id: 'mappings', label: 'Category Mappings', icon: FolderGit2, count: categoryMappings.length },
         { id: 'webhooks', label: 'Webhooks', icon: Webhook, count: webhooks.length },
+        ...(canManage ? [{ id: 'tokens' as const, label: 'API Tokens', icon: KeyRound, count: activeTokenCount }] : []),
     ];
 
     const roleMeta = workspace ? WORKSPACE_ROLE_META[workspace.role] : null;
@@ -855,6 +967,144 @@ export default function WorkspaceSettings({
                         )}
                     </section>
                 )}
+
+                {activeTab === 'tokens' && canManage && (
+                    <section className="space-y-4">
+                        {newlyCreatedToken && (
+                            <div
+                                role="status"
+                                className="rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-700/70 dark:bg-amber-950/40"
+                            >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                    <div>
+                                        <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                                            Copy your new API token for &ldquo;{newlyCreatedToken.name}&rdquo; now
+                                        </p>
+                                        <p className="mt-0.5 text-xs text-amber-800 dark:text-amber-300/90">
+                                            For security, tokens are stored SHA-256 hashed and will never be displayed
+                                            again.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setNewlyCreatedToken(null)}
+                                        className="text-xs font-semibold text-amber-800 underline hover:text-amber-950 dark:text-amber-300"
+                                    >
+                                        Dismiss
+                                    </button>
+                                </div>
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    <code className="flex-1 rounded-lg border border-amber-200 bg-white px-3 py-2 font-mono text-xs break-all text-slate-900 dark:border-amber-800/60 dark:bg-slate-950 dark:text-slate-100">
+                                        {newlyCreatedToken.plaintext}
+                                    </code>
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            void handleCopyText(
+                                                'new-api-token',
+                                                newlyCreatedToken.plaintext,
+                                                'API token',
+                                            )
+                                        }
+                                        className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a9d8f] px-3.5 text-xs font-semibold text-white hover:bg-[#23867a]"
+                                    >
+                                        {copiedId === 'new-api-token' ? (
+                                            <Check className="h-3.5 w-3.5" />
+                                        ) : (
+                                            <Copy className="h-3.5 w-3.5" />
+                                        )}
+                                        {copiedId === 'new-api-token' ? 'Copied' : 'Copy Token'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+                            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4 dark:border-slate-800">
+                                <div>
+                                    <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                                        Workspace API Tokens
+                                    </h2>
+                                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                        Bearer tokens for <code className="font-mono">buwiz-forms</code> (scoped to{' '}
+                                        <code className="font-mono">tax:read</code>). Owner &amp; Admin only.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setTokenModalOpen(true)}
+                                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#2a9d8f] px-3.5 text-xs font-semibold text-white shadow-xs hover:bg-[#23867a]"
+                                >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    New API Token
+                                </button>
+                            </div>
+
+                            {tokenList.length === 0 ? (
+                                <div className="px-6 py-10 text-center text-xs text-slate-400">
+                                    No workspace API tokens created yet. Create a{' '}
+                                    <code className="font-mono">tax:read</code> token to connect{' '}
+                                    <code className="font-mono">buwiz-forms</code>.
+                                </div>
+                            ) : (
+                                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {tokenList.map((tok) => {
+                                        const isRevoked = Boolean(tok.revoked_at);
+                                        return (
+                                            <div
+                                                key={tok.id}
+                                                className="flex flex-wrap items-center justify-between gap-3 px-6 py-4"
+                                            >
+                                                <div className="space-y-1">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                                                            {tok.name}
+                                                        </span>
+                                                        <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                                            bks_••••{tok.token_last4}
+                                                        </code>
+                                                        <span
+                                                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                                                isRevoked
+                                                                    ? 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300'
+                                                                    : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                                            }`}
+                                                        >
+                                                            {isRevoked ? 'Revoked' : 'Active'}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                                                        {tok.scopes.map((scope) => (
+                                                            <span
+                                                                key={scope}
+                                                                className="rounded-md bg-teal-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-teal-700 dark:bg-teal-950/60 dark:text-teal-300"
+                                                            >
+                                                                {scope}
+                                                            </span>
+                                                        ))}
+                                                        <span>· Created {tok.created_at.slice(0, 10)}</span>
+                                                        {tok.last_used_at && (
+                                                            <span>· Last used {tok.last_used_at.slice(0, 10)}</span>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                                {!isRevoked && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setTokenToRevoke(tok)}
+                                                        className="rounded-lg border border-red-200 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                                                    >
+                                                        Revoke
+                                                    </button>
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            )}
+                        </div>
+                    </section>
+                )}
             </div>
 
             <Modal
@@ -1038,6 +1288,82 @@ export default function WorkspaceSettings({
                 confirmLabel="Delete Webhook"
                 onConfirm={handleDeleteWebhook}
                 onCancel={() => setWebhookToDelete(null)}
+            />
+
+            <Modal
+                open={tokenModalOpen}
+                onClose={() => setTokenModalOpen(false)}
+                title="Create Workspace API Token"
+                description="Generate a workspace-scoped Bearer token for buwiz-forms tax export."
+                size="sm"
+                mobile="sheet"
+                footer={
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => setTokenModalOpen(false)}
+                            className="h-10 rounded-lg border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            disabled={tokenBusy || !tokenName.trim()}
+                            onClick={(e) => void handleCreateApiToken(e)}
+                            className="h-10 rounded-lg bg-[#2a9d8f] px-4 text-sm font-semibold text-white hover:bg-[#23867a] disabled:opacity-60"
+                        >
+                            {tokenBusy ? 'Creating…' : 'Generate Token'}
+                        </button>
+                    </>
+                }
+            >
+                <form onSubmit={(e) => void handleCreateApiToken(e)} className="space-y-4">
+                    <div>
+                        <label
+                            htmlFor="api-token-name"
+                            className="mb-1.5 block text-xs font-semibold text-slate-700 dark:text-slate-300"
+                        >
+                            Token Name *
+                        </label>
+                        <input
+                            id="api-token-name"
+                            type="text"
+                            required
+                            data-autofocus
+                            value={tokenName}
+                            onChange={(e) => setTokenName(e.target.value)}
+                            placeholder="e.g. buwiz-forms Desktop (Finance)"
+                            className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200">Granted Scope</div>
+                        <div className="mt-1 flex items-center gap-2">
+                            <code className="rounded bg-teal-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-teal-800 dark:bg-teal-950 dark:text-teal-300">
+                                tax:read
+                            </code>
+                            <span>Read-only access to GET /api/v1/workspaces/{slug}/tax-summary</span>
+                        </div>
+                    </div>
+                </form>
+            </Modal>
+
+            <ConfirmModal
+                open={Boolean(tokenToRevoke)}
+                title="Revoke API token?"
+                subtitle="Any client using this Bearer token will immediately receive 401 Unauthorized"
+                message={
+                    tokenToRevoke ? (
+                        <p>
+                            Revoke <strong>{tokenToRevoke.name}</strong> (
+                            <code className="font-mono text-xs">bks_••••{tokenToRevoke.token_last4}</code>)? This cannot
+                            be undone.
+                        </p>
+                    ) : null
+                }
+                confirmLabel={tokenBusy ? 'Revoking…' : 'Revoke Token'}
+                onConfirm={() => void handleRevokeApiToken()}
+                onCancel={() => setTokenToRevoke(null)}
             />
         </AppLayout>
     );

@@ -564,6 +564,17 @@ export interface TaxSummaryReport {
     control_account_deltas: TaxControlDelta[];
 }
 
+export interface WorkspaceApiTokenItem {
+    id: string;
+    workspace_id?: string;
+    name: string;
+    token_last4: string;
+    scopes: string[];
+    last_used_at?: string | null;
+    revoked_at?: string | null;
+    created_at: string;
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;

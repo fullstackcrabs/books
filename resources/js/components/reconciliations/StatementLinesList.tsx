@@ -1,4 +1,4 @@
-import { CheckCircle2, Link2, Unlink } from 'lucide-react';
+import { CheckCircle2, EyeOff, Link2, RotateCcw, Unlink } from 'lucide-react';
 import { safeMoneyToMinorUnits } from '@/components/transactions/helpers';
 import { formatMoney, getCurrencyMeta } from '@/lib/money';
 import type { ReconciliationMatchItem, StatementLineItem } from '@/types/books';
@@ -13,6 +13,7 @@ interface StatementLinesListProps {
     onSelect: (statementLineId: string) => void;
     onHoverMatch: (matchId: string | null) => void;
     onUnmatch: (matchId: string) => void;
+    onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
 }
 
 export function StatementLinesList({
@@ -25,6 +26,7 @@ export function StatementLinesList({
     onSelect,
     onHoverMatch,
     onUnmatch,
+    onToggleIgnore,
 }: StatementLinesListProps) {
     const minor = getCurrencyMeta(currency).minorUnits;
     const matchByStatementId = new Map<string, ReconciliationMatchItem>();
@@ -129,6 +131,24 @@ export function StatementLinesList({
                                             className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/30"
                                         >
                                             <Unlink className="h-3.5 w-3.5" />
+                                        </button>
+                                    )}
+                                    {!readOnly && onToggleIgnore && (
+                                        <button
+                                            type="button"
+                                            title={isIgnored ? 'Restore statement line' : 'Ignore statement line'}
+                                            aria-label={isIgnored ? 'Restore statement line' : 'Ignore statement line'}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                onToggleIgnore(line.id, !isIgnored);
+                                            }}
+                                            className="cursor-pointer rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                                        >
+                                            {isIgnored ? (
+                                                <RotateCcw className="h-3.5 w-3.5" />
+                                            ) : (
+                                                <EyeOff className="h-3.5 w-3.5" />
+                                            )}
                                         </button>
                                     )}
                                 </div>
