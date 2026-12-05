@@ -324,6 +324,18 @@ export interface StatementLineItem {
     amount: string;
     external_id?: string | null;
     status?: 'unmatched' | 'matched' | 'ignored' | (string & {});
+    /** Optional normalized [ymin, xmin, ymax, xmax] bounding box in 0..1000 coordinates */
+    bbox?: [number, number, number, number] | null;
+    /** Optional 0-indexed statement page number */
+    page?: number | null;
+}
+
+export interface StatementLineBoundingBoxItem {
+    statement_line_id: string;
+    bbox: [number, number, number, number];
+    page: number;
+    label?: string;
+    amount?: string;
 }
 
 export interface ReconciliationMatchItem {
@@ -371,6 +383,11 @@ export interface ReconciliationDetail extends ReconciliationSummary {
     statement_lines: StatementLineItem[];
     ledger_lines: ReconciliationLedgerLine[];
     matches: ReconciliationMatchItem[];
+    statement_preview_image_url?: string | null;
+    statement_page_image_urls?: string[];
+    statement_page_count?: number;
+    statement_document_url?: string | null;
+    statement_line_bounding_boxes?: StatementLineBoundingBoxItem[];
 }
 
 export type WorkspaceRealtimeEvent =
