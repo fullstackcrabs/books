@@ -1,8 +1,8 @@
-import { Head, router, usePage } from '@inertiajs/react';
+import { Head, usePage } from '@inertiajs/react';
 import { ArrowRightLeft, Building2, Plus, Tag, Users } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { inputClass, labelClass } from '@/components/transactions/constants';
-import { normalizeDecimalString, todayInTimezone } from '@/components/transactions/helpers';
+import { todayInTimezone } from '@/components/transactions/helpers';
 import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/Toast';
 import { AppLayout } from '@/layouts/AppLayout';
@@ -46,6 +46,25 @@ const DIMENSION_TYPES: Array<{ value: DimensionType; label: string }> = [
 
 const CURRENCY_OPTIONS = Object.values(CURRENCY_MAP);
 
+function getCsrfHeaders(): Record<string, string> {
+    if (typeof document === 'undefined') return {};
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="csrf-token"]')?.content;
+    if (meta) return { 'X-CSRF-TOKEN': meta };
+    const match = document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/);
+    if (match?.[1]) return { 'X-XSRF-TOKEN': decodeURIComponent(match[1]) };
+    return {};
+}
+
+/** Strict positive decimal validator for FX rates: rejects commas (e.g. "58,25") instead of stripping them. */
+function parseStrictRateInput(raw: string): string | null {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes(',')) return null;
+    const normalized = trimmed.startsWith('.') ? `0${trimmed}` : trimmed;
+    if (!/^\d+(\.\d{1,8})?$/.test(normalized)) return null;
+    if (/^0+(\.0+)?$/.test(normalized)) return null;
+    return normalized;
+}
+
 export default function ReferenceIndex({
     initialTab = 'parties',
     parties = EMPTY_PARTIES,
@@ -61,10 +80,17 @@ export default function ReferenceIndex({
     const allowManageRef = canManageAccounts(workspace?.role);
 
     const [activeTab, setActiveTab] = useState<'parties' | 'dimensions' | 'exchange-rates'>(initialTab);
+    const [partyList, setPartyList] = useState<PartyItem[]>(parties);
+    const [dimensionList, setDimensionList] = useState<DimensionItem[]>(dimensions);
+    const [rateList, setRateList] = useState<ExchangeRateItem[]>(exchangeRates);
     const [partyModalOpen, setPartyModalOpen] = useState(false);
     const [dimModalOpen, setDimModalOpen] = useState(false);
     const [rateModalOpen, setRateModalOpen] = useState(false);
     const [isBusy, setIsBusy] = useState(false);
+
+    useEffect(() => setPartyList(parties), [parties]);
+    useEffect(() => setDimensionList(dimensions), [dimensions]);
+    useEffect(() => setRateList(exchangeRates), [exchangeRates]);
 
     // Party form state
     const [partyName, setPartyName] = useState('');
@@ -86,87 +112,122 @@ export default function ReferenceIndex({
     const [effectiveDate, setEffectiveDate] = useState(() => todayInTimezone(workspace?.timezone));
     const [rateSource, setRateSource] = useState<'manual' | 'api'>('manual');
 
-    const handleCreateParty = (e: React.FormEvent) => {
+    const handleCreateParty = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!allowCreateParty || !partyName.trim()) return;
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, '/parties'),
-            {
-                name: partyName.trim(),
-                party_type: partyType,
-                tax_id: partyTaxId.trim() || null,
-                email: partyEmail.trim() || null,
-                phone: partyPhone.trim() || null,
-                address: partyAddress.trim() || null,
-            },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    showToast('Party added to workspace directory', { icon: 'success' });
-                    setPartyName('');
-                    setPartyTaxId('');
-                    setPartyEmail('');
-                    setPartyPhone('');
-                    setPartyAddress('');
-                    setPartyModalOpen(false);
+        try {
+            const res = await fetch(workspacePath(slug, '/parties'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
                 },
-                onError: () => showToast('Could not create party', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+                body: JSON.stringify({
+                    name: partyName.trim(),
+                    party_type: partyType,
+                    tax_id: partyTaxId.trim() || null,
+                    email: partyEmail.trim() || null,
+                    phone: partyPhone.trim() || null,
+                    address: partyAddress.trim() || null,
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { party?: PartyItem };
+            if (data.party) {
+                setPartyList((prev) => [...prev, data.party as PartyItem].sort((a, b) => a.name.localeCompare(b.name)));
+            }
+            showToast('Party added to workspace directory', { icon: 'success' });
+            setPartyName('');
+            setPartyTaxId('');
+            setPartyEmail('');
+            setPartyPhone('');
+            setPartyAddress('');
+            setPartyModalOpen(false);
+        } catch {
+            showToast('Could not create party', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
-    const handleCreateDimension = (e: React.FormEvent) => {
+    const handleCreateDimension = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!allowManageRef || !dimCode.trim() || !dimName.trim()) return;
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, '/dimensions'),
-            {
-                dimension_type: dimType,
-                code: dimCode.trim(),
-                name: dimName.trim(),
-            },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    showToast('Dimension created', { icon: 'success' });
-                    setDimCode('');
-                    setDimName('');
-                    setDimModalOpen(false);
+        try {
+            const res = await fetch(workspacePath(slug, '/dimensions'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
                 },
-                onError: () => showToast('Could not create dimension (check unique code)', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+                body: JSON.stringify({
+                    dimension_type: dimType,
+                    code: dimCode.trim(),
+                    name: dimName.trim(),
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { dimension?: DimensionItem };
+            if (data.dimension) {
+                setDimensionList((prev) => [...prev, data.dimension as DimensionItem]);
+            }
+            showToast('Dimension created', { icon: 'success' });
+            setDimCode('');
+            setDimName('');
+            setDimModalOpen(false);
+        } catch {
+            showToast('Could not create dimension (check unique code)', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
-    const handleUpsertRate = (e: React.FormEvent) => {
+    const handleUpsertRate = async (e: React.FormEvent) => {
         e.preventDefault();
-        const normalized = normalizeDecimalString(rateValue);
-        if (!allowManageRef || !normalized || !effectiveDate) return;
+        if (!allowManageRef || !effectiveDate) return;
+        const normalized = parseStrictRateInput(rateValue);
+        if (!normalized) {
+            showToast('Enter a positive rate using a period decimal separator (e.g. 58.25)', { icon: 'error' });
+            return;
+        }
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, '/exchange-rates'),
-            {
-                from_currency: fromCurrency,
-                to_currency: toCurrency,
-                rate: normalized,
-                effective_date: effectiveDate,
-                source: rateSource,
-            },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    showToast(`Saved ${fromCurrency} → ${toCurrency} rate (${normalized})`, { icon: 'success' });
-                    setRateValue('');
-                    setRateModalOpen(false);
+        try {
+            const res = await fetch(workspacePath(slug, '/exchange-rates'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
                 },
-                onError: () => showToast('Could not save exchange rate', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+                body: JSON.stringify({
+                    from_currency: fromCurrency,
+                    to_currency: toCurrency,
+                    rate: normalized,
+                    effective_date: effectiveDate,
+                    source: rateSource,
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const data = (await res.json()) as { exchange_rate?: ExchangeRateItem };
+            if (data.exchange_rate) {
+                const saved = data.exchange_rate;
+                setRateList((prev) => [saved, ...prev.filter((r) => r.id !== saved.id)]);
+            }
+            showToast(`Saved ${fromCurrency} → ${toCurrency} rate (${normalized})`, { icon: 'success' });
+            setRateValue('');
+            setRateModalOpen(false);
+        } catch {
+            showToast('Could not save exchange rate', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
     return (
@@ -229,7 +290,7 @@ export default function ReferenceIndex({
                         }`}
                     >
                         <Users className="h-3.5 w-3.5" />
-                        Parties ({parties.length})
+                        Parties ({partyList.length})
                     </button>
                     <button
                         type="button"
@@ -241,7 +302,7 @@ export default function ReferenceIndex({
                         }`}
                     >
                         <Tag className="h-3.5 w-3.5" />
-                        Dimensions ({dimensions.length})
+                        Dimensions ({dimensionList.length})
                     </button>
                     <button
                         type="button"
@@ -253,7 +314,7 @@ export default function ReferenceIndex({
                         }`}
                     >
                         <ArrowRightLeft className="h-3.5 w-3.5" />
-                        Exchange Rates ({exchangeRates.length})
+                        Exchange Rates ({rateList.length})
                     </button>
                 </div>
 
@@ -271,14 +332,14 @@ export default function ReferenceIndex({
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
-                                {parties.length === 0 ? (
+                                {partyList.length === 0 ? (
                                     <tr>
                                         <td colSpan={5} className="px-5 py-10 text-center text-xs text-slate-400">
                                             No customers, vendors, or counterparties added yet.
                                         </td>
                                     </tr>
                                 ) : (
-                                    parties.map((p) => (
+                                    partyList.map((p) => (
                                         <tr key={p.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-700/30">
                                             <td className="px-5 py-3 font-semibold text-slate-900 dark:text-white">
                                                 {p.name}
@@ -324,14 +385,14 @@ export default function ReferenceIndex({
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
-                                {dimensions.length === 0 ? (
+                                {dimensionList.length === 0 ? (
                                     <tr>
                                         <td colSpan={4} className="px-5 py-10 text-center text-xs text-slate-400">
                                             No departments, locations, classes, or projects configured yet.
                                         </td>
                                     </tr>
                                 ) : (
-                                    dimensions.map((d) => (
+                                    dimensionList.map((d) => (
                                         <tr key={d.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-700/30">
                                             <td className="px-5 py-3">
                                                 <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 capitalize dark:bg-slate-700 dark:text-slate-200">
@@ -369,7 +430,7 @@ export default function ReferenceIndex({
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
-                                {exchangeRates.length === 0 ? (
+                                {rateList.length === 0 ? (
                                     <tr>
                                         <td colSpan={4} className="px-5 py-10 text-center text-xs text-slate-400">
                                             No FX rates recorded yet. Add a manual rate to enable foreign-currency
@@ -377,7 +438,7 @@ export default function ReferenceIndex({
                                         </td>
                                     </tr>
                                 ) : (
-                                    exchangeRates.map((r) => (
+                                    rateList.map((r) => (
                                         <tr key={r.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-700/30">
                                             <td className="tabular-figures px-5 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
                                                 {r.effective_date}
@@ -404,7 +465,7 @@ export default function ReferenceIndex({
 
             {/* Add Party Modal */}
             <Modal open={partyModalOpen} onClose={() => setPartyModalOpen(false)} title="Add Party" size="md">
-                <form onSubmit={handleCreateParty} className="space-y-4">
+                <form onSubmit={(e) => void handleCreateParty(e)} className="space-y-4">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div>
                             <label htmlFor="party-name" className={labelClass}>
@@ -513,7 +574,7 @@ export default function ReferenceIndex({
 
             {/* Add Dimension Modal */}
             <Modal open={dimModalOpen} onClose={() => setDimModalOpen(false)} title="Add Dimension" size="sm">
-                <form onSubmit={handleCreateDimension} className="space-y-4">
+                <form onSubmit={(e) => void handleCreateDimension(e)} className="space-y-4">
                     <div>
                         <label htmlFor="dim-type" className={labelClass}>
                             Dimension Type *
@@ -582,7 +643,7 @@ export default function ReferenceIndex({
 
             {/* Add Exchange Rate Modal */}
             <Modal open={rateModalOpen} onClose={() => setRateModalOpen(false)} title="Save Exchange Rate" size="sm">
-                <form onSubmit={handleUpsertRate} className="space-y-4">
+                <form onSubmit={(e) => void handleUpsertRate(e)} className="space-y-4">
                     <div className="grid grid-cols-2 gap-3">
                         <div>
                             <label htmlFor="fx-from" className={labelClass}>
@@ -673,7 +734,7 @@ export default function ReferenceIndex({
                         </button>
                         <button
                             type="submit"
-                            disabled={isBusy || !normalizeDecimalString(rateValue) || fromCurrency === toCurrency}
+                            disabled={isBusy || !parseStrictRateInput(rateValue) || fromCurrency === toCurrency}
                             className="cursor-pointer rounded-lg bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold text-white hover:bg-[#248f82] disabled:opacity-50"
                         >
                             {isBusy ? 'Saving…' : 'Save Rate'}
