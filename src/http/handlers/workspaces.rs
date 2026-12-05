@@ -46,6 +46,10 @@ pub struct UpdateWorkspaceSettingsInput {
     pub name: Option<String>,
     #[serde(default)]
     pub timezone: Option<String>,
+    #[serde(default)]
+    pub fiscal_year_start_month: Option<i16>,
+    #[serde(default)]
+    pub functional_currency: Option<String>,
 }
 
 #[laravel::query]
@@ -550,55 +554,124 @@ pub async fn settings(
 pub async fn update_settings(
     auth: Auth<User>,
     input: ValidRequest<UpdateWorkspaceSettingsInput>,
-) -> laravel::Result<Json<Value>> {
+) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     let current = current_workspace(input.request())?;
     user.authorize(WorkspacePolicy::manage_settings, &current.workspace)
         .await?;
 
-    let next_name = match input.name.as_deref() {
+    let next_name: Option<String> = match input.name.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.len() > 160 {
                 laravel::abort!(422, "Workspace name must be between 1 and 160 characters");
             }
-            trimmed.to_string()
+            Some(trimmed.to_string())
         }
-        None => current.workspace.name.clone(),
+        None => None,
     };
 
-    let next_timezone = match input.timezone.as_deref() {
+    let next_timezone: Option<String> = match input.timezone.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
             if !is_valid_timezone(trimmed) {
                 laravel::abort!(422, "Invalid IANA timezone: {trimmed}");
             }
-            trimmed.to_string()
+            Some(trimmed.to_string())
         }
-        None => current.workspace.timezone.clone(),
+        None => None,
+    };
+
+    let next_fiscal_year_start_month: Option<i16> = match input.fiscal_year_start_month {
+        Some(month) => {
+            if !(1..=12).contains(&month) {
+                laravel::abort!(422, "fiscal_year_start_month must be between 1 and 12");
+            }
+            Some(month)
+        }
+        None => None,
+    };
+
+    let next_currency: Option<String> = match input.functional_currency.as_deref() {
+        Some(raw) => match normalize_currency(raw) {
+            Ok(code) => Some(code),
+            Err(err) => laravel::abort!(422, "{err}"),
+        },
+        None => None,
     };
 
     let ws_id = current.workspace.id;
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
-    let updated: Workspace = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        db::query!(
-            "UPDATE workspaces
-             SET name = {next_name}, timezone = {next_timezone}, updated_at = now()
-             WHERE id = {ws_id}
-             RETURNING id, name, slug, functional_currency, timezone, fiscal_year_start_month,
-                       coa_preset, tax_id, books_closed_through, created_by, created_at, updated_at"
-        )
-        .update_returning_as()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("Workspace not found"))
-    })
-    .await?;
+    let res: laravel::Result<Workspace> =
+        with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+            let current_currency: String = db::query!(
+                "SELECT functional_currency FROM workspaces WHERE id = {ws_id} FOR UPDATE"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Workspace not found"))?;
 
-    Ok(Json(json!({ "workspace": updated })))
+            if let Some(ref requested_currency) = next_currency
+                && requested_currency != &current_currency
+            {
+                let has_journals: bool = db::query!(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM journal_headers WHERE workspace_id = {ws_id}
+                     )"
+                )
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(false);
+                if has_journals {
+                    return Err(laravel::Error::msg(
+                        "Functional currency cannot be changed after journal entries exist",
+                    ));
+                }
+            }
+
+            db::query!(
+                "UPDATE workspaces
+                 SET name = COALESCE({next_name}, name),
+                     timezone = COALESCE({next_timezone}, timezone),
+                     fiscal_year_start_month = COALESCE({next_fiscal_year_start_month}, fiscal_year_start_month),
+                     functional_currency = COALESCE({next_currency}, functional_currency),
+                     updated_at = now()
+                 WHERE id = {ws_id}
+                 RETURNING id, name, slug, functional_currency, timezone, fiscal_year_start_month,
+                           coa_preset, tax_id, books_closed_through, created_by, created_at, updated_at"
+            )
+            .update_returning_as()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Workspace not found"))
+        })
+        .await;
+
+    let updated = match res {
+        Ok(ws) => ws,
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("Functional currency cannot be changed") {
+                laravel::abort!(422, "{msg}");
+            }
+            return Err(err);
+        }
+    };
+
+    if is_inertia {
+        let location = format!("/w/{}/settings", updated.slug);
+        return Ok((
+            StatusCode::SEE_OTHER,
+            [(laravel::http::header::LOCATION, location)],
+        )
+            .into_response());
+    }
+
+    Ok(Json(json!({ "workspace": updated })).into_response())
 }
 
 pub async fn members_index(request: Request) -> laravel::Result<Json<Value>> {
