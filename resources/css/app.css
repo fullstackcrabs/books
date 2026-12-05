@@ -251,11 +251,16 @@ code {
     scrollbar-width: thin;
 }
 .scroll-x-shadow {
-    background:
-        linear-gradient(to right, var(--scroll-shadow-bg, #fff) 30%, rgba(255, 255, 255, 0)) left center,
-        linear-gradient(to left, var(--scroll-shadow-bg, #fff) 30%, rgba(255, 255, 255, 0)) right center,
-        linear-gradient(to right, rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0)) left center,
-        linear-gradient(to left, rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0)) right center;
+    background-image:
+        linear-gradient(to right, var(--scroll-shadow-bg, #fff) 30%, transparent),
+        linear-gradient(to left, var(--scroll-shadow-bg, #fff) 30%, transparent),
+        linear-gradient(to right, rgba(0, 0, 0, 0.12), transparent),
+        linear-gradient(to left, rgba(0, 0, 0, 0.12), transparent);
+    background-position:
+        left center,
+        right center,
+        left center,
+        right center;
     background-repeat: no-repeat;
     background-size:
         40px 100%,
@@ -265,7 +270,7 @@ code {
     background-attachment: local, local, scroll, scroll;
 }
 .dark .scroll-x-shadow {
-    --scroll-shadow-bg: #0f172a;
+    --scroll-shadow-bg: #1e293b;
 }
 
 /* Tabular figures for vertical scanning of money columns */

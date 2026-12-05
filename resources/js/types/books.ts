@@ -294,6 +294,8 @@ export interface JournalEntrySummary {
     party_name?: string | null;
     total_debit: string;
     total_credit: string;
+    functional_total_debit?: string;
+    functional_total_credit?: string;
     line_count: number;
     reverses_journal_id?: string | null;
     reversed_by_journal_id?: string | null;
@@ -490,6 +492,7 @@ export interface DashboardRecentTransaction {
     type: TransactionType;
     status: JournalStatus;
     amount: string;
+    foreign_amount?: string;
     currency_code: string;
 }
 

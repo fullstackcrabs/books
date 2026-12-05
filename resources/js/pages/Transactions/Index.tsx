@@ -417,10 +417,31 @@ export default function TransactionsIndex({
                                                             {STATUS_LABELS[entry.status]}
                                                         </span>
                                                     </td>
-                                                    <td className="tabular-figures px-4 py-3 text-right font-mono text-sm font-semibold text-slate-900 dark:text-white">
-                                                        {formatMoney(
-                                                            entry.total_debit,
-                                                            entry.currency_code || currency,
+                                                    <td className="tabular-figures px-4 py-3 text-right font-mono">
+                                                        {entry.currency_code &&
+                                                        entry.currency_code.toUpperCase() !== currency.toUpperCase() ? (
+                                                            <div>
+                                                                <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                                                                    {formatMoney(
+                                                                        entry.total_debit,
+                                                                        entry.currency_code,
+                                                                    )}{' '}
+                                                                    {entry.currency_code.toUpperCase()}
+                                                                </div>
+                                                                {entry.functional_total_debit && (
+                                                                    <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                                                        {formatMoney(
+                                                                            entry.functional_total_debit,
+                                                                            currency,
+                                                                        )}{' '}
+                                                                        {currency.toUpperCase()}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        ) : (
+                                                            <span className="text-sm font-semibold text-slate-900 dark:text-white">
+                                                                {formatMoney(entry.total_debit, currency)}
+                                                            </span>
                                                         )}
                                                     </td>
                                                 </tr>
@@ -461,8 +482,12 @@ export default function TransactionsIndex({
                                                             <th className="w-24 px-3 py-2 text-left">Date</th>
                                                             <th className="w-28 px-3 py-2 text-left">Entry #</th>
                                                             <th className="px-3 py-2 text-left">Description</th>
-                                                            <th className="w-32 px-3 py-2 text-right">Debit</th>
-                                                            <th className="w-32 px-3 py-2 text-right">Credit</th>
+                                                            <th className="w-32 px-3 py-2 text-right">
+                                                                Debit ({currency})
+                                                            </th>
+                                                            <th className="w-32 px-3 py-2 text-right">
+                                                                Credit ({currency})
+                                                            </th>
                                                         </tr>
                                                     </thead>
                                                     <tbody>

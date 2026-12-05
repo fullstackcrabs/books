@@ -184,10 +184,14 @@ fn serialize_journal_for_inertia(
     let is_foreign_entry = !h.currency_code.eq_ignore_ascii_case(functional_currency);
     let mut total_debit = Decimal::from(0);
     let mut total_credit = Decimal::from(0);
+    let mut functional_total_debit = Decimal::from(0);
+    let mut functional_total_credit = Decimal::from(0);
     let lines: Vec<Value> = jwl
         .lines
         .iter()
         .map(|l| {
+            functional_total_debit += l.debit.clone();
+            functional_total_credit += l.credit.clone();
             if is_foreign_entry {
                 total_debit += l.foreign_debit.clone();
                 total_credit += l.foreign_credit.clone();
@@ -238,6 +242,8 @@ fn serialize_journal_for_inertia(
         "party_name": header_party.map(|p| p.name.as_str()),
         "total_debit": total_debit,
         "total_credit": total_credit,
+        "functional_total_debit": functional_total_debit,
+        "functional_total_credit": functional_total_credit,
         "line_count": lines.len(),
         "reverses_journal_id": h.reverses_journal_id,
         "reversed_by_journal_id": h.reversed_by_journal_id,
