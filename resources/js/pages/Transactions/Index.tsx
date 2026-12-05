@@ -1,6 +1,7 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
-import { BookOpen, Layers, Plus, Search, X } from 'lucide-react';
+import { BookOpen, CalendarClock, Layers, Plus, Search, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ManageCloseModal } from '@/components/shared/ManageCloseModal';
 import {
     STATUS_BADGE_STYLES,
     STATUS_LABELS,
@@ -13,6 +14,7 @@ import { hasPositiveMoney, safeMoneyToMinorUnits } from '@/components/transactio
 import { AppLayout } from '@/layouts/AppLayout';
 import { formatMoney, getCurrencyMeta, minorUnitsToMoney } from '@/lib/money';
 import {
+    canClosePeriod,
     canDraftJournals,
     workspacePath,
     type AccountItem,
@@ -44,8 +46,10 @@ export default function TransactionsIndex({
     const slug = workspace?.slug ?? 'default';
     const currency = workspace?.functional_currency ?? 'PHP';
     const canDraft = canDraftJournals(workspace?.role);
+    const allowClosePeriod = canClosePeriod(workspace?.role);
 
     const [viewMode, setViewMode] = useState<'ledger' | 'general_ledger'>(initialView);
+    const [closeModalOpen, setCloseModalOpen] = useState(false);
     const [search, setSearch] = useState('');
     const [statusFilter, setStatusFilter] = useState<JournalStatus | 'all'>('all');
     const [typeFilter, setTypeFilter] = useState<TransactionType | 'all'>('all');
@@ -217,6 +221,17 @@ export default function TransactionsIndex({
                                     General Ledger
                                 </button>
                             </div>
+
+                            {allowClosePeriod && (
+                                <button
+                                    type="button"
+                                    onClick={() => setCloseModalOpen(true)}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                    <CalendarClock className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    Period Lock
+                                </button>
+                            )}
 
                             {canDraft ? (
                                 <Link
@@ -490,6 +505,8 @@ export default function TransactionsIndex({
                     </div>
                 </div>
             </div>
+
+            <ManageCloseModal open={closeModalOpen} onClose={() => setCloseModalOpen(false)} />
         </AppLayout>
     );
 }

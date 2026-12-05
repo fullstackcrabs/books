@@ -296,6 +296,66 @@ export interface JournalEntryDetail extends JournalEntrySummary {
     lines: JournalLineItem[];
 }
 
+export type ReconciliationStatus = 'in_progress' | 'completed' | 'cancelled';
+
+export interface StatementLineItem {
+    id: string;
+    reconciliation_id: string;
+    transaction_date: string;
+    description: string;
+    reference?: string | null;
+    amount: string;
+    external_id?: string | null;
+    status?: 'unmatched' | 'matched' | 'ignored' | (string & {});
+}
+
+export interface ReconciliationMatchItem {
+    id: string;
+    reconciliation_id: string;
+    statement_line_id: string;
+    journal_line_id: string;
+    matched_amount: string;
+    matched_by?: string | null;
+    created_at?: string;
+}
+
+export interface ReconciliationLedgerLine {
+    journal_line_id: string;
+    journal_id: string;
+    entry_number: string;
+    entry_date: string;
+    description: string;
+    reference?: string | null;
+    party_name?: string | null;
+    debit: string;
+    credit: string;
+    signed_amount: string;
+}
+
+export interface ReconciliationSummary {
+    id: string;
+    financial_account_id: string;
+    financial_account_name: string;
+    account_kind: string;
+    currency_code: string;
+    statement_start_date: string;
+    statement_end_date: string;
+    statement_ending_balance: string;
+    cleared_balance?: string;
+    difference?: string;
+    status: ReconciliationStatus;
+    matched_count?: number;
+    statement_line_count?: number;
+    completed_at?: string | null;
+}
+
+export interface ReconciliationDetail extends ReconciliationSummary {
+    opening_balance: string;
+    statement_lines: StatementLineItem[];
+    ledger_lines: ReconciliationLedgerLine[];
+    matches: ReconciliationMatchItem[];
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;
@@ -307,6 +367,14 @@ export function canManageWorkspace(role: WorkspaceRole | undefined): boolean {
 
 export function canClosePeriod(role: WorkspaceRole | undefined): boolean {
     return role === 'owner' || role === 'admin' || role === 'accountant';
+}
+
+export function canReopenPeriod(role: WorkspaceRole | undefined): boolean {
+    return role === 'owner';
+}
+
+export function canReconcile(role: WorkspaceRole | undefined): boolean {
+    return role === 'owner' || role === 'admin' || role === 'accountant' || role === 'bookkeeper';
 }
 
 export function canPostJournals(role: WorkspaceRole | undefined): boolean {
