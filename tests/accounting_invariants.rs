@@ -92,6 +92,68 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
             .unwrap_or(0);
     assert_eq!(demo_ws_count, 2);
 
+    // Verify enriched demo data for both workspaces (posted entries, draft, linked accounts,
+    // finalized + in-progress reconciliations, closed October period, and non-zero PH VAT/EWT)
+    for (slug, expected_posted) in [("manila-trading", 13_i64), ("pacific-digital", 9_i64)] {
+        let ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = {slug}")
+            .scalar()
+            .await?
+            .expect("demo workspace exists");
+        let closed_through: Option<Date> = db::query!("SELECT books_closed_through FROM workspaces WHERE id = {ws_id}")
+            .scalar()
+            .await?
+            .flatten();
+        assert_eq!(closed_through, Some(Date::new(2026, 10, 31).expect("valid date")));
+
+        let posted_count: i64 =
+            db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id} AND status = 'posted'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(posted_count, expected_posted, "posted count for {slug}");
+
+        let draft_count: i64 =
+            db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id} AND status = 'draft'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(draft_count, 1, "draft count for {slug}");
+
+        let fa_count: i64 = db::query!("SELECT COUNT(*) FROM financial_accounts WHERE workspace_id = {ws_id}")
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0);
+        assert_eq!(fa_count, 2, "financial account count for {slug}");
+
+        let finalized_recs: i64 =
+            db::query!("SELECT COUNT(*) FROM reconciliations WHERE workspace_id = {ws_id} AND status = 'completed'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        let in_progress_recs: i64 =
+            db::query!("SELECT COUNT(*) FROM reconciliations WHERE workspace_id = {ws_id} AND status = 'in_progress'")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(finalized_recs, 1, "finalized rec count for {slug}");
+        assert_eq!(in_progress_recs, 1, "in_progress rec count for {slug}");
+    }
+
+    let ph_ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = 'manila-trading'")
+        .scalar()
+        .await?
+        .expect("manila-trading exists");
+    let tax = app::accounting::TaxExportService::tax_summary(
+        ph_ws_id,
+        Date::new(2026, 12, 1).expect("valid date"),
+        Date::new(2026, 12, 6).expect("valid date"),
+    )
+    .await?;
+    assert!(tax.output_vat_total > Decimal::from(0_i64));
+    assert!(tax.input_vat_total > Decimal::from(0_i64));
+    assert!(tax.ewt_payable_total > Decimal::from(0_i64));
+    assert!(!tax.tax_code_aggregates.is_empty());
+
     Ok(())
 }
 
