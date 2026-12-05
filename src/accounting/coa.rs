@@ -599,6 +599,7 @@ struct ExistingAccountRow {
     name: String,
     account_type: String,
     subtype: Option<String>,
+    is_active: bool,
 }
 
 #[derive(Debug, Clone, laravel::db::FromRow)]
@@ -660,7 +661,7 @@ async fn build_preset_plan(
     }
 
     let existing_accounts: Vec<ExistingAccountRow> = db::query!(
-        "SELECT id, account_number, name, account_type, subtype
+        "SELECT id, account_number, name, account_type, subtype, is_active
          FROM accounts
          WHERE workspace_id = {workspace_id}
          ORDER BY account_number ASC"
@@ -682,9 +683,11 @@ async fn build_preset_plan(
         .collect();
     let mut by_name_and_type: HashMap<(String, &str), &ExistingAccountRow> = HashMap::new();
     for acc in &existing_accounts {
-        by_name_and_type
-            .entry((acc.name.to_lowercase(), acc.account_type.as_str()))
-            .or_insert(acc);
+        if acc.is_active {
+            by_name_and_type
+                .entry((acc.name.to_lowercase(), acc.account_type.as_str()))
+                .or_insert(acc);
+        }
     }
 
     let mut used_numbers: HashSet<String> = existing_accounts.iter().map(|a| a.account_number.clone()).collect();
