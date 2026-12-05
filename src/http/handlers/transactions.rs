@@ -63,8 +63,7 @@ pub struct CreateTransactionPayload {
     pub lines: Vec<TransactionLinePayload>,
 }
 
-#[derive(Deserialize, Validate)]
-#[validate(authenticated)]
+#[derive(Deserialize)]
 pub struct UpdateTransactionPayload {
     #[serde(default)]
     pub entry_date: Option<String>,
@@ -205,12 +204,17 @@ pub async fn store(
 pub async fn update(
     auth: Auth<User>,
     Params(WorkspaceTransactionParam { id, .. }): Params<WorkspaceTransactionParam>,
-    input: ValidRequest<UpdateTransactionPayload>,
+    request: Request,
 ) -> laravel::Result<Json<Value>> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
-    let current = current_workspace(input.request())?;
+    let current = current_workspace(&request)?;
+    let raw: Value = request.json()?;
+    let input: UpdateTransactionPayload = match serde_json::from_value(raw) {
+        Ok(parsed) => parsed,
+        Err(e) => laravel::abort!(422, "Invalid transaction update payload: {e}"),
+    };
     let ws_id = current.workspace.id;
     let func_ccy = current.workspace.functional_currency.clone();
     let actor_id = user.id as i64;
@@ -224,6 +228,18 @@ pub async fn update(
     if current_status == "posted" {
         user.authorize(WorkspacePolicy::post_journals, &current.workspace)
             .await?;
+        if input.entry_date.is_some()
+            || input.description.is_some()
+            || input.currency_code.is_some()
+            || input.exchange_rate.is_some()
+            || input.party_id.is_some()
+            || input.lines.is_some()
+        {
+            laravel::abort!(
+                422,
+                "Posted journal financial fields are immutable; use amend-by-reversal"
+            );
+        }
         let meta_input = UpdatePostedMetadataInput {
             reference: input.reference.clone(),
             line_updates: input.line_updates.clone().unwrap_or_default(),

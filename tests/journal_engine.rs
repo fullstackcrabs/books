@@ -254,8 +254,7 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
                 line_updates: vec![PostedLineMetadataUpdate {
                     line_id: fx_posted.lines[0].id,
                     description: Some("Updated deposit note".into()),
-                    dimension_id: Some(dim_id),
-                    clear_dimension: false,
+                    dimension_id: Some(Some(dim_id)),
                 }],
             },
         )
@@ -283,7 +282,6 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
                     line_id: first_line_id,
                     description: Some("Second note".into()),
                     dimension_id: None,
-                    clear_dimension: false,
                 }],
             },
         )
@@ -293,6 +291,29 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
     assert!(
         desc_only.lines.iter().all(|l| l.dimension_id == Some(dim_id)),
         "Description-only posted metadata edit must not erase existing dimensions"
+    );
+
+    // Explicit `dimension_id: null` clears the dimension across sibling lines on pay_in
+    let parsed_clear: PostedLineMetadataUpdate =
+        serde_json::from_value(json!({ "line_id": first_line_id, "dimension_id": null }))
+            .expect("deserialize explicit null");
+    assert_eq!(parsed_clear.dimension_id, Some(None));
+    let cleared = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::update_posted_metadata(
+            ws_id,
+            owner_id,
+            posted_id,
+            UpdatePostedMetadataInput {
+                reference: None,
+                line_updates: vec![parsed_clear],
+            },
+        )
+        .await
+    })
+    .await?;
+    assert!(
+        cleared.lines.iter().all(|l| l.dimension_id.is_none()),
+        "Explicit dimension_id: null must clear posted dimension"
     );
 
     // Transfer to an expense account must be rejected
@@ -758,6 +779,17 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         acct_ref_only.json()["transaction"]["header"]["reference"],
         "REF-ONLY-OK"
     );
+
+    // Mixed financial + metadata edit on a posted journal must be rejected with 422, not silently dropped
+    let acct_mixed_posted = app
+        .put(format!("/w/phase2-http/transactions/{draft_id}"))
+        .with_cookies_from(&acct_reg)
+        .json(json!({
+            "reference": "SHOULD-NOT-SAVE",
+            "entry_date": "2026-12-06"
+        }))
+        .await;
+    acct_mixed_posted.assert_status(422);
 
     let acct_close = app
         .post("/w/phase2-http/periods/close")

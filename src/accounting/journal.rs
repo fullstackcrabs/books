@@ -97,15 +97,21 @@ pub struct UpdateDraftInput {
     pub lines: Vec<JournalLineInput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, laravel::validation::Validate)]
+fn deserialize_optional_nullable_uuid<'de, D>(deserializer: D) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Uuid>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PostedLineMetadataUpdate {
     pub line_id: Uuid,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
-    pub dimension_id: Option<Uuid>,
-    #[serde(default)]
-    pub clear_dimension: bool,
+    /// `None` = omitted (preserve existing), `Some(None)` = explicit `null` (clear), `Some(Some(id))` = set.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_uuid")]
+    pub dimension_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,7 +606,11 @@ impl JournalService {
 
         PeriodCloseService::assert_date_open(workspace_id, existing.entry_date).await?;
 
-        let dim_ids: HashSet<Uuid> = input.line_updates.iter().filter_map(|u| u.dimension_id).collect();
+        let dim_ids: HashSet<Uuid> = input
+            .line_updates
+            .iter()
+            .filter_map(|u| u.dimension_id.flatten())
+            .collect();
         for dim_id in dim_ids {
             let exists: Option<i64> =
                 db::query!("SELECT 1::BIGINT FROM dimensions WHERE workspace_id = {workspace_id} AND id = {dim_id}")
@@ -638,12 +648,8 @@ impl JournalService {
         for line_upd in &input.line_updates {
             let line_id = line_upd.line_id;
             let desc = line_upd.description.clone();
-            let update_dim = line_upd.dimension_id.is_some() || line_upd.clear_dimension;
-            let dim_id = if line_upd.clear_dimension {
-                None
-            } else {
-                line_upd.dimension_id
-            };
+            let update_dim = line_upd.dimension_id.is_some();
+            let dim_id = line_upd.dimension_id.flatten();
 
             let updated = if update_dim {
                 db::query!(
