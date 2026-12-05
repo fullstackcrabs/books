@@ -7,6 +7,8 @@ interface StatementLinesListProps {
     lines: StatementLineItem[];
     matches: ReconciliationMatchItem[];
     currency: string;
+    totalCount?: number;
+    matchedCount?: number;
     selectedStatementId: string | null;
     hoveredStatementLineId?: string | null;
     hoveredMatchId: string | null;
@@ -22,6 +24,8 @@ export function StatementLinesList({
     lines,
     matches,
     currency,
+    totalCount,
+    matchedCount,
     selectedStatementId,
     hoveredStatementLineId = null,
     hoveredMatchId,
@@ -37,6 +41,8 @@ export function StatementLinesList({
     for (const m of matches) {
         matchByStatementId.set(m.statement_line_id, m);
     }
+    const denominator = totalCount ?? lines.length;
+    const numerator = matchedCount ?? matchByStatementId.size;
 
     return (
         <div className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
@@ -45,13 +51,15 @@ export function StatementLinesList({
                     Bank Statement Lines
                 </span>
                 <span className="tabular-figures text-xs text-slate-500 dark:text-slate-400">
-                    {matchByStatementId.size} / {lines.length} matched
+                    {numerator} / {denominator} matched
                 </span>
             </div>
 
             {lines.length === 0 ? (
                 <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                    No statement lines imported yet. Upload a CSV bank statement to begin matching.
+                    {denominator > 0
+                        ? 'No statement lines match the current filter.'
+                        : 'No statement lines imported yet. Upload a CSV bank statement to begin matching.'}
                 </div>
             ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-700/60">

@@ -7,6 +7,7 @@ interface LedgerTransactionsListProps {
     lines: ReconciliationLedgerLine[];
     matches: ReconciliationMatchItem[];
     currency: string;
+    totalCount?: number;
     selectedStatementId: string | null;
     hoveredMatchId: string | null;
     readOnly: boolean;
@@ -19,6 +20,7 @@ export function LedgerTransactionsList({
     lines,
     matches,
     currency,
+    totalCount,
     selectedStatementId,
     hoveredMatchId,
     readOnly,
@@ -31,6 +33,7 @@ export function LedgerTransactionsList({
     for (const m of matches) {
         matchByLedgerId.set(m.journal_line_id, m);
     }
+    const denominator = totalCount ?? lines.length;
 
     return (
         <div className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
@@ -39,13 +42,15 @@ export function LedgerTransactionsList({
                     Journal Entries
                 </span>
                 <span className="tabular-figures text-xs text-slate-500 dark:text-slate-400">
-                    {matchByLedgerId.size} / {lines.length} matched
+                    {matchByLedgerId.size} / {denominator} matched
                 </span>
             </div>
 
             {lines.length === 0 ? (
                 <div className="px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
-                    No posted ledger lines found for this account in the selected statement window.
+                    {denominator > 0
+                        ? 'No journal entries match the current filter.'
+                        : 'No posted ledger lines found for this account in the selected statement window.'}
                 </div>
             ) : (
                 <div className="divide-y divide-slate-100 dark:divide-slate-700/60">

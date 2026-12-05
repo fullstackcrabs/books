@@ -308,6 +308,16 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         return boundingBoxes.filter((b) => visibleIds.has(b.statementLineId));
     }, [boundingBoxes, filteredStatementLines]);
 
+    const unboxedStatementLines = useMemo(
+        () => reconciliation.statement_lines.filter((line) => !boxedStatementIds.has(line.id)),
+        [reconciliation.statement_lines, boxedStatementIds],
+    );
+
+    const unboxedMatchedCount = useMemo(
+        () => unboxedStatementLines.filter((line) => matchedStatementIds.has(line.id)).length,
+        [unboxedStatementLines, matchedStatementIds],
+    );
+
     const unboxedFilteredStatementLines = useMemo(
         () => filteredStatementLines.filter((line) => !boxedStatementIds.has(line.id)),
         [filteredStatementLines, boxedStatementIds],
@@ -696,6 +706,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                         lines={filteredLedgerLines}
                                         matches={reconciliation.matches}
                                         currency={currency}
+                                        totalCount={reconciliation.ledger_lines.length}
                                         selectedStatementId={
                                             selectedStatementLine?.status === 'ignored' ? null : selectedStatementId
                                         }
@@ -713,6 +724,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                             lines={unboxedFilteredStatementLines}
                                             matches={reconciliation.matches}
                                             currency={currency}
+                                            totalCount={unboxedStatementLines.length}
+                                            matchedCount={unboxedMatchedCount}
                                             selectedStatementId={selectedStatementId}
                                             hoveredStatementLineId={activeStatementLineId}
                                             hoveredMatchId={hoveredMatchId}
@@ -745,6 +758,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                         lines={filteredStatementLines}
                                         matches={reconciliation.matches}
                                         currency={currency}
+                                        totalCount={reconciliation.statement_lines.length}
                                         selectedStatementId={selectedStatementId}
                                         hoveredStatementLineId={activeStatementLineId}
                                         hoveredMatchId={hoveredMatchId}
@@ -765,6 +779,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                         lines={filteredLedgerLines}
                                         matches={reconciliation.matches}
                                         currency={currency}
+                                        totalCount={reconciliation.ledger_lines.length}
                                         selectedStatementId={selectedStatementId}
                                         hoveredMatchId={hoveredMatchId}
                                         readOnly={readOnly}
