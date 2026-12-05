@@ -14,62 +14,83 @@ pub async fn database() -> laravel::Result<()> {
 }
 
 pub async fn seed_demo_workspaces() -> laravel::Result<()> {
-    let owner_id = ensure_demo_user("Demo Owner", "demo@books.local", "password").await?;
+    let app_env = std::env::var("APP_ENV").unwrap_or_else(|_| "local".to_string());
+    if app_env.eq_ignore_ascii_case("production") {
+        return Err(laravel::Error::msg(
+            "Refusing to run demo workspace seeder in production environment",
+        ));
+    }
 
-    let ph_ws_id = ensure_workspace("Manila Trading Co.", "manila-trading", "PHP", "Asia/Manila", owner_id).await?;
+    let demo_password = std::env::var("DEMO_SEED_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("demo-{}", str::uuid()));
+    let owner_id = ensure_demo_user("Demo Owner", "demo@books.local", &demo_password).await?;
 
-    apply_coa_preset(ph_ws_id, "PHP", CoaPreset::PhilippinesSmb).await?;
-    seed_ph_bir_tax_codes(ph_ws_id).await?;
+    let rate_date =
+        Date::new(2026, 12, 1).map_err(|e| laravel::Error::msg(format!("invalid seed date: {e}")))?;
 
-    let rate_date = Date::new(2026, 12, 1).map_err(|e| laravel::Error::msg(format!("invalid seed date: {e}")))?;
-    let usd_to_php = Decimal::from_str("58.50000000").map_err(|e| laravel::Error::msg(e.to_string()))?;
-    ExchangeRateService::upsert_rate(ph_ws_id, "USD", "PHP", usd_to_php, rate_date, "bsp_reference").await?;
+    if let Some(ph_ws_id) =
+        ensure_demo_workspace("Manila Trading Co.", "manila-trading", "PHP", "Asia/Manila", owner_id)
+            .await?
+    {
+        apply_coa_preset(ph_ws_id, "PHP", CoaPreset::PhilippinesSmb).await?;
+        seed_ph_bir_tax_codes(ph_ws_id).await?;
 
-    seed_balanced_demo_journal(
-        ph_ws_id,
-        owner_id,
-        "JE-2026-000001",
-        rate_date,
-        "pay_in",
-        "Export consulting invoice collected in USD",
-        "USD",
-        "10200",
-        "40200",
-        "58500.00000000",
-        "1000.00000000",
-        "58.50000000",
-    )
-    .await?;
+        let usd_to_php =
+            Decimal::from_str("58.50000000").map_err(|e| laravel::Error::msg(e.to_string()))?;
+        ExchangeRateService::upsert_rate(ph_ws_id, "USD", "PHP", usd_to_php, rate_date, "bsp_reference")
+            .await?;
 
-    let usd_ws_id = ensure_workspace(
+        seed_balanced_demo_journal(
+            ph_ws_id,
+            owner_id,
+            "JE-2026-000001",
+            rate_date,
+            "pay_in",
+            "Export consulting invoice collected in USD",
+            "USD",
+            "10200",
+            "40200",
+            "58500.00000000",
+            "1000.00000000",
+            "58.50000000",
+        )
+        .await?;
+    }
+
+    if let Some(usd_ws_id) = ensure_demo_workspace(
         "Pacific Digital LLC",
         "pacific-digital",
         "USD",
         "America/Los_Angeles",
         owner_id,
     )
-    .await?;
+    .await?
+    {
+        apply_coa_preset(usd_ws_id, "USD", CoaPreset::GeneralSmallBusiness).await?;
 
-    apply_coa_preset(usd_ws_id, "USD", CoaPreset::GeneralSmallBusiness).await?;
+        let php_to_usd =
+            Decimal::from_str("0.01709402").map_err(|e| laravel::Error::msg(e.to_string()))?;
+        ExchangeRateService::upsert_rate(usd_ws_id, "PHP", "USD", php_to_usd, rate_date, "manual")
+            .await?;
 
-    let php_to_usd = Decimal::from_str("0.01709402").map_err(|e| laravel::Error::msg(e.to_string()))?;
-    ExchangeRateService::upsert_rate(usd_ws_id, "PHP", "USD", php_to_usd, rate_date, "manual").await?;
-
-    seed_balanced_demo_journal(
-        usd_ws_id,
-        owner_id,
-        "JE-2026-000001",
-        rate_date,
-        "pay_in",
-        "Initial SaaS subscription revenue",
-        "USD",
-        "10200",
-        "40100",
-        "2500.00000000",
-        "2500.00000000",
-        "1.00000000",
-    )
-    .await?;
+        seed_balanced_demo_journal(
+            usd_ws_id,
+            owner_id,
+            "JE-2026-000001",
+            rate_date,
+            "pay_in",
+            "Initial SaaS subscription revenue",
+            "USD",
+            "10200",
+            "40100",
+            "2500.00000000",
+            "2500.00000000",
+            "1.00000000",
+        )
+        .await?;
+    }
 
     Ok(())
 }
@@ -95,18 +116,32 @@ async fn ensure_demo_user(name: &str, email: &str, password: &str) -> laravel::R
     Ok(id)
 }
 
-async fn ensure_workspace(
+#[derive(db::FromRow)]
+struct ExistingWorkspaceRow {
+    id: Uuid,
+    created_by: Option<i64>,
+}
+
+/// Creates the demo workspace or returns it ONLY if it already belongs to `owner_user_id`.
+/// If a real user owns a workspace with the same slug, returns `Ok(None)` so demo entries
+/// are never written into real books.
+async fn ensure_demo_workspace(
     name: &str,
     slug: &str,
     functional_currency: &str,
     timezone: &str,
     owner_user_id: i64,
-) -> laravel::Result<Uuid> {
-    if let Some(id) = db::query!("SELECT id FROM workspaces WHERE slug = {slug}")
-        .scalar::<Uuid>()
-        .await?
+) -> laravel::Result<Option<Uuid>> {
+    if let Some(existing) = db::query!(
+        "SELECT id, created_by FROM workspaces WHERE slug = {slug}"
+    )
+    .select_one_as::<ExistingWorkspaceRow>()
+    .await?
     {
-        return Ok(id);
+        if existing.created_by == Some(owner_user_id) {
+            return Ok(Some(existing.id));
+        }
+        return Ok(None);
     }
 
     let ws_id = str::uuid();
@@ -126,7 +161,7 @@ async fn ensure_workspace(
     .insert()
     .await?;
 
-    Ok(ws_id)
+    Ok(Some(ws_id))
 }
 
 #[allow(clippy::too_many_arguments)]
