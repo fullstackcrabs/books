@@ -1361,6 +1361,24 @@ async fn ensure_reconciliation_with_matches(
     .scalar::<Uuid>()
     .await?
     {
+        for (raw_line, (bbox, page)) in raw_lines.iter().zip(line_boxes.iter()) {
+            let bbox_json = serde_json::json!(bbox);
+            let page_val = *page;
+            if let Some(ext_id) = raw_line.external_id.as_deref() {
+                db::query!(
+                    "UPDATE statement_lines
+                     SET bbox = COALESCE(bbox, {bbox_json}),
+                         page = COALESCE(page, {page_val}),
+                         updated_at = now()
+                     WHERE workspace_id = {workspace_id}
+                       AND reconciliation_id = {existing_id}
+                       AND external_id = {ext_id}
+                       AND (bbox IS NULL OR page IS NULL)"
+                )
+                .update()
+                .await?;
+            }
+        }
         for (page_idx, svg_bytes) in rendered_pages.into_iter().enumerate() {
             ReconciliationService::upsert_statement_page(
                 workspace_id,

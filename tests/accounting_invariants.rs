@@ -81,10 +81,14 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
     let unmapped = CategoryResolver::resolve(ws_id, "core", "nonexistent_key", &["expense"]).await;
     assert!(unmapped.is_err());
 
-    // Demo seeder is idempotent and seeds both PHP and USD workspaces (even after 24h idempotency_keys expiry)
+    // Demo seeder is idempotent and seeds both PHP and USD workspaces (even after 24h operation_idempotency
+    // expiry or when upgrading preexisting statement lines whose bbox/page coordinates were NULL)
     seed_demo_workspaces().await?;
     seed_demo_workspaces().await?;
     db::query!("DELETE FROM operation_idempotency").delete().await?;
+    db::query!("UPDATE statement_lines SET bbox = NULL, page = NULL")
+        .update()
+        .await?;
     seed_demo_workspaces().await?;
 
     let demo_ws_count: i64 =
