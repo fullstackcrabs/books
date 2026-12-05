@@ -56,6 +56,10 @@ pub struct TransactionLinePayload {
     #[serde(default)]
     pub credit: Option<String>,
     #[serde(default)]
+    pub foreign_debit: Option<String>,
+    #[serde(default)]
+    pub foreign_credit: Option<String>,
+    #[serde(default)]
     pub party_id: Option<Uuid>,
     #[serde(default)]
     pub tax_code_id: Option<Uuid>,
@@ -170,19 +174,27 @@ async fn load_transaction_form_options(
 
 fn serialize_journal_for_inertia(
     jwl: &JournalWithLines,
+    functional_currency: &str,
     accounts_by_id: &HashMap<Uuid, &Account>,
     parties_by_id: &HashMap<Uuid, &Party>,
     tax_codes_by_id: &HashMap<Uuid, &TaxCode>,
     dimensions_by_id: &HashMap<Uuid, &Dimension>,
 ) -> Value {
+    let h = &jwl.header;
+    let is_foreign_entry = !h.currency_code.eq_ignore_ascii_case(functional_currency);
     let mut total_debit = Decimal::from(0);
     let mut total_credit = Decimal::from(0);
     let lines: Vec<Value> = jwl
         .lines
         .iter()
         .map(|l| {
-            total_debit += l.debit.clone();
-            total_credit += l.credit.clone();
+            if is_foreign_entry {
+                total_debit += l.foreign_debit.clone();
+                total_credit += l.foreign_credit.clone();
+            } else {
+                total_debit += l.debit.clone();
+                total_credit += l.credit.clone();
+            }
             let acct = accounts_by_id.get(&l.account_id);
             let party = l.party_id.and_then(|id| parties_by_id.get(&id));
             let tc = l.tax_code_id.and_then(|id| tax_codes_by_id.get(&id));
@@ -284,6 +296,7 @@ pub async fn index(
         let parties_by_id: HashMap<Uuid, &Party> = parties.iter().map(|p| (p.id, p)).collect();
         let tax_codes_by_id: HashMap<Uuid, &TaxCode> = tax_codes.iter().map(|t| (t.id, t)).collect();
         let dimensions_by_id: HashMap<Uuid, &Dimension> = dimensions.iter().map(|d| (d.id, d)).collect();
+        let func_ccy = current.workspace.functional_currency.as_str();
         let entries: Vec<Value> = journals
             .into_iter()
             .map(|header| {
@@ -291,6 +304,7 @@ pub async fn index(
                 let jwl = JournalWithLines { header, lines };
                 serialize_journal_for_inertia(
                     &jwl,
+                    func_ccy,
                     &accounts_by_id,
                     &parties_by_id,
                     &tax_codes_by_id,
@@ -406,6 +420,7 @@ pub async fn show(
         let dimensions_by_id: HashMap<Uuid, &Dimension> = dimensions.iter().map(|d| (d.id, d)).collect();
         let entry = serialize_journal_for_inertia(
             &journal,
+            &current.workspace.functional_currency,
             &accounts_by_id,
             &parties_by_id,
             &tax_codes_by_id,
@@ -466,11 +481,12 @@ pub async fn batch(
             Err(e) => laravel::abort!(422, "{e}"),
         };
         let exchange_rate = parse_optional_decimal(entry.exchange_rate.as_deref())?;
-        let lines = parse_lines(&entry.lines)?;
         let currency_code = entry
             .currency_code
             .clone()
             .unwrap_or_else(|| current.workspace.functional_currency.clone());
+        let is_foreign = !currency_code.eq_ignore_ascii_case(&current.workspace.functional_currency);
+        let lines = parse_lines(&entry.lines, is_foreign)?;
         parsed.push((
             CreateJournalInput {
                 entry_date,
@@ -529,11 +545,12 @@ pub async fn store(
         Err(e) => laravel::abort!(422, "{e}"),
     };
     let exchange_rate = parse_optional_decimal(input.exchange_rate.as_deref())?;
-    let lines = parse_lines(&input.lines)?;
     let currency_code = input
         .currency_code
         .clone()
         .unwrap_or_else(|| current.workspace.functional_currency.clone());
+    let is_foreign = !currency_code.eq_ignore_ascii_case(&current.workspace.functional_currency);
+    let lines = parse_lines(&input.lines, is_foreign)?;
 
     let create_input = CreateJournalInput {
         entry_date,
@@ -629,17 +646,19 @@ pub async fn update(
         laravel::abort!(422, "lines are required to update a draft transaction");
     };
 
+    let draft_currency = input
+        .currency_code
+        .clone()
+        .unwrap_or_else(|| current.workspace.functional_currency.clone());
+    let is_foreign = !draft_currency.eq_ignore_ascii_case(&current.workspace.functional_currency);
     let draft_input = UpdateDraftInput {
         entry_date: parse_date(raw_date)?,
         description: description.clone(),
         reference: input.reference.clone(),
-        currency_code: input
-            .currency_code
-            .clone()
-            .unwrap_or_else(|| current.workspace.functional_currency.clone()),
+        currency_code: draft_currency,
         exchange_rate: parse_optional_decimal(input.exchange_rate.as_deref())?,
         party_id: input.party_id,
-        lines: parse_lines(raw_lines)?,
+        lines: parse_lines(raw_lines, is_foreign)?,
     };
 
     let res = with_workspace_context(ws_id, Some(actor_id), current.role, async move |_ctx| {
@@ -739,19 +758,21 @@ pub async fn amend(
                 Ok(k) => k,
                 Err(e) => laravel::abort!(422, "{e}"),
             };
+            let rep_currency = rep
+                .currency_code
+                .clone()
+                .unwrap_or_else(|| current.workspace.functional_currency.clone());
+            let is_foreign = !rep_currency.eq_ignore_ascii_case(&current.workspace.functional_currency);
             Some(CreateJournalInput {
                 entry_date: parse_date(&rep.entry_date)?,
                 transaction_type: tx_type,
                 description: rep.description.clone(),
                 reference: rep.reference.clone(),
-                currency_code: rep
-                    .currency_code
-                    .clone()
-                    .unwrap_or_else(|| current.workspace.functional_currency.clone()),
+                currency_code: rep_currency,
                 exchange_rate: parse_optional_decimal(rep.exchange_rate.as_deref())?,
                 party_id: rep.party_id,
                 idempotency_key: None,
-                lines: parse_lines(&rep.lines)?,
+                lines: parse_lines(&rep.lines, is_foreign)?,
             })
         }
         None => None,
@@ -793,18 +814,34 @@ fn parse_optional_decimal(raw: Option<&str>) -> laravel::Result<Option<laravel::
     }
 }
 
-fn parse_lines(raw_lines: &[TransactionLinePayload]) -> laravel::Result<Vec<JournalLineInput>> {
+fn parse_lines(
+    raw_lines: &[TransactionLinePayload],
+    is_foreign: bool,
+) -> laravel::Result<Vec<JournalLineInput>> {
     let zero = laravel::numeric::Decimal::from(0_i64);
     let mut out = Vec::with_capacity(raw_lines.len());
     for l in raw_lines {
-        let debit = match l.debit.as_deref() {
+        let has_foreign = is_foreign
+            && (l.foreign_debit.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || l.foreign_credit.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        let debit_src = if has_foreign {
+            l.foreign_debit.as_deref()
+        } else {
+            l.debit.as_deref()
+        };
+        let credit_src = if has_foreign {
+            l.foreign_credit.as_deref()
+        } else {
+            l.credit.as_deref()
+        };
+        let debit = match debit_src {
             Some(s) if !s.trim().is_empty() => match parse_strict_decimal(s) {
                 Ok(d) => d,
                 Err(e) => laravel::abort!(422, "{e}"),
             },
             _ => zero.clone(),
         };
-        let credit = match l.credit.as_deref() {
+        let credit = match credit_src {
             Some(s) if !s.trim().is_empty() => match parse_strict_decimal(s) {
                 Ok(d) => d,
                 Err(e) => laravel::abort!(422, "{e}"),
