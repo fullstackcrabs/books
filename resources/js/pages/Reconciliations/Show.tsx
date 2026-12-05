@@ -1,5 +1,5 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
-import { ArrowLeft, CheckCircle2, Lock, Search, Upload } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Lock, RotateCcw, Search, Upload } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
     canPairLines,
@@ -13,10 +13,19 @@ import { LedgerTransactionsList } from '@/components/reconciliations/LedgerTrans
 import { ReconSummary } from '@/components/reconciliations/ReconSummary';
 import { StatementLinesList } from '@/components/reconciliations/StatementLinesList';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
+import { inputClass, labelClass } from '@/components/transactions/constants';
+import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/Toast';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
-import { canReconcile, workspacePath, type ReconciliationDetail, type SharedProps } from '@/types/books';
+import { getCsrfHeaders } from '@/lib/csrf';
+import {
+    canClosePeriod,
+    canReconcile,
+    workspacePath,
+    type ReconciliationDetail,
+    type SharedProps,
+} from '@/types/books';
 
 interface ReconciliationsShowProps {
     reconciliation: ReconciliationDetail;
@@ -29,6 +38,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     const slug = workspace?.slug ?? 'default';
     const currency = reconciliation.currency_code || workspace?.functional_currency || 'PHP';
     const allowReconcile = canReconcile(workspace?.role);
+    const allowReopen = canClosePeriod(workspace?.role);
     const readOnly = !allowReconcile || reconciliation.status !== 'in_progress';
 
     const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null);
@@ -37,6 +47,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     const [matchFilter, setMatchFilter] = useState<'all' | 'unmatched' | 'matched'>('all');
     const [importOpen, setImportOpen] = useState(false);
     const [finalizeOpen, setFinalizeOpen] = useState(false);
+    const [reopenOpen, setReopenOpen] = useState(false);
+    const [reopenReason, setReopenReason] = useState('');
     const [isBusy, setIsBusy] = useState(false);
 
     useWorkspaceRealtime({
@@ -103,7 +115,22 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         });
     }, [reconciliation.ledger_lines, matchedLedgerIds, matchFilter, search]);
 
-    const handleMatchWithSelected = (journalLineId: string) => {
+    const jsonMutation = async (url: string, method: 'POST' | 'DELETE', body?: unknown) => {
+        const res = await fetch(url, {
+            method,
+            credentials: 'same-origin',
+            headers: {
+                Accept: 'application/json',
+                ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+                ...getCsrfHeaders(),
+            },
+            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        router.reload({ preserveUrl: true });
+    };
+
+    const handleMatchWithSelected = async (journalLineId: string) => {
         if (readOnly || !selectedStatementId) return;
         const sl = reconciliation.statement_lines.find((l) => l.id === selectedStatementId);
         const ll = reconciliation.ledger_lines.find((l) => l.journal_line_id === journalLineId);
@@ -123,76 +150,108 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         }
 
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${sl.id}/match`),
-            {
-                journal_line_ids: [ll.journal_line_id],
-            },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    setSelectedStatementId(null);
-                    showToast('Lines matched & cleared', { icon: 'success' });
-                },
-                onError: () => showToast('Could not create reconciliation match', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+        try {
+            await jsonMutation(
+                workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${sl.id}/match`),
+                'POST',
+                { journal_line_ids: [ll.journal_line_id] },
+            );
+            setSelectedStatementId(null);
+            showToast('Lines matched & cleared', { icon: 'success' });
+        } catch {
+            showToast('Could not create reconciliation match', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
-    const handleUnmatch = (matchId: string) => {
+    const handleUnmatch = async (matchId: string) => {
         if (readOnly) return;
         const match = reconciliation.matches.find((m) => m.id === matchId);
         if (!match) return;
         setIsBusy(true);
-        router.delete(
-            workspacePath(
-                slug,
-                `/reconciliations/${reconciliation.id}/statement-lines/${match.statement_line_id}/match`,
-            ),
-            {
-                preserveScroll: true,
-                onSuccess: () => showToast('Match removed', { icon: 'success' }),
-                onError: () => showToast('Could not remove match', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+        try {
+            await jsonMutation(
+                workspacePath(
+                    slug,
+                    `/reconciliations/${reconciliation.id}/statement-lines/${match.statement_line_id}/match`,
+                ),
+                'DELETE',
+            );
+            showToast('Match removed', { icon: 'success' });
+        } catch {
+            showToast('Could not remove match', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
-    const handleImportCsv = (rows: ParsedStatementCsvRow[]) => {
+    const handleToggleIgnore = async (statementLineId: string, ignored: boolean) => {
         if (readOnly) return;
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines`),
-            { lines: rows.map((r) => ({ ...r })) },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    setImportOpen(false);
-                    showToast(`Imported ${rows.length} statement lines`, { icon: 'success' });
-                },
-                onError: () => showToast('Could not import statement lines', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+        try {
+            await jsonMutation(
+                workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${statementLineId}/ignore`),
+                'POST',
+                { ignored },
+            );
+            if (ignored && selectedStatementId === statementLineId) {
+                setSelectedStatementId(null);
+            }
+            showToast(ignored ? 'Statement line ignored' : 'Statement line restored', { icon: 'info' });
+        } catch {
+            showToast('Could not update statement line status', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
-    const handleFinalize = () => {
+    const handleImportCsv = async (rows: ParsedStatementCsvRow[]) => {
+        if (readOnly) return;
+        setIsBusy(true);
+        try {
+            await jsonMutation(workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines`), 'POST', {
+                lines: rows.map((r) => ({ ...r })),
+            });
+            setImportOpen(false);
+            showToast(`Imported ${rows.length} statement lines`, { icon: 'success' });
+        } catch {
+            showToast('Could not import statement lines', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleFinalize = async () => {
         if (readOnly || !summary.isBalanced) return;
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, `/reconciliations/${reconciliation.id}/finalize`),
-            {},
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    setFinalizeOpen(false);
-                    showToast('Reconciliation finalized', { icon: 'success' });
-                },
-                onError: () => showToast('Could not finalize reconciliation', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+        try {
+            await jsonMutation(workspacePath(slug, `/reconciliations/${reconciliation.id}/finalize`), 'POST', {});
+            setFinalizeOpen(false);
+            showToast('Reconciliation finalized', { icon: 'success' });
+        } catch {
+            showToast('Could not finalize reconciliation', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleReopen = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!allowReopen || reconciliation.status !== 'completed' || !reopenReason.trim()) return;
+        setIsBusy(true);
+        try {
+            await jsonMutation(workspacePath(slug, `/reconciliations/${reconciliation.id}/reopen`), 'POST', {
+                reason: reopenReason.trim(),
+            });
+            setReopenOpen(false);
+            setReopenReason('');
+            showToast('Reconciliation reopened', { icon: 'info' });
+        } catch {
+            showToast('Could not reopen reconciliation', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
     return (
@@ -231,6 +290,17 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                 >
                                     <CheckCircle2 className="h-4 w-4" />
                                     Finalize Reconciliation
+                                </button>
+                            )}
+                            {reconciliation.status === 'completed' && allowReopen && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setReopenOpen(true)}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 shadow-xs hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
+                                >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    Reopen Reconciliation
                                 </button>
                             )}
                         </div>
@@ -306,7 +376,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                             readOnly={readOnly}
                             onSelect={(id) => setSelectedStatementId((prev) => (prev === id ? null : id))}
                             onHoverMatch={setHoveredMatchId}
-                            onUnmatch={handleUnmatch}
+                            onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                            onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
                         />
                         <LedgerTransactionsList
                             lines={filteredLedgerLines}
@@ -315,9 +386,9 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                             selectedStatementId={selectedStatementId}
                             hoveredMatchId={hoveredMatchId}
                             readOnly={readOnly}
-                            onMatchWithSelected={handleMatchWithSelected}
+                            onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
                             onHoverMatch={setHoveredMatchId}
-                            onUnmatch={handleUnmatch}
+                            onUnmatch={(matchId) => void handleUnmatch(matchId)}
                         />
                     </div>
                 </div>
@@ -326,19 +397,63 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
             <ImportStatementCsvModal
                 open={importOpen}
                 onClose={() => setImportOpen(false)}
-                onImport={handleImportCsv}
+                onImport={(rows) => void handleImportCsv(rows)}
                 isBusy={isBusy}
             />
 
             <ConfirmModal
                 open={finalizeOpen}
                 onCancel={() => setFinalizeOpen(false)}
-                onConfirm={handleFinalize}
+                onConfirm={() => void handleFinalize()}
                 title="Finalize reconciliation?"
                 message="Finalizing locks all cleared journal lines against voiding or amendment until the reconciliation is reopened."
                 confirmLabel="Finalize Reconciliation"
                 isLoading={isBusy}
             />
+
+            <Modal
+                open={reopenOpen}
+                onClose={() => setReopenOpen(false)}
+                title="Reopen Finalized Reconciliation"
+                description="Provide an audit reason for reopening this finalized reconciliation."
+                size="sm"
+                footer={
+                    <>
+                        <button
+                            type="button"
+                            onClick={() => setReopenOpen(false)}
+                            className="cursor-pointer rounded-lg border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="button"
+                            disabled={isBusy || !reopenReason.trim()}
+                            onClick={(e) => void handleReopen(e)}
+                            className="cursor-pointer rounded-lg bg-amber-600 px-4 py-2 text-sm font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                        >
+                            {isBusy ? 'Reopening…' : 'Reopen Reconciliation'}
+                        </button>
+                    </>
+                }
+            >
+                <form onSubmit={(e) => void handleReopen(e)} className="space-y-4">
+                    <div>
+                        <label htmlFor="recon-reopen-reason" className={labelClass}>
+                            Audit Reason *
+                        </label>
+                        <textarea
+                            id="recon-reopen-reason"
+                            rows={3}
+                            required
+                            value={reopenReason}
+                            onChange={(e) => setReopenReason(e.target.value)}
+                            placeholder="e.g. Late bank fee adjustment discovered on statement"
+                            className={inputClass}
+                        />
+                    </div>
+                </form>
+            </Modal>
         </AppLayout>
     );
 }

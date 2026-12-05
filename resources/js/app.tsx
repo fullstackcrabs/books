@@ -5,6 +5,9 @@ import { AppErrorBoundary } from '@/components/error/AppErrorBoundary';
 import { SidebarProvider } from '@/components/SidebarContext';
 import { ThemeProvider } from '@/components/ThemeContext';
 import { ToastProvider } from '@/components/ui/Toast';
+import { initWorkspaceEcho } from '@/lib/realtime';
+
+initWorkspaceEcho();
 
 void createInertiaApp({
     serverHead: true,

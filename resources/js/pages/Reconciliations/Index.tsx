@@ -1,6 +1,6 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
-import { CalendarClock, CheckCircle2, Clock, Landmark, Plus, Scale } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { CalendarClock, CheckCircle2, Clock, Landmark, Pencil, Plus, Scale } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
 import { RECON_STATUS_LABELS, RECON_STATUS_STYLES } from '@/components/reconciliations/helpers';
 import { ManageCloseModal } from '@/components/shared/ManageCloseModal';
 import { inputClass, labelClass } from '@/components/transactions/constants';
@@ -8,29 +8,45 @@ import { normalizeDecimalString, safeMoneyToMinorUnits, todayInTimezone } from '
 import { Modal } from '@/components/ui/Modal';
 import { useToast } from '@/components/ui/Toast';
 import { AppLayout } from '@/layouts/AppLayout';
-import { formatMoney, getCurrencyMeta } from '@/lib/money';
+import { getCsrfHeaders } from '@/lib/csrf';
+import { CURRENCY_MAP, formatMoney, getCurrencyMeta } from '@/lib/money';
 import {
     canClosePeriod,
+    canManageAccounts,
     canReconcile,
     workspacePath,
+    type AccountItem,
     type FinancialAccountOption,
     type ReconciliationSummary,
     type SharedProps,
 } from '@/types/books';
 
+type FinancialAccountKind = FinancialAccountOption['account_kind'];
+
 interface ReconciliationsIndexProps {
     reconciliations?: ReconciliationSummary[];
     financialAccounts?: FinancialAccountOption[];
+    accounts?: AccountItem[];
     year?: number;
 }
 
 const EMPTY_RECONS: ReconciliationSummary[] = [];
 const EMPTY_ACCOUNTS: FinancialAccountOption[] = [];
+const EMPTY_COA_ACCOUNTS: AccountItem[] = [];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const CURRENCY_OPTIONS = Object.values(CURRENCY_MAP);
+const ACCOUNT_KINDS: Array<{ value: FinancialAccountKind; label: string }> = [
+    { value: 'bank', label: 'Bank Account' },
+    { value: 'cash', label: 'Cash on Hand' },
+    { value: 'e_wallet', label: 'E-Wallet' },
+    { value: 'credit_card', label: 'Credit Card' },
+    { value: 'other', label: 'Other' },
+];
 
 export default function ReconciliationsIndex({
     reconciliations = EMPTY_RECONS,
     financialAccounts = EMPTY_ACCOUNTS,
+    accounts = EMPTY_COA_ACCOUNTS,
     year,
 }: ReconciliationsIndexProps) {
     const { workspace } = usePage<SharedProps>().props;
@@ -40,17 +56,120 @@ export default function ReconciliationsIndex({
     const currency = workspace?.functional_currency ?? 'PHP';
     const allowReconcile = canReconcile(workspace?.role);
     const allowClosePeriod = canClosePeriod(workspace?.role);
+    const allowManageAccounts = canManageAccounts(workspace?.role);
 
     const today = todayInTimezone(workspace?.timezone);
     const activeYear = year ?? Number.parseInt(today.slice(0, 4), 10);
 
     const [startOpen, setStartOpen] = useState(false);
     const [closeModalOpen, setCloseModalOpen] = useState(false);
+    const [faModalOpen, setFaModalOpen] = useState(false);
+    const [editingFa, setEditingFa] = useState<FinancialAccountOption | null>(null);
+    const [coaOptions, setCoaOptions] = useState<AccountItem[]>(accounts);
+    const [faAccountId, setFaAccountId] = useState('');
+    const [faName, setFaName] = useState('');
+    const [faInstitution, setFaInstitution] = useState('');
+    const [faMask, setFaMask] = useState('');
+    const [faKind, setFaKind] = useState<FinancialAccountKind>('bank');
+    const [faCurrency, setFaCurrency] = useState(currency);
     const [accountId, setAccountId] = useState(financialAccounts[0]?.id ?? '');
     const [startDate, setStartDate] = useState(`${today.slice(0, 7)}-01`);
     const [endDate, setEndDate] = useState(today);
     const [endingBalance, setEndingBalance] = useState('');
     const [isBusy, setIsBusy] = useState(false);
+
+    useEffect(() => {
+        setCoaOptions(accounts);
+    }, [accounts]);
+
+    useEffect(() => {
+        if (!faModalOpen || editingFa || !slug || coaOptions.length > 0) return;
+        let cancelled = false;
+        void fetch(workspacePath(slug, '/accounts'), {
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' },
+        })
+            .then((res) => (res.ok ? (res.json() as Promise<{ accounts?: AccountItem[] }>) : null))
+            .then((data) => {
+                if (!cancelled && data?.accounts) {
+                    setCoaOptions(data.accounts);
+                }
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [faModalOpen, editingFa, slug, coaOptions.length]);
+
+    const linkableCoaAccounts = useMemo(
+        () => coaOptions.filter((a) => a.account_type === 'asset' || a.account_type === 'liability'),
+        [coaOptions],
+    );
+
+    const openCreateFinancialAccount = () => {
+        setEditingFa(null);
+        setFaAccountId(linkableCoaAccounts[0]?.id ?? '');
+        setFaName('');
+        setFaInstitution('');
+        setFaMask('');
+        setFaKind('bank');
+        setFaCurrency(currency);
+        setFaModalOpen(true);
+    };
+
+    const openEditFinancialAccount = (fa: FinancialAccountOption) => {
+        setEditingFa(fa);
+        setFaAccountId(fa.account_id ?? '');
+        setFaName(fa.name);
+        setFaInstitution(fa.institution_name ?? '');
+        setFaMask(fa.account_mask ?? '');
+        setFaKind(fa.account_kind);
+        setFaCurrency(fa.currency_code || currency);
+        setFaModalOpen(true);
+    };
+
+    const handleSaveFinancialAccount = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!allowManageAccounts || !faName.trim() || (!editingFa && !faAccountId)) return;
+        setIsBusy(true);
+        try {
+            const url = editingFa
+                ? workspacePath(slug, `/financial-accounts/${editingFa.id}`)
+                : workspacePath(slug, '/financial-accounts');
+            const payload = editingFa
+                ? {
+                      name: faName.trim(),
+                      institution_name: faInstitution.trim() || null,
+                      account_mask: faMask.trim() || null,
+                  }
+                : {
+                      account_id: faAccountId,
+                      name: faName.trim(),
+                      institution_name: faInstitution.trim() || null,
+                      account_mask: faMask.trim() || null,
+                      account_kind: faKind,
+                      currency_code: faCurrency,
+                  };
+            const res = await fetch(url, {
+                method: editingFa ? 'PUT' : 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify(payload),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            setFaModalOpen(false);
+            showToast(editingFa ? 'Financial account updated' : 'Financial account linked', { icon: 'success' });
+            router.reload({ preserveUrl: true });
+        } catch {
+            showToast('Could not save financial account', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
 
     const matrixByAccount = useMemo(() => {
         const map = new Map<string, Map<number, ReconciliationSummary>>();
@@ -65,29 +184,36 @@ export default function ReconciliationsIndex({
         return map;
     }, [reconciliations, activeYear]);
 
-    const handleStartReconciliation = (e: React.FormEvent) => {
+    const handleStartReconciliation = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!allowReconcile || !accountId || !startDate || !endDate || !endingBalance.trim()) return;
         setIsBusy(true);
-        router.post(
-            workspacePath(slug, '/reconciliations'),
-            {
-                financial_account_id: accountId,
-                statement_start_date: startDate,
-                statement_end_date: endDate,
-                statement_ending_balance: normalizeDecimalString(endingBalance),
-            },
-            {
-                preserveScroll: true,
-                onSuccess: () => {
-                    setStartOpen(false);
-                    setEndingBalance('');
-                    showToast('Reconciliation session started', { icon: 'success' });
+        try {
+            const res = await fetch(workspacePath(slug, '/reconciliations'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
                 },
-                onError: () => showToast('Could not start reconciliation', { icon: 'error' }),
-                onFinish: () => setIsBusy(false),
-            },
-        );
+                body: JSON.stringify({
+                    financial_account_id: accountId,
+                    statement_start_date: startDate,
+                    statement_end_date: endDate,
+                    statement_ending_balance: normalizeDecimalString(endingBalance),
+                }),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            setStartOpen(false);
+            setEndingBalance('');
+            showToast('Reconciliation session started', { icon: 'success' });
+            router.reload({ preserveUrl: true });
+        } catch {
+            showToast('Could not start reconciliation', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
     };
 
     const completedCount = reconciliations.filter((r) => r.status === 'completed').length;
@@ -110,7 +236,17 @@ export default function ReconciliationsIndex({
                             </p>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                            {allowManageAccounts && (
+                                <button
+                                    type="button"
+                                    onClick={openCreateFinancialAccount}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                    <Landmark className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    Link Bank / Cash Account
+                                </button>
+                            )}
                             {allowClosePeriod && (
                                 <button
                                     type="button"
@@ -215,8 +351,21 @@ export default function ReconciliationsIndex({
                                                     className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
                                                 >
                                                     <td className="px-4 py-3">
-                                                        <div className="font-semibold text-slate-900 dark:text-slate-100">
-                                                            {acct.name}
+                                                        <div className="flex items-center gap-1.5">
+                                                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                                                {acct.name}
+                                                            </span>
+                                                            {allowManageAccounts && (
+                                                                <button
+                                                                    type="button"
+                                                                    aria-label={`Edit ${acct.name}`}
+                                                                    title={`Edit ${acct.name}`}
+                                                                    onClick={() => openEditFinancialAccount(acct)}
+                                                                    className="cursor-pointer rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                                                                >
+                                                                    <Pencil className="h-3 w-3" />
+                                                                </button>
+                                                            )}
                                                         </div>
                                                         <div className="text-[11px] text-slate-500 dark:text-slate-400">
                                                             {acct.institution_name ? `${acct.institution_name} · ` : ''}
@@ -418,6 +567,136 @@ export default function ReconciliationsIndex({
                             className="cursor-pointer rounded-lg bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold text-white hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             {isBusy ? 'Starting…' : 'Start Session'}
+                        </button>
+                    </div>
+                </form>
+            </Modal>
+
+            <Modal
+                open={faModalOpen}
+                onClose={() => setFaModalOpen(false)}
+                title={editingFa ? `Edit ${editingFa.name}` : 'Link Bank / Cash Financial Account'}
+                description="Map a bank, cash, e-wallet, or credit card account to a Chart of Accounts ledger account for reconciliation."
+                size="md"
+            >
+                <form onSubmit={(e) => void handleSaveFinancialAccount(e)} className="space-y-4">
+                    {!editingFa && (
+                        <div>
+                            <label htmlFor="fa-coa" className={labelClass}>
+                                Linked Chart of Accounts Entry *
+                            </label>
+                            <select
+                                id="fa-coa"
+                                value={faAccountId}
+                                onChange={(e) => setFaAccountId(e.target.value)}
+                                required
+                                className={inputClass}
+                            >
+                                <option value="">Select asset or liability account…</option>
+                                {linkableCoaAccounts.map((acc) => (
+                                    <option key={acc.id} value={acc.id}>
+                                        {acc.account_number ? `${acc.account_number} · ` : ''}
+                                        {acc.name} ({acc.account_type})
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
+                    <div>
+                        <label htmlFor="fa-name" className={labelClass}>
+                            Display Name *
+                        </label>
+                        <input
+                            id="fa-name"
+                            type="text"
+                            required
+                            value={faName}
+                            onChange={(e) => setFaName(e.target.value)}
+                            placeholder="e.g. BPI Checking Operating"
+                            className={inputClass}
+                        />
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                            <label htmlFor="fa-inst" className={labelClass}>
+                                Institution
+                            </label>
+                            <input
+                                id="fa-inst"
+                                type="text"
+                                value={faInstitution}
+                                onChange={(e) => setFaInstitution(e.target.value)}
+                                placeholder="e.g. Bank of the Philippine Islands"
+                                className={inputClass}
+                            />
+                        </div>
+                        <div>
+                            <label htmlFor="fa-mask" className={labelClass}>
+                                Account Last 4
+                            </label>
+                            <input
+                                id="fa-mask"
+                                type="text"
+                                maxLength={8}
+                                value={faMask}
+                                onChange={(e) => setFaMask(e.target.value)}
+                                placeholder="4821"
+                                className={`${inputClass} font-mono`}
+                            />
+                        </div>
+                    </div>
+                    {!editingFa && (
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            <div>
+                                <label htmlFor="fa-kind" className={labelClass}>
+                                    Account Kind *
+                                </label>
+                                <select
+                                    id="fa-kind"
+                                    value={faKind}
+                                    onChange={(e) => setFaKind(e.target.value as FinancialAccountKind)}
+                                    className={inputClass}
+                                >
+                                    {ACCOUNT_KINDS.map((k) => (
+                                        <option key={k.value} value={k.value}>
+                                            {k.label}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                            <div>
+                                <label htmlFor="fa-curr" className={labelClass}>
+                                    Currency
+                                </label>
+                                <select
+                                    id="fa-curr"
+                                    value={faCurrency}
+                                    onChange={(e) => setFaCurrency(e.target.value)}
+                                    className={inputClass}
+                                >
+                                    {CURRENCY_OPTIONS.map((c) => (
+                                        <option key={c.code} value={c.code}>
+                                            {c.code}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        </div>
+                    )}
+                    <div className="flex justify-end gap-2 pt-2">
+                        <button
+                            type="button"
+                            onClick={() => setFaModalOpen(false)}
+                            className="cursor-pointer rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-700 dark:text-slate-200"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            disabled={isBusy || !faName.trim() || (!editingFa && !faAccountId)}
+                            className="cursor-pointer rounded-lg bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold text-white hover:bg-[#248f82] disabled:opacity-50"
+                        >
+                            {isBusy ? 'Saving…' : editingFa ? 'Update Account' : 'Link Account'}
                         </button>
                     </div>
                 </form>
