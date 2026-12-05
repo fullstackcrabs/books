@@ -4,6 +4,7 @@ pub mod config;
 mod console;
 pub mod events;
 pub mod http;
+pub mod jobs;
 pub mod listeners;
 pub mod mail;
 pub mod models;
@@ -12,5 +13,6 @@ pub mod routes;
 pub mod seeders;
 pub mod tenancy;
 pub mod testing;
+pub mod webhooks;
 
 pub use app::{configure, create};

@@ -12,6 +12,7 @@ pub struct WebhookEndpoint {
     pub secret_hash: String,
     #[serde(skip)]
     pub signing_secret_encrypted: String,
+    pub secret_last4: String,
     pub is_active: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

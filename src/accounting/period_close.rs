@@ -3,6 +3,8 @@ use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 use serde_json::json;
 
+use crate::events::{PeriodClosed, PeriodReopened, now_iso8601};
+
 pub struct PeriodCloseService;
 
 impl PeriodCloseService {
@@ -79,6 +81,14 @@ impl PeriodCloseService {
         .insert()
         .await?;
 
+        PeriodClosed {
+            workspace_id,
+            books_closed_through: closed_through.to_string(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
         Ok(closed_through)
     }
 
@@ -135,6 +145,14 @@ impl PeriodCloseService {
              VALUES ({log_id}, {workspace_id}, {actor_user_id}, 'period.reopened', 'workspace', {workspace_id}, {meta})"
         )
         .insert()
+        .await?;
+
+        PeriodReopened {
+            workspace_id,
+            books_closed_through: new_closed_through.map(|d| d.to_string()),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
         .await?;
 
         Ok(new_closed_through)

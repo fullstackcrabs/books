@@ -1,6 +1,8 @@
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{Json, Request, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
+use laravel::prelude::Query;
 use laravel::str;
 use laravel::time::civil::Date;
 use laravel::validation::{ValidRequest, Validate};
@@ -8,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{ExchangeRateService, parse_strict_decimal};
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{Dimension, ExchangeRate, Party, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -53,6 +55,104 @@ pub struct UpsertExchangeRatePayload {
     pub effective_date: String,
     #[serde(default)]
     pub source: Option<String>,
+}
+
+#[laravel::query]
+pub struct ReferencePageQuery {
+    #[serde(default)]
+    pub tab: Option<String>,
+}
+
+fn wants_inertia_or_html(request: &Request) -> bool {
+    if request.headers().contains_key("x-inertia") {
+        return true;
+    }
+    request
+        .headers()
+        .get(laravel::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"))
+}
+
+pub async fn page(
+    auth: Auth<User>,
+    inertia: Inertia,
+    Query(q): Query<ReferencePageQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let is_inertia = wants_inertia_or_html(&request);
+    let initial_tab = match q.tab.as_deref() {
+        Some("dimensions") => "dimensions",
+        Some("exchange-rates") => "exchange-rates",
+        _ => "parties",
+    };
+
+    let ws_id = current.workspace.id;
+    let (parties, dimensions, exchange_rates): (Vec<Party>, Vec<Dimension>, Vec<ExchangeRate>) =
+        with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+            let parties: Vec<Party> = db::query!(
+                "SELECT id, workspace_id, name, party_type, tax_id, email, phone, address,
+                        is_active, created_at, updated_at
+                 FROM parties
+                 WHERE workspace_id = {ws_id}
+                 ORDER BY name ASC"
+            )
+            .select_as()
+            .await?;
+
+            let dimensions: Vec<Dimension> = db::query!(
+                "SELECT id, workspace_id, dimension_type, code, name, is_active, created_at, updated_at
+                 FROM dimensions
+                 WHERE workspace_id = {ws_id}
+                 ORDER BY dimension_type ASC, code ASC"
+            )
+            .select_as()
+            .await?;
+
+            let rates: Vec<ExchangeRate> = db::query!(
+                "SELECT id, workspace_id, from_currency, to_currency, rate, effective_date, source,
+                        created_at, updated_at
+                 FROM exchange_rates
+                 WHERE workspace_id = {ws_id}
+                 ORDER BY effective_date DESC, from_currency ASC"
+            )
+            .select_as()
+            .await?;
+
+            Ok((parties, dimensions, rates))
+        })
+        .await?;
+
+    if is_inertia {
+        let (ws_prop, rt_prop) = shared_workspace_props(&current);
+        return Ok(inertia
+            .render(
+                "Reference/Index",
+                props! {
+                    workspace => ws_prop,
+                    realtime => rt_prop,
+                    initialTab => initial_tab,
+                    parties => parties,
+                    dimensions => dimensions,
+                    exchangeRates => exchange_rates,
+                },
+            )
+            .into_response());
+    }
+
+    Ok(Json(json!({
+        "initialTab": initial_tab,
+        "parties": parties,
+        "dimensions": dimensions,
+        "exchangeRates": exchange_rates,
+    }))
+    .into_response())
 }
 
 pub async fn parties_index(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
