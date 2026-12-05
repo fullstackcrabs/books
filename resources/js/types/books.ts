@@ -356,6 +356,138 @@ export interface ReconciliationDetail extends ReconciliationSummary {
     matches: ReconciliationMatchItem[];
 }
 
+export type WorkspaceRealtimeEvent =
+    | 'journal.posted'
+    | 'journal.voided'
+    | 'journal.amended'
+    | 'reconciliation.updated'
+    | 'reconciliation.finalized'
+    | 'period.closed'
+    | 'period.reopened'
+    | 'account.updated'
+    | 'category_mapping.updated'
+    | 'member.updated';
+
+export type FinancialReportTab = 'trial-balance' | 'profit-loss' | 'balance-sheet' | 'general-ledger' | 'cash-flow';
+
+export interface ReportAccountLine {
+    account_id: string;
+    code: string;
+    name: string;
+    account_type: AccountType;
+    subtype?: string | null;
+    amount: string;
+    debit?: string;
+    credit?: string;
+}
+
+export interface TrialBalanceReport {
+    as_of: string;
+    rows: Array<{
+        account_id: string;
+        code: string;
+        name: string;
+        account_type: AccountType;
+        debit: string;
+        credit: string;
+        net_balance: string;
+    }>;
+    total_debit: string;
+    total_credit: string;
+}
+
+export interface ProfitLossReport {
+    from: string;
+    to: string;
+    revenue: ReportAccountLine[];
+    total_revenue: string;
+    cost_of_goods_sold: ReportAccountLine[];
+    total_cogs: string;
+    gross_profit: string;
+    operating_expenses: ReportAccountLine[];
+    total_operating_expenses: string;
+    other_income_expense?: ReportAccountLine[];
+    total_other?: string;
+    net_income: string;
+}
+
+export interface BalanceSheetReport {
+    as_of: string;
+    assets: ReportAccountLine[];
+    total_assets: string;
+    liabilities: ReportAccountLine[];
+    total_liabilities: string;
+    equity: ReportAccountLine[];
+    retained_earnings?: string;
+    current_period_net_income?: string;
+    total_equity: string;
+    total_liabilities_and_equity: string;
+}
+
+export interface GeneralLedgerAccountGroup {
+    account_id: string;
+    code: string;
+    name: string;
+    account_type: AccountType;
+    opening_balance: string;
+    closing_balance: string;
+    entries: Array<{
+        line_id?: string;
+        journal_id: string;
+        entry_number: string;
+        entry_date: string;
+        description: string;
+        reference?: string | null;
+        debit: string;
+        credit: string;
+        running_balance: string;
+    }>;
+}
+
+export interface GeneralLedgerReport {
+    from: string;
+    to: string;
+    accounts: GeneralLedgerAccountGroup[];
+}
+
+export interface CashFlowSection {
+    label: string;
+    items: Array<{ label: string; amount: string }>;
+    total: string;
+}
+
+export interface CashFlowReport {
+    from: string;
+    to: string;
+    operating: CashFlowSection;
+    investing: CashFlowSection;
+    financing: CashFlowSection;
+    net_change_in_cash: string;
+    beginning_cash: string;
+    ending_cash: string;
+}
+
+export interface DashboardRecentTransaction {
+    id: string;
+    entry_number: string;
+    entry_date: string;
+    description: string;
+    type: TransactionType;
+    status: JournalStatus;
+    amount: string;
+    currency_code: string;
+}
+
+export interface DashboardSummaryData {
+    cash_on_hand: string;
+    mtd_net_income: string;
+    mtd_revenue: string;
+    mtd_expenses: string;
+    draft_journal_count: number;
+    in_progress_reconciliations: number;
+    recent_transactions: DashboardRecentTransaction[];
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;
