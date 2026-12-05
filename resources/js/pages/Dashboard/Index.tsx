@@ -193,9 +193,19 @@ export default function DashboardIndex({ summary = EMPTY_SUMMARY }: DashboardPag
                                                     <span>{tx.entry_number}</span>
                                                 </div>
                                             </div>
-                                            <span className="tabular-figures shrink-0 font-mono text-sm font-bold text-slate-900 dark:text-white">
-                                                {formatMoney(tx.amount, tx.currency_code || currency)}
-                                            </span>
+                                            <div className="tabular-figures shrink-0 text-right font-mono">
+                                                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                                                    {formatMoney(tx.amount, currency)}
+                                                </div>
+                                                {tx.currency_code &&
+                                                    tx.currency_code.toUpperCase() !== currency.toUpperCase() &&
+                                                    tx.foreign_amount && (
+                                                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                                            {formatMoney(tx.foreign_amount, tx.currency_code)}{' '}
+                                                            {tx.currency_code.toUpperCase()}
+                                                        </div>
+                                                    )}
+                                            </div>
                                         </Link>
                                     </li>
                                 ))}

@@ -723,7 +723,7 @@ async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: App
     assert_eq!(saved_lines[0]["foreign_debit"], "100.00000000");
     assert_eq!(saved_lines[0]["debit"], "5600.00000000");
 
-    // Inertia Transactions/Index shows 100.00000000 USD (not 5600 USD)
+    // Inertia Transactions/Index shows 100.00000000 USD alongside 5600.00000000 PHP functional total
     let idx_page = app
         .get("/w/fx-co/transactions")
         .acting_as(&owner)
@@ -732,6 +732,22 @@ async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: App
     idx_page.assert_status(200);
     assert_eq!(idx_page.json()["props"]["entries"][0]["currency_code"], "USD");
     assert_eq!(idx_page.json()["props"]["entries"][0]["total_debit"], "100.00000000");
+    assert_eq!(
+        idx_page.json()["props"]["entries"][0]["functional_total_debit"],
+        "5600.00000000"
+    );
+    assert_eq!(
+        idx_page.json()["props"]["entries"][0]["functional_total_credit"],
+        "5600.00000000"
+    );
+
+    // Dashboard Recent Transactions returns functional-currency amount (PHP) and foreign_amount (USD) separately
+    let dash_page = app.get("/w/fx-co").acting_as(&owner).header("X-Inertia", "true").await;
+    dash_page.assert_status(200);
+    let recent = &dash_page.json()["props"]["summary"]["recent_transactions"][0];
+    assert_eq!(recent["amount"], "5600.00000000");
+    assert_eq!(recent["foreign_amount"], "100.00000000");
+    assert_eq!(recent["currency_code"], "USD");
 
     // 3. Realtime channel access is checked live and revoked immediately on member removal
     add_member(ws_id, &teammate, WorkspaceRole::Accountant).await?;

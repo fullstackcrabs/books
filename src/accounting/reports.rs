@@ -1331,6 +1331,7 @@ pub struct DashboardRecentTransaction {
     pub transaction_type: String,
     pub status: String,
     pub amount: Decimal,
+    pub foreign_amount: Decimal,
     pub currency_code: String,
 }
 
@@ -1402,6 +1403,7 @@ impl ReportService {
             transaction_type: String,
             status: String,
             amount: Decimal,
+            foreign_amount: Decimal,
             currency_code: String,
         }
         let recent_rows: Vec<RecentTxRow> = db::query!(
@@ -1412,6 +1414,7 @@ impl ReportService {
                     jh.transaction_type,
                     jh.status,
                     COALESCE(SUM(jl.debit), 0) AS amount,
+                    COALESCE(SUM(jl.foreign_debit), 0) AS foreign_amount,
                     jh.currency_code
              FROM journal_headers jh
              LEFT JOIN journal_lines jl ON jl.journal_header_id = jh.id AND jl.workspace_id = {workspace_id}
@@ -1433,6 +1436,7 @@ impl ReportService {
                 transaction_type: r.transaction_type,
                 status: r.status,
                 amount: r.amount,
+                foreign_amount: r.foreign_amount,
                 currency_code: r.currency_code,
             })
             .collect();
