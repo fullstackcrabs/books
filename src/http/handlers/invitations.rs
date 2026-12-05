@@ -67,6 +67,23 @@ pub async fn store(
     let role_str = invite_role.as_str().to_string();
     let email = input.email.trim().to_lowercase();
 
+    let already_member: bool = db::query!(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM workspace_members wm
+             INNER JOIN users u ON u.id = wm.user_id
+             WHERE wm.workspace_id = {ws_id}
+               AND LOWER(u.email) = {email}
+         )"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false);
+
+    if already_member {
+        laravel::abort!(422, "User is already a member of this workspace");
+    }
+
     let invitation: WorkspaceInvitation =
         with_workspace_context(ws_id, Some(actor_user_id), current.role, async move |_ctx| {
             db::query!(
@@ -86,7 +103,11 @@ pub async fn store(
         })
         .await?;
 
-    let accept_url = format!("/invitations/{raw_token}");
+    let app_url = std::env::var("APP_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "http://localhost:8000".to_string());
+    let accept_url = format!("{}/invitations/{raw_token}", app_url.trim_end_matches('/'));
     let mailable = WorkspaceInvitationMailable {
         workspace_name: current.workspace.name.clone(),
         role: invite_role.as_str().to_string(),
@@ -185,6 +206,18 @@ pub async fn accept(auth: Auth<User>, Params(token): Params<String>) -> laravel:
     let invite_role = row.role.clone();
 
     db::transaction(async move |tx| {
+        let existing_role: Option<String> = db::query!(
+            tx,
+            "SELECT role FROM workspace_members
+             WHERE workspace_id = {ws_id} AND user_id = {user_id}"
+        )
+        .scalar()
+        .await?;
+
+        if existing_role.is_some() {
+            laravel::abort!(409, "You are already a member of this workspace");
+        }
+
         let updated = db::query!(
             tx,
             "UPDATE workspace_invitations
@@ -204,9 +237,7 @@ pub async fn accept(auth: Auth<User>, Params(token): Params<String>) -> laravel:
         db::query!(
             tx,
             "INSERT INTO workspace_members (id, workspace_id, user_id, role)
-             VALUES ({member_id}, {ws_id}, {user_id}, {invite_role})
-             ON CONFLICT (workspace_id, user_id)
-             DO UPDATE SET role = EXCLUDED.role, updated_at = now()"
+             VALUES ({member_id}, {ws_id}, {user_id}, {invite_role})"
         )
         .insert()
         .await?;
