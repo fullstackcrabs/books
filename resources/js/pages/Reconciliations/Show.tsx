@@ -308,6 +308,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     };
 
     const handleSelectFromViewer = (lineId: string) => {
+        setReconcileTargetLedgerId(null);
         if (hasStatementSnapshot) {
             const matched = matchByStatementId.get(lineId);
             if (matched) {
