@@ -191,11 +191,14 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
 
     const matchCandidateByLineId = useMemo(() => {
         const minor = getCurrencyMeta(currency).minorUnits;
-        const unmatchedLedgerByMinor = new Map<string, BboxMatchCandidate>();
+        const unmatchedLedgerByMinor = new Map<string, BboxMatchCandidate | null>();
         for (const ll of reconciliation.ledger_lines) {
             if (matchedLedgerIds.has(ll.journal_line_id)) continue;
             const key = safeMoneyToMinorUnits(ll.signed_amount, minor).toString();
-            if (!unmatchedLedgerByMinor.has(key)) {
+            if (unmatchedLedgerByMinor.has(key)) {
+                // Ambiguous: multiple unmatched ledger entries share this exact amount — do not auto-suggest one.
+                unmatchedLedgerByMinor.set(key, null);
+            } else {
                 unmatchedLedgerByMinor.set(key, {
                     journalLineId: ll.journal_line_id,
                     entryNumber: ll.entry_number,
