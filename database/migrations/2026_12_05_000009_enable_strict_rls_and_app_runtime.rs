@@ -9,7 +9,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  CREATE ROLE app_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
              END IF;
          EXCEPTION
-             WHEN duplicate_object THEN NULL;
+             WHEN duplicate_object OR unique_violation THEN NULL;
          END $$"
     )
     .statement()
