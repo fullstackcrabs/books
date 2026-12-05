@@ -232,13 +232,20 @@ pub async fn verify_otp(auth: Auth<User>, Valid(input): Valid<OtpVerifyInput>) -
 
     let user = if let Some(existing) = user {
         let existing_id = existing.id as i64;
-        db::query!(
-            "UPDATE users
-             SET email_verified_at = COALESCE(email_verified_at, now()), updated_at = now()
-             WHERE id = {existing_id}"
-        )
-        .update()
-        .await?;
+        if existing.email_verified_at.is_none() {
+            // Invalidate any password or remember token set before mailbox ownership was proved.
+            let rotated_pw = hash::make(str::random(32)).await?;
+            db::query!(
+                "UPDATE users
+                 SET email_verified_at = now(),
+                     password = {rotated_pw},
+                     remember_token = NULL,
+                     updated_at = now()
+                 WHERE id = {existing_id}"
+            )
+            .update()
+            .await?;
+        }
         existing
     } else {
         let display_name = input

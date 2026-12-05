@@ -1,4 +1,5 @@
 use laravel::auth::Authenticate;
+use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 use crate::http::handlers::{auth, invitations, welcome, workspaces};
@@ -8,11 +9,19 @@ pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
 
     route.prefix("/auth").group(|route| {
-        route.post("/register", auth::register);
-        route.post("/login", auth::login);
+        route
+            .post("/register", auth::register)
+            .middleware(Throttle::per_minute(10).bucket("auth-register"));
+        route
+            .post("/login", auth::login)
+            .middleware(Throttle::per_minute(10).bucket("auth-login"));
         route.post("/logout", auth::logout);
-        route.post("/otp/request", auth::request_otp);
-        route.post("/otp/verify", auth::verify_otp);
+        route
+            .post("/otp/request", auth::request_otp)
+            .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
+        route
+            .post("/otp/verify", auth::verify_otp)
+            .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
         route.get("/me", auth::me).middleware(Authenticate);
     });
 
