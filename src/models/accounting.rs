@@ -124,6 +124,8 @@ pub struct JournalHeader {
     pub party_id: Option<Uuid>,
     pub reverses_journal_id: Option<Uuid>,
     pub reversed_by_journal_id: Option<Uuid>,
+    pub replaces_journal_id: Option<Uuid>,
+    pub amendment_reason: Option<String>,
     pub idempotency_key: Option<String>,
     pub posted_at: Option<Timestamp>,
     pub posted_by: Option<i64>,
