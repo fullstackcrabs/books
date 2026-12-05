@@ -79,7 +79,10 @@ pub async fn store(
         laravel::abort!(401, "Authentication required");
     };
 
-    let currency = normalize_currency(input.functional_currency.as_deref().unwrap_or("PHP"))?;
+    let currency = match normalize_currency(input.functional_currency.as_deref().unwrap_or("PHP")) {
+        Ok(code) => code,
+        Err(err) => laravel::abort!(422, "{err}"),
+    };
     let timezone = input
         .timezone
         .as_deref()
