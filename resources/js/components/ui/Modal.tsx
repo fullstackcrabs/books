@@ -105,7 +105,7 @@ export function Modal({
                 aria-label="Close dialog"
                 tabIndex={-1}
                 onClick={closeOnBackdrop ? onClose : undefined}
-                className={`absolute inset-0 h-full w-full cursor-default border-0 bg-slate-900/50 backdrop-blur-[2px] ${transition} ${
+                className={`absolute inset-0 h-full w-full cursor-default border-0 bg-slate-900/60 ${transition} ${
                     entered ? 'opacity-100' : 'opacity-0'
                 }`}
             />
