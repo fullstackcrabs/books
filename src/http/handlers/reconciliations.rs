@@ -809,7 +809,7 @@ pub async fn statement_page(
     let mut response = Response::new(page_img.image_data)
         .with_status(StatusCode::OK)
         .with_header("content-type", page_img.content_type.as_str())
-        .with_header("cache-control", "private, max-age=300")
+        .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff");
 
     if page_img.content_type.starts_with("image/svg") {
@@ -879,6 +879,6 @@ pub async fn statement_document(
     Ok(Response::new(html)
         .with_status(StatusCode::OK)
         .with_header("content-type", "text/html; charset=utf-8")
-        .with_header("cache-control", "private, max-age=300")
+        .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff"))
 }

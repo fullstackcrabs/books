@@ -213,6 +213,7 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
         .acting_as(&demo_user)
         .await;
     assert_eq!(page0.status(), 200);
+    assert_eq!(page0.header("cache-control"), Some("private, no-store"));
     assert!(page0.text().contains("<svg"));
 
     let doc = app
@@ -220,6 +221,7 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
         .acting_as(&demo_user)
         .await;
     assert_eq!(doc.status(), 200);
+    assert_eq!(doc.header("cache-control"), Some("private, no-store"));
     assert!(doc.text().contains("statement-pages/1"));
 
     Ok(())
