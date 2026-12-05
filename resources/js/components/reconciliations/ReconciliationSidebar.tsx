@@ -15,6 +15,7 @@ interface ReconciliationSidebarProps {
     isBusy: boolean;
     onFocusStatementLine: (statementLineId: string) => void;
     onHoverStatementLine: (statementLineId: string | null) => void;
+    onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
     onOpenImportCsv: () => void;
     onOpenFinalize: () => void;
     onOpenReopen: () => void;
@@ -32,6 +33,7 @@ export function ReconciliationSidebar({
     isBusy,
     onFocusStatementLine,
     onHoverStatementLine,
+    onToggleIgnore,
     onOpenImportCsv,
     onOpenFinalize,
     onOpenReopen,
@@ -44,6 +46,7 @@ export function ReconciliationSidebar({
     const unmatchedStatementLines = reconciliation.statement_lines.filter(
         (line) => line.status !== 'ignored' && !matchedStatementIds.has(line.id),
     );
+    const ignoredStatementLines = reconciliation.statement_lines.filter((line) => line.status === 'ignored');
     const unmatchedLedgerLines = reconciliation.ledger_lines.filter(
         (line) => !matchedLedgerIds.has(line.journal_line_id),
     );
@@ -308,6 +311,46 @@ export function ReconciliationSidebar({
                                 </div>
                             )}
                         </div>
+                        {ignoredStatementLines.length > 0 && (
+                            <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+                                <span className="font-bold text-slate-700 dark:text-slate-200">
+                                    Ignored Statement Lines ({ignoredStatementLines.length})
+                                </span>
+                                <div className="space-y-1.5">
+                                    {ignoredStatementLines.map((line) => (
+                                        <div
+                                            key={line.id}
+                                            onMouseEnter={() => onHoverStatementLine(line.id)}
+                                            onMouseLeave={() => onHoverStatementLine(null)}
+                                            className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-2 dark:border-slate-700 dark:bg-slate-900/40"
+                                        >
+                                            <div className="flex items-center justify-between gap-2">
+                                                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                                    {line.transaction_date}
+                                                </span>
+                                                <span className="tabular-figures font-mono font-semibold text-slate-700 dark:text-slate-300">
+                                                    {formatMoney(line.amount, currency)}
+                                                </span>
+                                            </div>
+                                            <p className="mt-0.5 truncate text-slate-600 dark:text-slate-400">
+                                                {line.description}
+                                            </p>
+                                            {!readOnly && onToggleIgnore && (
+                                                <button
+                                                    type="button"
+                                                    disabled={isBusy}
+                                                    onClick={() => onToggleIgnore(line.id, false)}
+                                                    className="mt-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200 hover:bg-slate-50 disabled:opacity-50 dark:bg-slate-800 dark:text-slate-200 dark:ring-slate-700"
+                                                >
+                                                    <RotateCcw className="h-3 w-3" />
+                                                    Restore line
+                                                </button>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
                     </div>
                 )}
 

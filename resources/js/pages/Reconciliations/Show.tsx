@@ -151,6 +151,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         return Array.from(byLineId.values());
     }, [reconciliation.statement_line_bounding_boxes, reconciliation.statement_lines, matchedStatementIds, currency]);
 
+    const boxedStatementIds = useMemo(() => new Set(boundingBoxes.map((b) => b.statementLineId)), [boundingBoxes]);
+
     const hasStatementSnapshot = Boolean(
         reconciliation.statement_preview_image_url ||
         (reconciliation.statement_page_image_urls && reconciliation.statement_page_image_urls.length > 0),
@@ -300,6 +302,16 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
             return true;
         });
     }, [reconciliation.statement_lines, matchedStatementIds, matchFilter, search]);
+
+    const visibleBoundingBoxes = useMemo(() => {
+        const visibleIds = new Set(filteredStatementLines.map((l) => l.id));
+        return boundingBoxes.filter((b) => visibleIds.has(b.statementLineId));
+    }, [boundingBoxes, filteredStatementLines]);
+
+    const unboxedFilteredStatementLines = useMemo(
+        () => filteredStatementLines.filter((line) => !boxedStatementIds.has(line.id)),
+        [filteredStatementLines, boxedStatementIds],
+    );
 
     const filteredLedgerLines = useMemo(() => {
         const q = search.trim().toLowerCase();
@@ -612,7 +624,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     imageUrl={reconciliation.statement_preview_image_url ?? null}
                                     imageUrls={reconciliation.statement_page_image_urls}
                                     documentUrl={reconciliation.statement_document_url}
-                                    boundingBoxes={boundingBoxes}
+                                    boundingBoxes={visibleBoundingBoxes}
                                     activeLineId={activeStatementLineId}
                                     selectedLineId={selectedStatementId}
                                     currentPage={statementPage}
@@ -632,7 +644,9 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-app-header-teal)]/40 bg-teal-50/90 px-3.5 py-2.5 text-xs dark:bg-teal-950/50">
                                     <div className="min-w-0">
                                         <span className="font-semibold text-[var(--color-app-header-teal)] dark:text-teal-300">
-                                            Select a Journal Entry to match:{' '}
+                                            {selectedStatementLine.status === 'ignored'
+                                                ? 'Ignored statement line: '
+                                                : 'Select a Journal Entry to match: '}
                                         </span>
                                         <span className="font-medium text-slate-900 dark:text-slate-100">
                                             {selectedStatementLine.description}
@@ -642,16 +656,29 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                         </span>
                                     </div>
                                     <div className="flex items-center gap-2">
-                                        <button
-                                            type="button"
-                                            onClick={() => {
-                                                void handleToggleIgnore(selectedStatementLine.id, true);
-                                                setSelectedStatementId(null);
-                                            }}
-                                            className="cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
-                                        >
-                                            Ignore line
-                                        </button>
+                                        {selectedStatementLine.status === 'ignored' ? (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    void handleToggleIgnore(selectedStatementLine.id, false);
+                                                    setSelectedStatementId(null);
+                                                }}
+                                                className="cursor-pointer rounded-md border border-[var(--color-app-header-teal)]/50 bg-white px-2 py-1 text-[11px] font-semibold text-[var(--color-app-header-teal)] hover:bg-teal-50 dark:bg-slate-800 dark:text-teal-300"
+                                            >
+                                                Restore line
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    void handleToggleIgnore(selectedStatementLine.id, true);
+                                                    setSelectedStatementId(null);
+                                                }}
+                                                className="cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
+                                            >
+                                                Ignore line
+                                            </button>
+                                        )}
                                         <button
                                             type="button"
                                             onClick={() => setSelectedStatementId(null)}
@@ -664,20 +691,50 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                             )}
 
                             {hasStatementSnapshot ? (
-                                <LedgerTransactionsList
-                                    lines={filteredLedgerLines}
-                                    matches={reconciliation.matches}
-                                    currency={currency}
-                                    selectedStatementId={selectedStatementId}
-                                    hoveredMatchId={hoveredMatchId}
-                                    readOnly={readOnly}
-                                    onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
-                                    onHoverMatch={(id) => {
-                                        setHoverSource(id ? 'ledger' : null);
-                                        setHoveredMatchId(id);
-                                    }}
-                                    onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                />
+                                <>
+                                    <LedgerTransactionsList
+                                        lines={filteredLedgerLines}
+                                        matches={reconciliation.matches}
+                                        currency={currency}
+                                        selectedStatementId={
+                                            selectedStatementLine?.status === 'ignored' ? null : selectedStatementId
+                                        }
+                                        hoveredMatchId={hoveredMatchId}
+                                        readOnly={readOnly}
+                                        onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
+                                        onHoverMatch={(id) => {
+                                            setHoverSource(id ? 'ledger' : null);
+                                            setHoveredMatchId(id);
+                                        }}
+                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                    />
+                                    {unboxedFilteredStatementLines.length > 0 && (
+                                        <StatementLinesList
+                                            lines={unboxedFilteredStatementLines}
+                                            matches={reconciliation.matches}
+                                            currency={currency}
+                                            selectedStatementId={selectedStatementId}
+                                            hoveredStatementLineId={activeStatementLineId}
+                                            hoveredMatchId={hoveredMatchId}
+                                            readOnly={readOnly}
+                                            onSelect={(id) =>
+                                                setSelectedStatementId((prev) => (prev === id ? null : id))
+                                            }
+                                            onHoverStatementLine={(id) => {
+                                                setHoverSource(id ? 'statement' : null);
+                                                setHoveredStatementLineId(id);
+                                            }}
+                                            onHoverMatch={(id) => {
+                                                if (id) setHoverSource('statement');
+                                                setHoveredMatchId(id);
+                                            }}
+                                            onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                            onToggleIgnore={(lineId, ignored) =>
+                                                void handleToggleIgnore(lineId, ignored)
+                                            }
+                                        />
+                                    )}
+                                </>
                             ) : (
                                 <div
                                     className={`grid grid-cols-1 gap-4 ${
@@ -735,6 +792,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     isBusy={isBusy}
                                     onFocusStatementLine={handleSelectFromViewer}
                                     onHoverStatementLine={handleHoverFromSidebar}
+                                    onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
                                     onOpenImportCsv={() => setImportOpen(true)}
                                     onOpenFinalize={() => setFinalizeOpen(true)}
                                     onOpenReopen={() => setReopenOpen(true)}

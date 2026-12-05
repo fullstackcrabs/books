@@ -361,11 +361,11 @@ export function ReconciliationDocumentViewer({
                                     onMouseLeave={() => onLineHover(null)}
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        if (!isIgnored) {
+                                        if (!isIgnored || !readOnly) {
                                             onLineSelect(box.statementLineId);
                                         }
                                     }}
-                                    className={isIgnored ? 'cursor-default' : 'cursor-pointer'}
+                                    className={isIgnored && readOnly ? 'cursor-default' : 'cursor-pointer'}
                                 >
                                     <rect
                                         x={x}
