@@ -1,30 +1,37 @@
+import { Link } from '@inertiajs/react';
 import { CheckCircle2, Link2, Unlink } from 'lucide-react';
 import { safeMoneyToMinorUnits } from '@/components/transactions/helpers';
 import { formatMoney, getCurrencyMeta } from '@/lib/money';
-import type { ReconciliationLedgerLine, ReconciliationMatchItem } from '@/types/books';
+import { workspacePath, type ReconciliationLedgerLine, type ReconciliationMatchItem } from '@/types/books';
 
 interface LedgerTransactionsListProps {
+    slug: string;
     lines: ReconciliationLedgerLine[];
     matches: ReconciliationMatchItem[];
     currency: string;
     totalCount?: number;
     selectedStatementId: string | null;
+    reconcileTargetLedgerId?: string | null;
     hoveredMatchId: string | null;
     readOnly: boolean;
     onMatchWithSelected: (journalLineId: string) => void;
+    onSelectLedgerForReconcile?: (journalLineId: string | null) => void;
     onHoverMatch: (matchId: string | null) => void;
     onUnmatch: (matchId: string) => void;
 }
 
 export function LedgerTransactionsList({
+    slug,
     lines,
     matches,
     currency,
     totalCount,
     selectedStatementId,
+    reconcileTargetLedgerId = null,
     hoveredMatchId,
     readOnly,
     onMatchWithSelected,
+    onSelectLedgerForReconcile,
     onHoverMatch,
     onUnmatch,
 }: LedgerTransactionsListProps) {
@@ -59,6 +66,10 @@ export function LedgerTransactionsList({
                         const isHighlighted = Boolean(match && hoveredMatchId === match.id);
                         const isPositive = safeMoneyToMinorUnits(line.signed_amount, minor) >= 0n;
                         const canClickToPair = !readOnly && !match && Boolean(selectedStatementId);
+                        const isReconcileTarget =
+                            !readOnly && !match && reconcileTargetLedgerId === line.journal_line_id;
+                        const canStartReconcile =
+                            !readOnly && !match && !selectedStatementId && Boolean(onSelectLedgerForReconcile);
 
                         return (
                             <div
@@ -66,15 +77,25 @@ export function LedgerTransactionsList({
                                 data-journal-line-id={line.journal_line_id}
                                 onMouseEnter={() => match && onHoverMatch(match.id)}
                                 onMouseLeave={() => match && onHoverMatch(null)}
-                                onClick={() => canClickToPair && onMatchWithSelected(line.journal_line_id)}
+                                onClick={() => {
+                                    if (canClickToPair) {
+                                        onMatchWithSelected(line.journal_line_id);
+                                    } else if (canStartReconcile && onSelectLedgerForReconcile) {
+                                        onSelectLedgerForReconcile(isReconcileTarget ? null : line.journal_line_id);
+                                    }
+                                }}
                                 className={`flex items-center justify-between gap-3 px-4 py-3 text-sm transition-colors ${
                                     isHighlighted
                                         ? 'bg-emerald-50 ring-1 ring-emerald-400 dark:bg-emerald-950/40'
-                                        : match
-                                          ? 'bg-emerald-50/40 dark:bg-emerald-950/15'
-                                          : canClickToPair
-                                            ? 'cursor-pointer hover:bg-[var(--color-app-header-teal)]/10'
-                                            : ''
+                                        : isReconcileTarget
+                                          ? 'cursor-pointer bg-cyan-50 ring-1 ring-cyan-400 dark:bg-cyan-950/40'
+                                          : match
+                                            ? 'bg-emerald-50/40 dark:bg-emerald-950/15'
+                                            : canClickToPair
+                                              ? 'cursor-pointer hover:bg-[var(--color-app-header-teal)]/10'
+                                              : canStartReconcile
+                                                ? 'cursor-pointer hover:bg-cyan-50/50 dark:hover:bg-cyan-950/20'
+                                                : ''
                                 }`}
                             >
                                 <div className="min-w-0 flex-1">
@@ -82,13 +103,22 @@ export function LedgerTransactionsList({
                                         <span className="tabular-figures font-mono text-xs text-slate-500 dark:text-slate-400">
                                             {line.entry_date}
                                         </span>
-                                        <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        <Link
+                                            href={workspacePath(slug, `/transactions/${line.journal_id}`)}
+                                            onClick={(e) => e.stopPropagation()}
+                                            className="font-mono text-xs font-semibold text-[var(--color-app-header-teal)] hover:underline dark:text-teal-300"
+                                        >
                                             {line.entry_number}
-                                        </span>
+                                        </Link>
                                         {match ? (
                                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300">
                                                 <CheckCircle2 className="h-3 w-3" />
                                                 Cleared
+                                            </span>
+                                        ) : isReconcileTarget ? (
+                                            <span className="inline-flex items-center gap-1 rounded-full bg-cyan-100 px-2 py-0.5 text-[10px] font-semibold text-cyan-800 dark:bg-cyan-900/50 dark:text-cyan-200">
+                                                <Link2 className="h-3 w-3" />
+                                                Pick statement box
                                             </span>
                                         ) : canClickToPair ? (
                                             <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-semibold text-sky-700 dark:bg-sky-900/40 dark:text-sky-300">

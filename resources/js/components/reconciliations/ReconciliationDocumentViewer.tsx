@@ -1,6 +1,18 @@
-import { ChevronLeft, ChevronRight, ExternalLink, FileImage, RotateCcw, Upload, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+    AlertTriangle,
+    ChevronLeft,
+    ChevronRight,
+    ExternalLink,
+    FileImage,
+    Link2,
+    Plus,
+    RotateCcw,
+    Upload,
+    ZoomIn,
+    ZoomOut,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent } from 'react';
+import type { KeyboardEvent, MouseEvent } from 'react';
 
 export interface StatementBoundingBox {
     statementLineId: string;
@@ -13,6 +25,13 @@ export interface StatementBoundingBox {
     status: 'matched' | 'unmatched' | 'ignored';
 }
 
+export interface BboxMatchCandidate {
+    journalLineId: string;
+    entryNumber: string;
+    description: string;
+    partyName?: string | null;
+}
+
 interface ReconciliationDocumentViewerProps {
     imageUrl: string | null;
     imageUrls?: string[];
@@ -23,9 +42,18 @@ interface ReconciliationDocumentViewerProps {
     currentPage: number;
     totalPages: number;
     readOnly: boolean;
+    /** True when user clicked an unmatched Journal Entry and is picking an unmatched bbox to match */
+    reconcileMode?: boolean;
+    /** Statement line ID that was just matched (plays 1.2s green flash animation) */
+    matchingLineId?: string | null;
+    /** Map of statementLineId -> exact-amount unmatched Journal Entry candidate */
+    matchCandidateByLineId?: Map<string, BboxMatchCandidate>;
     onPageChange: (page: number) => void;
     onLineHover: (lineId: string | null) => void;
     onLineSelect: (lineId: string) => void;
+    onReconcileSelect?: (statementLineId: string) => void;
+    onQuickMatchFromBbox?: (statementLineId: string, journalLineId: string) => void;
+    onCreateFromBbox?: (statementLineId: string) => void;
     onOpenImportCsv?: () => void;
 }
 
@@ -44,9 +72,15 @@ export function ReconciliationDocumentViewer({
     currentPage,
     totalPages,
     readOnly,
+    reconcileMode = false,
+    matchingLineId = null,
+    matchCandidateByLineId,
     onPageChange,
     onLineHover,
     onLineSelect,
+    onReconcileSelect,
+    onQuickMatchFromBbox,
+    onCreateFromBbox,
     onOpenImportCsv,
 }: ReconciliationDocumentViewerProps) {
     const containerRef = useRef<HTMLDivElement>(null);
@@ -58,12 +92,46 @@ export function ReconciliationDocumentViewer({
         [boundingBoxes, currentPage],
     );
 
+    // Per-page counts for the multipage pill bar (0-indexed page -> { total, unmatched })
+    const pageMeta = useMemo(() => {
+        const meta = new Map<number, { total: number; unmatched: number }>();
+        for (let i = 0; i < totalPages; i++) {
+            meta.set(i, { total: 0, unmatched: 0 });
+        }
+        for (const box of boundingBoxes) {
+            const entry = meta.get(box.page) ?? { total: 0, unmatched: 0 };
+            entry.total += 1;
+            if (box.status === 'unmatched') entry.unmatched += 1;
+            meta.set(box.page, entry);
+        }
+        return meta;
+    }, [boundingBoxes, totalPages]);
+
     const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
+    const [loadedUrls, setLoadedUrls] = useState<Set<string>>(() => new Set());
+    const imageLoaded = activeImageUrl ? loadedUrls.has(activeImageUrl) : false;
     const [zoom, setZoom] = useState(1);
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [isPanning, setIsPanning] = useState(false);
     const panStart = useRef({ x: 0, y: 0 });
     const panOrigin = useRef({ x: 0, y: 0 });
+    const [popoverBox, setPopoverBox] = useState<StatementBoundingBox | null>(null);
+    const [flashLineId, setFlashLineId] = useState<string | null>(null);
+    const popoverCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    // Reset pan & popover when changing pages so the new page starts centered
+    useEffect(() => {
+        setPan({ x: 0, y: 0 });
+        setPopoverBox(null);
+    }, [currentPage]);
+
+    // Brief green flash animation when a match succeeds
+    useEffect(() => {
+        if (!matchingLineId) return;
+        setFlashLineId(matchingLineId);
+        const timer = setTimeout(() => setFlashLineId(null), 1200);
+        return () => clearTimeout(timer);
+    }, [matchingLineId]);
 
     useEffect(() => {
         if (!activeImageUrl) {
@@ -75,6 +143,22 @@ export function ReconciliationDocumentViewer({
         img.onload = () => {
             if (!cancelled && img.naturalWidth > 0 && img.naturalHeight > 0) {
                 setImgNatural({ w: img.naturalWidth, h: img.naturalHeight });
+                setLoadedUrls((prev) => {
+                    if (prev.has(activeImageUrl)) return prev;
+                    const next = new Set(prev);
+                    next.add(activeImageUrl);
+                    return next;
+                });
+            }
+        };
+        img.onerror = () => {
+            if (!cancelled) {
+                setLoadedUrls((prev) => {
+                    if (prev.has(activeImageUrl)) return prev;
+                    const next = new Set(prev);
+                    next.add(activeImageUrl);
+                    return next;
+                });
             }
         };
         img.src = activeImageUrl;
@@ -84,7 +168,7 @@ export function ReconciliationDocumentViewer({
     }, [activeImageUrl]);
 
     const vbHeight = useMemo(() => {
-        if (!imgNatural) return 1294;
+        if (!imgNatural) return 1414;
         return Math.round((imgNatural.h / imgNatural.w) * VB_WIDTH);
     }, [imgNatural]);
 
@@ -96,7 +180,7 @@ export function ReconciliationDocumentViewer({
         return `${cx - w / 2} ${cy - h / 2} ${w} ${h}`;
     }, [zoom, pan, vbHeight]);
 
-    // Smoothly pan or scroll the container so an externally hovered box stays in view
+    // Smoothly scroll the container so an externally hovered box stays in view
     useEffect(() => {
         if (!activeLineId) return;
         const box = pageBoxes.find((b) => b.statementLineId === activeLineId);
@@ -142,13 +226,52 @@ export function ReconciliationDocumentViewer({
 
     const handleMouseUp = useCallback(() => setIsPanning(false), []);
 
-    const activeBox = useMemo(
-        () => pageBoxes.find((b) => b.statementLineId === (activeLineId ?? selectedLineId)) ?? null,
-        [pageBoxes, activeLineId, selectedLineId],
+    const handleKeyDown = useCallback(
+        (e: KeyboardEvent<HTMLDivElement>) => {
+            if (totalPages <= 1) return;
+            if (e.key === 'ArrowLeft' && currentPage > 1) {
+                e.preventDefault();
+                onPageChange(currentPage - 1);
+            } else if (e.key === 'ArrowRight' && currentPage < totalPages) {
+                e.preventDefault();
+                onPageChange(currentPage + 1);
+            }
+        },
+        [currentPage, totalPages, onPageChange],
     );
 
+    const clearPopoverCloseTimer = useCallback(() => {
+        if (popoverCloseTimer.current) {
+            clearTimeout(popoverCloseTimer.current);
+            popoverCloseTimer.current = null;
+        }
+    }, []);
+
+    const schedulePopoverClose = useCallback(() => {
+        clearPopoverCloseTimer();
+        popoverCloseTimer.current = setTimeout(() => {
+            setPopoverBox(null);
+        }, 160);
+    }, [clearPopoverCloseTimer]);
+
+    useEffect(() => clearPopoverCloseTimer, [clearPopoverCloseTimer]);
+
+    // Search all pages so if selectedLineId is on another page we can still show its info + page jump
+    const activeBox = useMemo(() => {
+        const targetId = activeLineId ?? selectedLineId;
+        if (!targetId) return null;
+        return boundingBoxes.find((b) => b.statementLineId === targetId) ?? null;
+    }, [boundingBoxes, activeLineId, selectedLineId]);
+
+    const popoverCandidate =
+        popoverBox && matchCandidateByLineId ? (matchCandidateByLineId.get(popoverBox.statementLineId) ?? null) : null;
+
     return (
-        <div className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
+        <div
+            tabIndex={0}
+            onKeyDown={handleKeyDown}
+            className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-app-header-teal)] dark:border-slate-700 dark:bg-slate-800/80"
+        >
             {/* Viewer Toolbar */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
                 <div className="flex items-center gap-2">
@@ -158,7 +281,7 @@ export function ReconciliationDocumentViewer({
                     </span>
                     {pageBoxes.length > 0 && (
                         <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                            {pageBoxes.length} boxes
+                            {pageBoxes.length} {pageBoxes.length === 1 ? 'box' : 'boxes'}
                         </span>
                     )}
                 </div>
@@ -171,11 +294,14 @@ export function ReconciliationDocumentViewer({
                                 disabled={currentPage <= 1}
                                 onClick={() => onPageChange(Math.max(1, currentPage - 1))}
                                 aria-label="Previous statement page"
-                                className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
+                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
                             >
                                 <ChevronLeft className="h-3.5 w-3.5" />
                             </button>
-                            <span className="tabular-figures px-1 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                            <span
+                                data-statement-page-indicator
+                                className="tabular-figures px-1 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                            >
                                 {currentPage} / {totalPages}
                             </span>
                             <button
@@ -183,7 +309,7 @@ export function ReconciliationDocumentViewer({
                                 disabled={currentPage >= totalPages}
                                 onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
                                 aria-label="Next statement page"
-                                className="rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
+                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
                             >
                                 <ChevronRight className="h-3.5 w-3.5" />
                             </button>
@@ -197,7 +323,7 @@ export function ReconciliationDocumentViewer({
                                 onClick={handleZoomOut}
                                 disabled={zoom <= MIN_ZOOM}
                                 aria-label="Zoom out"
-                                className="rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
+                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
                             >
                                 <ZoomOut className="h-3.5 w-3.5" />
                             </button>
@@ -209,7 +335,7 @@ export function ReconciliationDocumentViewer({
                                 onClick={handleZoomIn}
                                 disabled={zoom >= MAX_ZOOM}
                                 aria-label="Zoom in"
-                                className="rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
+                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
                             >
                                 <ZoomIn className="h-3.5 w-3.5" />
                             </button>
@@ -218,7 +344,7 @@ export function ReconciliationDocumentViewer({
                                     type="button"
                                     onClick={handleZoomReset}
                                     aria-label="Reset zoom"
-                                    className="rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                                    className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
                                 >
                                     <RotateCcw className="h-3 w-3" />
                                 </button>
@@ -240,6 +366,55 @@ export function ReconciliationDocumentViewer({
                 </div>
             </div>
 
+            {/* Multipage quick-jump pill strip */}
+            {totalPages > 1 && (
+                <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/60 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-800/50">
+                    {Array.from({ length: totalPages }, (_, idx) => {
+                        const pageNum = idx + 1;
+                        const stats = pageMeta.get(idx) ?? { total: 0, unmatched: 0 };
+                        const isCurrent = pageNum === currentPage;
+                        return (
+                            <button
+                                key={pageNum}
+                                type="button"
+                                data-statement-page-pill={pageNum}
+                                onClick={() => onPageChange(pageNum)}
+                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                                    isCurrent
+                                        ? 'bg-[var(--color-app-header-teal)] text-white shadow-2xs'
+                                        : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700 dark:hover:bg-slate-800'
+                                }`}
+                            >
+                                <span>P{pageNum}</span>
+                                <span
+                                    className={`font-mono text-[10px] ${
+                                        isCurrent ? 'text-white/85' : 'text-slate-400 dark:text-slate-500'
+                                    }`}
+                                >
+                                    ({stats.total})
+                                </span>
+                                {stats.unmatched > 0 && (
+                                    <span
+                                        title={`${stats.unmatched} unmatched on page ${pageNum}`}
+                                        className={`h-1.5 w-1.5 rounded-full ${isCurrent ? 'bg-amber-300' : 'bg-amber-500'}`}
+                                    />
+                                )}
+                            </button>
+                        );
+                    })}
+                </div>
+            )}
+
+            {/* Reconcile mode banner (user clicked an unmatched Journal Entry) */}
+            {reconcileMode && !readOnly && (
+                <div className="flex items-center gap-2 border-b border-cyan-200 bg-cyan-50 px-3 py-2 text-xs dark:border-cyan-800/60 dark:bg-cyan-950/50">
+                    <Link2 className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                    <span className="font-medium text-cyan-800 dark:text-cyan-200">
+                        Click an unmatched statement box to reconcile
+                    </span>
+                </div>
+            )}
+
             {/* Active box tooltip strip */}
             {activeBox && (
                 <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-teal-50/80 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-teal-950/40">
@@ -256,6 +431,15 @@ export function ReconciliationDocumentViewer({
                         <span className="truncate font-medium text-slate-900 dark:text-slate-100">
                             {activeBox.label}
                         </span>
+                        {totalPages > 1 && activeBox.page !== currentPage - 1 && (
+                            <button
+                                type="button"
+                                onClick={() => onPageChange(activeBox.page + 1)}
+                                className="shrink-0 cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-app-header-teal)] ring-1 ring-teal-200 hover:bg-teal-50 dark:bg-slate-900 dark:ring-teal-800"
+                            >
+                                Page {activeBox.page + 1}
+                            </button>
+                        )}
                     </div>
                     {activeBox.amount && (
                         <span className="tabular-figures shrink-0 font-mono font-semibold text-slate-700 dark:text-slate-200">
@@ -292,100 +476,254 @@ export function ReconciliationDocumentViewer({
                     )}
                 </div>
             ) : (
-                <div
-                    ref={containerRef}
-                    onMouseDown={handleMouseDown}
-                    onMouseMove={handleMouseMove}
-                    onMouseUp={handleMouseUp}
-                    onMouseLeave={handleMouseUp}
-                    className={`relative flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
-                        zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
-                    }`}
-                >
-                    <svg
-                        viewBox={viewBox}
-                        className="h-auto w-full rounded-lg bg-white shadow-xs"
-                        role="img"
-                        aria-label={`Bank statement page ${currentPage} of ${totalPages}`}
+                <div className="relative flex flex-1 flex-col overflow-hidden">
+                    <div
+                        ref={containerRef}
+                        onMouseDown={handleMouseDown}
+                        onMouseMove={handleMouseMove}
+                        onMouseUp={handleMouseUp}
+                        onMouseLeave={() => {
+                            handleMouseUp();
+                            schedulePopoverClose();
+                        }}
+                        className={`flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
+                            zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+                        }`}
                     >
-                        <image
-                            href={activeImageUrl}
-                            x={0}
-                            y={0}
-                            width={VB_WIDTH}
-                            height={vbHeight}
-                            preserveAspectRatio="none"
-                        />
+                        <svg
+                            viewBox={viewBox}
+                            className="h-auto w-full rounded-lg bg-white shadow-xs"
+                            role="img"
+                            aria-label={`Bank statement page ${currentPage} of ${totalPages}`}
+                        >
+                            <image
+                                href={activeImageUrl}
+                                x={0}
+                                y={0}
+                                width={VB_WIDTH}
+                                height={vbHeight}
+                                preserveAspectRatio="none"
+                                onLoad={() => {
+                                    if (activeImageUrl) {
+                                        setLoadedUrls((prev) => {
+                                            if (prev.has(activeImageUrl)) return prev;
+                                            const next = new Set(prev);
+                                            next.add(activeImageUrl);
+                                            return next;
+                                        });
+                                    }
+                                }}
+                            />
 
-                        {pageBoxes.map((box) => {
-                            const [ymin, xmin, ymax, xmax] = box.bbox;
-                            const x = xmin;
-                            const y = (ymin / 1000) * vbHeight;
-                            const w = Math.max(4, xmax - xmin);
-                            const h = Math.max(4, ((ymax - ymin) / 1000) * vbHeight);
+                            {pageBoxes.map((box) => {
+                                const [ymin, xmin, ymax, xmax] = box.bbox;
+                                const x = xmin;
+                                const y = (ymin / 1000) * vbHeight;
+                                const w = Math.max(4, xmax - xmin);
+                                const h = Math.max(4, ((ymax - ymin) / 1000) * vbHeight);
 
-                            const isActive = activeLineId === box.statementLineId;
-                            const isSelected = selectedLineId === box.statementLineId;
-                            const isMatched = box.status === 'matched';
-                            const isIgnored = box.status === 'ignored';
+                                const isActive = activeLineId === box.statementLineId;
+                                const isSelected = selectedLineId === box.statementLineId;
+                                const isMatched = box.status === 'matched';
+                                const isIgnored = box.status === 'ignored';
+                                const isFlashing = flashLineId === box.statementLineId;
+                                const reconcileClickable = reconcileMode && !readOnly && !isMatched && !isIgnored;
 
-                            const fill = isActive
-                                ? isMatched
-                                    ? 'rgba(16, 185, 129, 0.28)'
-                                    : 'rgba(14, 165, 233, 0.28)'
-                                : isSelected
-                                  ? 'rgba(42, 157, 143, 0.25)'
-                                  : isMatched
-                                    ? 'rgba(16, 185, 129, 0.12)'
-                                    : isIgnored
-                                      ? 'rgba(148, 163, 184, 0.12)'
-                                      : 'rgba(245, 158, 11, 0.14)';
+                                const fill = isFlashing
+                                    ? 'rgba(16, 185, 129, 0.36)'
+                                    : isActive
+                                      ? isMatched
+                                          ? 'rgba(16, 185, 129, 0.28)'
+                                          : 'rgba(14, 165, 233, 0.28)'
+                                      : isSelected
+                                        ? 'rgba(42, 157, 143, 0.25)'
+                                        : reconcileClickable
+                                          ? 'rgba(6, 182, 212, 0.18)'
+                                          : isMatched
+                                            ? reconcileMode
+                                                ? 'rgba(16, 185, 129, 0.06)'
+                                                : 'rgba(16, 185, 129, 0.12)'
+                                            : isIgnored
+                                              ? 'rgba(148, 163, 184, 0.12)'
+                                              : 'rgba(245, 158, 11, 0.14)';
 
-                            const stroke = isActive
-                                ? isMatched
+                                const stroke = isFlashing
                                     ? '#059669'
-                                    : '#0284c7'
-                                : isSelected
-                                  ? '#2a9d8f'
-                                  : isMatched
-                                    ? '#10b981'
-                                    : isIgnored
-                                      ? '#94a3b8'
-                                      : '#f59e0b';
+                                    : isActive
+                                      ? isMatched
+                                          ? '#059669'
+                                          : '#0284c7'
+                                      : isSelected
+                                        ? '#2a9d8f'
+                                        : reconcileClickable
+                                          ? '#06b6d4'
+                                          : isMatched
+                                            ? '#10b981'
+                                            : isIgnored
+                                              ? '#94a3b8'
+                                              : '#f59e0b';
 
-                            return (
-                                <g
-                                    key={box.statementLineId}
-                                    data-bbox-line-id={box.statementLineId}
-                                    onMouseEnter={() => onLineHover(box.statementLineId)}
-                                    onMouseLeave={() => onLineHover(null)}
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (!isIgnored || !readOnly) {
-                                            onLineSelect(box.statementLineId);
+                                return (
+                                    <g
+                                        key={box.statementLineId}
+                                        data-bbox-line-id={box.statementLineId}
+                                        onMouseEnter={() => {
+                                            onLineHover(box.statementLineId);
+                                            if (!readOnly && !reconcileMode && box.status === 'unmatched') {
+                                                clearPopoverCloseTimer();
+                                                setPopoverBox(box);
+                                            }
+                                        }}
+                                        onMouseLeave={() => {
+                                            onLineHover(null);
+                                            schedulePopoverClose();
+                                        }}
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (reconcileClickable && onReconcileSelect) {
+                                                onReconcileSelect(box.statementLineId);
+                                            } else if (!isIgnored || !readOnly) {
+                                                onLineSelect(box.statementLineId);
+                                            }
+                                        }}
+                                        className={
+                                            reconcileClickable
+                                                ? 'cursor-crosshair'
+                                                : isIgnored && readOnly
+                                                  ? 'cursor-default'
+                                                  : 'cursor-pointer'
                                         }
-                                    }}
-                                    className={isIgnored && readOnly ? 'cursor-default' : 'cursor-pointer'}
-                                >
-                                    <rect
-                                        x={x}
-                                        y={y}
-                                        width={w}
-                                        height={h}
-                                        rx={4}
-                                        fill={fill}
-                                        stroke={stroke}
-                                        strokeWidth={isActive || isSelected ? 3.5 : 1.75}
-                                        strokeDasharray={isIgnored ? '6 4' : undefined}
-                                    />
-                                    <title>
-                                        {box.label}
-                                        {box.amount ? ` · ${box.amount}` : ''} ({box.status})
-                                    </title>
-                                </g>
-                            );
-                        })}
-                    </svg>
+                                    >
+                                        <rect
+                                            x={x}
+                                            y={y}
+                                            width={w}
+                                            height={h}
+                                            rx={4}
+                                            fill={fill}
+                                            stroke={stroke}
+                                            strokeWidth={
+                                                isFlashing || isActive || isSelected
+                                                    ? 3.5
+                                                    : reconcileClickable
+                                                      ? 2.25
+                                                      : 1.75
+                                            }
+                                            strokeDasharray={
+                                                isIgnored
+                                                    ? '6 4'
+                                                    : !isMatched && !reconcileClickable && !isActive && !isSelected
+                                                      ? '4 2'
+                                                      : undefined
+                                            }
+                                        />
+                                        <title>
+                                            {box.label}
+                                            {box.amount ? ` · ${box.amount}` : ''} ({box.status})
+                                        </title>
+                                    </g>
+                                );
+                            })}
+                        </svg>
+                    </div>
+
+                    {/* Floating quick-action popover for unmatched bounding boxes */}
+                    {popoverBox &&
+                        popoverBox.status === 'unmatched' &&
+                        !readOnly &&
+                        !reconcileMode &&
+                        (popoverCandidate || onCreateFromBbox) && (
+                            <div
+                                data-bbox-popover={popoverBox.statementLineId}
+                                onMouseEnter={clearPopoverCloseTimer}
+                                onMouseLeave={schedulePopoverClose}
+                                className="absolute top-3 right-3 z-20 w-60 rounded-xl border bg-white/95 p-3 shadow-lg backdrop-blur-xs dark:bg-slate-900/95"
+                                style={{
+                                    borderColor: popoverCandidate
+                                        ? 'rgba(6, 182, 212, 0.45)'
+                                        : 'rgba(245, 158, 11, 0.45)',
+                                }}
+                            >
+                                <div className="flex items-center gap-1.5">
+                                    {popoverCandidate ? (
+                                        <>
+                                            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-cyan-500/15 text-cyan-600 dark:text-cyan-400">
+                                                <Link2 className="h-3 w-3" />
+                                            </span>
+                                            <span className="text-[11px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                                Match Available
+                                            </span>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <span className="flex h-5 w-5 items-center justify-center rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                                                <AlertTriangle className="h-3 w-3" />
+                                            </span>
+                                            <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                                                Missing Transaction
+                                            </span>
+                                        </>
+                                    )}
+                                </div>
+
+                                <div className="mt-1.5 space-y-0.5">
+                                    <p className="truncate text-xs font-medium text-slate-800 dark:text-slate-100">
+                                        {popoverBox.label}
+                                    </p>
+                                    {popoverBox.amount && (
+                                        <p className="tabular-figures font-mono text-xs font-semibold text-slate-900 dark:text-white">
+                                            {popoverBox.amount}
+                                        </p>
+                                    )}
+                                    {popoverCandidate && (
+                                        <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                            {popoverCandidate.entryNumber} · {popoverCandidate.description}
+                                        </p>
+                                    )}
+                                </div>
+
+                                {popoverCandidate && onQuickMatchFromBbox ? (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            onQuickMatchFromBbox(
+                                                popoverBox.statementLineId,
+                                                popoverCandidate.journalLineId,
+                                            );
+                                            setPopoverBox(null);
+                                        }}
+                                        className="mt-2.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-cyan-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-cyan-700"
+                                    >
+                                        <Link2 className="h-3 w-3" />
+                                        Link Transaction
+                                    </button>
+                                ) : onCreateFromBbox ? (
+                                    <button
+                                        type="button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            onCreateFromBbox(popoverBox.statementLineId);
+                                            setPopoverBox(null);
+                                        }}
+                                        className="mt-2.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[var(--color-app-header-teal)] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#248f82]"
+                                    >
+                                        <Plus className="h-3 w-3" />
+                                        Create Transaction
+                                    </button>
+                                ) : null}
+                            </div>
+                        )}
+
+                    {/* Per-page loading indicator */}
+                    {!imageLoaded && (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-slate-100/60 dark:bg-slate-950/60">
+                            <div className="flex items-center gap-2 rounded-lg bg-white px-3 py-2 text-xs font-medium text-slate-600 shadow-xs dark:bg-slate-900 dark:text-slate-300">
+                                <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-[var(--color-app-header-teal)] border-t-transparent" />
+                                Loading page {currentPage}…
+                            </div>
+                        </div>
+                    )}
                 </div>
             )}
         </div>
