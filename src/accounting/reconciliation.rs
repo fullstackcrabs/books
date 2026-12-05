@@ -60,6 +60,45 @@ pub struct StatementPageImage {
     pub image_data: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct StatementDocumentRecord {
+    pub id: Uuid,
+    pub filename: String,
+    pub content_type: String,
+    pub file_size_bytes: i64,
+    pub file_data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatementDocumentMeta {
+    pub id: Uuid,
+    pub filename: String,
+    pub content_type: String,
+    pub file_size_bytes: i64,
+    pub page_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconfigureReconciliationInput {
+    pub statement_start_date: Option<Date>,
+    pub statement_end_date: Option<Date>,
+    pub beginning_balance: Option<Option<Decimal>>,
+    pub statement_ending_balance: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconciliationCommentView {
+    pub id: Uuid,
+    pub reconciliation_id: Uuid,
+    pub user_id: i64,
+    pub user_name: String,
+    pub user_email: String,
+    pub body: String,
+    pub statement_line_id: Option<Uuid>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconciliationDetail {
     pub reconciliation: Reconciliation,
@@ -1186,5 +1225,440 @@ impl ReconciliationService {
             content_type: r.content_type,
             image_data: r.image_data,
         }))
+    }
+
+    pub async fn has_statement_document(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<bool> {
+        let count: i64 = db::query!(
+            "SELECT COUNT(*)::bigint
+             FROM reconciliation_statement_documents
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        Ok(count > 0)
+    }
+
+    pub async fn get_statement_document(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<Option<StatementDocumentRecord>> {
+        #[derive(db::FromRow)]
+        struct DocRow {
+            id: Uuid,
+            filename: String,
+            content_type: String,
+            file_size_bytes: i64,
+            file_data: Vec<u8>,
+        }
+        let row: Option<DocRow> = db::query!(
+            "SELECT id, filename, content_type, file_size_bytes, file_data
+             FROM reconciliation_statement_documents
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .select_one_as()
+        .await?;
+        Ok(row.map(|r| StatementDocumentRecord {
+            id: r.id,
+            filename: r.filename,
+            content_type: r.content_type,
+            file_size_bytes: r.file_size_bytes,
+            file_data: r.file_data,
+        }))
+    }
+
+    pub async fn upsert_statement_document(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+        filename: String,
+        content_type: String,
+        file_data: Vec<u8>,
+        rendered_pages: Vec<(String, Vec<u8>)>,
+    ) -> laravel::Result<StatementDocumentMeta> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Statement documents can only be uploaded or replaced on in-progress reconciliations",
+            ));
+        }
+        PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
+
+        let file_size_bytes = file_data.len() as i64;
+        if file_size_bytes <= 0 {
+            return Err(laravel::Error::msg("Uploaded statement file cannot be empty"));
+        }
+
+        let doc_id = str::uuid();
+        let saved_id: Uuid = db::query!(
+            "INSERT INTO reconciliation_statement_documents (
+                 id, workspace_id, reconciliation_id, filename, content_type,
+                 file_size_bytes, file_data, uploaded_by
+             )
+             VALUES (
+                 {doc_id}, {workspace_id}, {reconciliation_id}, {filename}, {content_type},
+                 {file_size_bytes}, {file_data}, {actor_user_id}
+             )
+             ON CONFLICT (reconciliation_id)
+             DO UPDATE SET
+                 filename = EXCLUDED.filename,
+                 content_type = EXCLUDED.content_type,
+                 file_size_bytes = EXCLUDED.file_size_bytes,
+                 file_data = EXCLUDED.file_data,
+                 uploaded_by = EXCLUDED.uploaded_by,
+                 updated_at = now()
+             RETURNING id"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Failed to persist statement document"))?;
+
+        db::query!(
+            "DELETE FROM reconciliation_statement_pages
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .delete()
+        .await?;
+
+        let page_count = rendered_pages.len();
+        for (idx, (page_ct, page_bytes)) in rendered_pages.into_iter().enumerate() {
+            Self::upsert_statement_page(workspace_id, reconciliation_id, idx as i32, &page_ct, page_bytes).await?;
+        }
+
+        Ok(StatementDocumentMeta {
+            id: saved_id,
+            filename,
+            content_type,
+            file_size_bytes,
+            page_count,
+        })
+    }
+
+    pub async fn remove_statement_document(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        clear_lines: bool,
+    ) -> laravel::Result<u64> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Statement documents can only be removed on in-progress reconciliations",
+            ));
+        }
+        PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
+
+        db::query!(
+            "DELETE FROM reconciliation_statement_documents
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .delete()
+        .await?;
+
+        db::query!(
+            "DELETE FROM reconciliation_statement_pages
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .delete()
+        .await?;
+
+        let cleared_lines = if clear_lines {
+            db::query!(
+                "DELETE FROM statement_lines
+                 WHERE workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}
+                   AND id NOT IN (
+                       SELECT statement_line_id
+                       FROM reconciliation_matches
+                       WHERE workspace_id = {workspace_id}
+                         AND reconciliation_id = {reconciliation_id}
+                   )"
+            )
+            .delete()
+            .await?
+        } else {
+            0
+        };
+
+        Ok(cleared_lines)
+    }
+
+    pub async fn reconfigure(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+        input: ReconfigureReconciliationInput,
+    ) -> laravel::Result<Reconciliation> {
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Only in-progress reconciliations can be reconfigured",
+            ));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
+
+        let new_start = input.statement_start_date.unwrap_or(rec.statement_start_date);
+        let new_end = input.statement_end_date.unwrap_or(rec.statement_end_date);
+        if new_start > new_end {
+            return Err(laravel::Error::msg(
+                "statement_start_date cannot be after statement_end_date",
+            ));
+        }
+
+        PeriodCloseService::assert_date_open(workspace_id, new_start).await?;
+        PeriodCloseService::assert_date_open(workspace_id, new_end).await?;
+
+        let new_beginning = match input.beginning_balance {
+            Some(Some(val)) => val,
+            Some(None) => {
+                let fa_id = rec.financial_account_id;
+                let prev: Option<Decimal> = db::query!(
+                    "SELECT statement_ending_balance
+                     FROM reconciliations
+                     WHERE workspace_id = {workspace_id}
+                       AND financial_account_id = {fa_id}
+                       AND id != {reconciliation_id}
+                       AND status = 'completed'
+                       AND statement_end_date < {new_start}
+                     ORDER BY statement_end_date DESC, completed_at DESC
+                     LIMIT 1"
+                )
+                .scalar()
+                .await?;
+                prev.unwrap_or_else(|| Decimal::from(0))
+            }
+            None => rec.beginning_balance.clone(),
+        };
+        let new_ending = input
+            .statement_ending_balance
+            .unwrap_or_else(|| rec.statement_ending_balance.clone());
+
+        let updated: Reconciliation = db::query!(
+            "UPDATE reconciliations
+             SET statement_start_date = {new_start},
+                 statement_end_date = {new_end},
+                 beginning_balance = {new_beginning},
+                 statement_ending_balance = {new_ending},
+                 updated_at = now()
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}
+             RETURNING id, workspace_id, financial_account_id, statement_start_date, statement_end_date,
+                       beginning_balance, statement_ending_balance, cleared_balance, uncleared_total,
+                       status, completed_at, completed_by, reopened_at, reopened_by,
+                       created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))?;
+
+        let log_id = str::uuid();
+        let meta = json!({
+            "statement_start_date": updated.statement_start_date.to_string(),
+            "statement_end_date": updated.statement_end_date.to_string(),
+            "beginning_balance": updated.beginning_balance.to_string(),
+            "statement_ending_balance": updated.statement_ending_balance.to_string(),
+        });
+        db::query!(
+            "INSERT INTO activity_logs (id, workspace_id, actor_user_id, action, entity_type, entity_id, metadata)
+             VALUES ({log_id}, {workspace_id}, {actor_user_id}, 'reconciliation.reconfigured', 'reconciliation', {reconciliation_id}, {meta})"
+        )
+        .insert()
+        .await?;
+
+        Ok(updated)
+    }
+
+    pub async fn list_comments(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<Vec<ReconciliationCommentView>> {
+        let exists: i64 = db::query!(
+            "SELECT COUNT(*)::bigint FROM reconciliations
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if exists == 0 {
+            return Err(laravel::Error::msg("Reconciliation not found"));
+        }
+
+        #[derive(db::FromRow)]
+        struct CommentRow {
+            id: Uuid,
+            reconciliation_id: Uuid,
+            user_id: i64,
+            user_name: String,
+            user_email: String,
+            body: String,
+            statement_line_id: Option<Uuid>,
+            created_at: String,
+            updated_at: String,
+        }
+
+        let rows: Vec<CommentRow> = db::query!(
+            "SELECT c.id, c.reconciliation_id, c.user_id,
+                    u.name AS user_name, u.email AS user_email,
+                    c.body, c.statement_line_id,
+                    to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at,
+                    to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at
+             FROM reconciliation_comments c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.workspace_id = {workspace_id}
+               AND c.reconciliation_id = {reconciliation_id}
+             ORDER BY c.created_at ASC, c.id ASC"
+        )
+        .select_as()
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ReconciliationCommentView {
+                id: r.id,
+                reconciliation_id: r.reconciliation_id,
+                user_id: r.user_id,
+                user_name: r.user_name,
+                user_email: r.user_email,
+                body: r.body,
+                statement_line_id: r.statement_line_id,
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+            })
+            .collect())
+    }
+
+    pub async fn add_comment(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        actor_user_id: i64,
+        body: &str,
+        statement_line_id: Option<Uuid>,
+    ) -> laravel::Result<ReconciliationCommentView> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err(laravel::Error::msg("Comment body cannot be empty"));
+        }
+        if trimmed.chars().count() > 4000 {
+            return Err(laravel::Error::msg("Comment body cannot exceed 4000 characters"));
+        }
+
+        let exists: i64 = db::query!(
+            "SELECT COUNT(*)::bigint FROM reconciliations
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if exists == 0 {
+            return Err(laravel::Error::msg("Reconciliation not found"));
+        }
+
+        if let Some(sl_id) = statement_line_id {
+            let line_exists: i64 = db::query!(
+                "SELECT COUNT(*)::bigint FROM statement_lines
+                 WHERE id = {sl_id}
+                   AND workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if line_exists == 0 {
+                return Err(laravel::Error::msg(
+                    "statement_line_id does not belong to this reconciliation",
+                ));
+            }
+        }
+
+        let id = str::uuid();
+        db::query!(
+            "INSERT INTO reconciliation_comments (
+                 id, workspace_id, reconciliation_id, statement_line_id, user_id, body
+             )
+             VALUES ({id}, {workspace_id}, {reconciliation_id}, {statement_line_id}, {actor_user_id}, {trimmed})"
+        )
+        .insert()
+        .await?;
+
+        #[derive(db::FromRow)]
+        struct CommentRow {
+            id: Uuid,
+            reconciliation_id: Uuid,
+            user_id: i64,
+            user_name: String,
+            user_email: String,
+            body: String,
+            statement_line_id: Option<Uuid>,
+            created_at: String,
+            updated_at: String,
+        }
+
+        let row: CommentRow = db::query!(
+            "SELECT c.id, c.reconciliation_id, c.user_id,
+                    u.name AS user_name, u.email AS user_email,
+                    c.body, c.statement_line_id,
+                    to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS created_at,
+                    to_char(c.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS updated_at
+             FROM reconciliation_comments c
+             JOIN users u ON u.id = c.user_id
+             WHERE c.id = {id} AND c.workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Inserted comment not found"))?;
+
+        Ok(ReconciliationCommentView {
+            id: row.id,
+            reconciliation_id: row.reconciliation_id,
+            user_id: row.user_id,
+            user_name: row.user_name,
+            user_email: row.user_email,
+            body: row.body,
+            statement_line_id: row.statement_line_id,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    }
+
+    pub async fn delete_comment(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        comment_id: Uuid,
+        actor_user_id: i64,
+        can_delete_any: bool,
+    ) -> laravel::Result<bool> {
+        let author_id: Option<i64> = db::query!(
+            "SELECT user_id FROM reconciliation_comments
+             WHERE id = {comment_id}
+               AND workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .scalar()
+        .await?;
+
+        let Some(author_id) = author_id else {
+            return Ok(false);
+        };
+
+        if author_id != actor_user_id && !can_delete_any {
+            return Err(laravel::Error::msg(
+                "Only the comment author or workspace owner/admin can delete this comment",
+            ));
+        }
+
+        let deleted = db::query!(
+            "DELETE FROM reconciliation_comments
+             WHERE id = {comment_id}
+               AND workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}"
+        )
+        .delete()
+        .await?;
+
+        Ok(deleted > 0)
     }
 }

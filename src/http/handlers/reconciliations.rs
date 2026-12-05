@@ -2,22 +2,26 @@ use std::collections::HashMap;
 
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, UploadedFile, header};
 use laravel::inertia::{Inertia, props};
 use laravel::numeric::Decimal;
 use laravel::prelude::Params;
 use laravel::str::Uuid;
 use laravel::time::{Timestamp, civil::Date};
+use laravel::validation::{ValidRequest, Validate};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{
     CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationService,
-    StatementLineInput, UpdateFinancialAccountInput, date_in_timezone, parse_strict_decimal,
+    ReconfigureReconciliationInput, StatementLineInput, UpdateFinancialAccountInput, date_in_timezone,
+    parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
-use crate::models::{User, WorkspacePolicy};
+use crate::models::{User, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::with_workspace_context;
+
+const MAX_STATEMENT_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct WorkspaceIdParam {
@@ -40,6 +44,34 @@ pub struct WorkspaceRecPageParam {
     slug: String,
     id: Uuid,
     page: i32,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceRecCommentParam {
+    #[allow(dead_code)]
+    slug: String,
+    id: Uuid,
+    comment_id: Uuid,
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+pub struct UploadStatementForm {
+    #[serde(default)]
+    file: Option<UploadedFile>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    content_type: Option<String>,
+    #[serde(default)]
+    data_base64: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateCommentPayload {
+    body: String,
+    #[serde(default)]
+    statement_line_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -444,12 +476,22 @@ pub async fn show(
         };
 
         let page_indices = ReconciliationService::list_statement_page_indices(ws_id, id).await?;
+        let has_statement_doc = ReconciliationService::has_statement_document(ws_id, id).await?;
+        let comments = ReconciliationService::list_comments(ws_id, id).await?;
 
-        Ok((detail, fa, normal_balance, ledger_rows, page_indices))
+        Ok((
+            detail,
+            fa,
+            normal_balance,
+            ledger_rows,
+            page_indices,
+            has_statement_doc,
+            comments,
+        ))
     })
     .await;
 
-    let (detail, fa, normal_balance, ledger_rows, page_indices) = map_domain_err(res)?;
+    let (detail, fa, normal_balance, ledger_rows, page_indices, has_statement_doc, comments) = map_domain_err(res)?;
     let use_foreign = fa.currency_code != ws_currency;
     let ws_slug = &current.workspace.slug;
     let statement_page_image_urls: Vec<String> = page_indices
@@ -458,7 +500,7 @@ pub async fn show(
         .collect();
     let statement_preview_image_url = statement_page_image_urls.first().cloned();
     let statement_page_count = statement_page_image_urls.len();
-    let statement_document_url = (!statement_page_image_urls.is_empty())
+    let statement_document_url = (has_statement_doc || !statement_page_image_urls.is_empty())
         .then(|| format!("/w/{ws_slug}/reconciliations/{id}/statement-document"));
     let statement_line_bounding_boxes: Vec<Value> = detail
         .statement_lines
@@ -565,6 +607,7 @@ pub async fn show(
                     workspace => ws_prop,
                     realtime => rt_prop,
                     reconciliation => reconciliation_prop,
+                    comments => comments,
                 },
             )
             .into_response());
@@ -577,6 +620,7 @@ pub async fn show(
     payload["statement_page_count"] = json!(statement_page_count);
     payload["statement_document_url"] = json!(statement_document_url);
     payload["statement_line_bounding_boxes"] = json!(statement_line_bounding_boxes);
+    payload["comments"] = json!(comments);
     Ok(Json(payload).into_response())
 }
 
@@ -838,10 +882,34 @@ pub async fn statement_document(
     let actor_id = Some(user.id as i64);
     let role = current.role;
 
-    let page_indices = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        ReconciliationService::list_statement_page_indices(ws_id, id).await
+    let (uploaded_doc, page_indices) = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        let doc = ReconciliationService::get_statement_document(ws_id, id).await?;
+        let pages = if doc.is_none() {
+            ReconciliationService::list_statement_page_indices(ws_id, id).await?
+        } else {
+            Vec::new()
+        };
+        Ok((doc, pages))
     })
     .await?;
+
+    if let Some(doc) = uploaded_doc {
+        let safe_name = sanitize_header_filename(&doc.filename);
+        let disposition = format!("inline; filename=\"{safe_name}\"");
+        let mut response = Response::new(doc.file_data)
+            .with_status(StatusCode::OK)
+            .with_header("content-type", doc.content_type.as_str())
+            .with_header("content-disposition", disposition.as_str())
+            .with_header("cache-control", "private, no-store")
+            .with_header("x-content-type-options", "nosniff");
+        if doc.content_type.starts_with("image/svg") {
+            response = response.with_header(
+                "content-security-policy",
+                "default-src 'none'; style-src 'unsafe-inline'",
+            );
+        }
+        return Ok(response);
+    }
 
     if page_indices.is_empty() {
         laravel::abort!(404, "Statement document not found");
@@ -881,4 +949,394 @@ pub async fn statement_document(
         .with_header("content-type", "text/html; charset=utf-8")
         .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff"))
+}
+
+pub async fn upload_statement_document(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    input: ValidRequest<UploadStatementForm>,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let (form, request) = input.into_parts();
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let (raw_filename, declared_ct, bytes) = if let Some(uploaded) = form.file {
+        if uploaded.size() as usize > MAX_STATEMENT_UPLOAD_BYTES {
+            laravel::abort!(422, "Statement file exceeds maximum allowed size of 15 MB");
+        }
+        let bytes = uploaded
+            .bytes()
+            .await
+            .map_err(|e| laravel::Error::msg(format!("Failed to read uploaded file: {e}")))?;
+        let name = if uploaded.client_name().trim().is_empty() {
+            "statement".to_string()
+        } else {
+            uploaded.client_name().to_string()
+        };
+        let ct = uploaded
+            .content_type()
+            .or_else(|| uploaded.client_content_type())
+            .map(ToString::to_string);
+        (name, ct, bytes)
+    } else if let Some(b64) = form.data_base64 {
+        let bytes = decode_base64(&b64)?;
+        let name = form
+            .filename
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "statement".to_string());
+        (name, form.content_type, bytes)
+    } else {
+        laravel::abort!(
+            422,
+            "Provide a statement file via multipart 'file' or JSON 'data_base64'"
+        );
+    };
+
+    if bytes.is_empty() {
+        laravel::abort!(422, "Uploaded statement file cannot be empty");
+    }
+    if bytes.len() > MAX_STATEMENT_UPLOAD_BYTES {
+        laravel::abort!(422, "Statement file exceeds maximum allowed size of 15 MB");
+    }
+
+    let detected_ct = detect_allowed_statement_mime(&bytes, declared_ct.as_deref())?;
+    let safe_filename = sanitize_header_filename(&raw_filename);
+
+    let rendered_pages: Vec<(String, Vec<u8>)> = if detected_ct.starts_with("image/") {
+        vec![(detected_ct.to_string(), bytes.clone())]
+    } else {
+        Vec::new()
+    };
+
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::upsert_statement_document(
+            ws_id,
+            actor_id,
+            id,
+            safe_filename,
+            detected_ct.to_string(),
+            bytes,
+            rendered_pages,
+        )
+        .await
+    })
+    .await;
+
+    let meta = map_domain_err(res)?;
+
+    if request.headers().contains_key("x-inertia") {
+        let location = format!("/w/{ws_slug}/reconciliations/{id}");
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    let page_urls: Vec<String> = (0..meta.page_count)
+        .map(|p| format!("/w/{ws_slug}/reconciliations/{id}/statement-pages/{p}"))
+        .collect();
+    let preview_url = page_urls.first().cloned();
+    let doc_url = format!("/w/{ws_slug}/reconciliations/{id}/statement-document");
+
+    Ok(Json(json!({
+        "document": meta,
+        "statement_document_url": doc_url,
+        "statement_preview_image_url": preview_url,
+        "statement_page_image_urls": page_urls,
+        "statement_page_count": meta.page_count,
+    }))
+    .into_response())
+}
+
+pub async fn remove_statement_document(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let clear_lines = request.uri().query().is_some_and(|q| {
+        q.split('&')
+            .any(|pair| matches!(pair.split_once('='), Some(("clear_lines", "true" | "1"))))
+    });
+
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::remove_statement_document(ws_id, id, clear_lines).await
+    })
+    .await;
+
+    let cleared_lines = map_domain_err(res)?;
+
+    if request.headers().contains_key("x-inertia") {
+        let location = format!("/w/{ws_slug}/reconciliations/{id}");
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok(Json(json!({
+        "removed": true,
+        "cleared_lines": cleared_lines,
+    }))
+    .into_response())
+}
+
+pub async fn update(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let body: Value = parse_json(&request)?;
+    let Some(obj) = body.as_object() else {
+        laravel::abort!(422, "Request body must be a JSON object");
+    };
+
+    let statement_start_date = match obj.get("statement_start_date") {
+        Some(Value::String(s)) => Some(map_domain_err(parse_date(s, "statement_start_date"))?),
+        Some(Value::Null) | None => None,
+        Some(_) => laravel::abort!(422, "statement_start_date must be a YYYY-MM-DD string"),
+    };
+    let statement_end_date = match obj.get("statement_end_date") {
+        Some(Value::String(s)) => Some(map_domain_err(parse_date(s, "statement_end_date"))?),
+        Some(Value::Null) | None => None,
+        Some(_) => laravel::abort!(422, "statement_end_date must be a YYYY-MM-DD string"),
+    };
+    let beginning_balance = match obj.get("beginning_balance") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(Value::String(s)) => Some(Some(map_domain_err(parse_strict_decimal(s))?)),
+        Some(_) => laravel::abort!(422, "beginning_balance must be a decimal string or null"),
+    };
+    let statement_ending_balance = match obj.get("statement_ending_balance") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(map_domain_err(parse_strict_decimal(s))?),
+        Some(_) => laravel::abort!(422, "statement_ending_balance must be a decimal string"),
+    };
+
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::reconfigure(
+            ws_id,
+            actor_id,
+            id,
+            ReconfigureReconciliationInput {
+                statement_start_date,
+                statement_end_date,
+                beginning_balance,
+                statement_ending_balance,
+            },
+        )
+        .await
+    })
+    .await;
+
+    let updated = map_domain_err(res)?;
+
+    if request.headers().contains_key("x-inertia") {
+        let location = format!("/w/{ws_slug}/reconciliations/{id}");
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok(Json(json!({ "reconciliation": updated })).into_response())
+}
+
+pub async fn comments_index(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        ReconciliationService::list_comments(ws_id, id).await
+    })
+    .await;
+
+    let comments = map_domain_err(res)?;
+    Ok(Json(json!({ "comments": comments })))
+}
+
+pub async fn comments_store(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let payload: CreateCommentPayload = parse_json(&request)?;
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::add_comment(ws_id, id, actor_id, &payload.body, payload.statement_line_id).await
+    })
+    .await;
+
+    let comment = map_domain_err(res)?;
+
+    if request.headers().contains_key("x-inertia") {
+        let location = format!("/w/{ws_slug}/reconciliations/{id}");
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))).into_response())
+}
+
+pub async fn comments_destroy(
+    auth: Auth<User>,
+    Params(WorkspaceRecCommentParam { id, comment_id, .. }): Params<WorkspaceRecCommentParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+
+    let can_delete_any = matches!(current.role, WorkspaceRole::Owner | WorkspaceRole::Admin);
+    let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
+    let actor_id = user.id as i64;
+    let role = current.role;
+
+    let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        ReconciliationService::delete_comment(ws_id, id, comment_id, actor_id, can_delete_any).await
+    })
+    .await;
+
+    let deleted = match res {
+        Ok(val) => val,
+        Err(err) if err.to_string().contains("Only the comment author") => {
+            laravel::abort!(403, "{err}");
+        }
+        Err(err) => return map_domain_err(Err(err)),
+    };
+
+    if !deleted {
+        laravel::abort!(404, "Comment not found");
+    }
+
+    if request.headers().contains_key("x-inertia") {
+        let location = format!("/w/{ws_slug}/reconciliations/{id}");
+        return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
+    }
+
+    Ok(Json(json!({ "deleted": true })).into_response())
+}
+
+fn sanitize_header_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("statement");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "statement".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn detect_allowed_statement_mime(bytes: &[u8], declared: Option<&str>) -> laravel::Result<&'static str> {
+    if bytes.starts_with(b"%PDF-") {
+        return Ok("application/pdf");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Ok("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok("image/webp");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let lower = text.trim_start().to_ascii_lowercase();
+        if (lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")))
+            && !lower.contains("<script")
+            && !lower.contains("javascript:")
+        {
+            return Ok("image/svg+xml");
+        }
+    }
+    let hint = declared.unwrap_or("unknown");
+    laravel::abort!(
+        422,
+        "Unsupported statement file type ({hint}); allowed formats are PDF, PNG, JPEG, WebP, and SVG"
+    );
+}
+
+fn decode_base64(input: &str) -> laravel::Result<Vec<u8>> {
+    let trimmed = input.trim();
+    let payload = trimmed.split_once(";base64,").map_or(trimmed, |(_, rest)| rest);
+    let clean: Vec<u8> = payload.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        laravel::abort!(422, "Invalid base64 payload");
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            vals[i] = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' if i >= 2 => {
+                    pad += 1;
+                    0
+                }
+                _ => laravel::abort!(422, "Invalid base64 character"),
+            };
+        }
+        out.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            out.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            out.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    Ok(out)
 }

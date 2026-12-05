@@ -112,6 +112,7 @@ pub fn routes(route: &mut Router) {
             route.get("/reconciliations", reconciliations::index);
             route.post("/reconciliations", reconciliations::store);
             route.get("/reconciliations/{id}", reconciliations::show);
+            route.patch("/reconciliations/{id}", reconciliations::update);
             route.get(
                 "/reconciliations/{id}/statement-pages/{page}",
                 reconciliations::statement_page,
@@ -119,6 +120,20 @@ pub fn routes(route: &mut Router) {
             route.get(
                 "/reconciliations/{id}/statement-document",
                 reconciliations::statement_document,
+            );
+            route.post(
+                "/reconciliations/{id}/statement-document",
+                reconciliations::upload_statement_document,
+            );
+            route.delete(
+                "/reconciliations/{id}/statement-document",
+                reconciliations::remove_statement_document,
+            );
+            route.get("/reconciliations/{id}/comments", reconciliations::comments_index);
+            route.post("/reconciliations/{id}/comments", reconciliations::comments_store);
+            route.delete(
+                "/reconciliations/{id}/comments/{comment_id}",
+                reconciliations::comments_destroy,
             );
             route.post(
                 "/reconciliations/{id}/statement-lines",
