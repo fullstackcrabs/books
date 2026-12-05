@@ -190,10 +190,11 @@ impl AccountService {
             account_number: String,
             name: String,
             account_type: String,
+            is_active: bool,
         }
 
         let existing: Vec<ExistingRow> = db::query!(
-            "SELECT id, account_number, name, account_type
+            "SELECT id, account_number, name, account_type, is_active
              FROM accounts
              WHERE workspace_id = {workspace_id}"
         )
@@ -202,14 +203,17 @@ impl AccountService {
 
         let mut known_by_number: HashMap<String, Uuid> =
             existing.iter().map(|a| (a.account_number.clone(), a.id)).collect();
-        let mut known_by_name_and_type: HashMap<(String, String), Vec<Uuid>> = HashMap::new();
-        let mut known_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
+        let mut known_by_name_and_type: HashMap<(String, String), Vec<(Uuid, bool)>> = HashMap::new();
+        let mut known_by_name: HashMap<String, Vec<(Uuid, bool)>> = HashMap::new();
         for acc in &existing {
             known_by_name_and_type
                 .entry((acc.name.to_lowercase(), acc.account_type.clone()))
                 .or_default()
-                .push(acc.id);
-            known_by_name.entry(acc.name.to_lowercase()).or_default().push(acc.id);
+                .push((acc.id, acc.is_active));
+            known_by_name
+                .entry(acc.name.to_lowercase())
+                .or_default()
+                .push((acc.id, acc.is_active));
         }
 
         struct ValidatedRow {
@@ -372,22 +376,33 @@ impl AccountService {
                     }
                 } else if let Some(ref pname) = item.parent_name {
                     let lower = pname.to_lowercase();
+                    let resolve_unique = |candidates: &[(Uuid, bool)]| -> Option<Uuid> {
+                        if candidates.len() == 1 {
+                            return Some(candidates[0].0);
+                        }
+                        let active: Vec<Uuid> = candidates
+                            .iter()
+                            .filter(|(_, active)| *active)
+                            .map(|(id, _)| *id)
+                            .collect();
+                        if active.len() == 1 { Some(active[0]) } else { None }
+                    };
                     if let Some(ids) = known_by_name_and_type.get(&(lower.clone(), item.account_type.clone())) {
-                        if ids.len() > 1 {
+                        let Some(pid) = resolve_unique(ids) else {
                             return Err(laravel::Error::msg(format!(
                                 "Row {}: ambiguous parent_name '{}'; multiple {} accounts share this name, specify parent_account_number",
                                 item.row_num, pname, item.account_type
                             )));
-                        }
-                        Some(ids[0])
+                        };
+                        Some(pid)
                     } else if let Some(ids) = known_by_name.get(&lower) {
-                        if ids.len() > 1 {
+                        let Some(pid) = resolve_unique(ids) else {
                             return Err(laravel::Error::msg(format!(
                                 "Row {}: ambiguous parent_name '{}'; multiple accounts share this name, specify parent_account_number",
                                 item.row_num, pname
                             )));
-                        }
-                        Some(ids[0])
+                        };
+                        Some(pid)
                     } else {
                         next_remaining.push(item);
                         continue;
@@ -428,11 +443,11 @@ impl AccountService {
                 known_by_name_and_type
                     .entry((account.name.to_lowercase(), account.account_type.clone()))
                     .or_default()
-                    .push(account.id);
+                    .push((account.id, account.is_active));
                 known_by_name
                     .entry(account.name.to_lowercase())
                     .or_default()
-                    .push(account.id);
+                    .push((account.id, account.is_active));
 
                 created.push(account);
                 progressed = true;
