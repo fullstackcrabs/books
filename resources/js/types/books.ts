@@ -105,6 +105,93 @@ export interface AccountOptionSummary {
     subtype?: string | null;
 }
 
+export type AccountType =
+    | 'asset'
+    | 'liability'
+    | 'equity'
+    | 'revenue'
+    | 'expense'
+    | 'cost_of_revenue'
+    | 'other_income'
+    | 'other_expense';
+
+export type AccountStatus = 'active' | 'inactive' | 'deactivated' | 'archived';
+
+export type VatClassification = 'vatable' | 'vat_exempt' | 'zero_rated' | 'non_vat';
+
+export interface BirTaxMetadata {
+    bir_income_category?: string | null;
+    vat_classification?: VatClassification | null;
+    is_vat_exempt?: boolean;
+    default_atc_code?: string | null;
+}
+
+export interface AccountConnection {
+    name: string;
+    logo_url?: string | null;
+}
+
+export interface AccountItem extends BirTaxMetadata {
+    id: string;
+    name: string;
+    account_number?: string | null;
+    description?: string | null;
+    account_type: AccountType;
+    subtype?: string | null;
+    icon?: string | null;
+    parent_id?: string | null;
+    is_system?: boolean;
+    is_active?: boolean;
+    status?: AccountStatus;
+    /** Exact decimal string in workspace functional currency (zero floats). */
+    balance?: string | null;
+    has_transactions?: boolean;
+    transaction_count?: number;
+    connections?: AccountConnection[];
+    children?: AccountItem[];
+}
+
+export interface CoaPresetSummary {
+    id: string;
+    version: number;
+    label: string;
+    description: string;
+    industries: readonly string[];
+    account_count: number;
+}
+
+export interface CoaPresetCatalog {
+    applied_preset_id: string | null;
+    recommended_preset_id: string | null;
+    industry?: string | null;
+    presets: CoaPresetSummary[];
+}
+
+export interface CoaPresetPreview {
+    preset_id: string;
+    preset_label: string;
+    plan_hash: string;
+    is_noop: boolean;
+    will_create: Array<{
+        name: string;
+        account_number: string;
+        account_type: string;
+        subtype: string | null;
+        renumbered_from: string | null;
+        synthesized_for: string | null;
+    }>;
+    will_reuse: Array<{ name: string; account_number: string | null; matched_by: string }>;
+    will_fill_subtype: Array<{ name: string; subtype: string }>;
+    will_map: Array<{ mapping_type: string; source_key: string; source: string }>;
+    keeps_existing_mappings: number;
+    conflicts: Array<{
+        account_number: string;
+        existing_account_type: string;
+        preset_account_type: string;
+    }>;
+    warnings: string[];
+}
+
 export interface WebhookEndpointItem {
     id: string;
     url: string;
@@ -136,4 +223,8 @@ export function canPostJournals(role: WorkspaceRole | undefined): boolean {
 
 export function canDraftJournals(role: WorkspaceRole | undefined): boolean {
     return role === 'owner' || role === 'admin' || role === 'accountant' || role === 'bookkeeper';
+}
+
+export function canManageAccounts(role: WorkspaceRole | undefined): boolean {
+    return role === 'owner' || role === 'admin' || role === 'accountant';
 }
