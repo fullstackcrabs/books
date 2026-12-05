@@ -105,9 +105,15 @@ pub async fn store(
 
     let app_url = std::env::var("APP_URL")
         .ok()
-        .filter(|u| !u.trim().is_empty())
+        .map(|u| {
+            u.trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim_end_matches('/')
+                .to_string()
+        })
+        .filter(|u| !u.is_empty())
         .unwrap_or_else(|| "http://localhost:8000".to_string());
-    let accept_url = format!("{}/invitations/{raw_token}", app_url.trim_end_matches('/'));
+    let accept_url = format!("{app_url}/invitations/{raw_token}");
     let mailable = WorkspaceInvitationMailable {
         workspace_name: current.workspace.name.clone(),
         role: invite_role.as_str().to_string(),
