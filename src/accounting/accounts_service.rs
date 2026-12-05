@@ -50,14 +50,16 @@ pub fn expected_account_type_for_mapping(mapping_type: &str, source_key: &str) -
     match (mapping_type, source_key) {
         ("core", "default_cash" | "default_bank" | "accounts_receivable") => Some("asset"),
         ("core", "accounts_payable") => Some("liability"),
-        ("core", "retained_earnings" | "owners_equity") => Some("equity"),
+        ("core", "retained_earnings" | "owner_equity" | "owners_equity" | "opening_balance_equity") => Some("equity"),
         ("core", "default_revenue") => Some("revenue"),
         ("core", "default_cogs") => Some("cost_of_revenue"),
         ("core", "default_expense") => Some("expense"),
-        ("core", "fx_gain") => Some("other_income"),
-        ("core", "fx_loss") => Some("other_expense"),
-        ("tax", "input_vat" | "cwt_receivable") => Some("asset"),
-        ("tax", "output_vat" | "ewt_payable" | "percentage_tax_payable") => Some("liability"),
+        ("core" | "fx", "fx_gain") => Some("other_income"),
+        ("core" | "fx", "fx_loss") => Some("other_expense"),
+        ("tax", "input_vat" | "cwt_receivable" | "withholding_tax_receivable") => Some("asset"),
+        ("tax", "output_vat" | "ewt_payable" | "withholding_tax_payable" | "percentage_tax_payable") => {
+            Some("liability")
+        }
         _ => None,
     }
 }
@@ -180,8 +182,20 @@ impl AccountService {
         .ok_or_else(|| laravel::Error::msg("Account not found"))
     }
 
-    /// Deactivates an account, refusing if any live `category_mappings` row still targets it.
+    /// Deactivates an account, refusing if it is a system account or if any live `category_mappings` row targets it.
     pub async fn deactivate(workspace_id: Uuid, account_id: Uuid) -> laravel::Result<Account> {
+        let is_system: Option<bool> = db::query!(
+            "SELECT is_system
+             FROM accounts
+             WHERE id = {account_id} AND workspace_id = {workspace_id}"
+        )
+        .scalar()
+        .await?;
+
+        let Some(is_system) = is_system else {
+            return Err(laravel::Error::msg("Account not found"));
+        };
+
         #[derive(laravel::db::FromRow)]
         struct MappingKeyRow {
             mapping_type: String,
@@ -206,6 +220,10 @@ impl AccountService {
                 "Cannot deactivate account targeted by active category mappings ({}); repoint them first",
                 keys.join(", ")
             )));
+        }
+
+        if is_system {
+            return Err(laravel::Error::msg("System accounts cannot be deactivated"));
         }
 
         db::query!(
@@ -346,6 +364,16 @@ impl CategoryMappingService {
                 "Mapping '{}.{}' requires account_type '{}', got '{}'",
                 existing.mapping_type, existing.source_key, expected_type, target.account_type
             )));
+        }
+
+        if let Some(tc_id) = tax_code_id {
+            let exists: Option<i64> =
+                db::query!("SELECT 1::BIGINT FROM tax_codes WHERE id = {tc_id} AND workspace_id = {workspace_id}")
+                    .scalar()
+                    .await?;
+            if exists.is_none() {
+                return Err(laravel::Error::msg("Tax code does not belong to this workspace"));
+            }
         }
 
         db::query!(
