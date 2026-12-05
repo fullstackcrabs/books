@@ -169,7 +169,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                 setStatementPage(targetPage);
             }
         }
-        if (hoverSource === 'viewer' || hoverSource === 'sidebar') {
+        if (hoverSource === 'viewer') {
             const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
             if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
                 stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
