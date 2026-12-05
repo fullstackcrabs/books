@@ -64,15 +64,21 @@ const MONTHS = [
     { value: '12', label: 'December' },
 ];
 
+const EMPTY_MEMBERS: WorkspaceMember[] = [];
+const EMPTY_INVITATIONS: WorkspaceInvitation[] = [];
+const EMPTY_MAPPINGS: CategoryMappingItem[] = [];
+const EMPTY_ACCOUNTS: AccountOptionSummary[] = [];
+const EMPTY_WEBHOOKS: WebhookEndpointItem[] = [];
+
 export default function WorkspaceSettings({
     initialTab = 'general',
     hasPostedJournals = false,
     fiscalYearStartMonth = 1,
-    members = [],
-    invitations = [],
-    categoryMappings = [],
-    accounts = [],
-    webhooks = [],
+    members = EMPTY_MEMBERS,
+    invitations = EMPTY_INVITATIONS,
+    categoryMappings = EMPTY_MAPPINGS,
+    accounts = EMPTY_ACCOUNTS,
+    webhooks = EMPTY_WEBHOOKS,
 }: WorkspaceSettingsProps) {
     const { auth, workspace } = usePage<SharedProps>().props;
     const { showToast } = useToast();
