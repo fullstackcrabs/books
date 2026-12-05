@@ -1,7 +1,19 @@
 import { Link } from '@inertiajs/react';
-import { AlertTriangle, CheckCircle2, Clock, ClipboardList, Flag, Lock, Plus, RotateCcw, Upload } from 'lucide-react';
+import {
+    AlertTriangle,
+    CheckCircle2,
+    Clock,
+    ClipboardList,
+    Flag,
+    Link2,
+    Lock,
+    Plus,
+    RotateCcw,
+    Upload,
+} from 'lucide-react';
 import { useState } from 'react';
 import type { ReconComputedSummary } from '@/components/reconciliations/helpers';
+import type { BboxMatchCandidate } from '@/components/reconciliations/ReconciliationDocumentViewer';
 import { formatMoney } from '@/lib/money';
 import { workspacePath, type ReconciliationDetail } from '@/types/books';
 
@@ -13,8 +25,10 @@ interface ReconciliationSidebarProps {
     readOnly: boolean;
     allowReopen: boolean;
     isBusy: boolean;
+    matchCandidateByLineId?: Map<string, BboxMatchCandidate>;
     onFocusStatementLine: (statementLineId: string) => void;
     onHoverStatementLine: (statementLineId: string | null) => void;
+    onQuickMatch?: (statementLineId: string, journalLineId: string) => void;
     onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
     onOpenImportCsv: () => void;
     onOpenFinalize: () => void;
@@ -31,8 +45,10 @@ export function ReconciliationSidebar({
     readOnly,
     allowReopen,
     isBusy,
+    matchCandidateByLineId,
     onFocusStatementLine,
     onHoverStatementLine,
+    onQuickMatch,
     onToggleIgnore,
     onOpenImportCsv,
     onOpenFinalize,
@@ -264,7 +280,21 @@ export function ReconciliationSidebar({
                                                 </p>
                                             </button>
                                             {!readOnly && (
-                                                <div className="mt-2 flex items-center gap-2">
+                                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                                    {matchCandidateByLineId?.get(line.id) && onQuickMatch && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={isBusy}
+                                                            onClick={() => {
+                                                                const cand = matchCandidateByLineId.get(line.id);
+                                                                if (cand) onQuickMatch(line.id, cand.journalLineId);
+                                                            }}
+                                                            className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-cyan-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-cyan-700 disabled:opacity-50"
+                                                        >
+                                                            <Link2 className="h-3 w-3" />
+                                                            Link {matchCandidateByLineId.get(line.id)?.entryNumber}
+                                                        </button>
+                                                    )}
                                                     <Link
                                                         href={workspacePath(slug, '/transactions/create')}
                                                         className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-[var(--color-app-header-teal)] shadow-2xs ring-1 ring-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:ring-slate-700"
