@@ -288,6 +288,18 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  END IF;
              END IF;
 
+             IF TG_OP = 'UPDATE' AND OLD.status = 'posted' AND NEW.status = 'void' THEN
+                 SELECT books_closed_through INTO closed_through
+                 FROM workspaces
+                 WHERE id = OLD.workspace_id;
+
+                 IF closed_through IS NOT NULL AND OLD.entry_date <= closed_through THEN
+                     RAISE EXCEPTION 'Cannot void journal entry dated % on or before closed period %',
+                         OLD.entry_date, closed_through
+                         USING ERRCODE = 'check_violation';
+                 END IF;
+             END IF;
+
              RETURN NEW;
          END;
          $$ LANGUAGE plpgsql"

@@ -272,7 +272,51 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
             .is_err()
     );
 
-    // 5. Period lock: closing through 2026-11-30 blocks posting on 2026-11-30
+    // 5. Period lock: post a journal on 2026-11-15 while period is open, then close through 2026-11-30
+    let prior_date = Date::new(2026, 11, 15).expect("valid date");
+    let closed_period_header_id = str::uuid();
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO journal_headers (
+                 id, workspace_id, entry_number, entry_date, transaction_type, status,
+                 description, currency_code
+             )
+             VALUES ({closed_period_header_id}, {ws_id}, 'JE-NOV-1', {prior_date}, 'pay_in', 'draft', 'Nov Sale', 'PHP')"
+        )
+        .insert()
+        .await?;
+
+        let l1 = str::uuid();
+        let l2 = str::uuid();
+        let amt = Decimal::from_str("250.00000000").unwrap();
+        let zero = Decimal::from(0_i64);
+        let one = Decimal::from(1_i64);
+
+        db::query!(
+            tx,
+            "INSERT INTO journal_lines (
+                 id, workspace_id, journal_header_id, line_number, account_id,
+                 debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit
+             )
+             VALUES
+                 ({l1}, {ws_id}, {closed_period_header_id}, 1, {bank_id}, {amt}, {zero}, 'PHP', {one}, {amt}, {zero}),
+                 ({l2}, {ws_id}, {closed_period_header_id}, 2, {rev_id}, {zero}, {amt}, 'PHP', {one}, {zero}, {amt})"
+        )
+        .insert()
+        .await?;
+
+        db::query!(
+            tx,
+            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {closed_period_header_id}"
+        )
+        .update()
+        .await?;
+
+        Ok(())
+    })
+    .await?;
+
     let closed_date = Date::new(2026, 11, 30).expect("valid date");
     db::query!("UPDATE workspaces SET books_closed_through = {closed_date} WHERE id = {ws_id}")
         .update()
@@ -291,6 +335,16 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
     assert!(
         locked_post.is_err(),
         "Posting on or before books_closed_through must be rejected"
+    );
+
+    let locked_void = db::query!(
+        "UPDATE journal_headers SET status = 'void', voided_at = now() WHERE id = {closed_period_header_id}"
+    )
+    .update()
+    .await;
+    assert!(
+        locked_void.is_err(),
+        "Voiding a posted journal dated on or before books_closed_through must be rejected"
     );
 
     Ok(())
