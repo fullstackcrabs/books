@@ -202,12 +202,13 @@ impl AccountService {
 
         let mut known_by_number: HashMap<String, Uuid> =
             existing.iter().map(|a| (a.account_number.clone(), a.id)).collect();
-        let mut known_by_name_and_type: HashMap<(String, String), Uuid> = HashMap::new();
+        let mut known_by_name_and_type: HashMap<(String, String), Vec<Uuid>> = HashMap::new();
         let mut known_by_name: HashMap<String, Vec<Uuid>> = HashMap::new();
         for acc in &existing {
             known_by_name_and_type
                 .entry((acc.name.to_lowercase(), acc.account_type.clone()))
-                .or_insert(acc.id);
+                .or_default()
+                .push(acc.id);
             known_by_name.entry(acc.name.to_lowercase()).or_default().push(acc.id);
         }
 
@@ -371,11 +372,21 @@ impl AccountService {
                     }
                 } else if let Some(ref pname) = item.parent_name {
                     let lower = pname.to_lowercase();
-                    if let Some(&pid) = known_by_name_and_type.get(&(lower.clone(), item.account_type.clone())) {
-                        Some(pid)
-                    } else if let Some(ids) = known_by_name.get(&lower)
-                        && ids.len() == 1
-                    {
+                    if let Some(ids) = known_by_name_and_type.get(&(lower.clone(), item.account_type.clone())) {
+                        if ids.len() > 1 {
+                            return Err(laravel::Error::msg(format!(
+                                "Row {}: ambiguous parent_name '{}'; multiple {} accounts share this name, specify parent_account_number",
+                                item.row_num, pname, item.account_type
+                            )));
+                        }
+                        Some(ids[0])
+                    } else if let Some(ids) = known_by_name.get(&lower) {
+                        if ids.len() > 1 {
+                            return Err(laravel::Error::msg(format!(
+                                "Row {}: ambiguous parent_name '{}'; multiple accounts share this name, specify parent_account_number",
+                                item.row_num, pname
+                            )));
+                        }
                         Some(ids[0])
                     } else {
                         next_remaining.push(item);
@@ -416,7 +427,8 @@ impl AccountService {
                 known_by_number.insert(account.account_number.clone(), account.id);
                 known_by_name_and_type
                     .entry((account.name.to_lowercase(), account.account_type.clone()))
-                    .or_insert(account.id);
+                    .or_default()
+                    .push(account.id);
                 known_by_name
                     .entry(account.name.to_lowercase())
                     .or_default()
