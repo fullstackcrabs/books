@@ -382,8 +382,10 @@ export default function WorkspaceSettings({
         }
     };
 
-    const handleReplayDelivery = async (hookId: string, deliveryId: string) => {
-        if (!slug || !canManage) return;
+    const handleReplayDelivery = async (hook: WebhookEndpointItem, delivery: WebhookDeliveryItem) => {
+        if (!slug || !canManage || !hook.is_active || delivery.status === 'pending') return;
+        const hookId = hook.id;
+        const deliveryId = delivery.id;
         setReplayingDeliveryId(deliveryId);
         try {
             const res = await fetch(workspacePath(slug, `/webhooks/${hookId}/deliveries/${deliveryId}/replay`), {
@@ -1130,11 +1132,22 @@ export default function WorkspaceSettings({
                                                                         </div>
                                                                         <button
                                                                             type="button"
-                                                                            disabled={replayingDeliveryId === d.id}
-                                                                            onClick={() =>
-                                                                                void handleReplayDelivery(hook.id, d.id)
+                                                                            disabled={
+                                                                                replayingDeliveryId === d.id ||
+                                                                                !hook.is_active ||
+                                                                                d.status === 'pending'
                                                                             }
-                                                                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                                            title={
+                                                                                !hook.is_active
+                                                                                    ? 'Resume endpoint before replaying deliveries'
+                                                                                    : d.status === 'pending'
+                                                                                      ? 'Delivery is already queued'
+                                                                                      : 'Replay webhook delivery'
+                                                                            }
+                                                                            onClick={() =>
+                                                                                void handleReplayDelivery(hook, d)
+                                                                            }
+                                                                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                                                                         >
                                                                             <RotateCcw className="h-3 w-3" />
                                                                             {replayingDeliveryId === d.id
