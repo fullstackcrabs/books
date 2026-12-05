@@ -311,6 +311,11 @@ export default function TransactionsCreate({
         if (status === 'posted' && (!canPost || !canSubmitBalanced)) return;
         if (status === 'draft' && (!description.trim() || !entryDate || periodLocked)) return;
 
+        const normalizedRate =
+            isForeignCurrency && safeMoneyToMinorUnits(exchangeRate, 8) > 0n
+                ? normalizeDecimalString(exchangeRate)
+                : null;
+
         setIsSubmitting(true);
         router.post(
             workspacePath(slug, '/transactions'),
@@ -321,7 +326,7 @@ export default function TransactionsCreate({
                 description: description.trim(),
                 reference: reference.trim() || null,
                 currency_code: currencyCode,
-                exchange_rate: isForeignCurrency ? normalizeDecimalString(exchangeRate) : null,
+                exchange_rate: normalizedRate,
                 party_id: activeTab === 'pay_in' || activeTab === 'pay_out' ? payPartyId || null : null,
                 lines: buildPayloadLines().map((l) => ({ ...l })),
             },
