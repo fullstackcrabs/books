@@ -125,14 +125,21 @@ export default function ReconciliationsIndex({
 
     useEffect(() => {
         if (!faModalOpen || editingFa) return;
-        if (!linkableCoaAccounts.some((a) => a.id === faAccountId)) {
-            setFaAccountId(linkableCoaAccounts[0]?.id ?? '');
+        if (faAccountId && !linkableCoaAccounts.some((a) => a.id === faAccountId)) {
+            setFaAccountId('');
         }
     }, [faModalOpen, editingFa, linkableCoaAccounts, faAccountId]);
 
+    const closedThrough = workspace?.closed_through ?? null;
     const selectedAccountOpenRecon = useMemo(
-        () => reconciliations.find((r) => r.financial_account_id === accountId && r.status === 'in_progress') ?? null,
-        [reconciliations, accountId],
+        () =>
+            reconciliations.find(
+                (r) =>
+                    r.financial_account_id === accountId &&
+                    r.status === 'in_progress' &&
+                    (!closedThrough || r.statement_end_date > closedThrough),
+            ) ?? null,
+        [reconciliations, accountId, closedThrough],
     );
 
     const openCreateFinancialAccount = () => {
