@@ -58,14 +58,17 @@ pub async fn index(auth: Auth<User>) -> laravel::Result<Json<Value>> {
     };
 
     let user_id = user.id as i64;
-    let workspaces: Vec<UserWorkspaceSummary> = db::query!(
-        "SELECT w.id, w.name, w.slug, w.functional_currency, w.timezone, wm.role
-         FROM workspaces w
-         INNER JOIN workspace_members wm ON wm.workspace_id = w.id
-         WHERE wm.user_id = {user_id}
-         ORDER BY w.created_at ASC"
-    )
-    .select_as()
+    let workspaces: Vec<UserWorkspaceSummary> = with_admin_context(async move || {
+        db::query!(
+            "SELECT w.id, w.name, w.slug, w.functional_currency, w.timezone, wm.role
+             FROM workspaces w
+             INNER JOIN workspace_members wm ON wm.workspace_id = w.id
+             WHERE wm.user_id = {user_id}
+             ORDER BY w.created_at ASC"
+        )
+        .select_as()
+        .await
+    })
     .await?;
 
     Ok(Json(json!({ "workspaces": workspaces })))
