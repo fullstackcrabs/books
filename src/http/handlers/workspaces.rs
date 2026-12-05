@@ -15,7 +15,7 @@ use crate::accounting::{
 };
 use crate::models::{User, Workspace, WorkspaceMember, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::{CurrentWorkspace, with_admin_context, with_workspace_context};
-use crate::webhooks::WebhookService;
+use crate::webhooks::{WebhookService, WorkspaceApiTokenService};
 
 #[derive(Deserialize, Validate)]
 #[validate(authenticated)]
@@ -282,10 +282,12 @@ pub async fn settings(
     user.authorize(WorkspacePolicy::view, &current.workspace).await?;
 
     let is_inertia = wants_inertia_or_html(&request);
+    let can_manage = current.role.can_manage_settings();
     let initial_tab = match q.tab.as_deref() {
         Some("members") => "members",
         Some("mappings") => "mappings",
-        Some("webhooks") => "webhooks",
+        Some("webhooks") if can_manage => "webhooks",
+        Some("tokens") if can_manage => "tokens",
         _ => "general",
     };
 
@@ -330,7 +332,7 @@ pub async fn settings(
         default_atc_code: Option<String>,
     }
 
-    let (has_posted, members, invitations, mappings, accounts, webhooks) =
+    let (has_posted, members, invitations, mappings, accounts, webhooks, api_tokens) =
         with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
             let has_posted: bool = db::query!(
                 "SELECT EXISTS(
@@ -352,17 +354,21 @@ pub async fn settings(
             .select_as()
             .await?;
 
-            let invitations: Vec<SettingsInvitationRow> = db::query!(
-                "SELECT wi.id, wi.email, wi.role, (wi.expires_at <= now()) AS is_expired,
-                        wi.accepted_at, wi.revoked_at, wi.expires_at, wi.created_at,
-                        u.name AS invited_by_name
-                 FROM workspace_invitations wi
-                 LEFT JOIN users u ON u.id = wi.invited_by
-                 WHERE wi.workspace_id = {ws_id}
-                 ORDER BY wi.created_at DESC"
-            )
-            .select_as()
-            .await?;
+            let invitations: Vec<SettingsInvitationRow> = if can_manage {
+                db::query!(
+                    "SELECT wi.id, wi.email, wi.role, (wi.expires_at <= now()) AS is_expired,
+                            wi.accepted_at, wi.revoked_at, wi.expires_at, wi.created_at,
+                            u.name AS invited_by_name
+                     FROM workspace_invitations wi
+                     LEFT JOIN users u ON u.id = wi.invited_by
+                     WHERE wi.workspace_id = {ws_id}
+                     ORDER BY wi.created_at DESC"
+                )
+                .select_as()
+                .await?
+            } else {
+                Vec::new()
+            };
 
             let mappings: Vec<SettingsMappingRow> = db::query!(
                 "SELECT cm.id, cm.mapping_type, cm.source_key, cm.account_id,
@@ -378,9 +384,26 @@ pub async fn settings(
             .await?;
 
             let accounts = AccountService::list(ws_id).await?;
-            let webhooks = WebhookService::list_endpoints(ws_id).await?;
+            let webhooks = if can_manage {
+                WebhookService::list_endpoints(ws_id).await?
+            } else {
+                Vec::new()
+            };
+            let api_tokens = if can_manage {
+                WorkspaceApiTokenService::list(ws_id).await?
+            } else {
+                Vec::new()
+            };
 
-            Ok((has_posted, members, invitations, mappings, accounts, webhooks))
+            Ok((
+                has_posted,
+                members,
+                invitations,
+                mappings,
+                accounts,
+                webhooks,
+                api_tokens,
+            ))
         })
         .await?;
 
@@ -470,6 +493,22 @@ pub async fn settings(
         })
         .collect();
 
+    let api_token_items: Vec<Value> = api_tokens
+        .into_iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "workspace_id": t.workspace_id,
+                "name": t.name,
+                "token_last4": t.token_last4,
+                "scopes": t.scopes,
+                "last_used_at": t.last_used_at.map(|ts| ts.to_string()),
+                "revoked_at": t.revoked_at.map(|ts| ts.to_string()),
+                "created_at": t.created_at.to_string(),
+            })
+        })
+        .collect();
+
     let fiscal_year_start_month = current.workspace.fiscal_year_start_month;
 
     if is_inertia {
@@ -488,6 +527,7 @@ pub async fn settings(
                     categoryMappings => mapping_items,
                     accounts => account_options,
                     webhooks => webhook_items,
+                    apiTokens => api_token_items,
                 },
             )
             .into_response());
@@ -502,6 +542,7 @@ pub async fn settings(
         "categoryMappings": mapping_items,
         "accounts": account_options,
         "webhooks": webhook_items,
+        "apiTokens": api_token_items,
     }))
     .into_response())
 }
