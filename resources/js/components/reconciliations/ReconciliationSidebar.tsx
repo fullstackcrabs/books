@@ -239,25 +239,31 @@ export function ReconciliationSidebar({
                                             key={line.id}
                                             onMouseEnter={() => onHoverStatementLine(line.id)}
                                             onMouseLeave={() => onHoverStatementLine(null)}
-                                            onClick={() => onFocusStatementLine(line.id)}
-                                            className="cursor-pointer rounded-lg border border-amber-200/80 bg-amber-50/40 p-2.5 transition-colors hover:border-amber-400 dark:border-amber-800/50 dark:bg-amber-950/20"
+                                            className="rounded-lg border border-amber-200/80 bg-amber-50/40 p-2.5 transition-colors hover:border-amber-400 dark:border-amber-800/50 dark:bg-amber-950/20"
                                         >
-                                            <div className="flex items-center justify-between gap-2">
-                                                <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                                                    {line.transaction_date}
-                                                </span>
-                                                <span className="tabular-figures font-mono font-semibold text-slate-900 dark:text-slate-100">
-                                                    {formatMoney(line.amount, currency)}
-                                                </span>
-                                            </div>
-                                            <p className="mt-0.5 truncate font-medium text-slate-800 dark:text-slate-200">
-                                                {line.description}
-                                            </p>
+                                            <button
+                                                type="button"
+                                                onClick={() => onFocusStatementLine(line.id)}
+                                                onFocus={() => onHoverStatementLine(line.id)}
+                                                onBlur={() => onHoverStatementLine(null)}
+                                                className="block w-full cursor-pointer rounded text-left focus-visible:ring-2 focus-visible:ring-[var(--color-app-header-teal)] focus-visible:outline-none"
+                                            >
+                                                <div className="flex items-center justify-between gap-2">
+                                                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                                        {line.transaction_date}
+                                                    </span>
+                                                    <span className="tabular-figures font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                                        {formatMoney(line.amount, currency)}
+                                                    </span>
+                                                </div>
+                                                <p className="mt-0.5 truncate font-medium text-slate-800 dark:text-slate-200">
+                                                    {line.description}
+                                                </p>
+                                            </button>
                                             {!readOnly && (
                                                 <div className="mt-2 flex items-center gap-2">
                                                     <Link
                                                         href={workspacePath(slug, '/transactions/create')}
-                                                        onClick={(e) => e.stopPropagation()}
                                                         className="inline-flex items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-[var(--color-app-header-teal)] shadow-2xs ring-1 ring-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:ring-slate-700"
                                                     >
                                                         <Plus className="h-3 w-3" />
