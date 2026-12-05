@@ -432,6 +432,7 @@ export interface GeneralLedgerAccountGroup {
     opening_balance: string;
     closing_balance: string;
     entries: Array<{
+        line_id?: string;
         journal_id: string;
         entry_number: string;
         entry_date: string;

@@ -1,6 +1,6 @@
 import { Head, router, usePage } from '@inertiajs/react';
 import { Download, Printer } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { buildReportCsv, downloadCsv } from '@/components/financials/csvExport';
 import {
     BalanceSheetView,
@@ -64,6 +64,20 @@ export default function FinancialsIndex({
     const [dateFrom, setDateFrom] = useState(initialFrom || defaultStart);
     const [dateTo, setDateTo] = useState(initialTo || defaultToday);
 
+    useEffect(() => {
+        setActiveTab(initialTab);
+    }, [initialTab]);
+
+    useEffect(() => {
+        if (initialFrom) setDateFrom(initialFrom);
+    }, [initialFrom]);
+
+    useEffect(() => {
+        if (initialTo) setDateTo(initialTo);
+    }, [initialTo]);
+
+    const dateRangeInvalid = Boolean(dateFrom && dateTo && dateFrom > dateTo);
+
     useWorkspaceRealtime({
         events: ['journal.posted', 'journal.voided', 'journal.amended', 'period.closed', 'period.reopened'],
         isDirty: false,
@@ -71,6 +85,7 @@ export default function FinancialsIndex({
 
     const navigateReport = (nextTab: FinancialReportTab, nextFrom: string, nextTo: string) => {
         setActiveTab(nextTab);
+        if (nextFrom && nextTo && nextFrom > nextTo) return;
         router.get(
             workspacePath(slug, '/financials'),
             { tab: nextTab, from: nextFrom, to: nextTo },
@@ -111,9 +126,11 @@ export default function FinancialsIndex({
                                 type="date"
                                 aria-label="Report start date"
                                 value={dateFrom}
+                                max={dateTo || undefined}
                                 onChange={(e) => {
-                                    setDateFrom(e.target.value);
-                                    navigateReport(activeTab, e.target.value, dateTo);
+                                    const nextFrom = e.target.value;
+                                    setDateFrom(nextFrom);
+                                    navigateReport(activeTab, nextFrom, dateTo);
                                 }}
                                 className={`${inputClass} !w-auto !border-0 !bg-transparent !px-1 !py-0.5 tabular-figures font-mono text-xs`}
                             />
@@ -122,9 +139,11 @@ export default function FinancialsIndex({
                                 type="date"
                                 aria-label="Report end date"
                                 value={dateTo}
+                                min={dateFrom || undefined}
                                 onChange={(e) => {
-                                    setDateTo(e.target.value);
-                                    navigateReport(activeTab, dateFrom, e.target.value);
+                                    const nextTo = e.target.value;
+                                    setDateTo(nextTo);
+                                    navigateReport(activeTab, dateFrom, nextTo);
                                 }}
                                 className={`${inputClass} !w-auto !border-0 !bg-transparent !px-1 !py-0.5 tabular-figures font-mono text-xs`}
                             />
@@ -147,6 +166,15 @@ export default function FinancialsIndex({
                         </button>
                     </div>
                 </div>
+
+                {dateRangeInvalid && (
+                    <div
+                        role="alert"
+                        className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200"
+                    >
+                        Start date ({dateFrom}) cannot be after end date ({dateTo}). Adjust the period to reload.
+                    </div>
+                )}
 
                 {/* 5 Canonical Report Tabs */}
                 <nav

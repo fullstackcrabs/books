@@ -102,8 +102,7 @@ export function useWorkspaceRealtime(options: UseWorkspaceRealtimeOptions = {}) 
         // 2. Local browser CustomEvent bridge (`books:workspace-event`) for SSE/testing
         const onCustomEvent = (e: Event) => {
             const detail = (e as CustomEvent<{ workspaceId?: string; event?: string }>).detail;
-            if (!detail?.event) return;
-            if (detail.workspaceId && detail.workspaceId !== workspace.id) return;
+            if (!detail?.event || detail.workspaceId !== workspace.id) return;
             handleIncoming(detail.event);
         };
         window.addEventListener('books:workspace-event', onCustomEvent);
