@@ -114,6 +114,7 @@ impl CanonicalSubtype {
             | Self::PrepaidExpense
             | Self::TaxAsset
             | Self::CwtAsset
+            | Self::AccumulatedDepreciation
             | Self::AccountsPayable
             | Self::CreditCard
             | Self::CreditCards
@@ -132,9 +133,7 @@ impl CanonicalSubtype {
             | Self::FxGain
             | Self::FxLoss => CashFlowSection::Operating,
 
-            Self::FixedAsset | Self::AccumulatedDepreciation | Self::IntangibleAsset | Self::Investment => {
-                CashFlowSection::Investing
-            }
+            Self::FixedAsset | Self::IntangibleAsset | Self::Investment => CashFlowSection::Investing,
 
             Self::ShortTermLoan
             | Self::LongTermDebt
@@ -151,7 +150,7 @@ impl FromStr for CanonicalSubtype {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "cash" => Ok(Self::Cash),
+            "cash" | "petty_cash" | "cash_and_bank" | "cash_equivalents" | "e_wallet" => Ok(Self::Cash),
             "bank" => Ok(Self::Bank),
             "bank_accounts" => Ok(Self::BankAccounts),
             "checking" => Ok(Self::Checking),
@@ -162,15 +161,15 @@ impl FromStr for CanonicalSubtype {
             "prepaid_expense" => Ok(Self::PrepaidExpense),
             "tax_asset" => Ok(Self::TaxAsset),
             "cwt_asset" => Ok(Self::CwtAsset),
-            "fixed_asset" => Ok(Self::FixedAsset),
+            "fixed_asset" | "fixed_assets" => Ok(Self::FixedAsset),
             "accumulated_depreciation" => Ok(Self::AccumulatedDepreciation),
-            "intangible_asset" => Ok(Self::IntangibleAsset),
-            "investment" => Ok(Self::Investment),
+            "intangible_asset" | "intangible_assets" => Ok(Self::IntangibleAsset),
+            "investment" | "investments" => Ok(Self::Investment),
             "accounts_payable" => Ok(Self::AccountsPayable),
             "credit_card" => Ok(Self::CreditCard),
             "credit_cards" => Ok(Self::CreditCards),
             "tax_liability" => Ok(Self::TaxLiability),
-            "short_term_loan" => Ok(Self::ShortTermLoan),
+            "short_term_loan" | "short_term_debt" => Ok(Self::ShortTermLoan),
             "long_term_debt" => Ok(Self::LongTermDebt),
             "owner_equity" => Ok(Self::OwnerEquity),
             "owner_draw" => Ok(Self::OwnerDraw),
