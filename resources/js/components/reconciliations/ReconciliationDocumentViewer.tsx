@@ -476,154 +476,156 @@ export function ReconciliationDocumentViewer({
                     )}
                 </div>
             ) : (
-                <div
-                    ref={containerRef}
-                    onMouseDown={handleMouseDown}
-                    onMouseMove={handleMouseMove}
-                    onMouseUp={handleMouseUp}
-                    onMouseLeave={() => {
-                        handleMouseUp();
-                        schedulePopoverClose();
-                    }}
-                    className={`relative flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
-                        zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
-                    }`}
-                >
-                    <svg
-                        viewBox={viewBox}
-                        className="h-auto w-full rounded-lg bg-white shadow-xs"
-                        role="img"
-                        aria-label={`Bank statement page ${currentPage} of ${totalPages}`}
+                <div className="relative flex flex-1 flex-col overflow-hidden">
+                    <div
+                        ref={containerRef}
+                        onMouseDown={handleMouseDown}
+                        onMouseMove={handleMouseMove}
+                        onMouseUp={handleMouseUp}
+                        onMouseLeave={() => {
+                            handleMouseUp();
+                            schedulePopoverClose();
+                        }}
+                        className={`flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
+                            zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
+                        }`}
                     >
-                        <image
-                            href={activeImageUrl}
-                            x={0}
-                            y={0}
-                            width={VB_WIDTH}
-                            height={vbHeight}
-                            preserveAspectRatio="none"
-                            onLoad={() => {
-                                if (activeImageUrl) {
-                                    setLoadedUrls((prev) => {
-                                        if (prev.has(activeImageUrl)) return prev;
-                                        const next = new Set(prev);
-                                        next.add(activeImageUrl);
-                                        return next;
-                                    });
-                                }
-                            }}
-                        />
-
-                        {pageBoxes.map((box) => {
-                            const [ymin, xmin, ymax, xmax] = box.bbox;
-                            const x = xmin;
-                            const y = (ymin / 1000) * vbHeight;
-                            const w = Math.max(4, xmax - xmin);
-                            const h = Math.max(4, ((ymax - ymin) / 1000) * vbHeight);
-
-                            const isActive = activeLineId === box.statementLineId;
-                            const isSelected = selectedLineId === box.statementLineId;
-                            const isMatched = box.status === 'matched';
-                            const isIgnored = box.status === 'ignored';
-                            const isFlashing = flashLineId === box.statementLineId;
-                            const reconcileClickable = reconcileMode && !readOnly && !isMatched && !isIgnored;
-
-                            const fill = isFlashing
-                                ? 'rgba(16, 185, 129, 0.36)'
-                                : isActive
-                                  ? isMatched
-                                      ? 'rgba(16, 185, 129, 0.28)'
-                                      : 'rgba(14, 165, 233, 0.28)'
-                                  : isSelected
-                                    ? 'rgba(42, 157, 143, 0.25)'
-                                    : reconcileClickable
-                                      ? 'rgba(6, 182, 212, 0.18)'
-                                      : isMatched
-                                        ? reconcileMode
-                                            ? 'rgba(16, 185, 129, 0.06)'
-                                            : 'rgba(16, 185, 129, 0.12)'
-                                        : isIgnored
-                                          ? 'rgba(148, 163, 184, 0.12)'
-                                          : 'rgba(245, 158, 11, 0.14)';
-
-                            const stroke = isFlashing
-                                ? '#059669'
-                                : isActive
-                                  ? isMatched
-                                      ? '#059669'
-                                      : '#0284c7'
-                                  : isSelected
-                                    ? '#2a9d8f'
-                                    : reconcileClickable
-                                      ? '#06b6d4'
-                                      : isMatched
-                                        ? '#10b981'
-                                        : isIgnored
-                                          ? '#94a3b8'
-                                          : '#f59e0b';
-
-                            return (
-                                <g
-                                    key={box.statementLineId}
-                                    data-bbox-line-id={box.statementLineId}
-                                    onMouseEnter={() => {
-                                        onLineHover(box.statementLineId);
-                                        if (!readOnly && !reconcileMode && box.status === 'unmatched') {
-                                            clearPopoverCloseTimer();
-                                            setPopoverBox(box);
-                                        }
-                                    }}
-                                    onMouseLeave={() => {
-                                        onLineHover(null);
-                                        schedulePopoverClose();
-                                    }}
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        if (reconcileClickable && onReconcileSelect) {
-                                            onReconcileSelect(box.statementLineId);
-                                        } else if (!isIgnored || !readOnly) {
-                                            onLineSelect(box.statementLineId);
-                                        }
-                                    }}
-                                    className={
-                                        reconcileClickable
-                                            ? 'cursor-crosshair'
-                                            : isIgnored && readOnly
-                                              ? 'cursor-default'
-                                              : 'cursor-pointer'
+                        <svg
+                            viewBox={viewBox}
+                            className="h-auto w-full rounded-lg bg-white shadow-xs"
+                            role="img"
+                            aria-label={`Bank statement page ${currentPage} of ${totalPages}`}
+                        >
+                            <image
+                                href={activeImageUrl}
+                                x={0}
+                                y={0}
+                                width={VB_WIDTH}
+                                height={vbHeight}
+                                preserveAspectRatio="none"
+                                onLoad={() => {
+                                    if (activeImageUrl) {
+                                        setLoadedUrls((prev) => {
+                                            if (prev.has(activeImageUrl)) return prev;
+                                            const next = new Set(prev);
+                                            next.add(activeImageUrl);
+                                            return next;
+                                        });
                                     }
-                                >
-                                    <rect
-                                        x={x}
-                                        y={y}
-                                        width={w}
-                                        height={h}
-                                        rx={4}
-                                        fill={fill}
-                                        stroke={stroke}
-                                        strokeWidth={
-                                            isFlashing || isActive || isSelected
-                                                ? 3.5
-                                                : reconcileClickable
-                                                  ? 2.25
-                                                  : 1.75
+                                }}
+                            />
+
+                            {pageBoxes.map((box) => {
+                                const [ymin, xmin, ymax, xmax] = box.bbox;
+                                const x = xmin;
+                                const y = (ymin / 1000) * vbHeight;
+                                const w = Math.max(4, xmax - xmin);
+                                const h = Math.max(4, ((ymax - ymin) / 1000) * vbHeight);
+
+                                const isActive = activeLineId === box.statementLineId;
+                                const isSelected = selectedLineId === box.statementLineId;
+                                const isMatched = box.status === 'matched';
+                                const isIgnored = box.status === 'ignored';
+                                const isFlashing = flashLineId === box.statementLineId;
+                                const reconcileClickable = reconcileMode && !readOnly && !isMatched && !isIgnored;
+
+                                const fill = isFlashing
+                                    ? 'rgba(16, 185, 129, 0.36)'
+                                    : isActive
+                                      ? isMatched
+                                          ? 'rgba(16, 185, 129, 0.28)'
+                                          : 'rgba(14, 165, 233, 0.28)'
+                                      : isSelected
+                                        ? 'rgba(42, 157, 143, 0.25)'
+                                        : reconcileClickable
+                                          ? 'rgba(6, 182, 212, 0.18)'
+                                          : isMatched
+                                            ? reconcileMode
+                                                ? 'rgba(16, 185, 129, 0.06)'
+                                                : 'rgba(16, 185, 129, 0.12)'
+                                            : isIgnored
+                                              ? 'rgba(148, 163, 184, 0.12)'
+                                              : 'rgba(245, 158, 11, 0.14)';
+
+                                const stroke = isFlashing
+                                    ? '#059669'
+                                    : isActive
+                                      ? isMatched
+                                          ? '#059669'
+                                          : '#0284c7'
+                                      : isSelected
+                                        ? '#2a9d8f'
+                                        : reconcileClickable
+                                          ? '#06b6d4'
+                                          : isMatched
+                                            ? '#10b981'
+                                            : isIgnored
+                                              ? '#94a3b8'
+                                              : '#f59e0b';
+
+                                return (
+                                    <g
+                                        key={box.statementLineId}
+                                        data-bbox-line-id={box.statementLineId}
+                                        onMouseEnter={() => {
+                                            onLineHover(box.statementLineId);
+                                            if (!readOnly && !reconcileMode && box.status === 'unmatched') {
+                                                clearPopoverCloseTimer();
+                                                setPopoverBox(box);
+                                            }
+                                        }}
+                                        onMouseLeave={() => {
+                                            onLineHover(null);
+                                            schedulePopoverClose();
+                                        }}
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            if (reconcileClickable && onReconcileSelect) {
+                                                onReconcileSelect(box.statementLineId);
+                                            } else if (!isIgnored || !readOnly) {
+                                                onLineSelect(box.statementLineId);
+                                            }
+                                        }}
+                                        className={
+                                            reconcileClickable
+                                                ? 'cursor-crosshair'
+                                                : isIgnored && readOnly
+                                                  ? 'cursor-default'
+                                                  : 'cursor-pointer'
                                         }
-                                        strokeDasharray={
-                                            isIgnored
-                                                ? '6 4'
-                                                : !isMatched && !reconcileClickable && !isActive && !isSelected
-                                                  ? '4 2'
-                                                  : undefined
-                                        }
-                                    />
-                                    <title>
-                                        {box.label}
-                                        {box.amount ? ` · ${box.amount}` : ''} ({box.status})
-                                    </title>
-                                </g>
-                            );
-                        })}
-                    </svg>
+                                    >
+                                        <rect
+                                            x={x}
+                                            y={y}
+                                            width={w}
+                                            height={h}
+                                            rx={4}
+                                            fill={fill}
+                                            stroke={stroke}
+                                            strokeWidth={
+                                                isFlashing || isActive || isSelected
+                                                    ? 3.5
+                                                    : reconcileClickable
+                                                      ? 2.25
+                                                      : 1.75
+                                            }
+                                            strokeDasharray={
+                                                isIgnored
+                                                    ? '6 4'
+                                                    : !isMatched && !reconcileClickable && !isActive && !isSelected
+                                                      ? '4 2'
+                                                      : undefined
+                                            }
+                                        />
+                                        <title>
+                                            {box.label}
+                                            {box.amount ? ` · ${box.amount}` : ''} ({box.status})
+                                        </title>
+                                    </g>
+                                );
+                            })}
+                        </svg>
+                    </div>
 
                     {/* Floating quick-action popover for unmatched bounding boxes */}
                     {popoverBox &&
