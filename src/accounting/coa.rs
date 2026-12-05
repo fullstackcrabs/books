@@ -369,6 +369,9 @@ const CORE_MAPPINGS: &[MappingSpec] = &[
         source_key: "fx_loss",
         account_number: "80100",
     },
+];
+
+const PHILIPPINES_TAX_MAPPINGS: &[MappingSpec] = &[
     MappingSpec {
         mapping_type: "tax",
         source_key: "input_vat",
@@ -387,11 +390,16 @@ const CORE_MAPPINGS: &[MappingSpec] = &[
 ];
 
 /// Applies a COA preset idempotently without deleting existing workspace accounts.
-pub async fn apply_coa_preset(workspace_id: Uuid, currency_code: &str, preset: CoaPreset) -> laravel::Result<usize> {
+pub async fn apply_coa_preset(
+    workspace_id: Uuid,
+    currency_code: &str,
+    preset: CoaPreset,
+) -> laravel::Result<usize> {
     let currency = normalize_currency(currency_code)?;
+    let include_ph_tax = preset == CoaPreset::PhilippinesSmb;
 
     let mut specs: Vec<&AccountSpec> = COMMON_ACCOUNTS.iter().collect();
-    if preset == CoaPreset::PhilippinesSmb {
+    if include_ph_tax {
         specs.extend(PHILIPPINES_EXTRA_ACCOUNTS.iter());
     }
 
@@ -409,6 +417,27 @@ pub async fn apply_coa_preset(workspace_id: Uuid, currency_code: &str, preset: C
             id
         } else {
             let id = str::uuid();
+            let bir_income_category = if include_ph_tax {
+                spec.bir_income_category
+            } else {
+                None
+            };
+            let vat_classification = if include_ph_tax {
+                spec.vat_classification
+            } else {
+                None
+            };
+            let is_vat_exempt = if include_ph_tax {
+                spec.is_vat_exempt
+            } else {
+                false
+            };
+            let default_atc_code = if include_ph_tax {
+                spec.default_atc_code
+            } else {
+                None
+            };
+
             db::query!(
                 "INSERT INTO accounts (
                      id, workspace_id, account_number, name, account_type, subtype,
@@ -418,8 +447,8 @@ pub async fn apply_coa_preset(workspace_id: Uuid, currency_code: &str, preset: C
                  VALUES (
                      {id}, {workspace_id}, {spec.number}, {spec.name}, {spec.account_type},
                      {spec.subtype}, {spec.normal_balance}, {currency}, {spec.is_system}, true,
-                     {spec.bir_income_category}, {spec.vat_classification}, {spec.is_vat_exempt},
-                     {spec.default_atc_code}
+                     {bir_income_category}, {vat_classification}, {is_vat_exempt},
+                     {default_atc_code}
                  )"
             )
             .insert()
@@ -430,7 +459,12 @@ pub async fn apply_coa_preset(workspace_id: Uuid, currency_code: &str, preset: C
         number_to_id.insert(spec.number, account_id);
     }
 
-    for mapping in CORE_MAPPINGS {
+    let mut mappings: Vec<&MappingSpec> = CORE_MAPPINGS.iter().collect();
+    if include_ph_tax {
+        mappings.extend(PHILIPPINES_TAX_MAPPINGS.iter());
+    }
+
+    for mapping in mappings {
         let Some(&account_id) = number_to_id.get(mapping.account_number) else {
             return Err(laravel::Error::msg(format!(
                 "COA preset {} failed to resolve required mapping {}:{} -> {}",

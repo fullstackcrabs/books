@@ -101,11 +101,18 @@ impl fmt::Display for Money {
     }
 }
 
+const VALID_ISO_4217_CURRENCIES: &[&str] = &[
+    "AED", "ARS", "AUD", "BDT", "BGN", "BHD", "BND", "BRL", "CAD", "CHF", "CLP", "CNY", "COP",
+    "CZK", "DKK", "EGP", "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "JPY", "KES", "KRW",
+    "KWD", "LKR", "MAD", "MXN", "MYR", "NGN", "NOK", "NZD", "OMR", "PEN", "PHP", "PKR", "PLN",
+    "QAR", "RON", "SAR", "SEK", "SGD", "THB", "TRY", "TWD", "UAH", "USD", "UYU", "VND", "ZAR",
+];
+
 pub fn normalize_currency(code: &str) -> laravel::Result<String> {
     let normalized = code.trim().to_ascii_uppercase();
-    if normalized.len() != 3 || !normalized.bytes().all(|b| b.is_ascii_uppercase()) {
+    if VALID_ISO_4217_CURRENCIES.binary_search(&normalized.as_str()).is_err() {
         return Err(laravel::Error::msg(format!(
-            "Currency code must be a 3-letter ISO-4217 code, got '{code}'"
+            "Unsupported or invalid ISO-4217 currency code '{code}'"
         )));
     }
     Ok(normalized)
