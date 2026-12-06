@@ -134,26 +134,46 @@ export function formatRangeLabel(from: string, to: string): string {
     return `${monthShort(dFrom)} ${dFrom.getDate()}, ${dFrom.getFullYear()} – ${monthShort(dTo)} ${dTo.getDate()}, ${dTo.getFullYear()}`;
 }
 
+function isYearToDate(from: string, to: string): boolean {
+    const f = new Date(`${from}T00:00:00`);
+    const t = new Date(`${to}T00:00:00`);
+    if (Number.isNaN(f.getTime()) || Number.isNaN(t.getTime())) return false;
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const currentMonthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+    const isFullYear = f.getMonth() === 0 && f.getDate() === 1 && t.getMonth() === 11 && t.getDate() === 31;
+    if (isFullYear) return false;
+
+    const startsJan1ThisYear = f.getFullYear() === now.getFullYear() && f.getMonth() === 0 && f.getDate() === 1;
+    const endsNearToday = Math.abs(t.getTime() - today.getTime()) <= 86_400_000;
+    const endsAtCurrentMonthEnd = t.getTime() === currentMonthEnd.getTime();
+    return startsJan1ThisYear && (endsNearToday || endsAtCurrentMonthEnd);
+}
+
 export function computePrevRange(from: string, to: string): { from: string; to: string } {
+    if (isYearToDate(from, to)) return { from, to };
     return stepRange(from, to, -1);
 }
 
 export function computeNextRange(from: string, to: string): { from: string; to: string } {
+    if (isYearToDate(from, to)) return { from, to };
     return stepRange(from, to, 1);
 }
 
 export function isPrevDisabled(from: string, to: string): boolean {
     if (!from || !to) return true;
+    if (isYearToDate(from, to)) return true;
     const dFrom = new Date(`${from}T00:00:00`);
     return Number.isNaN(dFrom.getTime()) || dFrom.getFullYear() <= 1990;
 }
 
 export function isNextDisabled(from: string, to: string): boolean {
     if (!from || !to) return true;
+    if (isYearToDate(from, to)) return true;
     const next = computeNextRange(from, to);
     const nextStart = new Date(`${next.from}T00:00:00`);
     if (Number.isNaN(nextStart.getTime())) return true;
-    const today = new Date();
-    const todayEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0);
-    return nextStart > todayEnd;
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return nextStart > todayStart;
 }
