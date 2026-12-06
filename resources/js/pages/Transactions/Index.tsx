@@ -823,7 +823,13 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         const remaining: Record<string, InlineRowEdit & { rowId: string; line_account_id?: string }> = {};
 
         try {
-            for (const [editKey, edit] of Object.entries(pendingEdits)) {
+            // Apply dimension-only line edits before party/category reclassifications or amendments on the same journal
+            const orderedEntries = Object.entries(pendingEdits).sort(([, a], [, b]) => {
+                const aAmends = a.party_id !== undefined || a.account_id !== undefined ? 1 : 0;
+                const bAmends = b.party_id !== undefined || b.account_id !== undefined ? 1 : 0;
+                return aAmends - bAmends;
+            });
+            for (const [editKey, edit] of orderedEntries) {
                 const updates: BatchUpdatePayload = {};
                 if (edit.party_id !== undefined) updates.party_id = edit.party_id;
                 if (edit.account_id !== undefined) updates.account_id = edit.account_id;

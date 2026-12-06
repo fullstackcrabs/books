@@ -5,12 +5,12 @@ import type { LedgerRowData } from '@/types/books';
 
 export const LEDGER_GRID_COLS = '4px 52px minmax(112px, 1fr) 28px 96px 82px 68px 88px 88px 96px 20px';
 export const LEDGER_GRID_COLS_NO_BALANCE = '4px 54px minmax(120px, 1fr) 30px 114px 92px 74px 90px 90px 22px';
-export const LEDGER_GRID_COLS_EDIT = '32px 50px minmax(136px, 1fr) 26px 124px 104px 86px 88px 88px 96px 20px';
-export const LEDGER_GRID_COLS_EDIT_NO_BALANCE = '32px 52px minmax(144px, 1fr) 28px 132px 108px 90px 90px 90px 22px';
+export const LEDGER_GRID_COLS_EDIT = '32px 54px minmax(188px, 1fr) 28px 160px 130px 130px 92px 92px 100px 24px';
+export const LEDGER_GRID_COLS_EDIT_NO_BALANCE = '32px 54px minmax(196px, 1fr) 28px 160px 130px 130px 92px 92px 24px';
 export const LEDGER_GRID_MIN_WIDTH = 734;
 export const LEDGER_GRID_MIN_WIDTH_NO_BALANCE = 690;
-export const LEDGER_GRID_MIN_WIDTH_EDIT = 850;
-export const LEDGER_GRID_MIN_WIDTH_EDIT_NO_BALANCE = 796;
+export const LEDGER_GRID_MIN_WIDTH_EDIT = 1054;
+export const LEDGER_GRID_MIN_WIDTH_EDIT_NO_BALANCE = 960;
 
 export interface InlineRowEdit {
     party_id?: string | null;
