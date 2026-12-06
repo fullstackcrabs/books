@@ -134,43 +134,52 @@ export function formatRangeLabel(from: string, to: string): string {
     return `${monthShort(dFrom)} ${dFrom.getDate()}, ${dFrom.getFullYear()} – ${monthShort(dTo)} ${dTo.getDate()}, ${dTo.getFullYear()}`;
 }
 
-function isYearToDate(from: string, to: string): boolean {
+function isYearToDate(from: string, to: string, preset?: DatePreset): boolean {
+    if (preset === 'year_to_date') return true;
+    if (preset && preset !== 'custom') return false;
+
     const f = new Date(`${from}T00:00:00`);
     const t = new Date(`${to}T00:00:00`);
     if (Number.isNaN(f.getTime()) || Number.isNaN(t.getTime())) return false;
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     const currentMonthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    const isFullYear = f.getMonth() === 0 && f.getDate() === 1 && t.getMonth() === 11 && t.getDate() === 31;
-    if (isFullYear) return false;
 
     const startsJan1ThisYear = f.getFullYear() === now.getFullYear() && f.getMonth() === 0 && f.getDate() === 1;
+    if (!startsJan1ThisYear) return false;
+
+    // Exclude unambiguous full calendar month (Jan), Q1 (Jan-Mar), and full year (Jan-Dec)
+    const endsAtMonthEnd = t.getDate() === new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+    if (endsAtMonthEnd && (t.getMonth() === 0 || t.getMonth() === 2 || t.getMonth() === 11)) {
+        return false;
+    }
+
     const endsNearToday = Math.abs(t.getTime() - today.getTime()) <= 86_400_000;
     const endsAtCurrentMonthEnd = t.getTime() === currentMonthEnd.getTime();
-    return startsJan1ThisYear && (endsNearToday || endsAtCurrentMonthEnd);
+    return endsNearToday || endsAtCurrentMonthEnd;
 }
 
-export function computePrevRange(from: string, to: string): { from: string; to: string } {
-    if (isYearToDate(from, to)) return { from, to };
+export function computePrevRange(from: string, to: string, preset?: DatePreset): { from: string; to: string } {
+    if (isYearToDate(from, to, preset)) return { from, to };
     return stepRange(from, to, -1);
 }
 
-export function computeNextRange(from: string, to: string): { from: string; to: string } {
-    if (isYearToDate(from, to)) return { from, to };
+export function computeNextRange(from: string, to: string, preset?: DatePreset): { from: string; to: string } {
+    if (isYearToDate(from, to, preset)) return { from, to };
     return stepRange(from, to, 1);
 }
 
-export function isPrevDisabled(from: string, to: string): boolean {
+export function isPrevDisabled(from: string, to: string, preset?: DatePreset): boolean {
     if (!from || !to) return true;
-    if (isYearToDate(from, to)) return true;
+    if (isYearToDate(from, to, preset)) return true;
     const dFrom = new Date(`${from}T00:00:00`);
     return Number.isNaN(dFrom.getTime()) || dFrom.getFullYear() <= 1990;
 }
 
-export function isNextDisabled(from: string, to: string): boolean {
+export function isNextDisabled(from: string, to: string, preset?: DatePreset): boolean {
     if (!from || !to) return true;
-    if (isYearToDate(from, to)) return true;
-    const next = computeNextRange(from, to);
+    if (isYearToDate(from, to, preset)) return true;
+    const next = computeNextRange(from, to, preset);
     const nextStart = new Date(`${next.from}T00:00:00`);
     if (Number.isNaN(nextStart.getTime())) return true;
     const now = new Date();
