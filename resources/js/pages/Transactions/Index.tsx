@@ -35,7 +35,10 @@ const SCALE_8 = 100_000_000n;
 
 function parseScale8Strict(raw: string | null | undefined): bigint | null {
     if (!raw) return null;
-    const trimmed = raw.trim().replaceAll(',', '');
+    const trimmed = raw
+        .trim()
+        .replace(/^[₱$€£¥\s]+/, '')
+        .replaceAll(',', '');
     if (!trimmed) return null;
     const neg = trimmed.startsWith('-');
     const clean = neg ? trimmed.slice(1) : trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
@@ -675,8 +678,12 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         }
         for (const src of sourceFilter) chips.push({ id: `source:${src}`, label: `Source: ${src}`, group: 'source' });
         for (const m of matchedFilter) chips.push({ id: `matched:${m}`, label: `Match: ${m}`, group: 'matched' });
-        if (amountMin) chips.push({ id: 'amount_min', label: `Min: ${amountMin}`, group: 'amount' });
-        if (amountMax) chips.push({ id: 'amount_max', label: `Max: ${amountMax}`, group: 'amount' });
+        if (parseScale8Strict(amountMin) !== null) {
+            chips.push({ id: 'amount_min', label: `Min: ${amountMin.trim()}`, group: 'amount' });
+        }
+        if (parseScale8Strict(amountMax) !== null) {
+            chips.push({ id: 'amount_max', label: `Max: ${amountMax.trim()}`, group: 'amount' });
+        }
         for (const pid of partyFilter) {
             const p = partyOptions.find((x) => x.id === pid);
             chips.push({ id: `party:${pid}`, label: `Party: ${p?.label ?? pid}`, group: 'party' });
