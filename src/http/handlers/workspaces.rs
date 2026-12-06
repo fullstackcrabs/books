@@ -296,6 +296,7 @@ pub async fn settings(
         Some("mappings") => "mappings",
         Some("webhooks") if can_manage => "webhooks",
         Some("tokens") if can_manage => "tokens",
+        Some("ai") if can_manage => "ai",
         _ => "general",
     };
 

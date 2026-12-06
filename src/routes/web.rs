@@ -3,8 +3,9 @@ use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    account_activity, accounts, auth, invitations, periods, reconciliations, reference, reports, transactions,
-    webhooks, welcome, workspaces,
+    account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
+    ai_settings, auth, invitations, periods, reconciliations, reference, reports, transactions, webhooks, welcome,
+    workspaces,
 };
 use crate::http::middleware::resolve_workspace;
 
@@ -66,6 +67,17 @@ pub fn routes(route: &mut Router) {
             route.get("/", workspaces::show);
             route.get("/settings", workspaces::settings);
             route.patch("/settings", workspaces::update_settings);
+            route.get("/ai", ai_settings::show);
+            route.patch("/ai", ai_settings::update);
+            route.post("/ai/connections", ai_connections::store);
+            route.patch("/ai/connections/{id}", ai_connections::update);
+            route.delete("/ai/connections/{id}", ai_connections::destroy);
+            route.post("/ai/connections/{id}/test", ai_connection_tests::store);
+            route.post("/ai/models", ai_models::store);
+            route.patch("/ai/models/{id}", ai_models::update);
+            route.delete("/ai/models/{id}", ai_models::destroy);
+            route.post("/ai/models/{id}/verifications", ai_model_verifications::store);
+            route.put("/ai/defaults/{capability}", ai_defaults::update);
             route.get("/members", workspaces::members_index);
             route.patch("/members/{member_id}", workspaces::members_update_role);
             route.delete("/members/{member_id}", workspaces::members_destroy);

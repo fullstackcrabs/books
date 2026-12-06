@@ -1,5 +1,11 @@
 pub mod account_activity;
 pub mod accounts;
+pub mod ai_connection_tests;
+pub mod ai_connections;
+pub mod ai_defaults;
+pub mod ai_model_verifications;
+pub mod ai_models;
+pub mod ai_settings;
 pub mod auth;
 pub mod invitations;
 pub mod periods;
