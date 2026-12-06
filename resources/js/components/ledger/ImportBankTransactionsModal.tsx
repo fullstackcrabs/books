@@ -253,6 +253,7 @@ export default function ImportBankTransactionsModal({
                         normalized_amount: v?.normalized_amount ?? null,
                         errors: v?.errors ?? [],
                         selected: valid,
+                        dirty: false,
                     };
                 });
                 setEditableRows(merged);
