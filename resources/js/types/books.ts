@@ -375,7 +375,87 @@ export interface ReconciliationSummary {
     status: ReconciliationStatus;
     matched_count?: number;
     statement_line_count?: number;
+    matched_line_count?: number;
+    unmatched_line_count?: number;
+    has_statement_document?: boolean;
     completed_at?: string | null;
+}
+
+export type MatchSuggestionReasonCode =
+    | 'exact_amount'
+    | 'exact_date'
+    | 'near_date'
+    | 'window_date'
+    | 'reference_match'
+    | 'party_match'
+    | 'description_match'
+    | 'past_behavior';
+
+export interface MatchSuggestionReason {
+    code: MatchSuggestionReasonCode;
+    label: string;
+}
+
+export interface MatchSuggestion {
+    statement_line_id: string;
+    journal_line_id: string;
+    confidence: 'high' | 'medium' | 'low';
+    score: number;
+    exact_match: boolean;
+    reasons: MatchSuggestionReason[];
+}
+
+export type ReconciliationExceptionKind = 'missing_in_books' | 'possible_duplicate' | 'date_mismatch';
+
+export interface SuggestedTransactionPrefill {
+    entry_date: string;
+    amount: string;
+    description: string;
+    reference: string | null;
+    financial_account_id: string;
+}
+
+export interface ReconciliationException {
+    id: string;
+    kind: ReconciliationExceptionKind;
+    severity: 'warning' | 'error';
+    statement_line_id: string;
+    journal_line_id: string | null;
+    title: string;
+    detail: string;
+    date_diff_days: number | null;
+    suggested_transaction: SuggestedTransactionPrefill | null;
+}
+
+export interface AutoMatchResult {
+    matched_count: number;
+    skipped_count: number;
+    matches: Array<{
+        id: string;
+        statement_line_id: string;
+        journal_line_id: string;
+        matched_amount: string;
+    }>;
+}
+
+export interface SmartUploadProbeResult {
+    detected_financial_account_id: string | null;
+    detected_financial_account_name: string | null;
+    detected_year: number | null;
+    detected_month: number | null;
+    statement_start_date: string | null;
+    statement_end_date: string | null;
+    statement_ending_balance: string | null;
+    existing_reconciliation_id: string | null;
+    existing_reconciliation_status: ReconciliationStatus | null;
+    confidence: 'high' | 'medium' | 'low';
+    reasons: string[];
+}
+
+export interface SmartUploadCommitResult extends AutoMatchResult {
+    reconciliation_id: string;
+    created: boolean;
+    redirect_url: string;
 }
 
 export interface ReconciliationCommentItem {
@@ -400,6 +480,8 @@ export interface ReconciliationDetail extends ReconciliationSummary {
     statement_page_count?: number;
     statement_document_url?: string | null;
     statement_line_bounding_boxes?: StatementLineBoundingBoxItem[];
+    match_suggestions?: MatchSuggestion[];
+    exceptions?: ReconciliationException[];
 }
 
 export type WorkspaceRealtimeEvent =

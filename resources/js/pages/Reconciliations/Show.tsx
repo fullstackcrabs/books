@@ -50,10 +50,13 @@ import {
     canManageWorkspace,
     canReconcile,
     workspacePath,
+    type AutoMatchResult,
+    type MatchSuggestion,
     type ReconciliationCommentItem,
     type ReconciliationDetail,
     type SharedProps,
     type StatementLineItem,
+    type SuggestedTransactionPrefill,
 } from '@/types/books';
 
 interface ReconciliationsShowProps {
@@ -348,11 +351,33 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         return map;
     }, [reconciliation.ledger_lines, reconciliation.statement_lines, matchedLedgerIds, matchedStatementIds, currency]);
 
+    const serverMatchSuggestions = useMemo(
+        () => reconciliation.match_suggestions ?? [],
+        [reconciliation.match_suggestions],
+    );
+
+    const serverSuggestionByStatementLineId = useMemo(() => {
+        const map = new Map<string, MatchSuggestion>();
+        for (const s of serverMatchSuggestions) {
+            if (!matchedStatementIds.has(s.statement_line_id) && !matchedLedgerIds.has(s.journal_line_id)) {
+                map.set(s.statement_line_id, s);
+            }
+        }
+        return map;
+    }, [serverMatchSuggestions, matchedStatementIds, matchedLedgerIds]);
+
+    const activeSuggestion = useMemo(() => {
+        if (!selectedStatementLine || selectedStatementLine.status !== 'unmatched') return null;
+        if (matchedStatementIds.has(selectedStatementLine.id)) return null;
+        return serverSuggestionByStatementLineId.get(selectedStatementLine.id) ?? null;
+    }, [selectedStatementLine, matchedStatementIds, serverSuggestionByStatementLineId]);
+
     const suggestedLedgerLineId = useMemo(() => {
         if (!selectedStatementLine || selectedStatementLine.status !== 'unmatched') return null;
         if (matchedStatementIds.has(selectedStatementLine.id)) return null;
+        if (activeSuggestion) return activeSuggestion.journal_line_id;
         return matchCandidateByLineId.get(selectedStatementLine.id)?.journalLineId ?? null;
-    }, [selectedStatementLine, matchedStatementIds, matchCandidateByLineId]);
+    }, [selectedStatementLine, matchedStatementIds, activeSuggestion, matchCandidateByLineId]);
 
     const candidateLedgerLine = useMemo(() => {
         const id = chosenLedgerLineId ?? suggestedLedgerLineId;
@@ -915,6 +940,79 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         }
     };
 
+    const handleAutoMatch = async (minConfidence: 'exact' | 'high') => {
+        if (readOnly || isBusy) return;
+        setIsBusy(true);
+        try {
+            const res = await fetch(workspacePath(slug, `/reconciliations/${reconciliation.id}/auto-match`), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify({ min_confidence: minConfidence }),
+            });
+            if (!res.ok) {
+                const payload = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+                throw new Error(payload?.error || payload?.message || `HTTP ${res.status}`);
+            }
+            const result = (await res.json()) as AutoMatchResult;
+            setReconcileTargetLedgerId(null);
+            setChosenLedgerLineId(null);
+            setSelectedStatementId(null);
+            if (result.matched_count > 0) {
+                showToast(
+                    `Auto-matched ${result.matched_count} ${result.matched_count === 1 ? 'line' : 'lines'}${
+                        result.skipped_count > 0 ? ` (${result.skipped_count} skipped)` : ''
+                    }`,
+                    { icon: 'success' },
+                );
+            } else {
+                showToast('No eligible suggested matches to apply', { icon: 'info' });
+            }
+            router.reload({ only: ['reconciliation', 'comments'] });
+        } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Could not run auto-match', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleInspectException = (statementLineId: string, journalLineId?: string | null) => {
+        setReconcileTargetLedgerId(null);
+        selectStatementLineAndJump(statementLineId);
+        setChosenLedgerLineId(journalLineId ?? null);
+    };
+
+    const handleCreateFromException = (
+        prefill: SuggestedTransactionPrefill | null,
+        statementLine?: StatementLineItem,
+    ) => {
+        const params = new URLSearchParams();
+        if (prefill) {
+            params.set('date', prefill.entry_date);
+            params.set('description', prefill.description);
+            params.set('amount', prefill.amount);
+            if (prefill.reference) params.set('reference', prefill.reference);
+            params.set('financial_account_id', prefill.financial_account_id);
+        } else if (statementLine) {
+            params.set('date', statementLine.transaction_date);
+            params.set('description', statementLine.description);
+            params.set('amount', statementLine.amount);
+            if (statementLine.reference) params.set('reference', statementLine.reference);
+        }
+        if (reconciliation.currency_code) {
+            params.set('currency', reconciliation.currency_code);
+        }
+        if (reconciliation.account_kind) {
+            params.set('account_kind', reconciliation.account_kind);
+        }
+        const qs = params.toString();
+        router.visit(workspacePath(slug, `/transactions/create${qs ? `?${qs}` : ''}`));
+    };
+
     const handleCreateTransaction = (statementLine?: StatementLineItem) => {
         const params = new URLSearchParams();
         if (statementLine) {
@@ -922,6 +1020,12 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             params.set('description', statementLine.description);
             params.set('amount', statementLine.amount);
             if (statementLine.reference) params.set('reference', statementLine.reference);
+        }
+        if (reconciliation.currency_code) {
+            params.set('currency', reconciliation.currency_code);
+        }
+        if (reconciliation.account_kind) {
+            params.set('account_kind', reconciliation.account_kind);
         }
         const qs = params.toString();
         router.visit(workspacePath(slug, `/transactions/create${qs ? `?${qs}` : ''}`));
@@ -1285,6 +1389,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                                     searchInputRef={searchInputRef}
                                                     selectedStatementLine={selectedStatementLine}
                                                     suggestedLedgerLineId={suggestedLedgerLineId}
+                                                    activeSuggestion={activeSuggestion}
+                                                    matchSuggestions={serverMatchSuggestions}
                                                     chosenLedgerLineId={chosenLedgerLineId}
                                                     reconcileTargetLedgerId={reconcileTargetLedgerId}
                                                     hoveredLedgerLineId={hoveredLedgerLineId}
@@ -1294,6 +1400,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                                     onSelectLedgerLine={handleSelectLedgerInWorkbench}
                                                     onHoverLedgerLine={handleHoverLedgerLine}
                                                     onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                    onAutoMatch={(minConf) => void handleAutoMatch(minConf)}
                                                     onCancelReconcileMode={() => setReconcileTargetLedgerId(null)}
                                                     onCreateTransaction={() =>
                                                         handleCreateTransaction(selectedStatementLine ?? undefined)
@@ -1423,6 +1530,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                             }
                                             selectedStatementLineIndex={selectedStatementIndex}
                                             candidateLedgerLine={candidateLedgerLine}
+                                            activeSuggestion={activeSuggestion}
+                                            exceptions={reconciliation.exceptions ?? []}
                                             matchedLedgerLine={selectedMatchedLedgerLine}
                                             matchedRecord={selectedMatchedRecord}
                                             unmatchedStatementLines={unmatchedStatementLines}
@@ -1444,6 +1553,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                                 void handleToggleIgnore(lineId, ignored)
                                             }
                                             onCreateTransaction={(sl) => handleCreateTransaction(sl)}
+                                            onCreateFromException={handleCreateFromException}
+                                            onInspectException={handleInspectException}
                                             onSelectStatementLine={selectStatementLineAndJump}
                                             onFocusStatementLine={handleSelectFromViewer}
                                             onHoverStatementLine={handleHoverFromSidebar}

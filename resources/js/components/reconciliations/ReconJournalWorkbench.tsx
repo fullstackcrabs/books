@@ -1,5 +1,6 @@
 import { Link } from '@inertiajs/react';
 import {
+    Check,
     CheckCircle2,
     ChevronDown,
     ChevronRight,
@@ -16,6 +17,7 @@ import { type RefObject, useMemo, useState } from 'react';
 import { formatMoney } from '@/lib/money';
 import {
     workspacePath,
+    type MatchSuggestion,
     type ReconciliationLedgerLine,
     type ReconciliationMatchItem,
     type StatementLineItem,
@@ -36,6 +38,8 @@ interface ReconJournalWorkbenchProps {
     searchInputRef?: RefObject<HTMLInputElement | null>;
     selectedStatementLine: StatementLineItem | null;
     suggestedLedgerLineId: string | null;
+    activeSuggestion?: MatchSuggestion | null;
+    matchSuggestions?: MatchSuggestion[];
     chosenLedgerLineId: string | null;
     reconcileTargetLedgerId: string | null;
     hoveredLedgerLineId: string | null;
@@ -45,6 +49,7 @@ interface ReconJournalWorkbenchProps {
     onSelectLedgerLine: (ledgerLineId: string) => void;
     onHoverLedgerLine: (ledgerLineId: string | null) => void;
     onUnmatch: (matchId: string) => void;
+    onAutoMatch?: (minConfidence: 'exact' | 'high') => void;
     onCancelReconcileMode: () => void;
     onCreateTransaction: () => void;
     onRestoreIgnoredLine: (statementLineId: string) => void;
@@ -65,6 +70,8 @@ export default function ReconJournalWorkbench({
     searchInputRef,
     selectedStatementLine,
     suggestedLedgerLineId,
+    activeSuggestion = null,
+    matchSuggestions = [],
     chosenLedgerLineId,
     reconcileTargetLedgerId,
     hoveredLedgerLineId,
@@ -74,6 +81,7 @@ export default function ReconJournalWorkbench({
     onSelectLedgerLine,
     onHoverLedgerLine,
     onUnmatch,
+    onAutoMatch,
     onCancelReconcileMode,
     onCreateTransaction,
     onRestoreIgnoredLine,
@@ -139,6 +147,15 @@ export default function ReconJournalWorkbench({
         [reconcileTargetLedgerId, ledgerLines],
     );
 
+    const exactSuggestionCount = useMemo(
+        () => matchSuggestions.filter((s) => s.exact_match).length,
+        [matchSuggestions],
+    );
+    const highSuggestionCount = useMemo(
+        () => matchSuggestions.filter((s) => s.confidence === 'high').length,
+        [matchSuggestions],
+    );
+
     const renderLedgerRow = (line: ReconciliationLedgerLine, isSuggested = false) => {
         const match = matchByJournalLineId.get(line.journal_line_id);
         const isMatched = Boolean(match);
@@ -146,6 +163,10 @@ export default function ReconJournalWorkbench({
         const isChosen = chosenLedgerLineId === line.journal_line_id;
         const isReconcileTarget = reconcileTargetLedgerId === line.journal_line_id;
         const isFlash = flashMatchedLedgerLineId === line.journal_line_id;
+        const rowSuggestion =
+            isSuggested && activeSuggestion && activeSuggestion.journal_line_id === line.journal_line_id
+                ? activeSuggestion
+                : null;
 
         return (
             <div
@@ -178,7 +199,11 @@ export default function ReconJournalWorkbench({
                             {isSuggested && !isMatched && (
                                 <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-[#1E7E5F] dark:bg-emerald-950/60 dark:text-emerald-300">
                                     <Sparkles className="h-2.5 w-2.5" />
-                                    Suggested
+                                    {rowSuggestion?.exact_match
+                                        ? 'Exact match'
+                                        : rowSuggestion
+                                          ? `Suggested · ${rowSuggestion.score}%`
+                                          : 'Suggested'}
                                 </span>
                             )}
                             {isMatched && (
@@ -206,6 +231,19 @@ export default function ReconJournalWorkbench({
                                 </>
                             )}
                         </div>
+                        {rowSuggestion && rowSuggestion.reasons.length > 0 && !isMatched && (
+                            <div data-suggestion-reasons className="mt-1.5 flex flex-wrap items-center gap-1">
+                                {rowSuggestion.reasons.map((reason) => (
+                                    <span
+                                        key={`${reason.code}:${reason.label}`}
+                                        className="inline-flex items-center gap-0.5 rounded bg-emerald-50/90 px-1.5 py-0.5 text-[10px] font-medium text-[#1E7E5F] ring-1 ring-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:ring-emerald-800/60"
+                                    >
+                                        <Check className="h-2.5 w-2.5 shrink-0" />
+                                        {reason.label}
+                                    </span>
+                                ))}
+                            </div>
+                        )}
                     </div>
 
                     <div className="flex shrink-0 flex-col items-end gap-1">
@@ -328,6 +366,48 @@ export default function ReconJournalWorkbench({
                     )}
                 </div>
             </div>
+
+            {/* Auto-Match & Bulk Confirm All Suggested bar */}
+            {!readOnly && onAutoMatch && (exactSuggestionCount > 0 || highSuggestionCount > 0) && (
+                <div
+                    data-recon-automatch-bar
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200/80 bg-emerald-50/70 px-3 py-2 dark:border-emerald-900/60 dark:bg-emerald-950/30"
+                >
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-emerald-900 dark:text-emerald-200">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#1E7E5F] dark:text-emerald-400" />
+                        <span className="truncate">
+                            {exactSuggestionCount > 0
+                                ? `${exactSuggestionCount} exact suggested ${exactSuggestionCount === 1 ? 'match' : 'matches'} ready`
+                                : `${highSuggestionCount} high-confidence ${highSuggestionCount === 1 ? 'match' : 'matches'} ready`}
+                        </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                        {exactSuggestionCount > 0 && (
+                            <button
+                                type="button"
+                                data-confirm-all-suggested
+                                disabled={isBusy}
+                                onClick={() => onAutoMatch('exact')}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[#1E7E5F] px-2.5 py-1 text-[11px] font-semibold text-white shadow-2xs transition-colors hover:bg-[#17654c] disabled:opacity-50"
+                            >
+                                <Check className="h-3 w-3 shrink-0" />
+                                Confirm all suggested ({exactSuggestionCount})
+                            </button>
+                        )}
+                        {highSuggestionCount > exactSuggestionCount && (
+                            <button
+                                type="button"
+                                data-automatch-high
+                                disabled={isBusy}
+                                onClick={() => onAutoMatch('high')}
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-300 bg-white px-2 py-1 text-[11px] font-semibold text-[#1E7E5F] transition-colors hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                            >
+                                Auto-match high ({highSuggestionCount})
+                            </button>
+                        )}
+                    </div>
+                </div>
+            )}
 
             {/* Bidirectional Reconcile Mode banner */}
             {reconcileTargetLine && !readOnly && (

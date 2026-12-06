@@ -60,7 +60,8 @@ export default function TransactionsCreate({
     initialTab = 'journal',
     initialLines,
 }: TransactionsCreateProps) {
-    const { workspace } = usePage<SharedProps>().props;
+    const page = usePage<SharedProps>();
+    const { workspace } = page.props;
     const { showToast } = useToast();
 
     const slug = workspace?.slug ?? 'default';
@@ -68,13 +69,74 @@ export default function TransactionsCreate({
     const canDraft = canDraftJournals(workspace?.role);
     const canPost = canPostJournals(workspace?.role);
 
-    const [activeTab, setActiveTab] = useState<TransactionType>(initialTab);
-    const [entryDate, setEntryDate] = useState(() => todayInTimezone(workspace?.timezone));
-    const [reference, setReference] = useState('');
-    const [description, setDescription] = useState('');
-    const [currencyCode, setCurrencyCode] = useState(functionalCurrency);
-    const [exchangeRate, setExchangeRate] = useState('1');
+    const urlPrefill = useMemo(() => {
+        const qIndex = page.url.indexOf('?');
+        const search =
+            qIndex >= 0
+                ? page.url.slice(qIndex + 1)
+                : typeof window !== 'undefined'
+                  ? window.location.search.replace(/^\?/, '')
+                  : '';
+        if (!search) return null;
+        const params = new URLSearchParams(search);
+        const date = params.get('date')?.trim() ?? '';
+        const descriptionParam = params.get('description')?.trim() ?? '';
+        const referenceParam = params.get('reference')?.trim() ?? '';
+        const amountRaw = params.get('amount')?.trim() ?? '';
+        const currencyRaw = params.get('currency')?.trim().toUpperCase() ?? '';
+        const accountKind = params.get('account_kind')?.trim().toLowerCase() ?? '';
+        const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
+        const validAmount = /^-?\d+(?:\.\d{1,8})?$/.test(amountRaw) ? amountRaw : '';
+        const validCurrency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : '';
+        const isNegative = validAmount.startsWith('-');
+        const absAmount = validAmount ? validAmount.replace(/^-/, '') : '';
+        const isCreditCard = accountKind === 'credit_card';
+        const tab: TransactionType | null = validAmount
+            ? isCreditCard
+                ? isNegative
+                    ? 'pay_in'
+                    : 'pay_out'
+                : isNegative
+                  ? 'pay_out'
+                  : 'pay_in'
+            : null;
+        return {
+            date: validDate,
+            description: descriptionParam,
+            reference: referenceParam,
+            absAmount,
+            currency: validCurrency,
+            tab,
+        };
+    }, [page.url]);
+
+    const initialCurrency = urlPrefill?.currency || functionalCurrency;
+    const [activeTab, setActiveTab] = useState<TransactionType>(() => urlPrefill?.tab ?? initialTab);
+    const [entryDate, setEntryDate] = useState(() => urlPrefill?.date || todayInTimezone(workspace?.timezone));
+    const [reference, setReference] = useState(() => urlPrefill?.reference ?? '');
+    const [description, setDescription] = useState(() => urlPrefill?.description ?? '');
+    const [currencyCode, setCurrencyCode] = useState(initialCurrency);
+    const [exchangeRate, setExchangeRate] = useState(() => (initialCurrency === functionalCurrency ? '1' : ''));
     const [isSubmitting, setIsSubmitting] = useState(false);
+
+    const currencyOptions = useMemo(() => {
+        const base: Array<{ code: string; label: string }> = [
+            { code: 'PHP', label: 'PHP — Philippine Peso' },
+            { code: 'USD', label: 'USD — US Dollar' },
+            { code: 'EUR', label: 'EUR — Euro' },
+            { code: 'SGD', label: 'SGD — Singapore Dollar' },
+            { code: 'JPY', label: 'JPY — Japanese Yen' },
+        ];
+        const extras = [functionalCurrency, urlPrefill?.currency].filter(
+            (code): code is string => Boolean(code) && !base.some((o) => o.code === code),
+        );
+        for (const code of extras) {
+            if (!base.some((o) => o.code === code)) {
+                base.push({ code, label: code });
+            }
+        }
+        return base;
+    }, [functionalCurrency, urlPrefill?.currency]);
 
     // Journal mode state
     const [journalLines, setJournalLines] = useState<JournalDraftLine[]>(() =>
@@ -111,8 +173,8 @@ export default function TransactionsCreate({
         {
             key: createDraftKey('sp'),
             account_id: '',
-            description: '',
-            amount: '',
+            description: urlPrefill?.description ?? '',
+            amount: urlPrefill?.absAmount ?? '',
             tax_code_id: '',
             dimension_id: '',
         },
@@ -451,14 +513,22 @@ export default function TransactionsCreate({
                                         <select
                                             id="tx-currency"
                                             value={currencyCode}
-                                            onChange={(e) => setCurrencyCode(e.target.value)}
+                                            onChange={(e) => {
+                                                const next = e.target.value;
+                                                setCurrencyCode(next);
+                                                if (next === functionalCurrency) {
+                                                    setExchangeRate('1');
+                                                } else if (exchangeRate === '1') {
+                                                    setExchangeRate('');
+                                                }
+                                            }}
                                             className={inputClass}
                                         >
-                                            <option value="PHP">PHP — Philippine Peso</option>
-                                            <option value="USD">USD — US Dollar</option>
-                                            <option value="EUR">EUR — Euro</option>
-                                            <option value="SGD">SGD — Singapore Dollar</option>
-                                            <option value="JPY">JPY — Japanese Yen</option>
+                                            {currencyOptions.map((opt) => (
+                                                <option key={opt.code} value={opt.code}>
+                                                    {opt.label}
+                                                </option>
+                                            ))}
                                         </select>
                                     </div>
                                     {isForeignCurrency && (
