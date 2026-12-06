@@ -271,7 +271,11 @@ async fn gemini_sends_inline_images_and_a_response_schema(app: Application) -> l
             "generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
             json!({
                 "candidates": [{ "content": { "parts": [{ "text": "{\"category\":\"Rent\"}" }] } }],
-                "usageMetadata": { "promptTokenCount": 258, "candidatesTokenCount": 9 },
+                "usageMetadata": {
+                    "promptTokenCount": 258,
+                    "candidatesTokenCount": 9,
+                    "thoughtsTokenCount": 40,
+                },
             }),
         )
         .prevent_stray_requests();
@@ -291,6 +295,8 @@ async fn gemini_sends_inline_images_and_a_response_schema(app: Application) -> l
             && body["generationConfig"]["responseJsonSchema"]["type"] == "object"
             && body["contents"][0]["parts"][1]["inline_data"]["mime_type"] == "image/jpeg"
     });
+    let rows = invocations(ws_id).await?;
+    assert_eq!((rows[0].tokens_in, rows[0].tokens_out), (Some(258), Some(49)));
     Ok(())
 }
 

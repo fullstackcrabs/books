@@ -26,10 +26,19 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
         .filter_map(|part| part["text"].as_str())
         .collect::<Vec<_>>()
         .join("");
+    let usage = &payload["usageMetadata"];
+    // Thinking tokens are billed as output but reported separately.
+    let tokens_out = match (
+        token_count(&usage["candidatesTokenCount"]),
+        token_count(&usage["thoughtsTokenCount"]),
+    ) {
+        (None, None) => None,
+        (visible, thoughts) => Some(visible.unwrap_or(0).saturating_add(thoughts.unwrap_or(0))),
+    };
     Ok(ProviderReply {
         text,
-        tokens_in: token_count(&payload["usageMetadata"]["promptTokenCount"]),
-        tokens_out: token_count(&payload["usageMetadata"]["candidatesTokenCount"]),
+        tokens_in: token_count(&usage["promptTokenCount"]),
+        tokens_out,
     })
 }
 
