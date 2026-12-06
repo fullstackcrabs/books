@@ -685,9 +685,9 @@ impl LedgerBatchService {
             return Err(laravel::Error::msg("idempotency_key is required"));
         }
 
-        // Idempotency check in activity_logs
-        let existing_idem: Option<i64> = db::query!(
-            "SELECT 1::BIGINT
+        // Idempotency check in activity_logs (must match the original canonical/duplicate pair)
+        let existing_meta: Option<serde_json::Value> = db::query!(
+            "SELECT metadata
              FROM activity_logs
              WHERE workspace_id = {workspace_id}
                AND action = 'journal.duplicate_matched'
@@ -696,12 +696,19 @@ impl LedgerBatchService {
         )
         .scalar()
         .await?;
-        if existing_idem.is_some() {
-            return Ok(DuplicateMatchResult {
-                merged: true,
-                canonical_id,
-                duplicate_id,
-            });
+        if let Some(meta) = existing_meta {
+            let stored_canon = meta.get("canonical_id").and_then(|v| v.as_str());
+            let stored_dup = meta.get("duplicate_id").and_then(|v| v.as_str());
+            if stored_canon == Some(&canonical_id.to_string()) && stored_dup == Some(&duplicate_id.to_string()) {
+                return Ok(DuplicateMatchResult {
+                    merged: true,
+                    canonical_id,
+                    duplicate_id,
+                });
+            }
+            return Err(laravel::Error::msg(
+                "Idempotency key was already used for a different journal pair",
+            ));
         }
 
         if canonical_id == duplicate_id {

@@ -511,6 +511,19 @@ async fn test_ledger_phase2_duplicate_match_preview_and_idempotent_confirm(app: 
     replay.assert_status(200);
     assert_eq!(replay.json()["merged"], true);
 
+    // 4b. Reusing same idempotency_key for a different pair is rejected (422)
+    let replay_mismatch = app
+        .post("/w/ledger-match-co/transactions/match")
+        .acting_as(&owner)
+        .json(json!({
+            "canonical_transaction_id": duplicate_id,
+            "duplicate_transaction_id": canonical_id,
+            "reason": "Wrong pair replay",
+            "idempotency_key": "idem-match-1"
+        }))
+        .await;
+    replay_mismatch.assert_status(422);
+
     // 5. Verify duplicate is status='void' (still present, not deleted)
     let dup_status: String = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
         let status: String = db::query!("SELECT status FROM journal_headers WHERE id = {duplicate_id}")
