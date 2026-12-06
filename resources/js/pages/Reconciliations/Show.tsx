@@ -320,6 +320,13 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
     const handleSelectFromViewer = (lineId: string) => {
         setReconcileTargetLedgerId(null);
         if (hasStatementSnapshot) {
+            const targetBox = boundingBoxes.find((b) => b.statementLineId === lineId);
+            if (targetBox) {
+                const targetPage = targetBox.page + 1;
+                if (targetPage >= 1 && targetPage <= statementPageCount) {
+                    setStatementPage(targetPage);
+                }
+            }
             const matched = matchByStatementId.get(lineId);
             if (matched) {
                 const isLedgerVisible = filteredLedgerLines.some((l) => l.journal_line_id === matched.journal_line_id);
