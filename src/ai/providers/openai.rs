@@ -33,7 +33,8 @@ async fn call(target: &ProviderTarget<'_>, request: &AiRequest, native_schema: b
             .filter_map(|part| part["text"].as_str())
             .collect::<Vec<_>>()
             .join(""),
-        _ => return Err(AiError::SchemaInvalid),
+        // A refusal or a reply cut off by the token limit is still billed; repair sees it empty.
+        _ => String::new(),
     };
     Ok(ProviderReply {
         text,

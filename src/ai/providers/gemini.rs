@@ -18,11 +18,11 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
     )
     .await?;
     let payload = json_body(&response)?;
-    let parts = payload["candidates"][0]["content"]["parts"]
-        .as_array()
-        .ok_or(AiError::SchemaInvalid)?;
+    // A blocked or truncated candidate has no parts but is still billed; repair sees it empty.
+    let parts = payload["candidates"][0]["content"]["parts"].as_array();
     let text = parts
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|part| part["text"].as_str())
         .collect::<Vec<_>>()
         .join("");

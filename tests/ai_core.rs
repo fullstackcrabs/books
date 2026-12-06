@@ -255,10 +255,16 @@ async fn anthropic_forces_a_tool_call_with_the_schema(app: Application) -> larav
     let http = client::fake()
         .with(
             "api.anthropic.com/v1/messages",
-            json!({
-                "content": [{ "type": "tool_use", "name": "emit_result", "input": { "category": "Utilities" } }],
-                "usage": { "input_tokens": 90, "output_tokens": 12 },
-            }),
+            client::sequence()
+                .push(json!({
+                    "content": [{ "type": "text", "text": "Let me think about" }],
+                    "stop_reason": "max_tokens",
+                    "usage": { "input_tokens": 90, "output_tokens": 1024 },
+                }))
+                .push(json!({
+                    "content": [{ "type": "tool_use", "name": "emit_result", "input": { "category": "Utilities" } }],
+                    "usage": { "input_tokens": 90, "output_tokens": 12 },
+                })),
         )
         .prevent_stray_requests();
 
@@ -276,8 +282,20 @@ async fn anthropic_forces_a_tool_call_with_the_schema(app: Application) -> larav
             && body["tool_choice"]["name"] == "emit_result"
             && body["tools"][0]["input_schema"]["required"][0] == "category"
     });
-    let rows = invocations(ws_id).await?;
-    assert_eq!((rows[0].tokens_in, rows[0].tokens_out), (Some(90), Some(12)));
+    http.assert_sent_count(2);
+    let mut usage: Vec<_> = invocations(ws_id)
+        .await?
+        .into_iter()
+        .map(|row| (row.status, row.error_class, row.tokens_out))
+        .collect();
+    usage.sort();
+    assert_eq!(
+        usage,
+        vec![
+            ("error".to_string(), Some("schema_invalid".to_string()), Some(1024)),
+            ("ok".to_string(), None, Some(12)),
+        ]
+    );
     Ok(())
 }
 

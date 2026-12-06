@@ -26,7 +26,8 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
             .iter()
             .find(|block| block["type"] == "tool_use" && block["name"] == STRUCTURED_TOOL)
             .map(|block| block["input"].to_string())
-            .ok_or(AiError::SchemaInvalid)?
+            // A reply cut off before the tool call is still billed; an empty reply goes to repair.
+            .unwrap_or_default()
     } else {
         blocks
             .iter()
