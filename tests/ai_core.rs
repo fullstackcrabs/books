@@ -386,6 +386,23 @@ async fn an_invalid_reply_is_repaired_once_before_falling_back(app: Application)
         .await?;
     assert_eq!(result.unwrap_err(), AiError::SchemaInvalid);
     failing.assert_sent_count(2);
+
+    // Four calls so far; the cap leaves room for the first attempt but not its repair.
+    with_admin_context(async move || {
+        db::query!("UPDATE workspaces SET ai_monthly_request_cap = 5 WHERE id = {ws_id}")
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await?;
+    let capped = client::fake()
+        .with("api.openai.com/*", openai_reply("still not json"))
+        .prevent_stray_requests();
+    let result = Ai::for_workspace(ws_id, None)
+        .json::<Suggestion>(CATEGORIZE, &suggestion_request())
+        .await?;
+    assert_eq!(result.unwrap_err(), AiError::Budget);
+    capped.assert_sent_count(1);
     Ok(())
 }
 

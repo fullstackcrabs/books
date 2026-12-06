@@ -114,14 +114,14 @@ impl Ai {
 
         let mut last_error = AiError::Unconfigured(capability.as_str());
         for candidate in &candidates {
-            if let Err(error) = usage::ensure_within_budget(self.workspace_id).await? {
-                self.record(task, capability, Some(candidate), Some(&error), None, 0)
-                    .await?;
-                return Ok(Err(error));
-            }
-
             let mut attempt_request = request.clone();
             for attempt in 0..2 {
+                if let Err(error) = usage::ensure_within_budget(self.workspace_id).await? {
+                    self.record(task, capability, Some(candidate), Some(&error), None, 0)
+                        .await?;
+                    return Ok(Err(error));
+                }
+
                 let started = Instant::now();
                 let reply = self.call(candidate, &attempt_request).await?;
                 let elapsed = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
