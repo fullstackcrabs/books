@@ -176,6 +176,9 @@ async fn openai_sends_strict_json_schema_and_images_and_records_usage(app: Appli
             && body["response_format"]["type"] == "json_schema"
             && body["response_format"]["json_schema"]["strict"] == true
             && body["messages"][1]["content"][1]["image_url"]["url"] == "data:image/png;base64,iVBORw=="
+            && body["max_completion_tokens"] == 1024
+            && body.get("max_tokens").is_none()
+            && body["temperature"] == 0.0
     });
 
     let rows = invocations(ws_id).await?;
@@ -183,6 +186,24 @@ async fn openai_sends_strict_json_schema_and_images_and_records_usage(app: Appli
     assert_eq!(rows[0].status, "ok");
     assert_eq!((rows[0].tokens_in, rows[0].tokens_out), (Some(1200), Some(300)));
     assert_eq!(rows[0].cost.as_deref(), Some("0.001200"));
+
+    // Reasoning models only accept the default temperature.
+    let reasoning = model(ws_id, conn, "o4-mini", json!(["text"])).await?;
+    set_default(ws_id, "text", &[reasoning]).await?;
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            openai_reply(r#"{"category":"Transportation"}"#),
+        )
+        .prevent_stray_requests();
+    Ai::for_workspace(ws_id, None)
+        .json::<Suggestion>(CATEGORIZE, &suggestion_request())
+        .await?
+        .expect("suggestion");
+    http.assert_sent(|request: &Request| {
+        let body = request.data();
+        body["model"] == "o4-mini" && body["max_completion_tokens"] == 1024 && body.get("temperature").is_none()
+    });
     Ok(())
 }
 
@@ -216,6 +237,7 @@ async fn compatible_server_without_json_schema_gets_the_schema_in_the_prompt(app
     http.assert_sent(|request: &Request| {
         let body = request.data();
         body["response_format"]["type"] == "json_object"
+            && body["max_tokens"] == 1024
             && body["messages"][0]["content"]
                 .as_str()
                 .is_some_and(|s| s.contains("JSON Schema"))

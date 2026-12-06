@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use super::{ProviderModel, ProviderReply, ProviderTarget, endpoint, json_body, send, token_count};
 use crate::ai::errors::AiError;
 use crate::ai::request::{AiRequest, Part};
-use crate::models::AiCapability;
+use crate::models::{AiCapability, AiProviderKind};
 use laravel::http::client;
 
 pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Result<ProviderReply, AiError> {
@@ -16,7 +16,7 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
 }
 
 async fn call(target: &ProviderTarget<'_>, request: &AiRequest, native_schema: bool) -> Result<ProviderReply, AiError> {
-    let body = chat_body(target.model_id, request, native_schema);
+    let body = chat_body(target.kind, target.model_id, request, native_schema);
     let response = send(
         client::post(endpoint(target, "chat/completions"))
             .token(target.api_key)
@@ -42,7 +42,7 @@ async fn call(target: &ProviderTarget<'_>, request: &AiRequest, native_schema: b
     })
 }
 
-pub(crate) fn chat_body(model_id: &str, request: &AiRequest, native_schema: bool) -> Value {
+pub(crate) fn chat_body(kind: AiProviderKind, model_id: &str, request: &AiRequest, native_schema: bool) -> Value {
     let system = if native_schema {
         request.system.clone()
     } else {
@@ -66,9 +66,18 @@ pub(crate) fn chat_body(model_id: &str, request: &AiRequest, native_schema: bool
             { "role": "system", "content": system },
             { "role": "user", "content": content },
         ],
-        "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
     });
+    // OpenAI's reasoning models reject `max_tokens` and any non-default temperature; compatible
+    // servers often only know `max_tokens`.
+    if kind == AiProviderKind::OpenAi {
+        body["max_completion_tokens"] = json!(request.max_tokens);
+        if !is_openai_reasoning_model(model_id) {
+            body["temperature"] = json!(request.temperature);
+        }
+    } else {
+        body["max_tokens"] = json!(request.max_tokens);
+        body["temperature"] = json!(request.temperature);
+    }
     if let Some(schema) = &request.schema {
         body["response_format"] = if native_schema {
             json!({
@@ -80,6 +89,14 @@ pub(crate) fn chat_body(model_id: &str, request: &AiRequest, native_schema: bool
         };
     }
     body
+}
+
+fn is_openai_reasoning_model(model_id: &str) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|family| {
+        id.strip_prefix(family)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || rest.starts_with('.'))
+    }) && !id.starts_with("gpt-5-chat")
 }
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
