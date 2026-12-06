@@ -393,6 +393,7 @@ export default function AccountsIndex({
                 onEdit={canEdit ? () => setPanelMode('edit') : undefined}
                 onAddChild={canEdit ? () => handleStartCreate(selectedAccount.id) : undefined}
                 onDelete={canEdit ? () => setDeleteTarget(selectedAccount) : undefined}
+                detailHref={workspacePath(slug, `/accounts/category/${selectedAccount.id}`)}
                 onClose={() => {
                     setSelectedId(null);
                     setPanelMode('empty');
@@ -446,7 +447,13 @@ export default function AccountsIndex({
                         onSelect={handleSelect}
                         onEdit={canEdit ? handleStartEdit : undefined}
                         onAddChild={canEdit ? (id) => handleStartCreate(id) : undefined}
-                        onNavigate={handleSelect}
+                        onNavigate={(id) => {
+                            if (selectedId === id) {
+                                router.visit(workspacePath(slug, `/accounts/category/${id}`));
+                            } else {
+                                handleSelect(id);
+                            }
+                        }}
                         onUseTemplate={canEdit ? () => setPresetOpen(true) : undefined}
                     />
                 </CategoryManagerLayout>
