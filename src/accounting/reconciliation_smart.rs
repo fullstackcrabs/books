@@ -556,8 +556,6 @@ fn count_statement_keyword_hits(content_lower: &str) -> usize {
         "transaction history",
         "total deposits",
         "total withdrawals",
-        "withdrawals",
-        "deposits",
     ];
 
     STATEMENT_KEYWORDS
@@ -749,6 +747,58 @@ fn account_identifier_tokens(s: &str) -> HashSet<String> {
         .collect()
 }
 
+fn has_readable_human_text(content_type: &str, content_text: &str) -> bool {
+    if is_raster_image_mime(content_type) {
+        return false;
+    }
+    if content_type.eq_ignore_ascii_case("application/pdf") {
+        const PDF_SYNTAX: &[&str] = &[
+            "pdf",
+            "obj",
+            "endobj",
+            "stream",
+            "endstream",
+            "xref",
+            "trailer",
+            "startxref",
+            "eof",
+            "type",
+            "catalog",
+            "pages",
+            "page",
+            "kids",
+            "count",
+            "mediabox",
+            "resources",
+            "font",
+            "xobject",
+            "image",
+            "width",
+            "height",
+            "colorspace",
+            "devicergb",
+            "devicegray",
+            "bitspercomponent",
+            "filter",
+            "flatedecode",
+            "dctdecode",
+            "length",
+            "contents",
+            "parent",
+            "subtype",
+            "procset",
+            "extgstate",
+        ];
+        let human_words = normalize_text(content_text)
+            .split_whitespace()
+            .filter(|w| w.len() >= 3 && w.chars().any(|c| c.is_ascii_alphabetic()) && !PDF_SYNTAX.contains(w))
+            .count();
+        return human_words >= 2;
+    }
+    let alpha_chars = content_text.chars().filter(char::is_ascii_alphabetic).count();
+    alpha_chars >= 6
+}
+
 pub fn detect_statement_metadata(
     filename: &str,
     content_type: &str,
@@ -757,11 +807,8 @@ pub fn detect_statement_metadata(
 ) -> StatementDetectionResult {
     if is_raster_image_mime(content_type) {
         return StatementDetectionResult {
-            is_statement: false,
-            rejection_reason: Some(
-                "Smart upload cannot read raster images (PNG/JPEG/WebP) without OCR. Upload a text-based bank statement PDF or SVG, or open a reconciliation and attach the image manually."
-                    .to_string(),
-            ),
+            is_statement: true,
+            rejection_reason: None,
             detected_financial_account_id: None,
             detected_financial_account_name: None,
             detected_year: None,
@@ -770,11 +817,32 @@ pub fn detect_statement_metadata(
             statement_end_date: None,
             statement_ending_balance: None,
             confidence: "none",
-            reasons: Vec::new(),
+            reasons: vec![
+                "Image OCR is not enabled yet — select account, statement period, and ending balance manually."
+                    .to_string(),
+            ],
         };
     }
 
     let content_text = extract_document_text(content_type, bytes);
+    if !has_readable_human_text(content_type, &content_text) {
+        return StatementDetectionResult {
+            is_statement: true,
+            rejection_reason: None,
+            detected_financial_account_id: None,
+            detected_financial_account_name: None,
+            detected_year: None,
+            detected_month: None,
+            statement_start_date: None,
+            statement_end_date: None,
+            statement_ending_balance: None,
+            confidence: "none",
+            reasons: vec![
+                "No readable text layer found in this file — select account, statement period, and ending balance manually."
+                    .to_string(),
+            ],
+        };
+    }
     let content_lower = content_text.to_ascii_lowercase();
     let content_tokens = account_identifier_tokens(&content_text);
 
