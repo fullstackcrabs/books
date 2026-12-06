@@ -1,5 +1,5 @@
 import { Head, router, usePage } from '@inertiajs/react';
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CategoryDetail, CategoryDetailEmpty } from '@/components/accounts/CategoryDetail';
 import { CategoryForm, type CategoryFormData, type ParentCategoryOption } from '@/components/accounts/CategoryForm';
 import { CategoryManagerLayout } from '@/components/accounts/CategoryManagerLayout';
@@ -30,6 +30,128 @@ interface AccountsIndexProps {
 }
 
 const EMPTY_ACCOUNTS: AccountItem[] = [];
+
+const VALID_ACCOUNT_TYPES = new Set<AccountType>([
+    'asset',
+    'liability',
+    'equity',
+    'revenue',
+    'cost_of_revenue',
+    'expense',
+    'other_income',
+    'other_expense',
+]);
+
+const VALID_STATUSES = new Set(['active', 'deactivated']);
+
+type PanelMode = 'empty' | 'view' | 'create' | 'edit';
+
+interface ListUrlState {
+    search: string;
+    filters: FilterState;
+    selectedId: string | null;
+    panelMode: PanelMode;
+    createParentId: string | undefined;
+}
+
+function parseListUrlState(
+    searchStr: string,
+    fallbackSelectedId: string | null,
+    fallbackMode: 'view' | 'edit' | 'create' | null,
+    canEdit: boolean,
+): ListUrlState {
+    const params = new URLSearchParams(searchStr);
+
+    let status: string[];
+    if (params.has('status')) {
+        const raw = (params.get('status') ?? '').trim();
+        if (raw === '' || raw === 'all') {
+            status = [];
+        } else {
+            status = raw
+                .split(',')
+                .map((s) => s.trim())
+                .filter((s) => VALID_STATUSES.has(s));
+        }
+    } else {
+        status = [...emptyFilters.status];
+    }
+
+    const typesRaw = params.get('types') ?? '';
+    const types = typesRaw
+        .split(',')
+        .map((t) => t.trim())
+        .filter((t): t is AccountType => VALID_ACCOUNT_TYPES.has(t as AccountType));
+
+    const subtypesRaw = params.get('subtypes') ?? '';
+    const subtypes = subtypesRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    const search = params.get('q') ?? '';
+    const selectedParam = params.get('selected');
+    const selectedId = selectedParam !== null ? selectedParam || null : fallbackSelectedId;
+    const modeParam = params.get('mode') ?? fallbackMode;
+    const parentIdParam = params.get('parentId') ?? params.get('parent') ?? undefined;
+
+    let panelMode: PanelMode = 'empty';
+    let createParentId: string | undefined;
+    if (modeParam === 'create' && canEdit) {
+        panelMode = 'create';
+        createParentId = parentIdParam || undefined;
+    } else if (modeParam === 'edit' && selectedId && canEdit) {
+        panelMode = 'edit';
+    } else if (selectedId) {
+        panelMode = 'view';
+    }
+
+    return {
+        search,
+        filters: { status, types, subtypes },
+        selectedId,
+        panelMode,
+        createParentId,
+    };
+}
+
+function buildListUrl(basePath: string, state: ListUrlState): string {
+    const params = new URLSearchParams();
+
+    if (state.selectedId) {
+        params.set('selected', state.selectedId);
+    }
+
+    if (state.panelMode === 'create') {
+        params.set('mode', 'create');
+        if (state.createParentId) {
+            params.set('parentId', state.createParentId);
+        }
+    } else if (state.panelMode === 'edit' && state.selectedId) {
+        params.set('mode', 'edit');
+    }
+
+    const trimmedSearch = state.search.trim();
+    if (trimmedSearch) {
+        params.set('q', trimmedSearch);
+    }
+
+    const isDefaultStatus = state.filters.status.length === 1 && state.filters.status[0] === 'active';
+    if (!isDefaultStatus) {
+        params.set('status', state.filters.status.length === 0 ? 'all' : state.filters.status.join(','));
+    }
+
+    if (state.filters.types.length > 0) {
+        params.set('types', state.filters.types.join(','));
+    }
+
+    if (state.filters.subtypes.length > 0) {
+        params.set('subtypes', state.filters.subtypes.join(','));
+    }
+
+    const qs = params.toString();
+    return qs ? `${basePath}?${qs}` : basePath;
+}
 
 function flattenAccounts(items: AccountItem[]): AccountItem[] {
     const map = new Map<string, AccountItem>();
@@ -127,21 +249,83 @@ export default function AccountsIndex({
     const currency = workspace?.functional_currency ?? 'PHP';
     const canEdit = canManageAccounts(workspace?.role);
 
-    const [search, setSearch] = useState('');
-    const [filters, setFilters] = useState<FilterState>(emptyFilters);
-    const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
-    const [panelMode, setPanelMode] = useState<'empty' | 'view' | 'create' | 'edit'>(() => {
-        if (initialMode === 'edit' && initialSelectedId && canEdit) return 'edit';
-        if (initialMode === 'create' && canEdit) return 'create';
-        if (initialSelectedId) return 'view';
-        return 'empty';
-    });
+    const accountsBasePath = workspacePath(slug, '/accounts');
+    const initialUrlState = useMemo(
+        () =>
+            parseListUrlState(
+                typeof window !== 'undefined' ? window.location.search : '',
+                initialSelectedId,
+                initialMode,
+                canEdit,
+            ),
+        // Only compute once on mount from initial URL + props
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [],
+    );
+
+    const [search, setSearchState] = useState(initialUrlState.search);
+    const [filters, setFiltersState] = useState<FilterState>(initialUrlState.filters);
+    const [selectedId, setSelectedIdState] = useState<string | null>(initialUrlState.selectedId);
+    const [panelMode, setPanelModeState] = useState<PanelMode>(initialUrlState.panelMode);
+    const [createParentId, setCreateParentIdState] = useState<string | undefined>(initialUrlState.createParentId);
+
+    const syncUrl = useCallback(
+        (next: ListUrlState, replace = false) => {
+            if (typeof window === 'undefined') return;
+            const nextUrl = buildListUrl(accountsBasePath, next);
+            const currentUrl = `${window.location.pathname}${window.location.search}`;
+            if (nextUrl === currentUrl) return;
+            if (replace) {
+                window.history.replaceState(window.history.state, '', nextUrl);
+            } else {
+                window.history.pushState(window.history.state, '', nextUrl);
+            }
+        },
+        [accountsBasePath],
+    );
+
+    const updateListState = useCallback(
+        (patch: Partial<ListUrlState>, replace = false) => {
+            const next: ListUrlState = {
+                search: patch.search !== undefined ? patch.search : search,
+                filters: patch.filters !== undefined ? patch.filters : filters,
+                selectedId: patch.selectedId !== undefined ? patch.selectedId : selectedId,
+                panelMode: patch.panelMode !== undefined ? patch.panelMode : panelMode,
+                createParentId: 'createParentId' in patch ? patch.createParentId : createParentId,
+            };
+            if (patch.search !== undefined) setSearchState(next.search);
+            if (patch.filters !== undefined) setFiltersState(next.filters);
+            if (patch.selectedId !== undefined) setSelectedIdState(next.selectedId);
+            if (patch.panelMode !== undefined) setPanelModeState(next.panelMode);
+            if ('createParentId' in patch) setCreateParentIdState(next.createParentId);
+            const isEditingForm = panelMode === 'edit' || panelMode === 'create';
+            const staysInSameForm =
+                isEditingForm &&
+                next.panelMode === panelMode &&
+                next.selectedId === selectedId &&
+                next.createParentId === createParentId;
+            syncUrl(next, replace || staysInSameForm);
+        },
+        [search, filters, selectedId, panelMode, createParentId, syncUrl],
+    );
+
+    useEffect(() => {
+        const handlePopState = () => {
+            const parsed = parseListUrlState(window.location.search, null, null, canEdit);
+            setSearchState(parsed.search);
+            setFiltersState(parsed.filters);
+            setSelectedIdState(parsed.selectedId);
+            setPanelModeState(parsed.panelMode);
+            setCreateParentIdState(parsed.createParentId);
+        };
+        window.addEventListener('popstate', handlePopState);
+        return () => window.removeEventListener('popstate', handlePopState);
+    }, [canEdit]);
 
     const { hasPendingUpdate, lastEvent, refreshNow, dismissUpdate } = useWorkspaceRealtime({
         events: ['account.updated', 'category_mapping.updated'],
         isDirty: panelMode === 'edit' || panelMode === 'create',
     });
-    const [createParentId, setCreateParentId] = useState<string | undefined>(undefined);
     const [deleteTarget, setDeleteTarget] = useState<AccountItem | null>(null);
     const [importOpen, setImportOpen] = useState(initialModal === 'import' && canEdit);
     const [presetOpen, setPresetOpen] = useState(initialModal === 'preset' && canEdit);
@@ -179,29 +363,36 @@ export default function AccountsIndex({
     const selectedParent = selectedAccount?.parent_id ? (accountsById.get(selectedAccount.parent_id) ?? null) : null;
 
     const handleSelect = (id: string) => {
-        setSelectedId(id);
-        setPanelMode('view');
+        if (selectedId === id && panelMode === 'view') {
+            updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined });
+            return;
+        }
+        updateListState({ selectedId: id, panelMode: 'view', createParentId: undefined });
     };
 
     const handleStartCreate = (parentId?: string) => {
         if (!canEdit) return;
-        setCreateParentId(parentId);
-        setPanelMode('create');
+        updateListState({ panelMode: 'create', createParentId: parentId });
     };
 
     const handleStartEdit = (id: string) => {
         if (!canEdit) return;
-        setSelectedId(id);
-        setPanelMode('edit');
+        updateListState({ selectedId: id, panelMode: 'edit', createParentId: undefined });
     };
 
     const handleToggleTypeFilter = (type: AccountType) => {
-        setFilters((prev) => {
-            const exists = prev.types.includes(type);
-            return {
-                ...prev,
-                types: exists ? prev.types.filter((t) => t !== type) : [...prev.types, type],
-            };
+        const exists = filters.types.includes(type);
+        const nextFilters: FilterState = {
+            ...filters,
+            types: exists ? filters.types.filter((t) => t !== type) : [...filters.types, type],
+        };
+        updateListState({ filters: nextFilters });
+    };
+
+    const handleClearAll = () => {
+        updateListState({
+            search: '',
+            filters: { status: [...emptyFilters.status], types: [], subtypes: [] },
         });
     };
 
@@ -225,10 +416,16 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast('Category created', { icon: 'success' });
-                    setPanelMode(selectedId ? 'view' : 'empty');
-                    setCreateParentId(undefined);
+                    updateListState(
+                        {
+                            panelMode: selectedId ? 'view' : 'empty',
+                            createParentId: undefined,
+                        },
+                        true,
+                    );
                 },
                 onError: () => {
                     showToast('Could not create category', { icon: 'error' });
@@ -258,9 +455,10 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast('Category updated', { icon: 'success' });
-                    setPanelMode('view');
+                    updateListState({ panelMode: 'view' }, true);
                 },
                 onError: () => {
                     showToast('Could not update category', { icon: 'error' });
@@ -282,11 +480,12 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast(currentlyActive ? 'Category deactivated' : 'Category activated', {
                         icon: 'success',
                     });
-                    setPanelMode('view');
+                    updateListState({ panelMode: 'view' }, true);
                 },
                 onError: () => {
                     showToast('Could not update category status', { icon: 'error' });
@@ -301,11 +500,11 @@ export default function AccountsIndex({
         setIsSubmitting(true);
         router.delete(workspacePath(slug, `/accounts/${deleteTarget.id}`), {
             preserveScroll: true,
+            replace: true,
             onSuccess: () => {
                 showToast('Category deleted', { icon: 'success' });
                 if (selectedId === deleteTarget.id) {
-                    setSelectedId(null);
-                    setPanelMode('empty');
+                    updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined }, true);
                 }
                 setDeleteTarget(null);
             },
@@ -337,8 +536,10 @@ export default function AccountsIndex({
                 }
                 onSubmit={handleCreateSubmit}
                 onCancel={() => {
-                    setCreateParentId(undefined);
-                    setPanelMode(selectedAccount ? 'view' : 'empty');
+                    updateListState({
+                        createParentId: undefined,
+                        panelMode: selectedAccount ? 'view' : 'empty',
+                    });
                 }}
                 isLoading={isSubmitting}
             />
@@ -363,7 +564,7 @@ export default function AccountsIndex({
                     default_atc_code: selectedAccount.default_atc_code ?? null,
                 }}
                 onSubmit={handleUpdateSubmit}
-                onCancel={() => setPanelMode('view')}
+                onCancel={() => updateListState({ panelMode: 'view' })}
                 onDeactivate={handleToggleActive}
                 isActive={!isAccountDeactivated(selectedAccount)}
                 isLoading={isSubmitting}
@@ -390,13 +591,12 @@ export default function AccountsIndex({
                 vat_classification={selectedAccount.vat_classification}
                 is_vat_exempt={selectedAccount.is_vat_exempt}
                 default_atc_code={selectedAccount.default_atc_code}
-                onEdit={canEdit ? () => setPanelMode('edit') : undefined}
+                onEdit={canEdit ? () => updateListState({ panelMode: 'edit' }) : undefined}
                 onAddChild={canEdit ? () => handleStartCreate(selectedAccount.id) : undefined}
                 onDelete={canEdit ? () => setDeleteTarget(selectedAccount) : undefined}
                 detailHref={workspacePath(slug, `/accounts/category/${selectedAccount.id}`)}
                 onClose={() => {
-                    setSelectedId(null);
-                    setPanelMode('empty');
+                    updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined });
                 }}
             />
         );
@@ -420,19 +620,18 @@ export default function AccountsIndex({
                     sidePanel={sidePanel}
                     sidePanelMode={layoutSideMode}
                     onMobilePanelClose={() => {
-                        setPanelMode('empty');
-                        setSelectedId(null);
+                        updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined });
                     }}
                     searchValue={search}
-                    onSearchChange={setSearch}
+                    onSearchChange={(val) => updateListState({ search: val }, true)}
                     showNewButton={canEdit}
                     readOnlyLabel={!canEdit && workspace?.role ? `Read-only (${workspace.role})` : null}
                     onNewClick={() => handleStartCreate(undefined)}
                     onImportClick={() => setImportOpen(true)}
                     onUseTemplateClick={() => setPresetOpen(true)}
                     filters={filters}
-                    onFiltersChange={setFilters}
-                    onClearAll={() => setSearch('')}
+                    onFiltersChange={(nextFilters) => updateListState({ filters: nextFilters })}
+                    onClearAll={handleClearAll}
                     availableSubtypes={availableSubtypes}
                 >
                     <RealtimeBanner

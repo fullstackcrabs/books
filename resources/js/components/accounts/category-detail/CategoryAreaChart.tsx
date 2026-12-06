@@ -72,15 +72,13 @@ export function CategoryAreaChart({ buckets, currency }: CategoryAreaChartProps)
     const labelStep = numericData.length > 14 ? 3 : numericData.length > 8 ? 2 : 1;
     const xLabels = numericData.filter((_, i) => i === 0 || i === numericData.length - 1 || i % labelStep === 0);
 
-    // Skip flat 0 buckets lacking activity (matches buwiz-books)
-    const activePoints = numericData
-        .filter((d) => d.value !== 0)
-        .map((d) => ({
-            x: toX(d.index),
-            y: toY(d.value),
-            rawValue: d.rawValue,
-            label: d.label,
-        }));
+    // Plot every bucket across the selected range (zeros included)
+    const activePoints = numericData.map((d) => ({
+        x: toX(d.index),
+        y: toY(d.value),
+        rawValue: d.rawValue,
+        label: d.label,
+    }));
 
     const linePath = activePoints.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x},${p.y}`).join(' ');
     const chartBottom = padT + plotH;
