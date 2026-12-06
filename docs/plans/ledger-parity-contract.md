@@ -81,8 +81,10 @@ Inertia props (`Transactions/Index`):
   location_name: string | null;
   created_by_name: string | null;
   created_by_initials: string | null;
-  debit: string;                        // exact decimal string (account-scoped line debit, or total_debit)
-  credit: string;                       // exact decimal string (account-scoped line credit, or total_credit)
+  debit: string;                        // exact decimal string in workspace functional currency (ties to running_balance)
+  credit: string;                       // exact decimal string in workspace functional currency (ties to running_balance)
+  foreign_debit?: string | null;        // exact decimal string in currency_code when currency_code != workspace functional currency
+  foreign_credit?: string | null;       // exact decimal string in currency_code when currency_code != workspace functional currency
   running_balance: string | null;       // exact decimal string when account_id is set
   currency_code: string;
   functional_total_debit: string | null;

@@ -2,7 +2,7 @@ import { ChevronRight } from 'lucide-react';
 import { formatMoney } from '@/lib/money';
 import type { LedgerRowData } from '@/types/books';
 
-export const LEDGER_GRID_COLS = '4px 52px minmax(112px, 1fr) 28px 100px 86px 68px 84px 84px 96px 20px';
+export const LEDGER_GRID_COLS = '4px 52px minmax(112px, 1fr) 28px 96px 82px 68px 88px 88px 96px 20px';
 export const LEDGER_GRID_COLS_NO_BALANCE = '4px 54px minmax(120px, 1fr) 30px 114px 92px 74px 90px 90px 22px';
 export const LEDGER_GRID_MIN_WIDTH = 734;
 export const LEDGER_GRID_MIN_WIDTH_NO_BALANCE = 690;
@@ -297,20 +297,26 @@ export default function LedgerRow({
             </div>
 
             {/* 8. Debit */}
-            <div className="tabular-figures px-2 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasDebit && <div>{formatMoney(row.debit, functionalCurrency)}</div>}
+            <div className="tabular-figures min-w-0 overflow-hidden px-1.5 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
+                {hasDebit && <div className="truncate">{formatMoney(row.debit, functionalCurrency)}</div>}
                 {isForeignCurrency && hasForeignDebit && (
-                    <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                    <div
+                        className="truncate text-[9px] leading-tight font-normal tracking-tight text-slate-400 dark:text-slate-500"
+                        title={`${formatMoney(row.foreign_debit!, row.currency_code)} ${row.currency_code}`}
+                    >
                         {formatMoney(row.foreign_debit!, row.currency_code)} {row.currency_code}
                     </div>
                 )}
             </div>
 
             {/* 9. Credit */}
-            <div className="tabular-figures px-2 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasCredit && <div>{formatMoney(row.credit, functionalCurrency)}</div>}
+            <div className="tabular-figures min-w-0 overflow-hidden px-1.5 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
+                {hasCredit && <div className="truncate">{formatMoney(row.credit, functionalCurrency)}</div>}
                 {isForeignCurrency && hasForeignCredit && (
-                    <div className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
+                    <div
+                        className="truncate text-[9px] leading-tight font-normal tracking-tight text-slate-400 dark:text-slate-500"
+                        title={`${formatMoney(row.foreign_credit!, row.currency_code)} ${row.currency_code}`}
+                    >
                         {formatMoney(row.foreign_credit!, row.currency_code)} {row.currency_code}
                     </div>
                 )}
