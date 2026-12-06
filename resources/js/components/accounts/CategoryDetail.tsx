@@ -1,3 +1,4 @@
+import { router } from '@inertiajs/react';
 import React from 'react';
 import { birIncomeCategoryLabel, subtypeLabel, vatClassificationLabel } from '@/lib/coa';
 import { formatMoney, moneyToMinorUnits } from '@/lib/money';
@@ -23,6 +24,7 @@ interface CategoryDetailProps extends BirTaxMetadata {
     onAddChild?: () => void;
     onDelete?: () => void;
     onClose?: () => void;
+    detailHref?: string;
 }
 
 const typeIcons: Record<AccountType, React.ReactNode> = {
@@ -122,6 +124,7 @@ export const CategoryDetail: React.FC<CategoryDetailProps> = ({
     onEdit,
     onAddChild,
     onDelete,
+    detailHref,
 }) => {
     const currentMonth = new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' });
     const safeBalance = balance ?? '0.00';
@@ -150,6 +153,33 @@ export const CategoryDetail: React.FC<CategoryDetailProps> = ({
 
             <div className="relative px-5 pt-6 pb-4">
                 <div className="absolute top-3 right-5 flex items-center gap-1">
+                    {detailHref && (
+                        <a
+                            href={detailHref}
+                            onClick={(e) => {
+                                e.preventDefault();
+                                router.visit(detailHref);
+                            }}
+                            className="flex h-7 min-h-11 w-7 min-w-11 cursor-pointer items-center justify-center rounded-full border-none bg-transparent text-[#6b7c93] no-underline transition-all hover:bg-[rgba(50,73,127,0.08)] hover:text-indigo-600 lg:min-h-0 lg:min-w-0 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-indigo-400"
+                            title="View details"
+                            aria-label="View details"
+                        >
+                            <svg
+                                width="14"
+                                height="14"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                            >
+                                <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6" />
+                                <polyline points="15 3 21 3 21 9" />
+                                <line x1="10" y1="14" x2="21" y2="3" />
+                            </svg>
+                        </a>
+                    )}
                     {onAddChild && (
                         <button
                             type="button"

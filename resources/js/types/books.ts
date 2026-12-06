@@ -704,6 +704,82 @@ export interface WorkspaceApiTokenItem {
     created_at: string;
 }
 
+export type TimeGranularity = 'day' | 'week' | 'month' | 'quarter';
+
+export interface CategorySummaryBucket {
+    label: string;
+    start: string;
+    end: string;
+    value: string;
+    transaction_count: number;
+}
+
+export interface CategorySummary {
+    granularity: TimeGranularity;
+    buckets: CategorySummaryBucket[];
+    total_amount: string;
+}
+
+export interface CategoryTransactionRow {
+    id: string;
+    line_group_id: string;
+    entry_date: string;
+    entry_number: string;
+    description: string;
+    reference: string | null;
+    party_name: string | null;
+    category_id: string;
+    category_name: string;
+    department_name: string | null;
+    source: string;
+    creator_name: string | null;
+    creator_initials: string | null;
+    total_amount: string;
+}
+
+export interface ChildCategoryStat {
+    count: number;
+    balance: string;
+}
+
+export interface ChildCategoryMonthPoint {
+    year: number;
+    month: number;
+    value: string;
+    signed_value: string;
+    count: number;
+}
+
+export interface AccountComment {
+    id: string;
+    account_id: string;
+    user_id: number;
+    author_name: string;
+    author_email: string;
+    body: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface AccountTreeNode extends AccountItem {
+    children: AccountTreeNode[];
+}
+
+export interface CategoryDetailPageProps {
+    can_manage_coa?: boolean;
+    can_comment?: boolean;
+    category: AccountItem | null;
+    parent: AccountItem | null;
+    children: AccountTreeNode[];
+    date_range: { from: string; to: string };
+    include_children: boolean;
+    summary: CategorySummary | null;
+    transactions: CategoryTransactionRow[];
+    child_stats: Record<string, ChildCategoryStat>;
+    child_time_series: Record<string, ChildCategoryMonthPoint[]>;
+    comments: AccountComment[];
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;
