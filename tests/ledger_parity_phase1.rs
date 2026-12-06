@@ -294,6 +294,9 @@ async fn test_ledger_phase1_grouped_flat_running_balance_and_dimensions(app: App
     flat_resp.assert_status(200);
     let flat: Value = flat_resp.json();
     assert_eq!(flat["opening_balance"], "1000.00");
+    // Sidebar badge counts for OTHER accounts remain intact when a single account is selected
+    assert_eq!(flat["account_balances"][rev_id.to_string()]["count"], 1);
+    assert_eq!(flat["account_balances"][exp_id.to_string()]["count"], 1);
     let rows = flat["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     // Newest first: Nov 10 (-100.25 -> 1150.25), then Nov 5 (+250.50 -> 1250.50)
@@ -335,6 +338,8 @@ async fn test_ledger_phase1_grouped_flat_running_balance_and_dimensions(app: App
     let src_body: Value = src_resp.json();
     assert_eq!(src_body["rows"].as_array().unwrap().len(), 1);
     assert_eq!(src_body["rows"][0]["reference"], "BILL-99");
+    // True chronological running_balance is preserved even when earlier Nov 5 row is filtered out
+    assert_eq!(src_body["rows"][0]["running_balance"], "1150.25");
 
     // 4. Grouped Load More pagination endpoint
     let page1 = app

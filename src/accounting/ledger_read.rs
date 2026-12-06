@@ -435,11 +435,6 @@ impl LedgerReadService {
                 if !account_filter_set.is_empty() && !account_filter_set.contains(&line.account_id) {
                     continue;
                 }
-                if let Some(target_acct) = filter.account_id
-                    && line.account_id != target_acct
-                {
-                    continue;
-                }
 
                 // Matched filter
                 if !filter.matched.is_empty() {
@@ -520,6 +515,9 @@ impl LedgerReadService {
                 }
 
                 *count_by_account.entry(line.account_id).or_insert(0) += 1;
+                if filter.account_id.is_some_and(|target| line.account_id != target) {
+                    continue;
+                }
                 rows_by_account.entry(line.account_id).or_default().push((
                     header.entry_date,
                     header.created_at,
@@ -602,25 +600,54 @@ impl LedgerReadService {
                 .map(|r| signed_balance(acct_type, &r.total_debit, &r.total_credit))
                 .unwrap_or_else(|| Decimal::from(0));
 
-            let mut acct_rows = rows_by_account.remove(&target_acct_id).unwrap_or_default();
-            // Sort chronologically ASC to accumulate running_balance accurately
-            acct_rows.sort_by(|a, b| {
+            // Compute true chronological running_balance across ALL lines for target_acct_id in
+            // [date_from, date_to] starting from opening_dec BEFORE applying non-date row filters.
+            let mut full_timeline: Vec<(Date, Timestamp, Uuid, Uuid, bool, &Decimal, &Decimal)> = Vec::new();
+            for header in &headers {
+                if let Some(jlines) = lines_by_header.get(&header.id) {
+                    let is_posted = header.status == "posted";
+                    for line in jlines {
+                        if line.account_id == target_acct_id {
+                            full_timeline.push((
+                                header.entry_date,
+                                header.created_at,
+                                header.id,
+                                line.id,
+                                is_posted,
+                                &line.debit,
+                                &line.credit,
+                            ));
+                        }
+                    }
+                }
+            }
+            full_timeline.sort_by(|a, b| {
                 a.0.cmp(&b.0)
                     .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.id.cmp(&b.2.id))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
             });
 
             let mut running = opening_dec.clone();
-            for (_, _, row) in &mut acct_rows {
-                if row.status == "posted" {
-                    let d = parse_strict_decimal(&row.debit).unwrap_or_else(|_| Decimal::from(0));
-                    let c = parse_strict_decimal(&row.credit).unwrap_or_else(|_| Decimal::from(0));
-                    running += signed_balance(acct_type, &d, &c);
+            let mut running_balance_by_line: HashMap<Uuid, String> = HashMap::with_capacity(full_timeline.len());
+            for (_, _, _, line_id, is_posted, debit, credit) in full_timeline {
+                if is_posted {
+                    running += signed_balance(acct_type, debit, credit);
                 }
-                row.running_balance = Some(format_money(&running));
+                running_balance_by_line.insert(line_id, format_money(&running));
+            }
+
+            let mut acct_rows = rows_by_account.remove(&target_acct_id).unwrap_or_default();
+            for (_, _, row) in &mut acct_rows {
+                row.running_balance = row.line_id.and_then(|lid| running_balance_by_line.get(&lid).cloned());
             }
             // Present in DESC display order (newest first)
-            acct_rows.reverse();
+            acct_rows.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| b.2.id.cmp(&a.2.id))
+                    .then_with(|| b.2.line_id.cmp(&a.2.line_id))
+            });
 
             let rows: Vec<LedgerRowItem> = acct_rows.into_iter().map(|(_, _, r)| r).collect();
             return Ok(LedgerReadResult {
