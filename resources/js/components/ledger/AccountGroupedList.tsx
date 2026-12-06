@@ -2,7 +2,11 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { formatMoney } from '@/lib/money';
 import type { LedgerAccountGroup } from '@/types/books';
-import LedgerRow, { LedgerColumnHeader } from './LedgerRow';
+import LedgerRow, {
+    type InlineRowEdit,
+    LedgerColumnHeader,
+    type LedgerInlinePickerOptions,
+} from './LedgerRow';
 
 interface AccountGroupedListProps {
     groups: LedgerAccountGroup[];
@@ -14,6 +18,14 @@ interface AccountGroupedListProps {
     onLoadMore?: (accountId: string, currentOffset: number) => void;
     loadingMoreAccountId?: string | null;
     isMobile?: boolean;
+    editMode?: boolean;
+    closedThroughDate?: string | null;
+    checkedRowIds?: Set<string>;
+    onToggleCheckRow?: (rowId: string) => void;
+    onToggleCheckMany?: (rowIds: string[]) => void;
+    pendingEdits?: Record<string, InlineRowEdit>;
+    onInlineChange?: (rowId: string, lineAccountId: string, patch: Partial<InlineRowEdit>) => void;
+    pickerOptions?: LedgerInlinePickerOptions;
 }
 
 const TYPE_COLORS: Record<string, { bg: string; text: string; short: string }> = {
@@ -37,6 +49,14 @@ export default function AccountGroupedList({
     onLoadMore,
     loadingMoreAccountId,
     isMobile = false,
+    editMode = false,
+    closedThroughDate,
+    checkedRowIds,
+    onToggleCheckRow,
+    onToggleCheckMany,
+    pendingEdits,
+    onInlineChange,
+    pickerOptions,
 }: AccountGroupedListProps) {
     const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
 
@@ -82,6 +102,18 @@ export default function AccountGroupedList({
                 const parentPathLabel = Array.isArray(group.parent_path)
                     ? group.parent_path.join(' › ')
                     : group.parent_path || '';
+
+                const editableGroupRowIds = group.transactions
+                    .filter(
+                        (r) =>
+                            r.status !== 'void' &&
+                            r.status !== 'voided' &&
+                            !(closedThroughDate && r.entry_date <= closedThroughDate),
+                    )
+                    .map((r) => r.id);
+                const allGroupChecked =
+                    editableGroupRowIds.length > 0 &&
+                    editableGroupRowIds.every((id) => checkedRowIds?.has(id) ?? false);
 
                 return (
                     <section key={group.account_id} data-testid={`account-group-${group.account_id}`}>
@@ -152,18 +184,52 @@ export default function AccountGroupedList({
                         {/* Group Rows */}
                         {!collapsed && (
                             <div className="overflow-x-auto">
-                                {!isMobile && <LedgerColumnHeader showBalance={false} />}
-                                {group.transactions.map((row) => (
-                                    <LedgerRow
-                                        key={row.line_id ?? `${group.account_id}-${row.id}`}
-                                        row={row}
-                                        currency={currency}
-                                        isSelected={selectedRowId === row.id}
+                                {!isMobile && (
+                                    <LedgerColumnHeader
                                         showBalance={false}
-                                        onClick={() => onSelectRow(row.id)}
-                                        mobile={isMobile}
+                                        editMode={editMode}
+                                        allChecked={allGroupChecked}
+                                        onToggleAll={
+                                            editMode && onToggleCheckMany
+                                                ? () => onToggleCheckMany(editableGroupRowIds)
+                                                : undefined
+                                        }
                                     />
-                                ))}
+                                )}
+                                {group.transactions.map((row) => {
+                                    const isClosed = Boolean(closedThroughDate && row.entry_date <= closedThroughDate);
+                                    const isVoid = row.status === 'void' || row.status === 'voided';
+                                    const isLocked = isClosed || isVoid;
+                                    const lockReason = isClosed
+                                        ? `Closed period (through ${closedThroughDate})`
+                                        : isVoid
+                                          ? 'Voided journal'
+                                          : undefined;
+
+                                    return (
+                                        <LedgerRow
+                                            key={row.line_id ?? `${group.account_id}-${row.id}`}
+                                            row={row}
+                                            currency={currency}
+                                            isSelected={selectedRowId === row.id}
+                                            showBalance={false}
+                                            onClick={() => onSelectRow(row.id)}
+                                            mobile={isMobile}
+                                            editMode={editMode}
+                                            isChecked={checkedRowIds?.has(row.id) ?? false}
+                                            onToggleCheck={() => onToggleCheckRow?.(row.id)}
+                                            isLocked={isLocked}
+                                            lockReason={lockReason}
+                                            pendingEdit={pendingEdits?.[row.id]}
+                                            onInlineChange={
+                                                onInlineChange
+                                                    ? (patch) => onInlineChange(row.id, group.account_id, patch)
+                                                    : undefined
+                                            }
+                                            pickerOptions={pickerOptions}
+                                        />
+                                    );
+                                })}
 
                                 {group.has_more && onLoadMore && (
                                     <div className="flex justify-center border-t border-slate-100 bg-slate-50/50 py-2 dark:border-slate-800 dark:bg-slate-900/50">
