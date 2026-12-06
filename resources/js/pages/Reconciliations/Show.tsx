@@ -10,6 +10,7 @@ import {
     RotateCcw,
     Search,
     ShieldCheck,
+    SlidersHorizontal,
     Upload,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -28,6 +29,10 @@ import {
     type StatementBoundingBox,
 } from '@/components/reconciliations/ReconciliationDocumentViewer';
 import { ReconciliationSidebar } from '@/components/reconciliations/ReconciliationSidebar';
+import {
+    ReconfigureReconciliationModal,
+    type ReconfigureReconciliationPayload,
+} from '@/components/reconciliations/ReconfigureReconciliationModal';
 import { ReconSummary } from '@/components/reconciliations/ReconSummary';
 import { StatementLinesList } from '@/components/reconciliations/StatementLinesList';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
@@ -41,24 +46,28 @@ import { getCsrfHeaders } from '@/lib/csrf';
 import { formatMoney, getCurrencyMeta } from '@/lib/money';
 import {
     canClosePeriod,
+    canManageWorkspace,
     canReconcile,
     workspacePath,
+    type ReconciliationCommentItem,
     type ReconciliationDetail,
     type SharedProps,
 } from '@/types/books';
 
 interface ReconciliationsShowProps {
     reconciliation: ReconciliationDetail;
+    comments?: ReconciliationCommentItem[];
 }
 
-export default function ReconciliationsShow({ reconciliation }: ReconciliationsShowProps) {
-    const { workspace } = usePage<SharedProps>().props;
+export default function ReconciliationsShow({ reconciliation, comments = [] }: ReconciliationsShowProps) {
+    const { auth, workspace } = usePage<SharedProps>().props;
     const { showToast } = useToast();
 
     const slug = workspace?.slug ?? 'default';
     const currency = reconciliation.currency_code || workspace?.functional_currency || 'PHP';
     const allowReconcile = canReconcile(workspace?.role);
     const allowReopen = canClosePeriod(workspace?.role);
+    const canDeleteAnyComment = canManageWorkspace(workspace?.role);
     const readOnly = !allowReconcile || reconciliation.status !== 'in_progress';
 
     const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null);
@@ -77,6 +86,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
     const [search, setSearch] = useState('');
     const [matchFilter, setMatchFilter] = useState<'all' | 'unmatched' | 'matched'>('all');
     const [importOpen, setImportOpen] = useState(false);
+    const [reconfigureOpen, setReconfigureOpen] = useState(false);
     const [finalizeOpen, setFinalizeOpen] = useState(false);
     const [reopenOpen, setReopenOpen] = useState(false);
     const [reopenReason, setReopenReason] = useState('');
@@ -545,6 +555,129 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
         }
     };
 
+    const handleUploadStatement = async (file: File) => {
+        if (readOnly) return;
+        setIsBusy(true);
+        try {
+            const formData = new FormData();
+            formData.append('file', file);
+            const res = await fetch(workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-document`), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: formData,
+            });
+            if (!res.ok) {
+                let message = `Could not upload statement (${res.status})`;
+                try {
+                    const data = (await res.json()) as { message?: string; error?: string };
+                    if (data.message || data.error) message = data.message ?? data.error ?? message;
+                } catch {
+                    // ignore non-JSON error body
+                }
+                showToast(message, { icon: 'error' });
+                return;
+            }
+            setStatementPage(1);
+            router.reload();
+            showToast('Bank statement uploaded', { icon: 'success' });
+        } catch {
+            showToast('Could not upload bank statement', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleRemoveStatement = async (clearLines: boolean) => {
+        if (readOnly) return;
+        setIsBusy(true);
+        try {
+            const suffix = clearLines ? '?clear_lines=true' : '';
+            await jsonMutation(
+                workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-document${suffix}`),
+                'DELETE',
+            );
+            setStatementPage(1);
+            showToast(clearLines ? 'Statement and unmatched lines removed' : 'Statement document removed', {
+                icon: 'info',
+            });
+        } catch {
+            showToast('Could not remove statement document', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleReconfigure = async (payload: ReconfigureReconciliationPayload) => {
+        if (readOnly) return;
+        setIsBusy(true);
+        try {
+            const res = await fetch(workspacePath(slug, `/reconciliations/${reconciliation.id}`), {
+                method: 'PATCH',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify(payload),
+            });
+            if (!res.ok) {
+                let message = `Could not update configuration (${res.status})`;
+                try {
+                    const data = (await res.json()) as { message?: string; error?: string };
+                    if (data.message || data.error) message = data.message ?? data.error ?? message;
+                } catch {
+                    // ignore non-JSON error body
+                }
+                showToast(message, { icon: 'error' });
+                return;
+            }
+            setReconfigureOpen(false);
+            router.reload();
+            showToast('Reconciliation configuration updated', { icon: 'success' });
+        } catch {
+            showToast('Could not update reconciliation configuration', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleAddComment = async (body: string, statementLineId: string | null) => {
+        if (!allowReconcile) return;
+        setIsBusy(true);
+        try {
+            await jsonMutation(workspacePath(slug, `/reconciliations/${reconciliation.id}/comments`), 'POST', {
+                body,
+                statement_line_id: statementLineId,
+            });
+            showToast('Note posted', { icon: 'success' });
+        } catch {
+            showToast('Could not post note', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
+    const handleDeleteComment = async (commentId: string) => {
+        if (!allowReconcile) return;
+        setIsBusy(true);
+        try {
+            await jsonMutation(
+                workspacePath(slug, `/reconciliations/${reconciliation.id}/comments/${commentId}`),
+                'DELETE',
+            );
+            showToast('Note deleted', { icon: 'info' });
+        } catch {
+            showToast('Could not delete note', { icon: 'error' });
+        } finally {
+            setIsBusy(false);
+        }
+    };
+
     const handleFinalize = async () => {
         if (readOnly || !summary.isBalanced) return;
         setIsBusy(true);
@@ -617,6 +750,18 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                 <PanelRight className="h-3.5 w-3.5" />
                                 Sidebar
                             </button>
+                            {!readOnly && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => setReconfigureOpen(true)}
+                                    data-reconfigure-recon-button
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                >
+                                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    Reconfigure
+                                </button>
+                            )}
                             {!readOnly && (
                                 <button
                                     type="button"
@@ -791,6 +936,7 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     currentPage={statementPage}
                                     totalPages={statementPageCount}
                                     readOnly={readOnly}
+                                    isBusy={isBusy}
                                     reconcileMode={Boolean(reconcileTargetLedgerId)}
                                     matchingLineId={matchingLineId}
                                     matchCandidateByLineId={matchCandidateByLineId}
@@ -803,6 +949,8 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     onReconcileSelect={(lineId) => void handleReconcileFromBbox(lineId)}
                                     onQuickMatchFromBbox={(slId, jlId) => void handleMatchPair(slId, jlId)}
                                     onCreateFromBbox={() => router.visit(workspacePath(slug, '/transactions/create'))}
+                                    onUploadStatement={(file) => void handleUploadStatement(file)}
+                                    onRemoveStatement={(clearLines) => void handleRemoveStatement(clearLines)}
                                     onOpenImportCsv={() => setImportOpen(true)}
                                 />
                             </div>
@@ -994,12 +1142,18 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                                     currency={currency}
                                     readOnly={readOnly}
                                     allowReopen={allowReopen}
+                                    allowComment={allowReconcile}
+                                    canDeleteAnyComment={canDeleteAnyComment}
+                                    currentUserId={auth?.user?.id ?? null}
+                                    comments={comments}
                                     isBusy={isBusy}
                                     matchCandidateByLineId={matchCandidateByLineId}
                                     onFocusStatementLine={handleSelectFromViewer}
                                     onHoverStatementLine={handleHoverFromSidebar}
                                     onQuickMatch={(slId, jlId) => void handleMatchPair(slId, jlId)}
                                     onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
+                                    onAddComment={(body, lineId) => handleAddComment(body, lineId)}
+                                    onDeleteComment={(commentId) => handleDeleteComment(commentId)}
                                     onOpenImportCsv={() => setImportOpen(true)}
                                     onOpenFinalize={() => setFinalizeOpen(true)}
                                     onOpenReopen={() => setReopenOpen(true)}
@@ -1014,6 +1168,18 @@ export default function ReconciliationsShow({ reconciliation }: ReconciliationsS
                 open={importOpen}
                 onClose={() => setImportOpen(false)}
                 onImport={(rows) => void handleImportCsv(rows)}
+                isBusy={isBusy}
+            />
+
+            <ReconfigureReconciliationModal
+                open={reconfigureOpen}
+                onClose={() => setReconfigureOpen(false)}
+                onSave={(payload) => handleReconfigure(payload)}
+                initialStartDate={reconciliation.statement_start_date}
+                initialEndDate={reconciliation.statement_end_date}
+                initialBeginningBalance={reconciliation.opening_balance}
+                initialEndingBalance={reconciliation.statement_ending_balance}
+                currency={currency}
                 isBusy={isBusy}
             />
 
