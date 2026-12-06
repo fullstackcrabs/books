@@ -228,3 +228,62 @@ async fn multi_workspace_creation_url_scoping_and_invitations_flow(app: Applicat
 
     Ok(())
 }
+
+#[laravel::test]
+async fn guest_only_pages_redirect_signed_in_users_to_their_workspace(app: Application) -> laravel::Result<()> {
+    app.get("/login").header("X-Inertia", "true").await.assert_ok();
+    app.get("/register").header("X-Inertia", "true").await.assert_ok();
+
+    let session = app
+        .post("/auth/register")
+        .json(json!({
+            "name": "Signed In",
+            "email": "signed-in@books.test",
+            "password": "password123"
+        }))
+        .await;
+    session.assert_status(201);
+
+    app.get("/home")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to("/workspaces/create");
+
+    app.post("/workspaces")
+        .with_cookies_from(&session)
+        .json(json!({ "name": "Signed In Co", "slug": "signed-in-co" }))
+        .await
+        .assert_status(201);
+
+    for path in ["/login", "/register"] {
+        app.get(path)
+            .with_cookies_from(&session)
+            .await
+            .assert_redirect_to("/home");
+    }
+    app.post("/login/otp")
+        .with_cookies_from(&session)
+        .header("X-Inertia", "true")
+        .json(json!({ "email": "signed-in@books.test" }))
+        .await
+        .assert_redirect_to("/home");
+
+    app.get("/home")
+        .with_cookies_from(&session)
+        .await
+        .assert_redirect_to("/w/signed-in-co");
+    app.get("/login")
+        .with_cookies_from(&session)
+        .follow_redirects()
+        .await
+        .assert_ok();
+
+    app.get("/login")
+        .with_cookies_from(&session)
+        .with_ip([127, 0, 0, 1])
+        .header("x-forwarded-proto", "https")
+        .await
+        .assert_header_contains("location", "https://");
+
+    Ok(())
+}
