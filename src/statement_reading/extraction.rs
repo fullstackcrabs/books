@@ -802,7 +802,7 @@ pub fn parse_money(raw: &str) -> Option<Decimal> {
             ',' | ' ' if !core.is_empty() => {}
             '-' if core.is_empty() && !minus => minus = true,
             '+' | ' ' if core.is_empty() => {}
-            c if core.is_empty() && (c.is_ascii_alphabetic() || !c.is_ascii()) => {}
+            c if core.is_empty() && (c.is_ascii_alphabetic() || c == '$' || !c.is_ascii()) => {}
             _ => return None,
         }
     }
@@ -810,11 +810,7 @@ pub fn parse_money(raw: &str) -> Option<Decimal> {
         return None;
     }
     let value = parse_strict_decimal(&core).ok()?;
-    let negative = [minus, parenthesized, suffix_negative]
-        .into_iter()
-        .filter(|n| *n)
-        .count()
-        == 1;
+    let negative = minus || parenthesized || suffix_negative;
     Some(if negative { -value } else { value })
 }
 
