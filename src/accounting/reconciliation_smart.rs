@@ -528,10 +528,8 @@ fn scan_numeric_year_months(text: &str, weight: usize, counts: &mut HashMap<(i32
             {
                 let prefix_start = i.saturating_sub(28);
                 let prefix = lower.get(prefix_start..i).unwrap_or("");
-                let is_issue_date = prefix.contains("issue")
-                    || prefix.contains("generated")
-                    || prefix.contains("printed")
-                    || prefix.contains("as of");
+                let is_issue_date =
+                    prefix.contains("issue") || prefix.contains("generated") || prefix.contains("printed");
                 if !is_issue_date {
                     *counts.entry((y, m)).or_insert(0) += weight;
                 }
