@@ -93,6 +93,7 @@ export function ReconciliationDocumentViewer({
     onOpenImportCsv,
 }: ReconciliationDocumentViewerProps) {
     const containerRef = useRef<HTMLDivElement>(null);
+    const svgRef = useRef<SVGSVGElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
     const selfHoveredLineIdRef = useRef<string | null>(null);
     const activeImageUrl = imageUrls?.[currentPage - 1] ?? imageUrl;
@@ -240,8 +241,9 @@ export function ReconciliationDocumentViewer({
 
     const handleMouseMove = useCallback(
         (e: MouseEvent) => {
-            if (!isPanning || !containerRef.current) return;
-            const rect = containerRef.current.getBoundingClientRect();
+            const target = svgRef.current ?? containerRef.current;
+            if (!isPanning || !target) return;
+            const rect = target.getBoundingClientRect();
             const scaleX = VB_WIDTH / Math.max(rect.width, 1);
             const scaleY = vbHeight / Math.max(rect.height, 1);
             const dx = ((e.clientX - panStart.current.x) * scaleX) / zoom;
@@ -642,6 +644,7 @@ export function ReconciliationDocumentViewer({
                         }`}
                     >
                         <svg
+                            ref={svgRef}
                             viewBox={viewBox}
                             className="h-auto w-full rounded-lg bg-white shadow-xs"
                             role="img"
