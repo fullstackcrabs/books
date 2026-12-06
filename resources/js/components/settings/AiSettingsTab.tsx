@@ -238,11 +238,9 @@ export function AiSettingsTab({ slug }: { slug: string }) {
                     },
                 );
                 apply(payload);
-                showToast('Connection updated', { icon: 'success' });
             } else {
                 const payload = await aiRequest<AiSettingsPayload>('POST', url('/connections'), connectionForm);
                 apply(payload);
-                showToast('Connection added. Test it to load its models.', { icon: 'success' });
             }
             setConnectionForm(null);
             setEditingConnection(null);
@@ -291,7 +289,6 @@ export function AiSettingsTab({ slug }: { slug: string }) {
                       model_id: modelForm.model_id,
                   });
             apply(payload);
-            showToast(modelForm.id ? 'Model updated' : 'Model added', { icon: 'success' });
             setModelForm(null);
         } catch (error) {
             setFormError(errorText(error));
@@ -378,6 +375,10 @@ export function AiSettingsTab({ slug }: { slug: string }) {
                     Connect your own provider keys, pick the models you trust for each job, and AI features turn on once
                     a default model is set. People still review and post every entry. Keys are encrypted and never shown
                     again.
+                </p>
+                <p className="mt-1 font-medium text-slate-700 dark:text-slate-200">
+                    When AI runs, the data for that job is sent to the provider you choose here, including statement
+                    images and transaction descriptions. That provider&apos;s data terms apply.
                 </p>
             </div>
 

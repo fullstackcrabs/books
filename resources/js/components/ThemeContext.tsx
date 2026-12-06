@@ -29,19 +29,20 @@ const ThemeContext = createContext<ThemeContextValue>({
     setMode: () => {},
 });
 
-export function ThemeProvider({ children }: { children: ReactNode }) {
-    const [mode, setModeState] = useState<ThemeMode>('light');
+// Matches the inline script in app.html, which defaults to 'system' before React loads.
+function storedMode(): ThemeMode {
+    if (typeof window === 'undefined') return 'system';
+    try {
+        const stored = window.localStorage.getItem(STORAGE_KEY);
+        if (stored === 'light' || stored === 'dark' || stored === 'system') return stored;
+    } catch {
+        // Storage may be blocked in private/sandboxed contexts.
+    }
+    return 'system';
+}
 
-    useEffect(() => {
-        try {
-            const stored = window.localStorage.getItem(STORAGE_KEY) as ThemeMode | null;
-            if (stored === 'light' || stored === 'dark' || stored === 'system') {
-                setModeState(stored);
-            }
-        } catch {
-            // Storage may be blocked in private/sandboxed contexts.
-        }
-    }, []);
+export function ThemeProvider({ children }: { children: ReactNode }) {
+    const [mode, setModeState] = useState<ThemeMode>(storedMode);
 
     const resolved = resolveTheme(mode);
 
