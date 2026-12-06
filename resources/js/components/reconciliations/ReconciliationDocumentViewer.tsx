@@ -93,7 +93,9 @@ export function ReconciliationDocumentViewer({
     onOpenImportCsv,
 }: ReconciliationDocumentViewerProps) {
     const containerRef = useRef<HTMLDivElement>(null);
+    const svgRef = useRef<SVGSVGElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
+    const selfHoveredLineIdRef = useRef<string | null>(null);
     const activeImageUrl = imageUrls?.[currentPage - 1] ?? imageUrl;
     const openUrl = documentUrl ?? activeImageUrl;
     const hasDocument = Boolean(activeImageUrl || documentUrl);
@@ -124,21 +126,6 @@ export function ReconciliationDocumentViewer({
         () => boundingBoxes.filter((b) => b.page === currentPage - 1),
         [boundingBoxes, currentPage],
     );
-
-    // Per-page counts for the multipage pill bar (0-indexed page -> { total, unmatched })
-    const pageMeta = useMemo(() => {
-        const meta = new Map<number, { total: number; unmatched: number }>();
-        for (let i = 0; i < totalPages; i++) {
-            meta.set(i, { total: 0, unmatched: 0 });
-        }
-        for (const box of boundingBoxes) {
-            const entry = meta.get(box.page) ?? { total: 0, unmatched: 0 };
-            entry.total += 1;
-            if (box.status === 'unmatched') entry.unmatched += 1;
-            meta.set(box.page, entry);
-        }
-        return meta;
-    }, [boundingBoxes, totalPages]);
 
     const [imgNatural, setImgNatural] = useState<{ w: number; h: number } | null>(null);
     const [loadedUrls, setLoadedUrls] = useState<Set<string>>(() => new Set());
@@ -213,14 +200,25 @@ export function ReconciliationDocumentViewer({
         return `${cx - w / 2} ${cy - h / 2} ${w} ${h}`;
     }, [zoom, pan, vbHeight]);
 
-    // Smoothly scroll the container so an externally hovered box stays in view
+    // Smoothly scroll ONLY the viewer's own container so an externally hovered box stays in view
+    // (skip when hovered directly inside the viewer, and never scroll the outer window).
     useEffect(() => {
-        if (!activeLineId) return;
+        if (!activeLineId || selfHoveredLineIdRef.current === activeLineId) return;
+        const container = containerRef.current;
+        if (!container || container.scrollHeight <= container.clientHeight) return;
         const box = pageBoxes.find((b) => b.statementLineId === activeLineId);
         if (!box) return;
-        const rectEl = containerRef.current?.querySelector(`[data-bbox-line-id="${activeLineId}"]`);
-        if (rectEl && typeof rectEl.scrollIntoView === 'function') {
-            rectEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        const rectEl = container.querySelector(`[data-bbox-line-id="${activeLineId}"]`);
+        if (!rectEl) return;
+        const containerRect = container.getBoundingClientRect();
+        const visibleTop = Math.max(containerRect.top, 0);
+        const visibleBottom = Math.min(containerRect.bottom, window.innerHeight);
+        if (visibleBottom <= visibleTop) return;
+        const elRect = rectEl.getBoundingClientRect();
+        if (elRect.top < visibleTop) {
+            container.scrollBy({ top: elRect.top - visibleTop - 12, behavior: 'smooth' });
+        } else if (elRect.bottom > visibleBottom) {
+            container.scrollBy({ top: elRect.bottom - visibleBottom + 12, behavior: 'smooth' });
         }
     }, [activeLineId, pageBoxes]);
 
@@ -243,8 +241,9 @@ export function ReconciliationDocumentViewer({
 
     const handleMouseMove = useCallback(
         (e: MouseEvent) => {
-            if (!isPanning || !containerRef.current) return;
-            const rect = containerRef.current.getBoundingClientRect();
+            const target = svgRef.current ?? containerRef.current;
+            if (!isPanning || !target) return;
+            const rect = target.getBoundingClientRect();
             const scaleX = VB_WIDTH / Math.max(rect.width, 1);
             const scaleY = vbHeight / Math.max(rect.height, 1);
             const dx = ((e.clientX - panStart.current.x) * scaleX) / zoom;
@@ -306,43 +305,43 @@ export function ReconciliationDocumentViewer({
             className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-app-header-teal)] dark:border-slate-700 dark:bg-slate-800/80"
         >
             {/* Viewer Toolbar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-700 dark:bg-slate-800">
-                <div className="flex items-center gap-2">
-                    <FileImage className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
-                    <span className="text-xs font-bold tracking-wider text-slate-600 uppercase dark:text-slate-300">
-                        Statement Snapshot
+            <div
+                data-statement-viewer-toolbar
+                className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-800"
+            >
+                <div className="flex min-w-0 items-center gap-1.5" title="Bank statement">
+                    <FileImage className="h-3.5 w-3.5 shrink-0 text-[var(--color-app-header-teal)]" />
+                    <span className="hidden truncate text-xs font-bold tracking-wider text-slate-600 uppercase 2xl:inline dark:text-slate-300">
+                        Statement
                     </span>
-                    {pageBoxes.length > 0 && (
-                        <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                            {pageBoxes.length} {pageBoxes.length === 1 ? 'box' : 'boxes'}
-                        </span>
-                    )}
                 </div>
 
-                <div className="flex items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1">
                     {totalPages > 1 && (
-                        <div className="mr-1 flex items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 py-0.5 dark:border-slate-700 dark:bg-slate-900">
+                        <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-slate-200 bg-white px-1 py-0.5 dark:border-slate-700 dark:bg-slate-900">
                             <button
                                 type="button"
                                 disabled={currentPage <= 1}
                                 onClick={() => onPageChange(Math.max(1, currentPage - 1))}
                                 aria-label="Previous statement page"
-                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
+                                title="Previous page"
+                                className="shrink-0 cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
                             >
                                 <ChevronLeft className="h-3.5 w-3.5" />
                             </button>
                             <span
                                 data-statement-page-indicator
-                                className="tabular-figures px-1 font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                                className="tabular-figures shrink-0 px-0.5 font-mono text-[11px] font-semibold whitespace-nowrap text-slate-700 dark:text-slate-200"
                             >
-                                {currentPage} / {totalPages}
+                                {currentPage}/{totalPages}
                             </span>
                             <button
                                 type="button"
                                 disabled={currentPage >= totalPages}
                                 onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
                                 aria-label="Next statement page"
-                                className="cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
+                                title="Next page"
+                                className="shrink-0 cursor-pointer rounded p-0.5 text-slate-500 hover:bg-slate-100 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-800"
                             >
                                 <ChevronRight className="h-3.5 w-3.5" />
                             </button>
@@ -350,17 +349,18 @@ export function ReconciliationDocumentViewer({
                     )}
 
                     {activeImageUrl && (
-                        <>
+                        <div className="flex shrink-0 items-center gap-0.5">
                             <button
                                 type="button"
                                 onClick={handleZoomOut}
                                 disabled={zoom <= MIN_ZOOM}
                                 aria-label="Zoom out"
-                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
+                                title="Zoom out"
+                                className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
                             >
                                 <ZoomOut className="h-3.5 w-3.5" />
                             </button>
-                            <span className="tabular-figures w-9 text-center font-mono text-[10px] font-semibold text-slate-600 dark:text-slate-300">
+                            <span className="tabular-figures shrink-0 px-0.5 text-center font-mono text-[10px] font-semibold whitespace-nowrap text-slate-600 dark:text-slate-300">
                                 {Math.round(zoom * 100)}%
                             </span>
                             <button
@@ -368,7 +368,8 @@ export function ReconciliationDocumentViewer({
                                 onClick={handleZoomIn}
                                 disabled={zoom >= MAX_ZOOM}
                                 aria-label="Zoom in"
-                                className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
+                                title="Zoom in"
+                                className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 disabled:cursor-default disabled:opacity-30 dark:text-slate-400 dark:hover:bg-slate-700"
                             >
                                 <ZoomIn className="h-3.5 w-3.5" />
                             </button>
@@ -377,12 +378,13 @@ export function ReconciliationDocumentViewer({
                                     type="button"
                                     onClick={handleZoomReset}
                                     aria-label="Reset zoom"
-                                    className="cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
+                                    title="Reset zoom"
+                                    className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-700"
                                 >
                                     <RotateCcw className="h-3 w-3" />
                                 </button>
                             )}
-                        </>
+                        </div>
                     )}
 
                     {openUrl && (
@@ -390,10 +392,11 @@ export function ReconciliationDocumentViewer({
                             href={openUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="ml-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-[var(--color-app-header-teal)] hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                            aria-label="Open statement in new tab"
+                            title="Open statement in new tab"
+                            className="shrink-0 rounded p-1 text-[var(--color-app-header-teal)] hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
                         >
-                            Open
-                            <ExternalLink className="h-3 w-3" />
+                            <ExternalLink className="h-3.5 w-3.5" />
                         </a>
                     )}
 
@@ -402,11 +405,11 @@ export function ReconciliationDocumentViewer({
                             type="button"
                             disabled={isBusy}
                             onClick={triggerFilePicker}
+                            aria-label="Replace statement document"
                             title="Replace statement document (PDF or image)"
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-700"
+                            className="shrink-0 cursor-pointer rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
                         >
-                            <Upload className="h-3 w-3" />
-                            Replace
+                            <Upload className="h-3.5 w-3.5" />
                         </button>
                     )}
 
@@ -420,7 +423,7 @@ export function ReconciliationDocumentViewer({
                             }}
                             aria-label="Remove statement document"
                             title="Remove statement document"
-                            className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                            className="shrink-0 cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
                         >
                             <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -488,45 +491,6 @@ export function ReconciliationDocumentViewer({
                 </div>
             )}
 
-            {/* Multipage quick-jump pill strip */}
-            {totalPages > 1 && (
-                <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-50/60 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-800/50">
-                    {Array.from({ length: totalPages }, (_, idx) => {
-                        const pageNum = idx + 1;
-                        const stats = pageMeta.get(idx) ?? { total: 0, unmatched: 0 };
-                        const isCurrent = pageNum === currentPage;
-                        return (
-                            <button
-                                key={pageNum}
-                                type="button"
-                                data-statement-page-pill={pageNum}
-                                onClick={() => onPageChange(pageNum)}
-                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-semibold transition-colors ${
-                                    isCurrent
-                                        ? 'bg-[var(--color-app-header-teal)] text-white shadow-2xs'
-                                        : 'bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700 dark:hover:bg-slate-800'
-                                }`}
-                            >
-                                <span>P{pageNum}</span>
-                                <span
-                                    className={`font-mono text-[10px] ${
-                                        isCurrent ? 'text-white/85' : 'text-slate-400 dark:text-slate-500'
-                                    }`}
-                                >
-                                    ({stats.total})
-                                </span>
-                                {stats.unmatched > 0 && (
-                                    <span
-                                        title={`${stats.unmatched} unmatched on page ${pageNum}`}
-                                        className={`h-1.5 w-1.5 rounded-full ${isCurrent ? 'bg-amber-300' : 'bg-amber-500'}`}
-                                    />
-                                )}
-                            </button>
-                        );
-                    })}
-                </div>
-            )}
-
             {/* Reconcile mode banner (user clicked an unmatched Journal Entry) */}
             {reconcileMode && !readOnly && (
                 <div className="flex items-center gap-2 border-b border-cyan-200 bg-cyan-50 px-3 py-2 text-xs dark:border-cyan-800/60 dark:bg-cyan-950/50">
@@ -537,35 +501,50 @@ export function ReconciliationDocumentViewer({
                 </div>
             )}
 
-            {/* Active box tooltip strip */}
-            {activeBox && (
-                <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-teal-50/80 px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-teal-950/40">
-                    <div className="flex min-w-0 items-center gap-2">
-                        <span
-                            className={`h-2 w-2 shrink-0 rounded-full ${
-                                activeBox.status === 'matched'
-                                    ? 'bg-emerald-500'
-                                    : activeBox.status === 'ignored'
-                                      ? 'bg-slate-400'
-                                      : 'bg-amber-500'
-                            }`}
-                        />
-                        <span className="truncate font-medium text-slate-900 dark:text-slate-100">
-                            {activeBox.label}
-                        </span>
-                        {totalPages > 1 && activeBox.page !== currentPage - 1 && (
-                            <button
-                                type="button"
-                                onClick={() => onPageChange(activeBox.page + 1)}
-                                className="shrink-0 cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-app-header-teal)] ring-1 ring-teal-200 hover:bg-teal-50 dark:bg-slate-900 dark:ring-teal-800"
-                            >
-                                Page {activeBox.page + 1}
-                            </button>
-                        )}
-                    </div>
-                    {activeBox.amount && (
-                        <span className="tabular-figures shrink-0 font-mono font-semibold text-slate-700 dark:text-slate-200">
-                            {activeBox.amount}
+            {/* Fixed-height active box tooltip strip (always reserved when an image is shown to prevent layout shift on hover) */}
+            {activeImageUrl && (
+                <div
+                    data-statement-tooltip-strip
+                    className={`flex h-9 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-slate-200 px-3 text-xs whitespace-nowrap transition-colors dark:border-slate-700 ${
+                        activeBox
+                            ? 'bg-teal-50/80 dark:bg-teal-950/40'
+                            : 'bg-slate-50/60 text-slate-400 dark:bg-slate-800/40 dark:text-slate-500'
+                    }`}
+                >
+                    {activeBox ? (
+                        <>
+                            <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                    className={`h-2 w-2 shrink-0 rounded-full ${
+                                        activeBox.status === 'matched'
+                                            ? 'bg-emerald-500'
+                                            : activeBox.status === 'ignored'
+                                              ? 'bg-slate-400'
+                                              : 'bg-amber-500'
+                                    }`}
+                                />
+                                <span className="truncate font-medium text-slate-900 dark:text-slate-100">
+                                    {activeBox.label}
+                                </span>
+                                {totalPages > 1 && activeBox.page !== currentPage - 1 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => onPageChange(activeBox.page + 1)}
+                                        className="shrink-0 cursor-pointer rounded bg-white px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-app-header-teal)] ring-1 ring-teal-200 hover:bg-teal-50 dark:bg-slate-900 dark:ring-teal-800"
+                                    >
+                                        Page {activeBox.page + 1}
+                                    </button>
+                                )}
+                            </div>
+                            {activeBox.amount && (
+                                <span className="tabular-figures shrink-0 font-mono font-semibold text-slate-700 dark:text-slate-200">
+                                    {activeBox.amount}
+                                </span>
+                            )}
+                        </>
+                    ) : (
+                        <span className="truncate text-[11px]">
+                            Hover a highlighted line on the statement to inspect
                         </span>
                     )}
                 </div>
@@ -650,7 +629,7 @@ export function ReconciliationDocumentViewer({
                     </div>
                 )
             ) : (
-                <div className="relative flex flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                     <div
                         ref={containerRef}
                         onMouseDown={handleMouseDown}
@@ -660,11 +639,12 @@ export function ReconciliationDocumentViewer({
                             handleMouseUp();
                             schedulePopoverClose();
                         }}
-                        className={`flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
+                        className={`min-h-0 flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
                             zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
                         }`}
                     >
                         <svg
+                            ref={svgRef}
                             viewBox={viewBox}
                             className="h-auto w-full rounded-lg bg-white shadow-xs"
                             role="img"
@@ -742,6 +722,7 @@ export function ReconciliationDocumentViewer({
                                         key={box.statementLineId}
                                         data-bbox-line-id={box.statementLineId}
                                         onMouseEnter={() => {
+                                            selfHoveredLineIdRef.current = box.statementLineId;
                                             onLineHover(box.statementLineId);
                                             if (!readOnly && !reconcileMode && box.status === 'unmatched') {
                                                 clearPopoverCloseTimer();
@@ -749,6 +730,9 @@ export function ReconciliationDocumentViewer({
                                             }
                                         }}
                                         onMouseLeave={() => {
+                                            if (selfHoveredLineIdRef.current === box.statementLineId) {
+                                                selfHoveredLineIdRef.current = null;
+                                            }
                                             onLineHover(null);
                                             schedulePopoverClose();
                                         }}
