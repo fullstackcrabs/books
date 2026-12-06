@@ -246,7 +246,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
     }, [hoveredStatementLineId, hoveredMatchId, matchById]);
 
     // Bidirectional hover: auto-switch statement viewer page (without snapping back on manual page turns);
-    // when hovering a bounding box on the left statement, smoothly auto-scroll its matched Journal Entry into view.
+    // when hovering a bounding box on the left statement, smoothly auto-scroll its matched Journal Entry
+    // ONLY within its own scroll container (never scrolling the outer window under a stationary cursor).
     useEffect(() => {
         if (!activeStatementLineId) return;
         const box = boundingBoxes.find((b) => b.statementLineId === activeStatementLineId);
@@ -257,19 +258,33 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             }
         }
         if (hoverSource === 'viewer') {
+            const scrollWithinContainer = (el: Element | null) => {
+                if (!el) return;
+                let parent = el.parentElement;
+                while (parent && parent !== document.body && parent !== document.documentElement) {
+                    const { overflowY } = window.getComputedStyle(parent);
+                    if ((overflowY === 'auto' || overflowY === 'scroll') && parent.scrollHeight > parent.clientHeight) {
+                        const parentRect = parent.getBoundingClientRect();
+                        const elRect = el.getBoundingClientRect();
+                        if (elRect.top < parentRect.top) {
+                            parent.scrollBy({ top: elRect.top - parentRect.top - 12, behavior: 'smooth' });
+                        } else if (elRect.bottom > parentRect.bottom) {
+                            parent.scrollBy({ top: elRect.bottom - parentRect.bottom + 12, behavior: 'smooth' });
+                        }
+                        return;
+                    }
+                    parent = parent.parentElement;
+                }
+            };
             if (hasStatementSnapshot) {
                 const matched = matchByStatementId.get(activeStatementLineId);
                 if (matched) {
-                    const ledgerRow = document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`);
-                    if (ledgerRow && typeof ledgerRow.scrollIntoView === 'function') {
-                        ledgerRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                    }
+                    scrollWithinContainer(
+                        document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`),
+                    );
                 }
             } else {
-                const stmtRow = document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`);
-                if (stmtRow && typeof stmtRow.scrollIntoView === 'function') {
-                    stmtRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-                }
+                scrollWithinContainer(document.querySelector(`[data-statement-line-id="${activeStatementLineId}"]`));
             }
         }
     }, [
@@ -966,7 +981,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                         )}
 
                         {/* Center Column: Journal Entries (matched directly against left Statement bounding boxes) */}
-                        <div className="min-w-0 space-y-3">
+                        <div className="min-w-0 space-y-3 xl:max-h-[calc(100dvh-2rem)] xl:overflow-y-auto xl:pr-1">
                             {hasStatementSnapshot && selectedStatementLine && !readOnly && (
                                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-app-header-teal)]/40 bg-teal-50/90 px-3.5 py-2.5 text-xs dark:bg-teal-950/50">
                                     <div className="min-w-0">
