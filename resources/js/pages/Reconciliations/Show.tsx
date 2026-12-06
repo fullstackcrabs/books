@@ -265,11 +265,14 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                     const { overflowY } = window.getComputedStyle(parent);
                     if ((overflowY === 'auto' || overflowY === 'scroll') && parent.scrollHeight > parent.clientHeight) {
                         const parentRect = parent.getBoundingClientRect();
+                        const visibleTop = Math.max(parentRect.top, 0);
+                        const visibleBottom = Math.min(parentRect.bottom, window.innerHeight);
+                        if (visibleBottom <= visibleTop) return;
                         const elRect = el.getBoundingClientRect();
-                        if (elRect.top < parentRect.top) {
-                            parent.scrollBy({ top: elRect.top - parentRect.top - 12, behavior: 'smooth' });
-                        } else if (elRect.bottom > parentRect.bottom) {
-                            parent.scrollBy({ top: elRect.bottom - parentRect.bottom + 12, behavior: 'smooth' });
+                        if (elRect.top < visibleTop) {
+                            parent.scrollBy({ top: elRect.top - visibleTop - 12, behavior: 'smooth' });
+                        } else if (elRect.bottom > visibleBottom) {
+                            parent.scrollBy({ top: elRect.bottom - visibleBottom + 12, behavior: 'smooth' });
                         }
                         return;
                     }
@@ -981,7 +984,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                         )}
 
                         {/* Center Column: Journal Entries (matched directly against left Statement bounding boxes) */}
-                        <div className="min-w-0 space-y-3 xl:max-h-[calc(100dvh-2rem)] xl:overflow-y-auto xl:pr-1">
+                        <div className="max-h-[70vh] min-w-0 space-y-3 overflow-y-auto pr-1 xl:max-h-[calc(100dvh-2rem)]">
                             {hasStatementSnapshot && selectedStatementLine && !readOnly && (
                                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-app-header-teal)]/40 bg-teal-50/90 px-3.5 py-2.5 text-xs dark:bg-teal-950/50">
                                     <div className="min-w-0">
