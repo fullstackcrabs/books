@@ -2,10 +2,10 @@ import { ChevronRight } from 'lucide-react';
 import { formatMoney } from '@/lib/money';
 import type { LedgerRowData } from '@/types/books';
 
-export const LEDGER_GRID_COLS = '4px 58px minmax(120px, 1fr) 32px 128px 84px 84px 90px 90px 98px 24px';
-export const LEDGER_GRID_COLS_NO_BALANCE = '4px 58px minmax(125px, 1fr) 32px 132px 86px 86px 92px 92px 24px';
-export const LEDGER_GRID_MIN_WIDTH = 812;
-export const LEDGER_GRID_MIN_WIDTH_NO_BALANCE = 731;
+export const LEDGER_GRID_COLS = '4px 52px minmax(112px, 1fr) 28px 100px 86px 68px 84px 84px 96px 20px';
+export const LEDGER_GRID_COLS_NO_BALANCE = '4px 54px minmax(120px, 1fr) 30px 114px 92px 74px 90px 90px 22px';
+export const LEDGER_GRID_MIN_WIDTH = 734;
+export const LEDGER_GRID_MIN_WIDTH_NO_BALANCE = 690;
 
 interface LedgerRowProps {
     row: LedgerRowData;
@@ -32,7 +32,12 @@ function getStatusColor(status: string): string {
 
 function getInitials(name: string | null | undefined): string {
     if (!name) return '?';
-    const parts = name.trim().split(/\s+/);
+    const parts = name
+        .trim()
+        .split(/\s+/)
+        .map((w) => w.replace(/^[^A-Za-z0-9]+/, ''))
+        .filter(Boolean);
+    if (parts.length === 0) return '?';
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return `${parts[0][0] ?? ''}${parts[parts.length - 1][0] ?? ''}`.toUpperCase();
 }
@@ -158,13 +163,22 @@ export default function LedgerRow({
                         <span className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
                             {displayParty}
                         </span>
-                        <span className="tabular-figures shrink-0 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                            {hasDebit
-                                ? formatMoney(row.debit, functionalCurrency)
-                                : hasCredit
-                                  ? formatMoney(row.credit, functionalCurrency)
-                                  : formatMoney(row.functional_total_debit ?? '0.00', functionalCurrency)}
-                        </span>
+                        <div className="tabular-figures flex shrink-0 flex-col items-end font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {hasDebit && hasCredit ? (
+                                <>
+                                    <span>Dr {formatMoney(row.debit, functionalCurrency)}</span>
+                                    <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                                        Cr {formatMoney(row.credit, functionalCurrency)}
+                                    </span>
+                                </>
+                            ) : hasDebit ? (
+                                <span>{formatMoney(row.debit, functionalCurrency)}</span>
+                            ) : hasCredit ? (
+                                <span>{formatMoney(row.credit, functionalCurrency)}</span>
+                            ) : (
+                                <span>{formatMoney(row.functional_total_debit ?? '0.00', functionalCurrency)}</span>
+                            )}
+                        </div>
                     </div>
                     {row.description && (
                         <p className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">

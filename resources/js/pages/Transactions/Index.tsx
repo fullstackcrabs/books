@@ -33,17 +33,22 @@ import { canClosePeriod, canDraftJournals, workspacePath } from '@/types/books';
 
 const SCALE_8 = 100_000_000n;
 
-function parseScale8(raw: string | null | undefined): bigint {
-    if (!raw) return 0n;
+function parseScale8Strict(raw: string | null | undefined): bigint | null {
+    if (!raw) return null;
     const trimmed = raw.trim().replaceAll(',', '');
-    if (!trimmed) return 0n;
+    if (!trimmed) return null;
     const neg = trimmed.startsWith('-');
     const clean = neg ? trimmed.slice(1) : trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
-    if (!/^\d+(\.\d+)?$/.test(clean)) return 0n;
-    const [intPart, fracPart = ''] = clean.split('.');
+    if (!/^(\d+(\.\d*)?|\.\d+)$/.test(clean)) return null;
+    const [intRaw, fracPart = ''] = clean.split('.');
+    const intPart = intRaw || '0';
     const padded = (fracPart + '00000000').slice(0, 8);
     const val = BigInt(intPart) * SCALE_8 + BigInt(padded);
     return neg ? -val : val;
+}
+
+function parseScale8(raw: string | null | undefined): bigint {
+    return parseScale8Strict(raw) ?? 0n;
 }
 
 function formatScale8(value: bigint): string {
@@ -183,8 +188,8 @@ function fallbackBuildFromEntries(
     }
 
     const q = filters.q.trim().toLowerCase();
-    const minAmt8 = filters.amountMin.trim() ? parseScale8(filters.amountMin) : null;
-    const maxAmt8 = filters.amountMax.trim() ? parseScale8(filters.amountMax) : null;
+    const minAmt8 = parseScale8Strict(filters.amountMin);
+    const maxAmt8 = parseScale8Strict(filters.amountMax);
 
     // Pass 2: build per-(entry_id, account_id) aggregated rows in ASC order, accumulating running balance on posted rows
     const runningByAccount = new Map<string, bigint>(openingMinor);
@@ -202,7 +207,7 @@ function fallbackBuildFromEntries(
             {
                 debit8: bigint;
                 credit8: bigint;
-                firstLine: (typeof lines)[number];
+                accLines: (typeof lines)[number][];
             }
         >();
         for (const line of lines) {
@@ -214,8 +219,9 @@ function fallbackBuildFromEntries(
             if (cur) {
                 cur.debit8 += d8;
                 cur.credit8 += c8;
+                cur.accLines.push(line);
             } else {
-                byAccount.set(acc.id, { debit8: d8, credit8: c8, firstLine: line });
+                byAccount.set(acc.id, { debit8: d8, credit8: c8, accLines: [line] });
             }
         }
 
@@ -245,22 +251,37 @@ function fallbackBuildFromEntries(
 
         for (const [accId, agg] of byAccount.entries()) {
             const acc = accountMap.get(accId)!;
+            const firstLine = agg.accLines[0]!;
             const counterpart = lines.find((l) => l.account_id !== accId);
             const catAcc = counterpart ? accountMap.get(counterpart.account_id) : acc;
             const resolvedParty = resolveParty(
                 entry,
-                agg.firstLine.party_id,
-                agg.firstLine.party_name,
+                agg.accLines.find((l) => l.party_id || l.party_name)?.party_id ?? firstLine.party_id,
+                agg.accLines.find((l) => l.party_name)?.party_name ?? firstLine.party_name,
                 counterpart?.party_id,
                 counterpart?.party_name,
             );
-            const deptId = agg.firstLine.dimension_id ?? counterpart?.dimension_id ?? null;
-            const deptName = agg.firstLine.dimension_name ?? counterpart?.dimension_name ?? null;
+            const deptLine = agg.accLines.find((l) => l.dimension_id || l.dimension_name);
+            const deptId = deptLine?.dimension_id ?? counterpart?.dimension_id ?? null;
+            const deptName = deptLine?.dimension_name ?? counterpart?.dimension_name ?? null;
 
-            if (filters.partyIds.length > 0 && (!resolvedParty.id || !filters.partyIds.includes(resolvedParty.id))) {
+            const allSplitPartyIds = new Set<string>();
+            if (resolvedParty.id) allSplitPartyIds.add(resolvedParty.id);
+            if (entry.party_id) allSplitPartyIds.add(entry.party_id);
+            for (const l of agg.accLines) {
+                if (l.party_id) allSplitPartyIds.add(l.party_id);
+            }
+
+            const allSplitDeptIds = new Set<string>();
+            if (deptId) allSplitDeptIds.add(deptId);
+            for (const l of agg.accLines) {
+                if (l.dimension_id) allSplitDeptIds.add(l.dimension_id);
+            }
+
+            if (filters.partyIds.length > 0 && !filters.partyIds.some((pid) => allSplitPartyIds.has(pid))) {
                 continue;
             }
-            if (filters.departmentIds.length > 0 && (!deptId || !filters.departmentIds.includes(deptId))) {
+            if (filters.departmentIds.length > 0 && !filters.departmentIds.some((did) => allSplitDeptIds.has(did))) {
                 continue;
             }
             if (filters.locationIds.length > 0) {
@@ -281,7 +302,7 @@ function fallbackBuildFromEntries(
             const runBal = postRunningSnapshot.has(accId) ? formatScale8(postRunningSnapshot.get(accId)!) : null;
             const row: LedgerRowData = {
                 id: entry.id,
-                line_id: agg.firstLine.id ?? `${entry.id}:${accId}`,
+                line_id: firstLine.id ?? `${entry.id}:${accId}`,
                 entry_number: entry.entry_number,
                 reference: entry.reference ?? null,
                 entry_date: entry.entry_date,
