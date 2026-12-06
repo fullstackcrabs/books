@@ -18,6 +18,7 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
 async fn call(target: &ProviderTarget<'_>, request: &AiRequest, native_schema: bool) -> Result<ProviderReply, AiError> {
     let body = chat_body(target.kind, target.model_id, request, native_schema);
     let response = send(
+        target,
         client::post(endpoint(target, "chat/completions"))
             .token(target.api_key)
             .accept_json()
@@ -102,6 +103,7 @@ fn is_openai_reasoning_model(model_id: &str) -> bool {
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
     let response = send(
+        target,
         client::get(endpoint(target, "models"))
             .token(target.api_key)
             .accept_json(),

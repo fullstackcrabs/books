@@ -10,6 +10,7 @@ const STRUCTURED_TOOL: &str = "emit_result";
 
 pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Result<ProviderReply, AiError> {
     let response = send(
+        target,
         client::post(endpoint(target, "messages"))
             .header("x-api-key", target.api_key)
             .header("anthropic-version", API_VERSION)
@@ -75,6 +76,7 @@ pub(crate) fn messages_body(model_id: &str, request: &AiRequest) -> Value {
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
     let response = send(
+        target,
         client::get(endpoint(target, "models"))
             .header("x-api-key", target.api_key)
             .header("anthropic-version", API_VERSION)
