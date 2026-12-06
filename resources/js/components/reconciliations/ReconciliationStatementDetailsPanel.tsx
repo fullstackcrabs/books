@@ -27,7 +27,7 @@ interface ReconciliationStatementDetailsPanelProps {
 
 type StatementTab = 'details' | 'notes' | 'activity';
 
-const DECIMAL_RE = /^-?\d+(?:\.\d{1,4})?$/;
+const DECIMAL_RE = /^-?\d+(?:\.\d{1,8})?$/;
 
 export default function ReconciliationStatementDetailsPanel({
     reconciliation,
