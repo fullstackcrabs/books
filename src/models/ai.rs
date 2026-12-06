@@ -221,11 +221,11 @@ impl AiCapabilities {
     pub async fn for_workspace(workspace_id: Uuid) -> laravel::Result<Self> {
         let rows: Vec<ReadyCapabilityRow> = with_admin_context(async move || {
             db::query!(
-                "SELECT d.capability
+                "SELECT DISTINCT d.capability
                  FROM ai_capability_defaults d
                  INNER JOIN ai_models m
                      ON m.workspace_id = d.workspace_id
-                    AND m.id::text = d.model_ids->>0
+                    AND d.model_ids @> jsonb_build_array(m.id::text)
                  INNER JOIN ai_connections c
                      ON c.workspace_id = m.workspace_id
                     AND c.id = m.connection_id

@@ -11,6 +11,7 @@ name = "app"
 
 [dependencies]
 laravel-rust = { version = "0.2", features = ["database-postgres", "reverb", "ses"] }
+base64 = "0.22"
 hex = "0.4"
 mimalloc = "0.1"
 rand = "0.10"

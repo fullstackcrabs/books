@@ -226,6 +226,10 @@ async fn capabilities_need_a_declared_enabled_default_on_a_live_connection(app: 
     set_default(ws_id, "vision", &[vision_model]).await?;
     assert!(AiCapabilities::for_workspace(ws_id).await?.vision);
 
+    // A disabled primary still counts when a later model in the chain is ready.
+    set_default(ws_id, "text", &[text_only, vision_model]).await?;
+    assert!(AiCapabilities::for_workspace(ws_id).await?.text);
+
     with_admin_context(async move || {
         db::query!("UPDATE ai_connections SET revoked_at = now() WHERE id = {connection_id}")
             .update()
