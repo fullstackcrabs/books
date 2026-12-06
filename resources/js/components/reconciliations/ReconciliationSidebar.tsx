@@ -7,15 +7,18 @@ import {
     Flag,
     Link2,
     Lock,
+    MessageSquare,
     Plus,
     RotateCcw,
+    Send,
+    Trash2,
     Upload,
 } from 'lucide-react';
 import { useState } from 'react';
 import type { ReconComputedSummary } from '@/components/reconciliations/helpers';
 import type { BboxMatchCandidate } from '@/components/reconciliations/ReconciliationDocumentViewer';
 import { formatMoney } from '@/lib/money';
-import { workspacePath, type ReconciliationDetail } from '@/types/books';
+import { workspacePath, type ReconciliationCommentItem, type ReconciliationDetail } from '@/types/books';
 
 interface ReconciliationSidebarProps {
     slug: string;
@@ -24,18 +27,24 @@ interface ReconciliationSidebarProps {
     currency: string;
     readOnly: boolean;
     allowReopen: boolean;
+    allowComment?: boolean;
+    canDeleteAnyComment?: boolean;
+    currentUserId?: string | number | null;
+    comments?: ReconciliationCommentItem[];
     isBusy: boolean;
     matchCandidateByLineId?: Map<string, BboxMatchCandidate>;
     onFocusStatementLine: (statementLineId: string) => void;
     onHoverStatementLine: (statementLineId: string | null) => void;
     onQuickMatch?: (statementLineId: string, journalLineId: string) => void;
     onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
+    onAddComment?: (body: string, statementLineId: string | null) => Promise<boolean> | boolean;
+    onDeleteComment?: (commentId: string) => Promise<void> | void;
     onOpenImportCsv: () => void;
     onOpenFinalize: () => void;
     onOpenReopen: () => void;
 }
 
-type SidebarTab = 'summary' | 'unmatched' | 'activity';
+type SidebarTab = 'summary' | 'unmatched' | 'comments' | 'activity';
 
 export function ReconciliationSidebar({
     slug,
@@ -44,17 +53,38 @@ export function ReconciliationSidebar({
     currency,
     readOnly,
     allowReopen,
+    allowComment = false,
+    canDeleteAnyComment = false,
+    currentUserId = null,
+    comments = [],
     isBusy,
     matchCandidateByLineId,
     onFocusStatementLine,
     onHoverStatementLine,
     onQuickMatch,
     onToggleIgnore,
+    onAddComment,
+    onDeleteComment,
     onOpenImportCsv,
     onOpenFinalize,
     onOpenReopen,
 }: ReconciliationSidebarProps) {
     const [tab, setTab] = useState<SidebarTab>('summary');
+    const [commentBody, setCommentBody] = useState('');
+    const [commentLineId, setCommentLineId] = useState<string>('');
+
+    const statementLineMap = new Map(reconciliation.statement_lines.map((l) => [l.id, l]));
+
+    const handleSubmitComment = async (e: React.FormEvent) => {
+        e.preventDefault();
+        const trimmed = commentBody.trim();
+        if (!trimmed || !onAddComment || isBusy) return;
+        const ok = await onAddComment(trimmed, commentLineId || null);
+        if (ok) {
+            setCommentBody('');
+            setCommentLineId('');
+        }
+    };
 
     const matchedStatementIds = new Set(reconciliation.matches.map((m) => m.statement_line_id));
     const matchedLedgerIds = new Set(reconciliation.matches.map((m) => m.journal_line_id));
@@ -73,47 +103,65 @@ export function ReconciliationSidebar({
     return (
         <aside className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
             {/* Tabs */}
-            <div className="grid grid-cols-3 border-b border-slate-200 bg-slate-50 text-xs font-semibold dark:border-slate-700 dark:bg-slate-800">
+            <div className="grid grid-cols-4 border-b border-slate-200 bg-slate-50 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800">
                 <button
                     type="button"
                     onClick={() => setTab('summary')}
-                    className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-2 py-2.5 transition-colors ${
+                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
                         tab === 'summary'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                 >
-                    <ClipboardList className="h-3.5 w-3.5" />
-                    Summary
+                    <ClipboardList className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Summary</span>
                 </button>
                 <button
                     type="button"
                     onClick={() => setTab('unmatched')}
-                    className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-2 py-2.5 transition-colors ${
+                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
                         tab === 'unmatched'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                 >
-                    <Flag className="h-3.5 w-3.5" />
-                    Flags
+                    <Flag className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Flags</span>
                     {unmatchedStatementLines.length > 0 && (
-                        <span className="rounded-full bg-amber-100 px-1.5 py-0.2 font-mono text-[10px] font-bold text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
+                        <span className="rounded-full bg-amber-100 px-1 py-0.2 font-mono text-[10px] font-bold text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
                             {unmatchedStatementLines.length}
                         </span>
                     )}
                 </button>
                 <button
                     type="button"
+                    data-sidebar-tab="comments"
+                    onClick={() => setTab('comments')}
+                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
+                        tab === 'comments'
+                            ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
+                            : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                >
+                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Notes</span>
+                    {comments.length > 0 && (
+                        <span className="rounded-full bg-teal-100 px-1 py-0.2 font-mono text-[10px] font-bold text-teal-800 dark:bg-teal-900/50 dark:text-teal-200">
+                            {comments.length}
+                        </span>
+                    )}
+                </button>
+                <button
+                    type="button"
                     onClick={() => setTab('activity')}
-                    className={`flex cursor-pointer items-center justify-center gap-1.5 border-b-2 px-2 py-2.5 transition-colors ${
+                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
                         tab === 'activity'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                 >
-                    <Clock className="h-3.5 w-3.5" />
-                    Activity
+                    <Clock className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">Activity</span>
                 </button>
             </div>
 
@@ -380,6 +428,113 @@ export function ReconciliationSidebar({
                                     ))}
                                 </div>
                             </div>
+                        )}
+                    </div>
+                )}
+
+                {tab === 'comments' && (
+                    <div className="flex flex-col gap-3">
+                        {comments.length === 0 ? (
+                            <p className="rounded-lg border border-dashed border-slate-200 px-3 py-5 text-center text-xs text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                                No notes yet. Add review notes or link a note to a specific statement line.
+                            </p>
+                        ) : (
+                            <div className="space-y-2">
+                                {comments.map((comment) => {
+                                    const linkedLine = comment.statement_line_id
+                                        ? statementLineMap.get(comment.statement_line_id)
+                                        : null;
+                                    const canDelete =
+                                        Boolean(onDeleteComment) &&
+                                        (canDeleteAnyComment ||
+                                            (currentUserId !== null &&
+                                                String(comment.user_id) === String(currentUserId)));
+                                    return (
+                                        <div
+                                            key={comment.id}
+                                            data-recon-comment-id={comment.id}
+                                            className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 dark:border-slate-700 dark:bg-slate-900/50"
+                                        >
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="min-w-0">
+                                                    <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                                        {comment.user_name}
+                                                    </p>
+                                                    <p className="font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                                        {comment.created_at.slice(0, 16).replace('T', ' ')}
+                                                    </p>
+                                                </div>
+                                                {canDelete && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={isBusy}
+                                                        onClick={() => void onDeleteComment?.(comment.id)}
+                                                        aria-label="Delete comment"
+                                                        className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                                                    >
+                                                        <Trash2 className="h-3 w-3" />
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <p className="mt-1.5 whitespace-pre-wrap text-slate-700 dark:text-slate-200">
+                                                {comment.body}
+                                            </p>
+                                            {linkedLine && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => onFocusStatementLine(linkedLine.id)}
+                                                    onMouseEnter={() => onHoverStatementLine(linkedLine.id)}
+                                                    onMouseLeave={() => onHoverStatementLine(null)}
+                                                    className="mt-2 inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md bg-white px-2 py-0.5 text-[10px] font-medium text-[var(--color-app-header-teal)] ring-1 ring-teal-200 hover:bg-teal-50 dark:bg-slate-800 dark:text-teal-300 dark:ring-teal-800"
+                                                >
+                                                    <Link2 className="h-2.5 w-2.5 shrink-0" />
+                                                    <span className="truncate">
+                                                        {linkedLine.transaction_date} · {linkedLine.description}
+                                                    </span>
+                                                </button>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+
+                        {allowComment && onAddComment && (
+                            <form
+                                onSubmit={(e) => void handleSubmitComment(e)}
+                                className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700"
+                            >
+                                <textarea
+                                    rows={3}
+                                    value={commentBody}
+                                    onChange={(e) => setCommentBody(e.target.value)}
+                                    placeholder="Add a reconciliation note…"
+                                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                />
+                                {reconciliation.statement_lines.length > 0 && (
+                                    <select
+                                        value={commentLineId}
+                                        onChange={(e) => setCommentLineId(e.target.value)}
+                                        aria-label="Link note to statement line"
+                                        className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] text-slate-700 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                                    >
+                                        <option value="">General note (no line linked)</option>
+                                        {reconciliation.statement_lines.map((line) => (
+                                            <option key={line.id} value={line.id}>
+                                                {line.transaction_date} · {line.description} ({line.amount})
+                                            </option>
+                                        ))}
+                                    </select>
+                                )}
+                                <button
+                                    type="submit"
+                                    disabled={isBusy || !commentBody.trim()}
+                                    className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[var(--color-app-header-teal)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
+                                >
+                                    <Send className="h-3 w-3" />
+                                    {isBusy ? 'Posting…' : 'Post Note'}
+                                </button>
+                            </form>
                         )}
                     </div>
                 )}

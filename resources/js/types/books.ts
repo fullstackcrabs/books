@@ -378,6 +378,18 @@ export interface ReconciliationSummary {
     completed_at?: string | null;
 }
 
+export interface ReconciliationCommentItem {
+    id: string;
+    reconciliation_id: string;
+    user_id: number;
+    user_name: string;
+    user_email: string;
+    body: string;
+    statement_line_id?: string | null;
+    created_at: string;
+    updated_at: string;
+}
+
 export interface ReconciliationDetail extends ReconciliationSummary {
     opening_balance: string;
     statement_lines: StatementLineItem[];

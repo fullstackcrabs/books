@@ -4,15 +4,17 @@ import {
     ChevronRight,
     ExternalLink,
     FileImage,
+    FileText,
     Link2,
     Plus,
     RotateCcw,
+    Trash2,
     Upload,
     ZoomIn,
     ZoomOut,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, MouseEvent } from 'react';
+import type { ChangeEvent, KeyboardEvent, MouseEvent } from 'react';
 
 export interface StatementBoundingBox {
     statementLineId: string;
@@ -42,6 +44,7 @@ interface ReconciliationDocumentViewerProps {
     currentPage: number;
     totalPages: number;
     readOnly: boolean;
+    isBusy?: boolean;
     /** True when user clicked an unmatched Journal Entry and is picking an unmatched bbox to match */
     reconcileMode?: boolean;
     /** Statement line ID that was just matched (plays 1.2s green flash animation) */
@@ -54,10 +57,13 @@ interface ReconciliationDocumentViewerProps {
     onReconcileSelect?: (statementLineId: string) => void;
     onQuickMatchFromBbox?: (statementLineId: string, journalLineId: string) => void;
     onCreateFromBbox?: (statementLineId: string) => void;
+    onUploadStatement?: (file: File) => void;
+    onRemoveStatement?: (clearLines: boolean) => void;
     onOpenImportCsv?: () => void;
 }
 
 const VB_WIDTH = 1000;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MIN_ZOOM = 0.75;
 const MAX_ZOOM = 3.5;
 const ZOOM_STEP = 0.25;
@@ -72,6 +78,7 @@ export function ReconciliationDocumentViewer({
     currentPage,
     totalPages,
     readOnly,
+    isBusy = false,
     reconcileMode = false,
     matchingLineId = null,
     matchCandidateByLineId,
@@ -81,11 +88,37 @@ export function ReconciliationDocumentViewer({
     onReconcileSelect,
     onQuickMatchFromBbox,
     onCreateFromBbox,
+    onUploadStatement,
+    onRemoveStatement,
     onOpenImportCsv,
 }: ReconciliationDocumentViewerProps) {
     const containerRef = useRef<HTMLDivElement>(null);
+    const fileInputRef = useRef<HTMLInputElement>(null);
     const activeImageUrl = imageUrls?.[currentPage - 1] ?? imageUrl;
     const openUrl = documentUrl ?? activeImageUrl;
+    const hasDocument = Boolean(activeImageUrl || documentUrl);
+    const [removeConfirmOpen, setRemoveConfirmOpen] = useState(false);
+    const [clearLinesOnRemove, setClearLinesOnRemove] = useState(false);
+    const [uploadError, setUploadError] = useState<string | null>(null);
+
+    const handleFilePicked = (e: ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        e.target.value = '';
+        if (!file || !onUploadStatement) return;
+        if (file.size > MAX_UPLOAD_BYTES) {
+            setUploadError('Statement file exceeds maximum size of 15 MB.');
+            return;
+        }
+        setUploadError(null);
+        setRemoveConfirmOpen(false);
+        onUploadStatement(file);
+    };
+
+    const triggerFilePicker = () => {
+        if (readOnly || isBusy) return;
+        setUploadError(null);
+        fileInputRef.current?.click();
+    };
 
     const pageBoxes = useMemo(
         () => boundingBoxes.filter((b) => b.page === currentPage - 1),
@@ -363,8 +396,97 @@ export function ReconciliationDocumentViewer({
                             <ExternalLink className="h-3 w-3" />
                         </a>
                     )}
+
+                    {!readOnly && onUploadStatement && hasDocument && (
+                        <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={triggerFilePicker}
+                            title="Replace statement document (PDF or image)"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-200/70 disabled:opacity-50 dark:text-slate-300 dark:hover:bg-slate-700"
+                        >
+                            <Upload className="h-3 w-3" />
+                            Replace
+                        </button>
+                    )}
+
+                    {!readOnly && onRemoveStatement && hasDocument && (
+                        <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                                setClearLinesOnRemove(false);
+                                setRemoveConfirmOpen((v) => !v);
+                            }}
+                            aria-label="Remove statement document"
+                            title="Remove statement document"
+                            className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
+                        >
+                            <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                    )}
                 </div>
             </div>
+
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept="application/pdf,image/png,image/jpeg,image/webp,image/svg+xml"
+                onChange={handleFilePicked}
+                className="hidden"
+                data-statement-file-input
+            />
+
+            {uploadError && (
+                <div className="border-b border-red-200 bg-red-50 px-3 py-1.5 text-[11px] font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                    {uploadError}
+                </div>
+            )}
+
+            {removeConfirmOpen && !readOnly && onRemoveStatement && (
+                <div
+                    data-remove-statement-confirm
+                    className="space-y-2 border-b border-red-200 bg-red-50/90 px-3 py-2.5 text-xs dark:border-red-900/60 dark:bg-red-950/40"
+                >
+                    <p className="font-semibold text-red-800 dark:text-red-200">
+                        Remove attached bank statement document?
+                    </p>
+                    <label className="flex cursor-pointer items-center gap-2 text-[11px] text-red-700 dark:text-red-300">
+                        <input
+                            type="checkbox"
+                            checked={clearLinesOnRemove}
+                            onChange={(e) => setClearLinesOnRemove(e.target.checked)}
+                            className="rounded border-red-300 text-red-600 focus:ring-red-500"
+                        />
+                        Also delete unmatched statement lines
+                    </label>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                                onRemoveStatement(clearLinesOnRemove);
+                                setRemoveConfirmOpen(false);
+                                setClearLinesOnRemove(false);
+                            }}
+                            className="cursor-pointer rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                        >
+                            {isBusy ? 'Removing…' : 'Remove Statement'}
+                        </button>
+                        <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => {
+                                setRemoveConfirmOpen(false);
+                                setClearLinesOnRemove(false);
+                            }}
+                            className="cursor-pointer rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        >
+                            Cancel
+                        </button>
+                    </div>
+                </div>
+            )}
 
             {/* Multipage quick-jump pill strip */}
             {totalPages > 1 && (
@@ -449,32 +571,84 @@ export function ReconciliationDocumentViewer({
                 </div>
             )}
 
-            {/* SVG Statement Canvas or Empty State */}
+            {/* SVG Statement Canvas, Raw Document Card, or Empty State */}
             {!activeImageUrl ? (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
-                    <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500">
-                        <FileImage className="h-6 w-6" />
+                documentUrl ? (
+                    <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+                        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-teal-50 text-[var(--color-app-header-teal)] dark:bg-teal-950/50 dark:text-teal-300">
+                            <FileText className="h-6 w-6" />
+                        </div>
+                        <div className="space-y-1">
+                            <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                                Statement document attached
+                            </p>
+                            <p className="max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                                Open the attached statement file in a new tab, or replace it with a PNG/JPEG/WebP page
+                                image for inline preview.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                            <a
+                                href={documentUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--color-app-header-teal)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#248f82]"
+                            >
+                                Open Statement
+                                <ExternalLink className="h-3.5 w-3.5" />
+                            </a>
+                            {!readOnly && onUploadStatement && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={triggerFilePicker}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                    <Upload className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    Replace Statement
+                                </button>
+                            )}
+                        </div>
                     </div>
-                    <div className="space-y-1">
-                        <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                            No statement snapshot attached
-                        </p>
-                        <p className="max-w-xs text-xs text-slate-500 dark:text-slate-400">
-                            When a statement image or PDF preview with line bounding boxes is attached, hover any box or
-                            transaction to highlight and auto-scroll between them.
-                        </p>
+                ) : (
+                    <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
+                        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500">
+                            <FileImage className="h-6 w-6" />
+                        </div>
+                        <div className="space-y-1">
+                            <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                                No statement snapshot attached
+                            </p>
+                            <p className="max-w-xs text-xs text-slate-500 dark:text-slate-400">
+                                Upload a PDF or image bank statement (up to 15 MB), or import statement lines via CSV.
+                            </p>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                            {!readOnly && onUploadStatement && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={triggerFilePicker}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--color-app-header-teal)] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#248f82] disabled:opacity-50"
+                                >
+                                    <Upload className="h-3.5 w-3.5" />
+                                    {isBusy ? 'Uploading…' : 'Upload Statement'}
+                                </button>
+                            )}
+                            {!readOnly && onOpenImportCsv && (
+                                <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={onOpenImportCsv}
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                    <Upload className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    Import Statement CSV
+                                </button>
+                            )}
+                        </div>
                     </div>
-                    {!readOnly && onOpenImportCsv && (
-                        <button
-                            type="button"
-                            onClick={onOpenImportCsv}
-                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                        >
-                            <Upload className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
-                            Import Statement CSV
-                        </button>
-                    )}
-                </div>
+                )
             ) : (
                 <div className="relative flex flex-1 flex-col overflow-hidden">
                     <div
