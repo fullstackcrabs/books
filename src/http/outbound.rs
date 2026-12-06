@@ -157,12 +157,13 @@ pub async fn verify_outbound_target(raw_url: &str, allow_local_dev: bool) -> lar
 }
 
 /// Connects to the addresses `verify_outbound_target` checked instead of resolving the host again,
-/// and refuses redirects, which could otherwise lead to a host that was never checked.
+/// bypassing any proxy, which would resolve the host itself, and refuses redirects, which could
+/// otherwise lead to a host that was never checked.
 pub fn pin_to_checked_addrs(request: PendingRequest, target: &ParsedOutboundUrl) -> PendingRequest {
     let host = target.host.clone();
     let addrs = target.addrs.clone();
     request.configure_transport(move |transport| {
-        let transport = transport.redirect(reqwest::redirect::Policy::none());
+        let transport = transport.no_proxy().redirect(reqwest::redirect::Policy::none());
         if addrs.is_empty() {
             transport
         } else {
