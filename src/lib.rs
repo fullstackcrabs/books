@@ -12,6 +12,7 @@ pub mod models;
 pub mod routes;
 #[path = "../database/seeders/mod.rs"]
 pub mod seeders;
+pub mod statement_reading;
 pub mod tenancy;
 pub mod testing;
 pub mod webhooks;

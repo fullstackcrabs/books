@@ -143,8 +143,8 @@ Run under a process supervisor (systemd, Docker/Compose, or your PaaS) with `pub
 # HTTP server (listens on :8000 by default)
 ./target/release/books
 
-# Background queue worker (webhooks, broadcasts, mail)
-./target/release/books queue:work
+# Background queue worker (webhooks, AI reads, broadcasts, mail)
+./target/release/books queue:work --queue webhooks,ai,default
 
 # Realtime WebSocket server (or use a managed Reverb service)
 ./target/release/books reverb:start
