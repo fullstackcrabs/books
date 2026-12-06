@@ -150,10 +150,7 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
     Ok(Json(json!({ "accounts": accounts })).into_response())
 }
 
-pub async fn store(
-    auth: Auth<User>,
-    input: ValidRequest<CreateAccountPayload>,
-) -> laravel::Result<Response> {
+pub async fn store(auth: Auth<User>, input: ValidRequest<CreateAccountPayload>) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
