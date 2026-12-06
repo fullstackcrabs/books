@@ -414,7 +414,21 @@ async fn match_suggestions_exceptions_and_auto_match_work_end_to_end(app: Applic
         "ignoring one duplicate clears possible_duplicate on the remaining line"
     );
 
-    // 2. RBAC & tenant isolation on POST /auto-match
+    // 2. RBAC, malformed body, & tenant isolation on POST /auto-match
+    app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
+        .acting_as(&owner)
+        .header("content-type", "application/json")
+        .body(b"{not-valid-json".to_vec())
+        .await
+        .assert_status(400);
+
+    app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
+        .acting_as(&owner)
+        .header("content-type", "text/plain")
+        .body(b"not-json".to_vec())
+        .await
+        .assert_status(422);
+
     app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
         .acting_as(&viewer)
         .json(json!({}))
@@ -666,4 +680,32 @@ async fn smart_upload_detects_account_month_balance_and_commits_safely(app: Appl
         .body(body_s)
         .await
         .assert_status(422);
+
+    // 7. Commit for a brand-new month WITHOUT readable ending balance or override is refused (422, never invents 0)
+    let jan_svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><text>BPI 8821 Statement for January 2027</text></svg>"#;
+    let (ct_j, body_j) =
+        build_multipart_smart_upload("bpi_2027-01.svg", "image/svg+xml", jan_svg, &[("commit", "true")]);
+    app.post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_j)
+        .body(body_j)
+        .await
+        .assert_status(422);
+
+    // 8. Named statement month ("Statement for November 2026") wins over numeric issue date ("Issue Date: 2026-12-03")
+    let issue_svg = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <text>BPI 8821 Statement for November 2026</text>
+        <text>Issue Date: 2026-12-03</text>
+    </svg>"#;
+    let (ct_i, body_i) =
+        build_multipart_smart_upload("statement.svg", "image/svg+xml", issue_svg, &[("commit", "false")]);
+    let issue_probe: Value = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_i)
+        .body(body_i)
+        .await
+        .json();
+    assert_eq!(issue_probe["detected_year"], 2026);
+    assert_eq!(issue_probe["detected_month"], 11);
 }

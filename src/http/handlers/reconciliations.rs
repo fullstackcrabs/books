@@ -1594,13 +1594,18 @@ pub async fn auto_match(
     user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
 
     let is_inertia = request.headers().contains_key("x-inertia");
-    let payload: AutoMatchPayload = match request.json::<Value>() {
-        Ok(Value::Null) => AutoMatchPayload::default(),
-        Ok(val) => match serde_json::from_value(val) {
-            Ok(p) => p,
-            Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
-        },
-        Err(_) => AutoMatchPayload::default(),
+    let raw_body = request.content().map(|b| b.as_ref()).unwrap_or(&[]);
+    let payload: AutoMatchPayload = if raw_body.iter().all(u8::is_ascii_whitespace) {
+        AutoMatchPayload::default()
+    } else {
+        match serde_json::from_slice::<Value>(raw_body) {
+            Ok(Value::Null) => AutoMatchPayload::default(),
+            Ok(val) => match serde_json::from_value(val) {
+                Ok(p) => p,
+                Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
+            },
+            Err(e) => laravel::abort!(422, "Invalid JSON request body: {e}"),
+        }
     };
 
     let min_confidence = match payload.min_confidence.as_deref().unwrap_or("exact") {
@@ -1821,6 +1826,17 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
                 laravel::Error::msg("Could not detect statement end date from statement; provide statement_end_date")
             })?;
 
+        let locked_fa: Option<Uuid> = db::query!(
+            "SELECT id FROM financial_accounts
+             WHERE id = {fa_id} AND workspace_id = {ws_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?;
+        if locked_fa.is_none() {
+            return Err(laravel::Error::msg("Financial account not found"));
+        }
+
         let existing =
             ReconciliationService::find_reconciliation_for_period(ws_id, fa_id, start_date, end_date).await?;
         let (rec_id, created) = if let Some(rec) = existing {
@@ -1835,9 +1851,11 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
                 .statement_ending_balance
                 .as_deref()
                 .and_then(|s| parse_strict_decimal(s).ok());
-            let ending_balance = override_ending_balance
-                .or(detected_ending)
-                .unwrap_or_else(|| Decimal::from(0));
+            let ending_balance = override_ending_balance.or(detected_ending).ok_or_else(|| {
+                laravel::Error::msg(
+                    "Could not detect statement ending balance; provide statement_ending_balance to create a new reconciliation",
+                )
+            })?;
             let rec = ReconciliationService::create(
                 ws_id,
                 CreateReconciliationInput {
