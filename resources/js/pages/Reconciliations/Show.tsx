@@ -1003,8 +1003,11 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             params.set('amount', statementLine.amount);
             if (statementLine.reference) params.set('reference', statementLine.reference);
         }
-        if (reconciliation.financial_account_name) {
-            params.set('account_name', reconciliation.financial_account_name);
+        if (reconciliation.currency_code) {
+            params.set('currency', reconciliation.currency_code);
+        }
+        if (reconciliation.account_kind) {
+            params.set('account_kind', reconciliation.account_kind);
         }
         const qs = params.toString();
         router.visit(workspacePath(slug, `/transactions/create${qs ? `?${qs}` : ''}`));
@@ -1018,8 +1021,11 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             params.set('amount', statementLine.amount);
             if (statementLine.reference) params.set('reference', statementLine.reference);
         }
-        if (reconciliation.financial_account_name) {
-            params.set('account_name', reconciliation.financial_account_name);
+        if (reconciliation.currency_code) {
+            params.set('currency', reconciliation.currency_code);
+        }
+        if (reconciliation.account_kind) {
+            params.set('account_kind', reconciliation.account_kind);
         }
         const qs = params.toString();
         router.visit(workspacePath(slug, `/transactions/create${qs ? `?${qs}` : ''}`));

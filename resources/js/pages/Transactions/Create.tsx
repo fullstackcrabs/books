@@ -83,35 +83,38 @@ export default function TransactionsCreate({
         const descriptionParam = params.get('description')?.trim() ?? '';
         const referenceParam = params.get('reference')?.trim() ?? '';
         const amountRaw = params.get('amount')?.trim() ?? '';
-        const accountNameParam = params.get('account_name')?.trim().toLowerCase() ?? '';
+        const currencyRaw = params.get('currency')?.trim().toUpperCase() ?? '';
+        const accountKind = params.get('account_kind')?.trim().toLowerCase() ?? '';
         const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
         const validAmount = /^-?\d+(?:\.\d{1,8})?$/.test(amountRaw) ? amountRaw : '';
+        const validCurrency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : '';
         const isNegative = validAmount.startsWith('-');
         const absAmount = validAmount ? validAmount.replace(/^-/, '') : '';
-        const matchedBank = accountNameParam
-            ? (accounts.find(
-                  (a) =>
-                      a.is_active &&
-                      a.account_type === 'asset' &&
-                      (a.name.trim().toLowerCase() === accountNameParam ||
-                          a.name.trim().toLowerCase().includes(accountNameParam)),
-              )?.id ?? '')
-            : '';
+        const isCreditCard = accountKind === 'credit_card';
+        const tab: TransactionType | null = validAmount
+            ? isCreditCard
+                ? isNegative
+                    ? 'pay_in'
+                    : 'pay_out'
+                : isNegative
+                  ? 'pay_out'
+                  : 'pay_in'
+            : null;
         return {
             date: validDate,
             description: descriptionParam,
             reference: referenceParam,
             absAmount,
-            tab: validAmount ? ((isNegative ? 'pay_out' : 'pay_in') as TransactionType) : null,
-            bankAccountId: matchedBank,
+            currency: validCurrency,
+            tab,
         };
-    }, [page.url, accounts]);
+    }, [page.url]);
 
     const [activeTab, setActiveTab] = useState<TransactionType>(() => urlPrefill?.tab ?? initialTab);
     const [entryDate, setEntryDate] = useState(() => urlPrefill?.date || todayInTimezone(workspace?.timezone));
     const [reference, setReference] = useState(() => urlPrefill?.reference ?? '');
     const [description, setDescription] = useState(() => urlPrefill?.description ?? '');
-    const [currencyCode, setCurrencyCode] = useState(functionalCurrency);
+    const [currencyCode, setCurrencyCode] = useState(() => urlPrefill?.currency || functionalCurrency);
     const [exchangeRate, setExchangeRate] = useState('1');
     const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -144,7 +147,7 @@ export default function TransactionsCreate({
     );
 
     // Pay In / Pay Out mode state
-    const [bankAccountId, setBankAccountId] = useState(() => urlPrefill?.bankAccountId ?? '');
+    const [bankAccountId, setBankAccountId] = useState('');
     const [payPartyId, setPayPartyId] = useState('');
     const [paySplits, setPaySplits] = useState<PaySplitLine[]>(() => [
         {
