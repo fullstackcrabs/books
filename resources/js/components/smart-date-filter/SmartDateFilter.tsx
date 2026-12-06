@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
 import { Calendar, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
-import { DayPicker } from '@/components/ui/DayPicker';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
     computeNextRange,
     computePreset,
@@ -11,6 +11,7 @@ import {
     isPrevDisabled,
 } from '@/components/smart-date-filter/presets';
 import type { DatePreset, DateRangeValue } from '@/components/smart-date-filter/types';
+import { DayPicker } from '@/components/ui/DayPicker';
 
 export interface SmartDateFilterProps {
     value: DateRangeValue;
@@ -29,25 +30,61 @@ export function SmartDateFilter({
 }: SmartDateFilterProps) {
     const [open, setOpen] = useState(false);
     const [activeField, setActiveField] = useState<'from' | 'to'>('from');
+    const [draftFrom, setDraftFrom] = useState(value.from);
+    const [draftTo, setDraftTo] = useState(value.to);
+    const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
+    const popoverRef = useRef<HTMLDivElement>(null);
+
+    const isHeader = variant === 'header';
+
+    const updatePosition = () => {
+        const el = containerRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        const width = Math.min(window.innerWidth * 0.92, 520);
+        const pad = 12;
+        const preferredLeft = isHeader ? rect.left : rect.right - width;
+        const left = Math.max(pad, Math.min(preferredLeft, window.innerWidth - width - pad));
+        const top = Math.min(rect.bottom + 8, window.innerHeight - 360);
+        setPopoverPos({ top: Math.max(pad, top), left });
+    };
+
+    const toggleOpen = () => {
+        setOpen((prev) => {
+            const next = !prev;
+            if (next) {
+                setDraftFrom(value.from);
+                setDraftTo(value.to);
+                setActiveField('from');
+                updatePosition();
+            }
+            return next;
+        });
+    };
 
     useEffect(() => {
         if (!open) return;
+        updatePosition();
         const onPointerDown = (e: MouseEvent) => {
-            if (!containerRef.current?.contains(e.target as Node)) {
+            const target = e.target as Node;
+            if (!containerRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
                 setOpen(false);
             }
         };
         const onKeyDown = (e: KeyboardEvent) => {
             if (e.key === 'Escape') setOpen(false);
         };
+        const onResize = () => updatePosition();
         document.addEventListener('mousedown', onPointerDown);
         document.addEventListener('keydown', onKeyDown);
+        window.addEventListener('resize', onResize);
         return () => {
             document.removeEventListener('mousedown', onPointerDown);
             document.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('resize', onResize);
         };
-    }, [open]);
+    }, [open, isHeader]);
 
     const presets = getPresetList();
 
@@ -57,8 +94,8 @@ export function SmartDateFilter({
         setOpen(false);
     };
 
-    const prevDisabled = variant === 'header' && isPrevDisabled(value.from, value.to);
-    const nextDisabled = variant === 'header' && isNextDisabled(value.from, value.to);
+    const prevDisabled = isHeader && isPrevDisabled(value.from, value.to);
+    const nextDisabled = isHeader && isNextDisabled(value.from, value.to);
 
     const handleStep = (direction: -1 | 1) => {
         const stepped =
@@ -73,19 +110,88 @@ export function SmartDateFilter({
 
     const handleDaySelect = (date: string) => {
         if (activeField === 'from') {
-            const nextTo = date > value.to ? date : value.to;
-            onChange({ from: date, to: nextTo, label: formatRangeLabel(date, nextTo), preset: 'custom' });
+            const nextTo = date > draftTo ? date : draftTo;
+            setDraftFrom(date);
+            setDraftTo(nextTo);
             setActiveField('to');
         } else {
-            const nextFrom = date < value.from ? date : value.from;
-            onChange({ from: nextFrom, to: date, label: formatRangeLabel(nextFrom, date), preset: 'custom' });
+            const nextFrom = date < draftFrom ? date : draftFrom;
+            setDraftFrom(nextFrom);
+            setDraftTo(date);
             setActiveField('from');
             setOpen(false);
+            onChange({ from: nextFrom, to: date, label: formatRangeLabel(nextFrom, date), preset: 'custom' });
         }
     };
 
     const displayLabel = value.label ?? formatRangeLabel(value.from, value.to);
-    const isHeader = variant === 'header';
+
+    const popover =
+        open && popoverPos ? (
+            <div
+                ref={popoverRef}
+                style={{ position: 'fixed', top: popoverPos.top, left: popoverPos.left }}
+                className="z-[9999] flex w-[min(92vw,520px)] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl sm:flex-row dark:border-slate-700 dark:bg-slate-900"
+            >
+                <div className="w-full border-b border-slate-100 p-2 sm:w-44 sm:border-r sm:border-b-0 dark:border-slate-800">
+                    <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
+                        Presets
+                    </div>
+                    <div className="mt-1 grid grid-cols-2 gap-1 sm:grid-cols-1">
+                        {presets.map((preset) => (
+                            <button
+                                key={preset.value}
+                                type="button"
+                                onClick={() => applyPreset(preset.value)}
+                                className={`cursor-pointer rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                                    value.preset === preset.value
+                                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+                                }`}
+                            >
+                                {preset.label}
+                            </button>
+                        ))}
+                    </div>
+                </div>
+
+                <div className="flex-1 p-3">
+                    <div className="mb-3 grid grid-cols-2 gap-2">
+                        <button
+                            type="button"
+                            onClick={() => setActiveField('from')}
+                            className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-left text-xs ${
+                                activeField === 'from'
+                                    ? 'border-[#2a9d8f] bg-emerald-50/50 dark:bg-emerald-950/30'
+                                    : 'border-slate-200 dark:border-slate-700'
+                            }`}
+                        >
+                            <span className="block text-[10px] font-semibold text-slate-400 uppercase">From</span>
+                            <span className="font-mono text-slate-800 dark:text-slate-100">{draftFrom}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setActiveField('to')}
+                            className={`cursor-pointer rounded-lg border px-2.5 py-1.5 text-left text-xs ${
+                                activeField === 'to'
+                                    ? 'border-[#2a9d8f] bg-emerald-50/50 dark:bg-emerald-950/30'
+                                    : 'border-slate-200 dark:border-slate-700'
+                            }`}
+                        >
+                            <span className="block text-[10px] font-semibold text-slate-400 uppercase">To</span>
+                            <span className="font-mono text-slate-800 dark:text-slate-100">{draftTo}</span>
+                        </button>
+                    </div>
+
+                    <DayPicker
+                        rangeStart={draftFrom}
+                        rangeEnd={draftTo}
+                        selected={activeField === 'from' ? draftFrom : draftTo}
+                        onSelect={handleDaySelect}
+                    />
+                </div>
+            </div>
+        ) : null;
 
     return (
         <div
@@ -115,7 +221,7 @@ export function SmartDateFilter({
             <button
                 type="button"
                 data-smart-date-trigger
-                onClick={() => setOpen((prev) => !prev)}
+                onClick={toggleOpen}
                 className={
                     isHeader
                         ? 'flex h-8 cursor-pointer items-center gap-1.5 px-2 text-xs font-medium text-white/85 transition-colors hover:bg-white/10 hover:text-white'
@@ -149,71 +255,7 @@ export function SmartDateFilter({
                 </button>
             )}
 
-            {open && (
-                <div
-                    className={`absolute top-full z-50 mt-2 flex w-[min(92vw,520px)] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl sm:flex-row dark:border-slate-700 dark:bg-slate-900 ${
-                        isHeader ? 'left-0' : 'right-0'
-                    }`}
-                >
-                    <div className="w-full border-b border-slate-100 p-2 sm:w-44 sm:border-r sm:border-b-0 dark:border-slate-800">
-                        <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
-                            Presets
-                        </div>
-                        <div className="mt-1 grid grid-cols-2 gap-1 sm:grid-cols-1">
-                            {presets.map((preset) => (
-                                <button
-                                    key={preset.value}
-                                    type="button"
-                                    onClick={() => applyPreset(preset.value)}
-                                    className={`rounded-lg px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                                        value.preset === preset.value
-                                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                            : 'text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-                                    }`}
-                                >
-                                    {preset.label}
-                                </button>
-                            ))}
-                        </div>
-                    </div>
-
-                    <div className="flex-1 p-3">
-                        <div className="mb-3 grid grid-cols-2 gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setActiveField('from')}
-                                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs ${
-                                    activeField === 'from'
-                                        ? 'border-[#2a9d8f] bg-emerald-50/50 dark:bg-emerald-950/30'
-                                        : 'border-slate-200 dark:border-slate-700'
-                                }`}
-                            >
-                                <span className="block text-[10px] font-semibold text-slate-400 uppercase">From</span>
-                                <span className="font-mono text-slate-800 dark:text-slate-100">{value.from}</span>
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setActiveField('to')}
-                                className={`rounded-lg border px-2.5 py-1.5 text-left text-xs ${
-                                    activeField === 'to'
-                                        ? 'border-[#2a9d8f] bg-emerald-50/50 dark:bg-emerald-950/30'
-                                        : 'border-slate-200 dark:border-slate-700'
-                                }`}
-                            >
-                                <span className="block text-[10px] font-semibold text-slate-400 uppercase">To</span>
-                                <span className="font-mono text-slate-800 dark:text-slate-100">{value.to}</span>
-                            </button>
-                        </div>
-
-                        <DayPicker
-                            rangeStart={value.from}
-                            rangeEnd={value.to}
-                            selected={activeField === 'from' ? value.from : value.to}
-                            onSelect={handleDaySelect}
-                        />
-                    </div>
-                </div>
-            )}
+            {popover && typeof document !== 'undefined' ? createPortal(popover, document.body) : null}
         </div>
     );
 }
