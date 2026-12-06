@@ -1,4 +1,4 @@
-use laravel::auth::Auth;
+use laravel::auth::{Auth, Authenticated};
 use laravel::db;
 use laravel::hash::{self, Password};
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, header};
@@ -143,6 +143,11 @@ pub async fn show_register(
 ) -> laravel::Result<Response> {
     stash_redirect(&request, q.redirect.as_deref());
     Ok(inertia.render("Auth/Register", props! {}).into_response())
+}
+
+#[laravel::auth::page(home)]
+pub async fn home(Authenticated(user): Authenticated<User>) -> laravel::Result<Response> {
+    Ok(see_other(post_auth_destination(user.id as i64).await?))
 }
 
 fn see_other(location: impl Into<String>) -> Response {

@@ -1,4 +1,4 @@
-use laravel::auth::Authenticate;
+use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
@@ -11,21 +11,23 @@ use crate::http::middleware::resolve_workspace;
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
 
-    route.get("/login", auth::show_login);
-    route
-        .post("/login", auth::login)
-        .middleware(Throttle::per_minute(10).bucket("auth-login"));
-    route
-        .post("/login/otp", auth::request_otp)
-        .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
-    route
-        .post("/login/otp/verify", auth::verify_otp)
-        .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
+    route.middleware(RedirectIfAuthenticated).group(|route| {
+        route.get("/login", auth::show_login);
+        route
+            .post("/login", auth::login)
+            .middleware(Throttle::per_minute(10).bucket("auth-login"));
+        route
+            .post("/login/otp", auth::request_otp)
+            .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
+        route
+            .post("/login/otp/verify", auth::verify_otp)
+            .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
+        route.get("/register", auth::show_register);
+        route
+            .post("/register", auth::register)
+            .middleware(Throttle::per_minute(10).bucket("auth-register"));
+    });
     route.post("/logout", auth::logout);
-    route.get("/register", auth::show_register);
-    route
-        .post("/register", auth::register)
-        .middleware(Throttle::per_minute(10).bucket("auth-register"));
 
     route.prefix("/auth").group(|route| {
         route
@@ -50,6 +52,7 @@ pub fn routes(route: &mut Router) {
         .middleware(Authenticate);
 
     route.middleware(Authenticate).group(|route| {
+        route.get("/home", auth::home);
         route.get("/workspaces", workspaces::index);
         route.get("/workspaces/create", workspaces::create);
         route.post("/workspaces", workspaces::store);
