@@ -534,6 +534,16 @@ async fn test_category_detail_http_404_and_comments_rbac_and_force_rls(app: Appl
         .await;
     forbidden_del.assert_status(403);
 
+    let viewer_del = app
+        .delete(format!(
+            "/w/{slug_a}/accounts/{}/comments/{owner_comment_id}",
+            acct_a.id
+        ))
+        .acting_as(&viewer)
+        .header("Accept", "application/json")
+        .await;
+    viewer_del.assert_status(403);
+
     let own_del = app
         .delete(format!("/w/{slug_a}/accounts/{}/comments/{acct_comment_id}", acct_a.id))
         .acting_as(&accountant)

@@ -313,7 +313,7 @@ pub async fn comments_destroy(
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
-    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+    user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
 
     let is_inertia = request.headers().contains_key("x-inertia");
     let ws_id = current.workspace.id;
