@@ -189,7 +189,7 @@ pub async fn store(auth: Auth<User>, input: ValidRequest<CreateAccountPayload>) 
     };
 
     if is_inertia {
-        return Ok(Redirect::to(&format!("/w/{ws_slug}/accounts")).into_response());
+        return Ok(Redirect::to(format!("/w/{ws_slug}/accounts")).into_response());
     }
 
     Ok((StatusCode::CREATED, Json(json!({ "account": account }))).into_response())
