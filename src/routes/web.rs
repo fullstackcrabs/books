@@ -111,8 +111,12 @@ pub fn routes(route: &mut Router) {
 
             route.get("/reconciliations", reconciliations::index);
             route.post("/reconciliations", reconciliations::store);
+            route
+                .post("/reconciliations/smart-upload", reconciliations::smart_upload)
+                .middleware(laravel::http::middleware::LimitBody::megabytes(22));
             route.get("/reconciliations/{id}", reconciliations::show);
             route.patch("/reconciliations/{id}", reconciliations::update);
+            route.post("/reconciliations/{id}/auto-match", reconciliations::auto_match);
             route.get(
                 "/reconciliations/{id}/statement-pages/{page}",
                 reconciliations::statement_page,

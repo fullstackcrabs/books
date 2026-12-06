@@ -105,6 +105,21 @@ pub struct ReconciliationCommentView {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReconciliationIndexStats {
+    pub statement_line_count: usize,
+    pub matched_line_count: usize,
+    pub unmatched_line_count: usize,
+    pub has_statement_document: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoMatchResult {
+    pub matched_count: usize,
+    pub skipped_count: usize,
+    pub matches: Vec<ReconciliationMatch>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconciliationDetail {
     pub reconciliation: Reconciliation,
@@ -452,12 +467,14 @@ impl ReconciliationService {
             Some(bal) => bal,
             None => {
                 let fa_id = input.financial_account_id;
+                let start = input.statement_start_date;
                 let prev: Option<Decimal> = db::query!(
                     "SELECT statement_ending_balance
                      FROM reconciliations
                      WHERE workspace_id = {workspace_id}
                        AND financial_account_id = {fa_id}
                        AND status = 'completed'
+                       AND statement_end_date < {start}
                      ORDER BY statement_end_date DESC, completed_at DESC
                      LIMIT 1"
                 )
@@ -1761,5 +1778,245 @@ impl ReconciliationService {
         .await?;
 
         Ok(deleted > 0)
+    }
+
+    pub async fn load_prior_match_history(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<crate::accounting::reconciliation_smart::PriorMatchHistory> {
+        #[derive(db::FromRow)]
+        struct PriorRow {
+            party_name: String,
+            stmt_desc: String,
+        }
+        let rows: Vec<PriorRow> = db::query!(
+            "SELECT DISTINCT lower(trim(COALESCE(p.name, ''))) AS party_name,
+                             lower(trim(sl.description)) AS stmt_desc
+             FROM reconciliation_matches rm
+             JOIN reconciliations r ON r.id = rm.reconciliation_id
+             JOIN statement_lines sl ON sl.id = rm.statement_line_id
+             JOIN journal_lines jl ON jl.id = rm.journal_line_id
+             JOIN journal_headers jh ON jh.id = jl.journal_header_id
+             LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
+             WHERE rm.workspace_id = {workspace_id}
+               AND r.status = 'completed'
+               AND r.id <> {reconciliation_id}"
+        )
+        .select_as()
+        .await?;
+
+        let mut history = crate::accounting::reconciliation_smart::PriorMatchHistory::default();
+        for row in rows {
+            let norm_desc: String = row
+                .stmt_desc
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        ' '
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let norm_party: String = row
+                .party_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        ' '
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !norm_desc.is_empty() {
+                if !norm_party.is_empty() {
+                    history.party_stmt_pairs.insert((norm_party, norm_desc));
+                } else {
+                    history.stmt_descriptions.insert(norm_desc);
+                }
+            }
+        }
+        Ok(history)
+    }
+
+    pub async fn load_reconciliation_index_stats(
+        workspace_id: Uuid,
+    ) -> laravel::Result<std::collections::HashMap<Uuid, ReconciliationIndexStats>> {
+        #[derive(db::FromRow)]
+        struct StatsRow {
+            reconciliation_id: Uuid,
+            statement_line_count: i64,
+            matched_line_count: i64,
+            unmatched_line_count: i64,
+            has_statement_document: bool,
+        }
+
+        let rows: Vec<StatsRow> = db::query!(
+            "SELECT r.id AS reconciliation_id,
+                    (SELECT COUNT(*)::bigint
+                     FROM statement_lines sl
+                     WHERE sl.workspace_id = {workspace_id}
+                       AND sl.reconciliation_id = r.id) AS statement_line_count,
+                    (SELECT COUNT(DISTINCT rm.statement_line_id)::bigint
+                     FROM reconciliation_matches rm
+                     WHERE rm.workspace_id = {workspace_id}
+                       AND rm.reconciliation_id = r.id) AS matched_line_count,
+                    (SELECT COUNT(*)::bigint
+                     FROM statement_lines sl
+                     WHERE sl.workspace_id = {workspace_id}
+                       AND sl.reconciliation_id = r.id
+                       AND sl.is_ignored = FALSE
+                       AND sl.id NOT IN (
+                           SELECT rm.statement_line_id
+                           FROM reconciliation_matches rm
+                           WHERE rm.workspace_id = {workspace_id}
+                             AND rm.reconciliation_id = r.id
+                       )) AS unmatched_line_count,
+                    (EXISTS (
+                        SELECT 1 FROM reconciliation_statement_documents d
+                        WHERE d.workspace_id = {workspace_id}
+                          AND d.reconciliation_id = r.id
+                    ) OR EXISTS (
+                        SELECT 1 FROM reconciliation_statement_pages p
+                        WHERE p.workspace_id = {workspace_id}
+                          AND p.reconciliation_id = r.id
+                    )) AS has_statement_document
+             FROM reconciliations r
+             WHERE r.workspace_id = {workspace_id}"
+        )
+        .select_as()
+        .await?;
+
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            map.insert(
+                row.reconciliation_id,
+                ReconciliationIndexStats {
+                    statement_line_count: row.statement_line_count as usize,
+                    matched_line_count: row.matched_line_count as usize,
+                    unmatched_line_count: row.unmatched_line_count as usize,
+                    has_statement_document: row.has_statement_document,
+                },
+            );
+        }
+        Ok(map)
+    }
+
+    pub async fn find_reconciliation_for_period(
+        workspace_id: Uuid,
+        financial_account_id: Uuid,
+        start_date: Date,
+        end_date: Date,
+    ) -> laravel::Result<Option<Reconciliation>> {
+        let rows: Vec<Reconciliation> = db::query!(
+            "SELECT * FROM reconciliations
+             WHERE workspace_id = {workspace_id}
+               AND financial_account_id = {financial_account_id}
+               AND status <> 'cancelled'
+               AND statement_start_date <= {end_date}
+               AND statement_end_date >= {start_date}
+             ORDER BY statement_end_date DESC
+             LIMIT 1"
+        )
+        .select_as()
+        .await?;
+        Ok(rows.into_iter().next())
+    }
+
+    pub async fn auto_match(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        reconciliation_id: Uuid,
+        explicit_pairs: Option<Vec<(Uuid, Uuid)>>,
+        min_confidence: &str,
+        ledger_lines: &[crate::accounting::reconciliation_smart::LedgerCandidate],
+    ) -> laravel::Result<AutoMatchResult> {
+        let locked: Option<Uuid> = db::query!(
+            "SELECT id FROM reconciliations
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?;
+        if locked.is_none() {
+            return Err(laravel::Error::msg("Reconciliation not found"));
+        }
+
+        let detail = Self::get_detail(workspace_id, reconciliation_id).await?;
+        if detail.reconciliation.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Auto-match can only be run on in-progress reconciliations",
+            ));
+        }
+        PeriodCloseService::assert_date_open(workspace_id, detail.reconciliation.statement_end_date).await?;
+
+        let matched_stmt_ids: HashSet<Uuid> = detail.matches.iter().map(|m| m.statement_line_id).collect();
+        let matched_journal_ids: HashSet<Uuid> = detail.matches.iter().map(|m| m.journal_line_id).collect();
+        let ignored_stmt_ids: HashSet<Uuid> = detail
+            .statement_lines
+            .iter()
+            .filter(|sl| sl.is_ignored)
+            .map(|sl| sl.id)
+            .collect();
+
+        let target_pairs: Vec<(Uuid, Uuid)> = if let Some(pairs) = explicit_pairs
+            && !pairs.is_empty()
+        {
+            pairs
+        } else {
+            let history = Self::load_prior_match_history(workspace_id, reconciliation_id).await?;
+            let suggestions = crate::accounting::reconciliation_smart::compute_match_suggestions(
+                &detail.statement_lines,
+                ledger_lines,
+                &matched_stmt_ids,
+                &matched_journal_ids,
+                &history,
+            );
+            suggestions
+                .into_iter()
+                .filter(|s| match min_confidence {
+                    "high" => s.confidence == "high",
+                    _ => s.exact_match,
+                })
+                .map(|s| (s.statement_line_id, s.journal_line_id))
+                .collect()
+        };
+
+        let mut created_matches = Vec::new();
+        let mut skipped_count = 0usize;
+        let mut used_stmt = matched_stmt_ids;
+        let mut used_journal = matched_journal_ids;
+
+        for (stmt_id, journal_id) in target_pairs {
+            if ignored_stmt_ids.contains(&stmt_id) || used_stmt.contains(&stmt_id) || used_journal.contains(&journal_id)
+            {
+                skipped_count += 1;
+                continue;
+            }
+            let created = Self::match_statement_line(
+                workspace_id,
+                actor_user_id,
+                reconciliation_id,
+                stmt_id,
+                vec![journal_id],
+            )
+            .await?;
+            used_stmt.insert(stmt_id);
+            used_journal.insert(journal_id);
+            created_matches.extend(created);
+        }
+
+        Ok(AutoMatchResult {
+            matched_count: created_matches.len(),
+            skipped_count,
+            matches: created_matches,
+        })
     }
 }
