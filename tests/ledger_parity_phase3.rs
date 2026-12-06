@@ -97,7 +97,7 @@ async fn test_ledger_phase3_csv_export_and_financial_package_zip(app: Applicatio
                 entry_date: dt("2026-12-05"),
                 transaction_type: TransactionKind::PayIn,
                 description: "=FORMULA_TEST, Client Payment".to_string(),
-                reference: Some("OR-2026-001".to_string()),
+                reference: Some("  =REF_FORMULA".to_string()),
                 party_id: None,
                 currency_code: "PHP".to_string(),
                 exchange_rate: None,
@@ -151,6 +151,10 @@ async fn test_ledger_phase3_csv_export_and_financial_package_zip(app: Applicatio
         csv_text.contains("\"'=FORMULA_TEST, Client Payment\""),
         "leading '=' must be formula-neutralized and comma-quoted: {csv_text}"
     );
+    assert!(
+        csv_text.contains("'  =REF_FORMULA"),
+        "leading whitespace before '=' must be formula-neutralized: {csv_text}"
+    );
 
     // 2. Viewer can download Financial Package ZIP containing all 5 exact-decimal CSVs
     let zip_resp = app
@@ -170,17 +174,66 @@ async fn test_ledger_phase3_csv_export_and_financial_package_zip(app: Applicatio
     let zip_lossy = zip_resp.text();
     assert!(
         zip_lossy.as_bytes().starts_with(b"PK\x03\x04"),
-        "response must be a valid ZIP"
+        "HTTP response must be a valid ZIP"
     );
-    for expected in [
+
+    // Parse exact raw ZIP bytes from LedgerTransferService and verify exact decimals in each CSV entry
+    let raw_zip: Vec<u8> = with_workspace_context(ws_id, Some(viewer_id), WorkspaceRole::Viewer, async move |_ctx| {
+        let accounts: Vec<app::models::Account> =
+            db::query!("SELECT * FROM accounts WHERE workspace_id = {ws_id} ORDER BY account_number ASC")
+                .select_as()
+                .await?;
+        let lctx = app::accounting::LedgerReadContext {
+            workspace_id: ws_id,
+            functional_currency: "PHP",
+            timezone: "Asia/Manila",
+            accounts: &accounts,
+            parties: &[],
+            dimensions: &[],
+        };
+        app::accounting::LedgerTransferService::build_financial_package_zip(
+            &lctx,
+            &app::accounting::FinancialPackageRequest {
+                date_from: "2026-12-01".to_string(),
+                date_to: "2026-12-31".to_string(),
+                include_transaction_list: true,
+                include_trial_balance: true,
+                include_profit_loss: true,
+                include_balance_sheet: true,
+                include_cash_flow: true,
+            },
+        )
+        .await
+    })
+    .await
+    .expect("build financial package ZIP");
+    let mut entries = std::collections::HashMap::<String, String>::new();
+    let mut i = 0usize;
+    while i + 30 <= raw_zip.len() && &raw_zip[i..i + 4] == b"PK\x03\x04" {
+        let comp_size = u32::from_le_bytes(raw_zip[i + 18..i + 22].try_into().unwrap()) as usize;
+        let name_len = u16::from_le_bytes(raw_zip[i + 26..i + 28].try_into().unwrap()) as usize;
+        let extra_len = u16::from_le_bytes(raw_zip[i + 28..i + 30].try_into().unwrap()) as usize;
+        let name_start = i + 30;
+        let data_start = name_start + name_len + extra_len;
+        let name = String::from_utf8(raw_zip[name_start..name_start + name_len].to_vec()).expect("utf8 name");
+        let data = String::from_utf8(raw_zip[data_start..data_start + comp_size].to_vec()).expect("utf8 csv");
+        entries.insert(name, data);
+        i = data_start + comp_size;
+    }
+    for csv_name in [
         "transaction-list.csv",
         "trial-balance.csv",
         "profit-loss.csv",
         "balance-sheet.csv",
         "cash-flow.csv",
-        "12500.50",
     ] {
-        assert!(zip_lossy.contains(expected), "ZIP archive must contain {expected}");
+        let content = entries
+            .get(csv_name)
+            .unwrap_or_else(|| panic!("ZIP missing {csv_name}"));
+        assert!(
+            content.contains("12500.50"),
+            "{csv_name} must contain exact decimal 12500.50, got:\n{content}"
+        );
     }
 
     // 3. All-false package request rejected with 422
@@ -220,27 +273,42 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     let rev_id = find_account_id(ws_id, owner_id, "40100").await;
     let other_bank_id = find_account_id(other_ws_id, owner_id, "10200").await;
 
-    let loc_id: Uuid = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
-        let dept_id = str::uuid();
-        let loc_id = str::uuid();
-        db::query!(
-            "INSERT INTO dimensions (id, workspace_id, code, name, dimension_type)
+    let (loc_id, party_a_id, party_b_id): (Uuid, Uuid, Uuid) =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let dept_id = str::uuid();
+            let loc_id = str::uuid();
+            let party_a = str::uuid();
+            let party_b = str::uuid();
+            db::query!(
+                "INSERT INTO dimensions (id, workspace_id, code, name, dimension_type)
                  VALUES ({dept_id}, {ws_id}, 'OPS', 'Operations', 'department')"
-        )
-        .statement()
-        .await?;
-        db::query!(
-            "INSERT INTO dimensions (id, workspace_id, code, name, dimension_type)
+            )
+            .statement()
+            .await?;
+            db::query!(
+                "INSERT INTO dimensions (id, workspace_id, code, name, dimension_type)
                  VALUES ({loc_id}, {ws_id}, 'MKT', 'Makati HQ', 'location')"
-        )
-        .statement()
-        .await?;
+            )
+            .statement()
+            .await?;
+            db::query!(
+                "INSERT INTO parties (id, workspace_id, name, party_type)
+                 VALUES ({party_a}, {ws_id}, 'Alpha Vendor', 'vendor')"
+            )
+            .statement()
+            .await?;
+            db::query!(
+                "INSERT INTO parties (id, workspace_id, name, party_type)
+                 VALUES ({party_b}, {ws_id}, 'Beta Customer', 'customer')"
+            )
+            .statement()
+            .await?;
 
-        PeriodCloseService::close_period(ws_id, dt("2026-10-31"), owner_id).await?;
-        Ok(loc_id)
-    })
-    .await
-    .expect("seed dimensions & period close");
+            PeriodCloseService::close_period(ws_id, dt("2026-10-31"), owner_id).await?;
+            Ok((loc_id, party_a, party_b))
+        })
+        .await
+        .expect("seed dimensions, parties & period close");
 
     // 1. Viewer blocked (403) on bank & journal imports
     let v_bank = app
@@ -371,13 +439,49 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     assert_eq!(import_count, 2);
     assert_eq!(loc_lines, 2);
 
-    // 6. Journal CSV validate & commit: groups by reference_number, rejects unbalanced, imports balanced
+    // 5b. Re-committing the exact same bank CSV is idempotent (no duplicate journals)
+    let bank_recommit = app
+        .post("/w/ledger-p3-import/transactions/import/bank/commit")
+        .acting_as(&owner)
+        .json(json!({
+            "bank_account_id": bank_id,
+            "default_category_id": exp_id,
+            "date_format": "YYYY-MM-DD",
+            "positive_is_inflow": true,
+            "post": true,
+            "rows": bank_rows
+        }))
+        .await;
+    bank_recommit.assert_status(200);
+    let bank_recommit_body: Value = bank_recommit.json();
+    assert_eq!(
+        bank_recommit_body["results"][0]["entry_number"],
+        commit_body["results"][0]["entry_number"]
+    );
+    let import_count_after: i64 =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let ic: i64 = db::query!(
+                "SELECT COUNT(*) FROM journal_headers
+                 WHERE workspace_id = {ws_id} AND source = 'import' AND status = 'posted'"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            Ok(ic)
+        })
+        .await
+        .expect("recount bank imports");
+    assert_eq!(import_count_after, 2, "bank re-commit must not create duplicates");
+
+    // 6. Journal CSV validate & commit: groups by reference_number, rejects unbalanced & closed periods,
+    // preserves per-line party_id, enforces RBAC for post=true, and is idempotent on re-commit
     let j_rows = json!([
         {
             "row": 1,
             "reference_number": "JV-BAL-01",
             "date": "12/04/2026",
             "category_number": "60100",
+            "party": "Alpha Vendor",
             "department": "Operations",
             "location": "Makati HQ",
             "debit": "3,400.00",
@@ -389,6 +493,7 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
             "reference_number": "JV-BAL-01",
             "date": "12/04/2026",
             "category_number": "10200",
+            "party": "Beta Customer",
             "debit": "0",
             "credit": "3,400.00",
             "memo": "Accrued expense"
@@ -408,6 +513,22 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
             "category_number": "10200",
             "debit": "0",
             "credit": "90.00"
+        },
+        {
+            "row": 5,
+            "reference_number": "JV-CLOSED-03",
+            "date": "10/15/2026",
+            "category_number": "60100",
+            "debit": "50.00",
+            "credit": "0"
+        },
+        {
+            "row": 6,
+            "reference_number": "JV-CLOSED-03",
+            "date": "10/15/2026",
+            "category_number": "10200",
+            "debit": "0",
+            "credit": "50.00"
         }
     ]);
 
@@ -422,12 +543,24 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     j_val.assert_status(200);
     let j_val_body: Value = j_val.json();
     assert_eq!(j_val_body["valid_count"], 1);
-    assert_eq!(j_val_body["invalid_count"], 1);
+    assert_eq!(j_val_body["invalid_count"], 2);
     assert_eq!(j_val_body["groups"][0]["valid"], true);
     assert_eq!(j_val_body["groups"][0]["entry_date"], "2026-12-04");
     assert_eq!(j_val_body["groups"][1]["valid"], false);
+    assert_eq!(j_val_body["groups"][2]["valid"], false);
 
-    // Bookkeeper commits as draft (post=false)
+    // Bookkeeper cannot commit journals with post=true (403)
+    app.post("/w/ledger-p3-import/transactions/import/journals/commit")
+        .acting_as(&bookkeeper)
+        .json(json!({
+            "date_format": "MM/DD/YYYY",
+            "post": true,
+            "rows": j_rows
+        }))
+        .await
+        .assert_status(403);
+
+    // Bookkeeper commits as draft (post=false); closed-period and unbalanced groups fail
     let j_commit = app
         .post("/w/ledger-p3-import/transactions/import/journals/commit")
         .acting_as(&bookkeeper)
@@ -440,8 +573,57 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     j_commit.assert_status(200);
     let j_commit_body: Value = j_commit.json();
     assert_eq!(j_commit_body["imported"], 1);
-    assert_eq!(j_commit_body["failed"], 1);
-    assert_eq!(j_commit_body["total"], 2);
+    assert_eq!(j_commit_body["failed"], 2);
+    assert_eq!(j_commit_body["total"], 3);
     assert_eq!(j_commit_body["results"][0]["success"], true);
     assert_eq!(j_commit_body["results"][1]["success"], false);
+    assert_eq!(j_commit_body["results"][2]["success"], false);
+
+    // Verify per-line party_id preserved independently
+    let line_parties: Vec<Option<Uuid>> =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let rows: Vec<(Option<Uuid>,)> = db::query!(
+                "SELECT jl.party_id
+                 FROM journal_lines jl
+                 JOIN journal_headers jh ON jh.id = jl.journal_header_id
+                 WHERE jh.workspace_id = {ws_id} AND jh.reference = 'JV-BAL-01'
+                 ORDER BY jl.line_number ASC"
+            )
+            .select_as()
+            .await?;
+            Ok(rows.into_iter().map(|(p,)| p).collect())
+        })
+        .await
+        .expect("check per-line parties");
+    assert_eq!(line_parties, vec![Some(party_a_id), Some(party_b_id)]);
+
+    // Re-committing the exact same journal CSV is idempotent (no duplicate draft)
+    let j_recommit = app
+        .post("/w/ledger-p3-import/transactions/import/journals/commit")
+        .acting_as(&bookkeeper)
+        .json(json!({
+            "date_format": "MM/DD/YYYY",
+            "post": false,
+            "rows": j_rows
+        }))
+        .await;
+    j_recommit.assert_status(200);
+    let j_recommit_body: Value = j_recommit.json();
+    assert_eq!(
+        j_recommit_body["results"][0]["entry_number"],
+        j_commit_body["results"][0]["entry_number"]
+    );
+    let j_draft_count: i64 = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        let cnt: i64 = db::query!(
+            "SELECT COUNT(*) FROM journal_headers
+                 WHERE workspace_id = {ws_id} AND reference = 'JV-BAL-01'"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        Ok(cnt)
+    })
+    .await
+    .expect("recount journal drafts");
+    assert_eq!(j_draft_count, 1, "journal re-commit must not create duplicates");
 }

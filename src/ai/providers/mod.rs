@@ -8,7 +8,7 @@ use laravel::prelude::*;
 
 use crate::ai::errors::AiError;
 use crate::ai::request::AiRequest;
-use crate::http::outbound::{validate_outbound_url, verify_outbound_target};
+use crate::http::outbound::{ParsedOutboundUrl, pin_to_checked_addrs, validate_outbound_url, verify_outbound_target};
 use crate::models::{AiCapability, AiProviderKind};
 
 /// Everything an adapter needs for one call. The key is decrypted by the caller just before the call.
@@ -36,7 +36,6 @@ pub struct ProviderModel {
 }
 
 pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Result<ProviderReply, AiError> {
-    guard_base_url(target).await?;
     match target.kind {
         AiProviderKind::OpenAi | AiProviderKind::OpenAiCompatible => openai::complete(target, request).await,
         AiProviderKind::Anthropic => anthropic::complete(target, request).await,
@@ -46,7 +45,6 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
 }
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
-    guard_base_url(target).await?;
     match target.kind {
         AiProviderKind::OpenAi | AiProviderKind::OpenAiCompatible => openai::list_models(target).await,
         AiProviderKind::Anthropic => anthropic::list_models(target).await,
@@ -56,9 +54,9 @@ pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderMode
 }
 
 /// User-supplied base URLs are re-checked on every call so a DNS change cannot point them inward.
-async fn guard_base_url(target: &ProviderTarget<'_>) -> Result<(), AiError> {
+async fn guard_base_url(target: &ProviderTarget<'_>) -> Result<Option<ParsedOutboundUrl>, AiError> {
     if !target.kind.requires_base_url() {
-        return Ok(());
+        return Ok(None);
     }
     let env = &laravel::config().app.env;
     let allow_local = env.is_local();
@@ -67,7 +65,7 @@ async fn guard_base_url(target: &ProviderTarget<'_>) -> Result<(), AiError> {
     } else {
         verify_outbound_target(target.base_url, allow_local).await
     };
-    checked.map(|_| ()).map_err(|err| AiError::BlockedUrl(err.to_string()))
+    checked.map(Some).map_err(|err| AiError::BlockedUrl(err.to_string()))
 }
 
 pub(crate) fn endpoint(target: &ProviderTarget<'_>, path: &str) -> String {
@@ -80,7 +78,15 @@ pub(crate) fn endpoint(target: &ProviderTarget<'_>, path: &str) -> String {
 
 /// Sends with retries on connection failures, 429 and 5xx (honouring `Retry-After`), and maps any
 /// failure to an `AiError` without echoing the response body, which may contain the key.
-pub(crate) async fn send(request: PendingRequest, timeout: std::time::Duration) -> Result<Response, AiError> {
+pub(crate) async fn send(
+    target: &ProviderTarget<'_>,
+    request: PendingRequest,
+    timeout: std::time::Duration,
+) -> Result<Response, AiError> {
+    let request = match guard_base_url(target).await? {
+        Some(checked) => pin_to_checked_addrs(request, &checked),
+        None => request,
+    };
     let response = request
         .timeout(timeout)
         .retry(3, Backoff::exponential(250.milliseconds()))

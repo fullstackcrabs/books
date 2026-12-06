@@ -4,20 +4,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AccountGroupedList from '@/components/ledger/AccountGroupedList';
 import AccountSidebar, { buildAccountTree } from '@/components/ledger/AccountSidebar';
 import AccountSummaryCard from '@/components/ledger/AccountSummaryCard';
+import BatchActionBar, { type BatchUpdatePayload } from '@/components/ledger/BatchActionBar';
 import DateRangeNavigator from '@/components/ledger/DateRangeNavigator';
+import InlineEditBar from '@/components/ledger/InlineEditBar';
 import LedgerFilters, {
     type FilterOption,
     type LedgerMatchedStatus,
     type LedgerSourceType,
 } from '@/components/ledger/LedgerFilters';
 import LedgerHeader from '@/components/ledger/LedgerHeader';
-import LedgerRow, { LedgerColumnHeader } from '@/components/ledger/LedgerRow';
+import LedgerRow, {
+    type InlineRowEdit,
+    LedgerColumnHeader,
+    type LedgerInlinePickerOptions,
+} from '@/components/ledger/LedgerRow';
 import LedgerSearchBar, { type FilterChip } from '@/components/ledger/LedgerSearchBar';
+import MatchConfirmModal, { type MatchPreviewResult } from '@/components/ledger/MatchConfirmModal';
+import { ConfirmModal } from '@/components/shared/ConfirmModal';
 import { ManageCloseModal } from '@/components/shared/ManageCloseModal';
 import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import { useSidebar } from '@/components/SidebarContext';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
+import { getCsrfHeaders } from '@/lib/csrf';
 import { formatMoney } from '@/lib/money';
 import type {
     AccountItem,
@@ -29,7 +38,7 @@ import type {
     PartyItem,
     SharedProps,
 } from '@/types/books';
-import { canClosePeriod, canDraftJournals, workspacePath } from '@/types/books';
+import { canClosePeriod, canDraftJournals, canPostJournals, workspacePath } from '@/types/books';
 
 const SCALE_8 = 100_000_000n;
 
@@ -390,6 +399,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
     const canCreate = props.can_draft ?? props.can_create ?? canDraftJournals(role);
     const canEdit = props.can_draft ?? props.can_edit ?? canDraftJournals(role);
+    const canPost = props.can_post ?? canPostJournals(role);
     const canManageClose = props.can_close_period ?? props.can_manage_close ?? canClosePeriod(role);
     const closedThroughDate = props.closed_through_date ?? workspace?.closed_through ?? null;
 
@@ -665,6 +675,432 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         [locations],
     );
 
+    // Phase 2: Edit mode state (inline edits, row selection, batch actions, match modal)
+    const [checkedRowIds, setCheckedRowIds] = useState<Set<string>>(() => new Set());
+    const [pendingEdits, setPendingEdits] = useState<
+        Record<string, InlineRowEdit & { rowId: string; line_account_id?: string }>
+    >({});
+    const [isApplyingBatch, setIsApplyingBatch] = useState(false);
+    const [isDeletingBatch, setIsDeletingBatch] = useState(false);
+    const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+    const [matchPair, setMatchPair] = useState<[LedgerRowData, LedgerRowData] | null>(null);
+    const [isPreviewingMatch, setIsPreviewingMatch] = useState(false);
+    const [isMergingMatch, setIsMergingMatch] = useState(false);
+    const [actionBanner, setActionBanner] = useState<{
+        tone: 'success' | 'warning' | 'error';
+        message: string;
+        details?: string[];
+    } | null>(null);
+
+    const handleModeChange = useCallback((nextMode: 'view' | 'edit') => {
+        setPageMode(nextMode);
+        if (nextMode === 'view') {
+            setCheckedRowIds(new Set());
+            setPendingEdits({});
+        }
+    }, []);
+
+    useEffect(() => {
+        setCheckedRowIds(new Set());
+        setPendingEdits({});
+    }, [selectedAccountId, dateFrom, dateTo]);
+
+    const pickerOptions = useMemo<LedgerInlinePickerOptions>(
+        () => ({
+            partyOptions: partyOptions.map((p) => ({ value: p.id, label: p.label })),
+            categoryOptions: accounts
+                .filter((a) => a.is_active)
+                .map((a) => ({
+                    value: a.id,
+                    label: a.account_number ? `${a.account_number} · ${a.name}` : a.name,
+                    group: a.account_type,
+                })),
+            departmentOptions: departmentOptions.map((d) => ({ value: d.id, label: d.label })),
+            locationOptions: locationOptions.map((l) => ({ value: l.id, label: l.label })),
+        }),
+        [partyOptions, accounts, departmentOptions, locationOptions],
+    );
+
+    const isRowLockedForEdit = useCallback(
+        (row: LedgerRowData): { locked: boolean; reason?: string } => {
+            if (row.status === 'void' || row.status === 'voided') {
+                return { locked: true, reason: 'Voided journal cannot be edited' };
+            }
+            if (row.status === 'posted' && !canPost) {
+                return { locked: true, reason: 'Requires post_journals permission to edit posted journals' };
+            }
+            if (closedThroughDate && row.entry_date <= closedThroughDate) {
+                return { locked: true, reason: `Period closed through ${closedThroughDate}` };
+            }
+            return { locked: false };
+        },
+        [closedThroughDate, canPost],
+    );
+
+    const visibleRowsById = useMemo(() => {
+        const map = new Map<string, LedgerRowData>();
+        if (selectedAccountId !== null) {
+            for (const row of serverRows) {
+                if (!map.has(row.id)) map.set(row.id, row);
+            }
+        } else {
+            for (const g of mergedGroups) {
+                for (const row of g.transactions) {
+                    if (!map.has(row.id)) map.set(row.id, row);
+                }
+            }
+        }
+        return map;
+    }, [selectedAccountId, serverRows, mergedGroups]);
+
+    const checkedTransactions = useMemo<LedgerRowData[]>(() => {
+        const list: LedgerRowData[] = [];
+        for (const id of checkedRowIds) {
+            const row = visibleRowsById.get(id);
+            if (row) list.push(row);
+        }
+        return list;
+    }, [checkedRowIds, visibleRowsById]);
+
+    const singleAccountEditableIds = useMemo(() => {
+        if (selectedAccountId === null) return [];
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        for (const row of serverRows) {
+            if (seen.has(row.id)) continue;
+            if (!isRowLockedForEdit(row).locked) {
+                seen.add(row.id);
+                ids.push(row.id);
+            }
+        }
+        return ids;
+    }, [selectedAccountId, serverRows, isRowLockedForEdit]);
+
+    const handleToggleCheckRow = useCallback((rowId: string) => {
+        setCheckedRowIds((prev) => {
+            const next = new Set(prev);
+            if (next.has(rowId)) next.delete(rowId);
+            else next.add(rowId);
+            return next;
+        });
+    }, []);
+
+    const handleToggleCheckMany = useCallback((rowIds: string[]) => {
+        if (rowIds.length === 0) return;
+        setCheckedRowIds((prev) => {
+            const next = new Set(prev);
+            const allSelected = rowIds.every((id) => next.has(id));
+            if (allSelected) {
+                for (const id of rowIds) next.delete(id);
+            } else {
+                for (const id of rowIds) next.add(id);
+            }
+            return next;
+        });
+    }, []);
+
+    const handleInlineChange = useCallback((rowId: string, lineAccountId: string, patch: Partial<InlineRowEdit>) => {
+        const editKey = `${rowId}::${lineAccountId}`;
+        setPendingEdits((prev) => ({
+            ...prev,
+            [editKey]: {
+                ...prev[editKey],
+                ...patch,
+                rowId,
+                line_account_id: lineAccountId,
+            },
+        }));
+    }, []);
+
+    const pendingEditCount = useMemo(() => Object.keys(pendingEdits).length, [pendingEdits]);
+
+    const handleApplyInlineEdits = useCallback(async () => {
+        if (!slug || pendingEditCount === 0 || isApplyingBatch) return;
+        setIsApplyingBatch(true);
+        setActionBanner(null);
+        let totalUpdated = 0;
+        const errors: string[] = [];
+        const remaining: Record<string, InlineRowEdit & { rowId: string; line_account_id?: string }> = {};
+
+        try {
+            // Apply dimension-only line edits before party/category reclassifications or amendments on the same journal
+            const orderedEntries = Object.entries(pendingEdits).sort(([, a], [, b]) => {
+                const aAmends = a.party_id !== undefined || a.account_id !== undefined ? 1 : 0;
+                const bAmends = b.party_id !== undefined || b.account_id !== undefined ? 1 : 0;
+                return aAmends - bAmends;
+            });
+            for (const [editKey, edit] of orderedEntries) {
+                const updates: BatchUpdatePayload = {};
+                if (edit.party_id !== undefined) updates.party_id = edit.party_id;
+                if (edit.account_id !== undefined) updates.account_id = edit.account_id;
+                if (edit.department_id !== undefined) updates.department_id = edit.department_id;
+                if (edit.location_id !== undefined) updates.location_id = edit.location_id;
+
+                if (Object.keys(updates).length === 0) continue;
+
+                const body: Record<string, unknown> = {
+                    ids: [edit.rowId],
+                    updates,
+                };
+                if (edit.line_account_id) {
+                    body.line_account_id = edit.line_account_id;
+                }
+
+                const res = await fetch(workspacePath(slug, '/transactions/batch'), {
+                    method: 'PATCH',
+                    headers: getCsrfHeaders(),
+                    body: JSON.stringify(body),
+                });
+                if (!res.ok) {
+                    const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                    errors.push(errBody?.message || errBody?.error || `Failed to update transaction (${res.status})`);
+                    remaining[editKey] = edit;
+                    continue;
+                }
+                const data = (await res.json()) as {
+                    updated_count: number;
+                    skipped_ids?: string[];
+                    errors?: Array<{ id: string; message: string }>;
+                };
+                totalUpdated += data.updated_count ?? 0;
+                if (data.errors && data.errors.length > 0) {
+                    for (const e of data.errors) errors.push(e.message);
+                    remaining[editKey] = edit;
+                }
+            }
+
+            setPendingEdits(remaining);
+            if (errors.length > 0 && totalUpdated > 0) {
+                setActionBanner({
+                    tone: 'warning',
+                    message: `Updated ${totalUpdated} transaction${totalUpdated !== 1 ? 's' : ''}; ${errors.length} could not be updated.`,
+                    details: errors.slice(0, 5),
+                });
+            } else if (errors.length > 0) {
+                setActionBanner({
+                    tone: 'error',
+                    message: errors[0],
+                    details: errors.slice(1, 5),
+                });
+            } else if (totalUpdated > 0) {
+                setActionBanner({
+                    tone: 'success',
+                    message: `Updated ${totalUpdated} transaction${totalUpdated !== 1 ? 's' : ''}.`,
+                });
+            }
+
+            if (totalUpdated > 0) {
+                router.reload();
+            }
+        } catch (err) {
+            setActionBanner({
+                tone: 'error',
+                message: err instanceof Error ? err.message : 'Failed to apply inline edits.',
+            });
+        } finally {
+            setIsApplyingBatch(false);
+        }
+    }, [slug, pendingEditCount, pendingEdits, isApplyingBatch]);
+
+    const handleBatchApply = useCallback(
+        async (updates: BatchUpdatePayload) => {
+            const visibleIds = checkedTransactions.map((r) => r.id);
+            if (!slug || visibleIds.length === 0 || isApplyingBatch) return;
+            setIsApplyingBatch(true);
+            setActionBanner(null);
+            try {
+                const body: Record<string, unknown> = {
+                    ids: visibleIds,
+                    updates,
+                };
+                if (selectedAccountId) {
+                    body.line_account_id = selectedAccountId;
+                }
+                const res = await fetch(workspacePath(slug, '/transactions/batch'), {
+                    method: 'PATCH',
+                    headers: getCsrfHeaders(),
+                    body: JSON.stringify(body),
+                });
+                if (!res.ok) {
+                    const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                    setActionBanner({
+                        tone: 'error',
+                        message: errBody?.message || errBody?.error || `Batch update failed (${res.status}).`,
+                    });
+                    return;
+                }
+                const data = (await res.json()) as {
+                    updated_count: number;
+                    skipped_ids?: string[];
+                    errors?: Array<{ id: string; message: string }>;
+                };
+                const errMsgs = (data.errors ?? []).map((e) => e.message);
+                if (data.updated_count > 0 && errMsgs.length > 0) {
+                    setActionBanner({
+                        tone: 'warning',
+                        message: `Updated ${data.updated_count} transaction${data.updated_count !== 1 ? 's' : ''}; ${errMsgs.length} skipped.`,
+                        details: errMsgs.slice(0, 5),
+                    });
+                } else if (errMsgs.length > 0) {
+                    setActionBanner({
+                        tone: 'error',
+                        message: errMsgs[0],
+                        details: errMsgs.slice(1, 5),
+                    });
+                } else {
+                    setActionBanner({
+                        tone: 'success',
+                        message: `Updated ${data.updated_count} transaction${data.updated_count !== 1 ? 's' : ''}.`,
+                    });
+                }
+                setCheckedRowIds(new Set());
+                if (data.updated_count > 0) {
+                    router.reload();
+                }
+            } catch (err) {
+                setActionBanner({
+                    tone: 'error',
+                    message: err instanceof Error ? err.message : 'Batch update failed.',
+                });
+            } finally {
+                setIsApplyingBatch(false);
+            }
+        },
+        [slug, checkedTransactions, selectedAccountId, isApplyingBatch],
+    );
+
+    const handleBatchDeleteConfirm = useCallback(async () => {
+        const visibleIds = checkedTransactions.map((r) => r.id);
+        if (!slug || visibleIds.length === 0 || isDeletingBatch) return;
+        setIsDeletingBatch(true);
+        setActionBanner(null);
+        try {
+            const res = await fetch(workspacePath(slug, '/transactions/batch'), {
+                method: 'DELETE',
+                headers: getCsrfHeaders(),
+                body: JSON.stringify({ ids: visibleIds }),
+            });
+            if (!res.ok) {
+                const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                setActionBanner({
+                    tone: 'error',
+                    message: errBody?.message || errBody?.error || `Batch delete failed (${res.status}).`,
+                });
+                return;
+            }
+            const data = (await res.json()) as {
+                deleted_count: number;
+                skipped_ids?: string[];
+                errors?: Array<{ id: string; message: string }>;
+            };
+            const errMsgs = (data.errors ?? []).map((e) => e.message);
+            if (data.deleted_count > 0 && errMsgs.length > 0) {
+                setActionBanner({
+                    tone: 'warning',
+                    message: `Deleted ${data.deleted_count} draft transaction${data.deleted_count !== 1 ? 's' : ''}; ${errMsgs.length} skipped.`,
+                    details: errMsgs.slice(0, 5),
+                });
+            } else if (errMsgs.length > 0) {
+                setActionBanner({
+                    tone: 'error',
+                    message: errMsgs[0],
+                    details: errMsgs.slice(1, 5),
+                });
+            } else {
+                setActionBanner({
+                    tone: 'success',
+                    message: `Deleted ${data.deleted_count} draft transaction${data.deleted_count !== 1 ? 's' : ''}.`,
+                });
+            }
+            setDeleteConfirmOpen(false);
+            setCheckedRowIds(new Set());
+            if (data.deleted_count > 0) {
+                router.reload();
+            }
+        } catch (err) {
+            setActionBanner({
+                tone: 'error',
+                message: err instanceof Error ? err.message : 'Batch delete failed.',
+            });
+        } finally {
+            setIsDeletingBatch(false);
+        }
+    }, [slug, checkedTransactions, isDeletingBatch]);
+
+    const handleMatchPreview = useCallback(
+        async (canonicalId: string, duplicateId: string): Promise<MatchPreviewResult> => {
+            if (!slug) {
+                throw new Error('Workspace context unavailable.');
+            }
+            setIsPreviewingMatch(true);
+            try {
+                const res = await fetch(workspacePath(slug, '/transactions/match/preview'), {
+                    method: 'POST',
+                    headers: getCsrfHeaders(),
+                    body: JSON.stringify({
+                        canonical_transaction_id: canonicalId,
+                        duplicate_transaction_id: duplicateId,
+                    }),
+                });
+                if (!res.ok) {
+                    const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                    throw new Error(errBody?.message || errBody?.error || `Preview failed (${res.status})`);
+                }
+                return (await res.json()) as MatchPreviewResult;
+            } finally {
+                setIsPreviewingMatch(false);
+            }
+        },
+        [slug],
+    );
+
+    const handleMatchConfirm = useCallback(
+        async (canonicalId: string, duplicateId: string, reason: string) => {
+            if (!slug || isMergingMatch) return;
+            setIsMergingMatch(true);
+            setActionBanner(null);
+            try {
+                const idempotencyKey =
+                    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                        ? crypto.randomUUID()
+                        : `match-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+                const res = await fetch(workspacePath(slug, '/transactions/match'), {
+                    method: 'POST',
+                    headers: getCsrfHeaders(),
+                    body: JSON.stringify({
+                        canonical_transaction_id: canonicalId,
+                        duplicate_transaction_id: duplicateId,
+                        reason,
+                        idempotency_key: idempotencyKey,
+                    }),
+                });
+                if (!res.ok) {
+                    const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                    setActionBanner({
+                        tone: 'error',
+                        message: errBody?.message || errBody?.error || `Match merge failed (${res.status}).`,
+                    });
+                    return;
+                }
+                setMatchPair(null);
+                setCheckedRowIds(new Set());
+                setActionBanner({
+                    tone: 'success',
+                    message: 'Matched and merged duplicate transaction.',
+                });
+                router.reload();
+            } catch (err) {
+                setActionBanner({
+                    tone: 'error',
+                    message: err instanceof Error ? err.message : 'Match merge failed.',
+                });
+            } finally {
+                setIsMergingMatch(false);
+            }
+        },
+        [slug, isMergingMatch],
+    );
+
     const filterChips = useMemo<FilterChip[]>(() => {
         const chips: FilterChip[] = [];
         for (const t of typeFilter) {
@@ -817,16 +1253,43 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         <>
             <Head title="Ledger" />
 
-            <div className="flex h-[calc(100vh-1rem)] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs dark:border-slate-700 dark:bg-slate-900">
+            <div className="relative flex h-[calc(100vh-1rem)] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs dark:border-slate-700 dark:bg-slate-900">
                 <LedgerHeader
                     mode={pageMode}
-                    onModeChange={setPageMode}
+                    onModeChange={handleModeChange}
                     canEdit={canEdit}
                     onMaximize={toggleAppSidebar}
                     isMaximized={appSidebarCollapsed}
                     panelOpen={panelOpen}
                     onTogglePanel={handleTogglePanel}
                 />
+
+                {pageMode === 'edit' && checkedTransactions.length > 0 && (
+                    <BatchActionBar
+                        selectedRows={checkedTransactions}
+                        currency={currency}
+                        closedThroughDate={closedThroughDate}
+                        parties={parties}
+                        accounts={accounts}
+                        departments={departments}
+                        locations={locations}
+                        isApplying={isApplyingBatch}
+                        isDeleting={isDeletingBatch}
+                        onClear={() => setCheckedRowIds(new Set())}
+                        onApply={handleBatchApply}
+                        onDelete={() => setDeleteConfirmOpen(true)}
+                        onMatch={(pair) => setMatchPair(pair)}
+                    />
+                )}
+
+                {pageMode === 'edit' && checkedTransactions.length === 0 && pendingEditCount > 0 && (
+                    <InlineEditBar
+                        editCount={pendingEditCount}
+                        isApplying={isApplyingBatch}
+                        onCancel={() => setPendingEdits({})}
+                        onApply={handleApplyInlineEdits}
+                    />
+                )}
 
                 <DateRangeNavigator
                     dateFrom={dateFrom}
@@ -853,21 +1316,53 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     </div>
                 )}
 
-                {pageMode === 'edit' && (
+                {actionBanner && (
+                    <div
+                        data-testid="ledger-action-banner"
+                        className={`flex items-start justify-between gap-3 border-b px-4 py-2 text-xs ${
+                            actionBanner.tone === 'success'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/50 dark:bg-emerald-950/40 dark:text-emerald-200'
+                                : actionBanner.tone === 'warning'
+                                  ? 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/40 dark:text-amber-200'
+                                  : 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/50 dark:bg-rose-950/40 dark:text-rose-200'
+                        }`}
+                    >
+                        <div className="min-w-0">
+                            <p className="font-medium">{actionBanner.message}</p>
+                            {actionBanner.details && actionBanner.details.length > 0 && (
+                                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] opacity-90">
+                                    {actionBanner.details.map((d, i) => (
+                                        <li key={i}>{d}</li>
+                                    ))}
+                                </ul>
+                            )}
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setActionBanner(null)}
+                            aria-label="Dismiss message"
+                            className="shrink-0 cursor-pointer rounded p-0.5 opacity-70 hover:opacity-100"
+                        >
+                            <X className="h-3.5 w-3.5" />
+                        </button>
+                    </div>
+                )}
+
+                {pageMode === 'edit' && checkedTransactions.length === 0 && pendingEditCount === 0 && (
                     <div
                         data-testid="edit-mode-banner"
-                        className="flex items-center justify-between border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-800 dark:border-amber-800/50 dark:bg-amber-950/40 dark:text-amber-200"
+                        className="flex items-center justify-between border-b border-emerald-200 bg-emerald-50/70 px-4 py-1.5 text-xs text-emerald-900 dark:border-emerald-800/50 dark:bg-emerald-950/30 dark:text-emerald-200"
                     >
                         <span>
-                            <strong>Edit mode</strong> — inline Party/Category/Dimension editing and batch actions
-                            arrive in Phase 2.
+                            <strong>Edit mode</strong> — select rows for batch update, delete, or match, or edit Party,
+                            Category, Department, and Location inline.
                         </span>
                         <button
                             type="button"
-                            onClick={() => setPageMode('view')}
+                            onClick={() => handleModeChange('view')}
                             className="cursor-pointer font-semibold underline"
                         >
-                            Return to View
+                            Done
                         </button>
                     </div>
                 )}
@@ -950,10 +1445,29 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                     onLoadMore={handleLoadMoreGroup}
                                     loadingMoreAccountId={loadingMoreAccountId}
                                     isMobile={isMobile}
+                                    editMode={pageMode === 'edit'}
+                                    canPost={canPost}
+                                    closedThroughDate={closedThroughDate}
+                                    checkedRowIds={checkedRowIds}
+                                    onToggleCheckRow={handleToggleCheckRow}
+                                    onToggleCheckMany={handleToggleCheckMany}
+                                    pendingEdits={pendingEdits}
+                                    onInlineChange={handleInlineChange}
+                                    pickerOptions={pickerOptions}
                                 />
                             ) : (
                                 <div className="overflow-x-auto">
-                                    {!isMobile && <LedgerColumnHeader showBalance />}
+                                    {!isMobile && (
+                                        <LedgerColumnHeader
+                                            showBalance
+                                            editMode={pageMode === 'edit'}
+                                            allChecked={
+                                                singleAccountEditableIds.length > 0 &&
+                                                singleAccountEditableIds.every((id) => checkedRowIds.has(id))
+                                            }
+                                            onToggleAll={() => handleToggleCheckMany(singleAccountEditableIds)}
+                                        />
+                                    )}
                                     {openingBalance !== null && (
                                         <div
                                             data-testid="opening-balance-row"
@@ -979,17 +1493,35 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                             </button>
                                         </div>
                                     ) : (
-                                        serverRows.map((row) => (
-                                            <LedgerRow
-                                                key={row.line_id ?? `${selectedAccountId}-${row.id}`}
-                                                row={row}
-                                                currency={currency}
-                                                isSelected={selectedRowId === row.id}
-                                                showBalance
-                                                onClick={() => handleOpenRow(row.id)}
-                                                mobile={isMobile}
-                                            />
-                                        ))
+                                        serverRows.map((row) => {
+                                            const lock = isRowLockedForEdit(row);
+                                            return (
+                                                <LedgerRow
+                                                    key={row.line_id ?? `${selectedAccountId}-${row.id}`}
+                                                    row={row}
+                                                    currency={currency}
+                                                    isSelected={selectedRowId === row.id}
+                                                    showBalance
+                                                    onClick={() => handleOpenRow(row.id)}
+                                                    mobile={isMobile}
+                                                    editMode={pageMode === 'edit'}
+                                                    isChecked={checkedRowIds.has(row.id)}
+                                                    onToggleCheck={
+                                                        lock.locked ? undefined : () => handleToggleCheckRow(row.id)
+                                                    }
+                                                    isLocked={lock.locked}
+                                                    lockReason={lock.reason}
+                                                    pendingEdit={pendingEdits[`${row.id}::${selectedAccountId}`]}
+                                                    onInlineChange={
+                                                        lock.locked
+                                                            ? undefined
+                                                            : (patch) =>
+                                                                  handleInlineChange(row.id, selectedAccountId, patch)
+                                                    }
+                                                    pickerOptions={pickerOptions}
+                                                />
+                                            );
+                                        })
                                     )}
                                 </div>
                             )}
@@ -1038,6 +1570,34 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
             {canManageClose && slug && (
                 <ManageCloseModal open={closeModalOpen} onClose={() => setCloseModalOpen(false)} />
+            )}
+
+            <ConfirmModal
+                open={deleteConfirmOpen}
+                title={`Delete ${checkedTransactions.length} draft transaction${checkedTransactions.length !== 1 ? 's' : ''}?`}
+                subtitle="Only draft journals in open periods can be deleted"
+                message="The selected draft transactions will be permanently removed from the ledger."
+                confirmLabel={isDeletingBatch ? 'Deleting…' : 'Delete Drafts'}
+                onConfirm={handleBatchDeleteConfirm}
+                onCancel={() => {
+                    if (!isDeletingBatch) setDeleteConfirmOpen(false);
+                }}
+                isLoading={isDeletingBatch}
+                destructive
+            />
+
+            {matchPair && (
+                <MatchConfirmModal
+                    transactions={matchPair}
+                    currency={currency}
+                    isLoading={isMergingMatch}
+                    isPreviewing={isPreviewingMatch}
+                    onPreview={handleMatchPreview}
+                    onConfirm={handleMatchConfirm}
+                    onCancel={() => {
+                        if (!isMergingMatch) setMatchPair(null);
+                    }}
+                />
             )}
         </>
     );

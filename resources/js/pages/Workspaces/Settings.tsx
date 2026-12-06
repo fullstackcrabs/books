@@ -17,11 +17,13 @@ import {
     RotateCcw,
     Settings,
     ShieldCheck,
+    Sparkles,
     Trash2,
     UserPlus,
     Users,
     Webhook,
 } from 'lucide-react';
+import { AiSettingsTab } from '@/components/settings/AiSettingsTab';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
 import { Combobox } from '@/components/ui/Combobox';
 import { Modal } from '@/components/ui/Modal';
@@ -43,7 +45,7 @@ import type {
     WorkspaceRole,
 } from '@/types/books';
 
-export type SettingsTab = 'general' | 'members' | 'mappings' | 'webhooks' | 'tokens';
+export type SettingsTab = 'general' | 'members' | 'mappings' | 'webhooks' | 'tokens' | 'ai';
 
 export interface WorkspaceSettingsProps {
     initialTab?: SettingsTab;
@@ -487,6 +489,7 @@ export default function WorkspaceSettings({
         { id: 'mappings', label: 'Category Mappings', icon: FolderGit2, count: categoryMappings.length },
         { id: 'webhooks', label: 'Webhooks', icon: Webhook, count: webhooks.length },
         ...(canManage ? [{ id: 'tokens' as const, label: 'API Tokens', icon: KeyRound, count: activeTokenCount }] : []),
+        ...(canManage ? [{ id: 'ai' as const, label: 'AI', icon: Sparkles }] : []),
     ];
 
     const roleMeta = workspace ? WORKSPACE_ROLE_META[workspace.role] : null;
@@ -1168,6 +1171,8 @@ export default function WorkspaceSettings({
                         )}
                     </section>
                 )}
+
+                {activeTab === 'ai' && canManage && slug && <AiSettingsTab slug={slug} />}
 
                 {activeTab === 'tokens' && canManage && (
                     <section className="space-y-4">

@@ -7,6 +7,7 @@ use laravel::str::Uuid;
 use laravel::time::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::accounting::{
     CreateJournalInput, JournalLineInput, JournalService, LedgerQueryFilter, LedgerReadContext, LedgerReadService,
@@ -191,17 +192,32 @@ pub struct JournalImportCommitResult {
 // CSV & ZIP helpers (zero external deps, exact decimal preservation)
 // ---------------------------------------------------------------------------
 
-/// Escape a text cell per RFC 4180 and neutralize spreadsheet formula injection.
+/// Escape a text cell per RFC 4180 and neutralize spreadsheet formula injection,
+/// including cells with leading whitespace before a formula trigger character.
 fn csv_text(raw: &str) -> String {
-    let safe = match raw.chars().next() {
-        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{raw}"),
-        _ => raw.to_string(),
+    let needs_neutralize = matches!(raw.chars().next(), Some('=' | '+' | '-' | '@' | '\t' | '\r'))
+        || matches!(raw.trim_start().chars().next(), Some('=' | '+' | '-' | '@'));
+    let safe = if needs_neutralize {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
     };
     if safe.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
         safe
     }
+}
+
+fn import_idempotency_key<T: Serialize>(prefix: &str, payload: &T) -> String {
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    format!("{prefix}:{hex}")
 }
 
 /// Emit an exact numeric decimal cell without formula-prefixing negative signs.
@@ -1011,6 +1027,7 @@ impl LedgerTransferService {
                 } else {
                     -raw_amount
                 };
+                let signed_str = signed.to_string();
                 let is_inflow = signed > Decimal::from(0);
                 let abs_amount = if is_inflow { signed } else { -signed };
 
@@ -1079,6 +1096,29 @@ impl LedgerTransferService {
                     )
                 };
 
+                let trimmed_ref = row
+                    .reference
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let idem_key = import_idempotency_key(
+                    "bank-import",
+                    &(
+                        ws_id,
+                        req.bank_account_id,
+                        row.row,
+                        entry_date.to_string(),
+                        signed_str,
+                        description,
+                        category_id,
+                        trimmed_ref.as_deref(),
+                        party_id,
+                        dept_id,
+                        loc_id,
+                    ),
+                );
+
                 let created = JournalService::create_journal(
                     ws_id,
                     functional_currency,
@@ -1087,16 +1127,11 @@ impl LedgerTransferService {
                         entry_date,
                         transaction_type: tx_type,
                         description: description.to_string(),
-                        reference: row
-                            .reference
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string),
+                        reference: trimmed_ref,
                         party_id,
                         currency_code: functional_currency.to_string(),
                         exchange_rate: None,
-                        idempotency_key: None,
+                        idempotency_key: Some(idem_key),
                         lines,
                     },
                     false,
@@ -1104,26 +1139,30 @@ impl LedgerTransferService {
                 .await
                 .map_err(|e| e.to_string())?;
 
-                let jid = created.header.id;
-                db::query!("UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}")
-                    .statement()
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                if let Some(lid) = loc_id {
+                if created.header.status == "draft" {
+                    let jid = created.header.id;
                     db::query!(
-                        "UPDATE journal_lines SET location_dimension_id = {lid}
-                         WHERE workspace_id = {ws_id} AND journal_header_id = {jid}"
+                        "UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}"
                     )
                     .statement()
                     .await
                     .map_err(|e| e.to_string())?;
-                }
 
-                if req.post {
-                    JournalService::post_draft(ws_id, actor_user_id, jid)
+                    if let Some(lid) = loc_id {
+                        db::query!(
+                            "UPDATE journal_lines SET location_dimension_id = {lid}
+                             WHERE workspace_id = {ws_id} AND journal_header_id = {jid}"
+                        )
+                        .statement()
                         .await
                         .map_err(|e| e.to_string())?;
+                    }
+
+                    if req.post {
+                        JournalService::post_draft(ws_id, actor_user_id, jid)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
 
                 Ok(created.header.entry_number)
@@ -1455,8 +1494,9 @@ impl LedgerTransferService {
 
                     let dept_id = lookups.resolve_department(r.department.as_deref())?;
                     let loc_id = lookups.resolve_location(r.location.as_deref())?;
+                    let line_party = lookups.resolve_party_optional(r.party.as_deref());
                     if header_party.is_none() {
-                        header_party = lookups.resolve_party_optional(r.party.as_deref());
+                        header_party = line_party;
                     }
 
                     let line_desc = r
@@ -1484,7 +1524,7 @@ impl LedgerTransferService {
                         debit,
                         credit,
                         description: line_desc,
-                        party_id: header_party,
+                        party_id: line_party,
                         tax_code_id: None,
                         dimension_id: dept_id,
                     });
@@ -1503,6 +1543,11 @@ impl LedgerTransferService {
                     ));
                 }
 
+                let idem_key = import_idempotency_key(
+                    "journal-import",
+                    &(ws_id, &ref_num, entry_date.to_string(), &line_inputs, &line_locations),
+                );
+
                 let created = JournalService::create_journal(
                     ws_id,
                     functional_currency,
@@ -1515,7 +1560,7 @@ impl LedgerTransferService {
                         party_id: header_party,
                         currency_code: functional_currency.to_string(),
                         exchange_rate: None,
-                        idempotency_key: None,
+                        idempotency_key: Some(idem_key),
                         lines: line_inputs,
                     },
                     false,
@@ -1523,41 +1568,45 @@ impl LedgerTransferService {
                 .await
                 .map_err(|e| e.to_string())?;
 
-                let jid = created.header.id;
-                db::query!("UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}")
+                if created.header.status == "draft" {
+                    let jid = created.header.id;
+                    db::query!(
+                        "UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}"
+                    )
                     .statement()
                     .await
                     .map_err(|e| e.to_string())?;
 
-                if line_locations.iter().any(Option::is_some) {
-                    let inserted: Vec<LineIdNumberRow> = db::query!(
-                        "SELECT id, line_number FROM journal_lines
-                         WHERE workspace_id = {ws_id} AND journal_header_id = {jid}
-                         ORDER BY line_number ASC"
-                    )
-                    .select_as()
-                    .await
-                    .map_err(|e| e.to_string())?;
-
-                    for (row_meta, loc_opt) in inserted.into_iter().zip(line_locations) {
-                        if let Some(lid) = loc_opt {
-                            let line_id = row_meta.id;
-                            let _ = row_meta.line_number;
-                            db::query!(
-                                "UPDATE journal_lines SET location_dimension_id = {lid}
-                                 WHERE workspace_id = {ws_id} AND id = {line_id}"
-                            )
-                            .statement()
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        }
-                    }
-                }
-
-                if req.post {
-                    JournalService::post_draft(ws_id, actor_user_id, jid)
+                    if line_locations.iter().any(Option::is_some) {
+                        let inserted: Vec<LineIdNumberRow> = db::query!(
+                            "SELECT id, line_number FROM journal_lines
+                             WHERE workspace_id = {ws_id} AND journal_header_id = {jid}
+                             ORDER BY line_number ASC"
+                        )
+                        .select_as()
                         .await
                         .map_err(|e| e.to_string())?;
+
+                        for (row_meta, loc_opt) in inserted.into_iter().zip(line_locations) {
+                            if let Some(lid) = loc_opt {
+                                let line_id = row_meta.id;
+                                let _ = row_meta.line_number;
+                                db::query!(
+                                    "UPDATE journal_lines SET location_dimension_id = {lid}
+                                     WHERE workspace_id = {ws_id} AND id = {line_id}"
+                                )
+                                .statement()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+
+                    if req.post {
+                        JournalService::post_draft(ws_id, actor_user_id, jid)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
 
                 Ok(created.header.entry_number)

@@ -6,6 +6,7 @@ use laravel::str::{self, Uuid};
 use laravel::time::Timestamp;
 use serde_json::{Value, json};
 
+use crate::http::outbound::pin_to_checked_addrs;
 use crate::models::WorkspaceRole;
 use crate::tenancy::{with_admin_context, with_workspace_context};
 use crate::webhooks::{WebhookService, sign_payload, verify_delivery_target_ssrf};
@@ -66,31 +67,34 @@ impl DeliverWebhookJob {
             return Ok(());
         }
 
-        if let Err(ssrf_err) = verify_delivery_target_ssrf(&endpoint.url, false).await {
-            let err_msg = ssrf_err.to_string();
-            with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
-                db::query!(
-                    "UPDATE webhook_deliveries
+        let target = match verify_delivery_target_ssrf(&endpoint.url, false).await {
+            Ok(target) => target,
+            Err(ssrf_err) => {
+                let err_msg = ssrf_err.to_string();
+                with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
+                    db::query!(
+                        "UPDATE webhook_deliveries
                      SET status = 'failed',
                          attempt_count = attempt_count + 1,
                          last_error = {err_msg},
                          updated_at = now()
                      WHERE id = {delivery_id} AND workspace_id = {ws_id}"
-                )
-                .update()
+                    )
+                    .update()
+                    .await?;
+                    Ok(())
+                })
                 .await?;
-                Ok(())
-            })
-            .await?;
-            return Ok(());
-        }
+                return Ok(());
+            }
+        };
 
         let secret = crypt::decrypt_string(&endpoint.signing_secret_encrypted)?;
         let raw_body = serde_json::to_string(&delivery.payload)?;
         let ts = Timestamp::now().as_second();
         let signature = sign_payload(&secret, ts, &raw_body);
 
-        let response = client::post(&endpoint.url)
+        let response = pin_to_checked_addrs(client::post(&endpoint.url), &target)
             .header("x-books-event", &delivery.event_name)
             .header("x-books-delivery-id", delivery_id.to_string())
             .header("x-books-timestamp", ts.to_string())
