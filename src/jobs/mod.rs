@@ -258,7 +258,7 @@ pub struct ExtractStatementJob {
 
 // Pages are read one after another at up to 90 seconds each, and a retry
 // resumes from the first unread page.
-#[job(tries = 3, backoff = 30.seconds(), timeout = 15.minutes())]
+#[job(queue = "ai", tries = 3, backoff = 30.seconds(), timeout = 15.minutes())]
 impl ExtractStatementJob {
     pub async fn handle(self) -> laravel::Result<()> {
         crate::statement_reading::StatementReading::run(self.workspace_id, self.extraction_id).await?;
