@@ -169,12 +169,12 @@ Request:
   "include_cash_flow": true
 }
 ```
-- Streams `application/zip` (`Content-Disposition: attachment; filename="financial-package-YYYY-MM-DD-to-YYYY-MM-DD.zip"`) containing **CSV** files (exact decimal strings) for each selected report generated from the existing report services.
+- Streams `application/zip` (`Content-Disposition: attachment; filename="financial-package-YYYY-MM-DD-to-YYYY-MM-DD.zip"`) containing **CSV** files (exact decimal strings) for each selected report generated from the existing report services: `transaction-list.csv`, `trial-balance.csv`, `profit-loss.csv`, `balance-sheet.csv`, `cash-flow.csv`. All boolean flags default to `true` when omitted; at least one must be `true` (else `422`).
 
 ### 3.3 Bank Transactions CSV Import (RBAC: `draft_journals` / `post_journals`)
 - `POST /w/{slug}/transactions/import/bank/validate`:
-  - Request: `{ bank_account_id: UUID, default_category_id: UUID, date_format: string, positive_is_inflow: boolean, rows: Array<{ row: number, date: string, amount: string, description: string, department?: string, location?: string }> }`
-  - Validates dates (including period lock), decimal amounts, and dimensions without writing.
+  - Request: `{ bank_account_id: UUID, default_category_id: UUID, date_format: string, positive_is_inflow: boolean, rows: Array<{ row: number, date: string, amount: string, description: string, party?: string, category_id?: UUID, department?: string, location?: string, reference?: string }> }`
+  - Validates dates (including period lock), decimal amounts, accounts, and dimensions without writing.
   - Returns `{ rows: Array<{ row: number, valid: boolean, normalized_date: string | null, normalized_amount: string | null, errors: string[] }>, valid_count: number, invalid_count: number }`.
 - `POST /w/{slug}/transactions/import/bank/commit`:
   - Same payload + `post?: boolean` (default `false`, creates drafts unless `post: true` & user has `post_journals`).
@@ -184,6 +184,7 @@ Request:
 - `POST /w/{slug}/transactions/import/journals/validate`:
   - Request: `{ date_format: string, rows: Array<{ row: number, reference_number: string, date: string, category_name?: string, category_number?: string, party?: string, department?: string, location?: string, debit?: string, credit?: string, memo?: string, description?: string }> }`
   - Groups rows by `reference_number`, resolves accounts by number/name, checks exact `sum(debit) == sum(credit)` and open period.
-  - Returns `{ groups: Array<{ reference_number: string, entry_date: string | null, valid: boolean, total_debit: string, total_credit: string, errors: string[], lines: [...] }>, valid_count: number, invalid_count: number }`.
+  - Returns `{ groups: Array<{ reference_number: string, entry_date: string | null, valid: boolean, total_debit: string, total_credit: string, errors: string[], lines: Array<{ row: number, account_id: string | null, account_name: string | null, debit: string, credit: string, description: string | null }> }>, valid_count: number, invalid_count: number }`.
 - `POST /w/{slug}/transactions/import/journals/commit`:
+  - Same payload + `post?: boolean` (default `false`, creates drafts unless `post: true` & user has `post_journals`).
   - Commits valid balanced journal groups (`source: "import"`), returns `{ imported: number, failed: number, total: number, results: Array<{ reference_number: string, success: boolean, entry_number?: string, error?: string }> }`.

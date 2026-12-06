@@ -71,7 +71,7 @@ pub struct WorkspaceGroupedAccountParam {
     pub account_id: Uuid,
 }
 
-fn build_ledger_query_filter(q: &TransactionsIndexQuery) -> laravel::Result<LedgerQueryFilter> {
+pub(crate) fn build_ledger_query_filter(q: &TransactionsIndexQuery) -> laravel::Result<LedgerQueryFilter> {
     let account_id = match q.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             Some(Uuid::parse_str(raw).map_err(|_| laravel::Error::msg(format!("Invalid account_id '{raw}'")))?)
