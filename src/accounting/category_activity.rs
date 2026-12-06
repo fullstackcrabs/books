@@ -500,7 +500,7 @@ impl CategoryActivityService {
                     MAX(p.name) AS party_name,
                     a.name AS category_name,
                     a.account_type,
-                    MAX(d.name) AS department_name,
+                    STRING_AGG(DISTINCT d.name, ', ' ORDER BY d.name) AS department_name,
                     u.name AS creator_name,
                     COALESCE(SUM(jl.debit), 0) AS total_debit,
                     COALESCE(SUM(jl.credit), 0) AS total_credit
