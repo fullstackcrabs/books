@@ -131,6 +131,22 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
 
     const searchInputRef = useRef<HTMLInputElement | null>(null);
     const menuRef = useRef<HTMLDivElement | null>(null);
+    const statementDetailsSaveRef = useRef<(() => Promise<boolean>) | null>(null);
+    const [leaving, setLeaving] = useState(false);
+
+    const handleSaveAndLeave = async () => {
+        if (leaving) return;
+        setLeaving(true);
+        try {
+            if (step === 1 && statementDetailsSaveRef.current) {
+                const ok = await statementDetailsSaveRef.current();
+                if (!ok) return;
+            }
+            router.visit(workspacePath(slug, '/reconciliations'));
+        } finally {
+            setLeaving(false);
+        }
+    };
 
     useWorkspaceRealtime({
         events: [
@@ -1040,13 +1056,15 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                         </div>
 
                         <div className="flex shrink-0 items-center gap-2">
-                            <Link
-                                href={workspacePath(slug, '/reconciliations')}
-                                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            <button
+                                type="button"
+                                disabled={leaving || isBusy}
+                                onClick={() => void handleSaveAndLeave()}
+                                className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                             >
                                 <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
-                                Save &amp; leave
-                            </Link>
+                                {leaving ? 'Saving...' : 'Save & leave'}
+                            </button>
 
                             {/* Overflow Menu */}
                             <div ref={menuRef} className="relative">
@@ -1185,6 +1203,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                     onHoverStatementLine={handleHoverFromSidebar}
                                     onAddComment={(body, lineId) => handleAddComment(body, lineId)}
                                     onDeleteComment={(commentId) => handleDeleteComment(commentId)}
+                                    saveRef={statementDetailsSaveRef}
                                 />
                             </div>
                         </div>

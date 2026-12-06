@@ -1,5 +1,5 @@
 import { ArrowRight, Check, ChevronRight, Landmark, MoreHorizontal } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { type MutableRefObject, useCallback, useEffect, useState } from 'react';
 import type { ReconciliationCommentItem, ReconciliationDetail } from '@/types/books';
 import type { ReconfigureReconciliationPayload } from './ReconfigureReconciliationModal';
 import { ReconciliationActivityTab, ReconciliationNotesTab } from './ReconciliationNotesActivityTabs';
@@ -23,6 +23,7 @@ interface ReconciliationStatementDetailsPanelProps {
     onHoverStatementLine: (lineId: string | null) => void;
     onAddComment?: (body: string, statementLineId: string | null) => Promise<boolean>;
     onDeleteComment?: (commentId: string) => Promise<void>;
+    saveRef?: MutableRefObject<(() => Promise<boolean>) | null>;
 }
 
 type StatementTab = 'details' | 'notes' | 'activity';
@@ -48,6 +49,7 @@ export default function ReconciliationStatementDetailsPanel({
     onHoverStatementLine,
     onAddComment,
     onDeleteComment,
+    saveRef,
 }: ReconciliationStatementDetailsPanelProps) {
     const [tab, setTab] = useState<StatementTab>('details');
     const [startDate, setStartDate] = useState(reconciliation.statement_start_date);
@@ -76,25 +78,25 @@ export default function ReconciliationStatementDetailsPanel({
         openingBalance.trim() !== reconciliation.opening_balance ||
         endingBalance.trim() !== reconciliation.statement_ending_balance;
 
-    const handleContinue = async () => {
+    const saveIfDirty = useCallback(async (): Promise<boolean> => {
         if (!readOnly && isDirty) {
             if (!startDate || !endDate) {
                 setError('Statement start and end dates are required.');
-                return;
+                return false;
             }
             if (startDate > endDate) {
                 setError('Statement start date must be on or before end date.');
-                return;
+                return false;
             }
             const trimmedOpening = openingBalance.trim();
             const trimmedEnding = endingBalance.trim();
             if (trimmedOpening && !DECIMAL_RE.test(trimmedOpening)) {
                 setError('Opening balance must be a valid decimal amount.');
-                return;
+                return false;
             }
             if (!DECIMAL_RE.test(trimmedEnding)) {
                 setError('Statement ending balance must be a valid decimal amount.');
-                return;
+                return false;
             }
             setError(null);
             setSaving(true);
@@ -105,15 +107,30 @@ export default function ReconciliationStatementDetailsPanel({
                     beginning_balance: trimmedOpening || null,
                     statement_ending_balance: trimmedEnding,
                 });
-                onContinueToMatching();
+                return true;
             } catch (err) {
                 setError(err instanceof Error ? err.message : 'Could not update statement details.');
+                return false;
             } finally {
                 setSaving(false);
             }
-            return;
         }
-        onContinueToMatching();
+        return true;
+    }, [readOnly, isDirty, startDate, endDate, openingBalance, endingBalance, onSaveDetails]);
+
+    useEffect(() => {
+        if (!saveRef) return;
+        saveRef.current = saveIfDirty;
+        return () => {
+            saveRef.current = null;
+        };
+    }, [saveRef, saveIfDirty]);
+
+    const handleContinue = async () => {
+        const ok = await saveIfDirty();
+        if (ok) {
+            onContinueToMatching();
+        }
     };
 
     return (
