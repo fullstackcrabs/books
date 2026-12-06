@@ -233,15 +233,25 @@ export default function LedgerRow({
                         : 'bg-white hover:bg-slate-50 dark:bg-slate-900 dark:hover:bg-slate-800/60'
                 }`}
             >
-                {editMode && onToggleCheck && (
-                    <input
-                        type="checkbox"
-                        checked={isChecked}
-                        onChange={onToggleCheck}
-                        aria-label={`Select ${displayParty}`}
-                        className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 accent-[var(--color-app-header-teal)]"
-                    />
-                )}
+                {editMode &&
+                    (isLocked ? (
+                        <span
+                            title={lockReason || 'Locked'}
+                            className="mt-1.5 flex h-4 w-4 shrink-0 items-center justify-center text-slate-400"
+                        >
+                            <Lock className="h-3.5 w-3.5" />
+                        </span>
+                    ) : (
+                        onToggleCheck && (
+                            <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={onToggleCheck}
+                                aria-label={`Select ${displayParty}`}
+                                className="mt-1.5 h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 accent-[var(--color-app-header-teal)]"
+                            />
+                        )
+                    ))}
                 <button
                     type="button"
                     onClick={onClick}
@@ -451,7 +461,7 @@ export default function LedgerRow({
 
             {/* 5. Category */}
             <div className="min-w-0 px-1.5">
-                {canInlineEditRow && pickerOptions ? (
+                {canInlineEditRow && pickerOptions && row.line_count <= 2 && row.category_account_id ? (
                     <div className={pendingEdit?.account_id !== undefined ? 'rounded ring-1 ring-amber-400' : ''}>
                         <Combobox
                             options={pickerOptions.categoryOptions}
@@ -459,13 +469,20 @@ export default function LedgerRow({
                             onChange={(val) => {
                                 if (val) onInlineChange?.({ account_id: val });
                             }}
-                            placeholder="Category…"
+                            placeholder={row.category_name || 'Category…'}
                             searchPlaceholder="Find category…"
                             triggerClassName="h-7 px-2 text-[11px]"
                         />
                     </div>
                 ) : row.category_name ? (
-                    <span className="inline-block max-w-full truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    <span
+                        title={
+                            canInlineEditRow && row.line_count > 2
+                                ? 'Split journal — open detail page to edit individual lines'
+                                : row.category_name
+                        }
+                        className="inline-block max-w-full truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    >
                         {row.category_name}
                     </span>
                 ) : (

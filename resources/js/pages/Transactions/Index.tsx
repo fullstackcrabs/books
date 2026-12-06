@@ -38,7 +38,7 @@ import type {
     PartyItem,
     SharedProps,
 } from '@/types/books';
-import { canClosePeriod, canDraftJournals, workspacePath } from '@/types/books';
+import { canClosePeriod, canDraftJournals, canPostJournals, workspacePath } from '@/types/books';
 
 const SCALE_8 = 100_000_000n;
 
@@ -399,6 +399,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
     const canCreate = props.can_draft ?? props.can_create ?? canDraftJournals(role);
     const canEdit = props.can_draft ?? props.can_edit ?? canDraftJournals(role);
+    const canPost = props.can_post ?? canPostJournals(role);
     const canManageClose = props.can_close_period ?? props.can_manage_close ?? canClosePeriod(role);
     const closedThroughDate = props.closed_through_date ?? workspace?.closed_through ?? null;
 
@@ -676,7 +677,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
     // Phase 2: Edit mode state (inline edits, row selection, batch actions, match modal)
     const [checkedRowIds, setCheckedRowIds] = useState<Set<string>>(() => new Set());
-    const [pendingEdits, setPendingEdits] = useState<Record<string, InlineRowEdit & { line_account_id?: string }>>({});
+    const [pendingEdits, setPendingEdits] = useState<
+        Record<string, InlineRowEdit & { rowId: string; line_account_id?: string }>
+    >({});
     const [isApplyingBatch, setIsApplyingBatch] = useState(false);
     const [isDeletingBatch, setIsDeletingBatch] = useState(false);
     const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
@@ -723,12 +726,15 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
             if (row.status === 'void' || row.status === 'voided') {
                 return { locked: true, reason: 'Voided journal cannot be edited' };
             }
+            if (row.status === 'posted' && !canPost) {
+                return { locked: true, reason: 'Requires post_journals permission to edit posted journals' };
+            }
             if (closedThroughDate && row.entry_date <= closedThroughDate) {
                 return { locked: true, reason: `Period closed through ${closedThroughDate}` };
             }
             return { locked: false };
         },
-        [closedThroughDate],
+        [closedThroughDate, canPost],
     );
 
     const visibleRowsById = useMemo(() => {
@@ -794,12 +800,14 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     }, []);
 
     const handleInlineChange = useCallback((rowId: string, lineAccountId: string, patch: Partial<InlineRowEdit>) => {
+        const editKey = `${rowId}::${lineAccountId}`;
         setPendingEdits((prev) => ({
             ...prev,
-            [rowId]: {
-                ...prev[rowId],
+            [editKey]: {
+                ...prev[editKey],
                 ...patch,
-                line_account_id: prev[rowId]?.line_account_id ?? lineAccountId,
+                rowId,
+                line_account_id: lineAccountId,
             },
         }));
     }, []);
@@ -812,10 +820,10 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         setActionBanner(null);
         let totalUpdated = 0;
         const errors: string[] = [];
-        const remaining: Record<string, InlineRowEdit & { line_account_id?: string }> = {};
+        const remaining: Record<string, InlineRowEdit & { rowId: string; line_account_id?: string }> = {};
 
         try {
-            for (const [rowId, edit] of Object.entries(pendingEdits)) {
+            for (const [editKey, edit] of Object.entries(pendingEdits)) {
                 const updates: BatchUpdatePayload = {};
                 if (edit.party_id !== undefined) updates.party_id = edit.party_id;
                 if (edit.account_id !== undefined) updates.account_id = edit.account_id;
@@ -825,7 +833,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 if (Object.keys(updates).length === 0) continue;
 
                 const body: Record<string, unknown> = {
-                    ids: [rowId],
+                    ids: [edit.rowId],
                     updates,
                 };
                 if (edit.line_account_id) {
@@ -840,7 +848,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 if (!res.ok) {
                     const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
                     errors.push(errBody?.message || errBody?.error || `Failed to update transaction (${res.status})`);
-                    remaining[rowId] = edit;
+                    remaining[editKey] = edit;
                     continue;
                 }
                 const data = (await res.json()) as {
@@ -851,7 +859,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 totalUpdated += data.updated_count ?? 0;
                 if (data.errors && data.errors.length > 0) {
                     for (const e of data.errors) errors.push(e.message);
-                    remaining[rowId] = edit;
+                    remaining[editKey] = edit;
                 }
             }
 
@@ -890,12 +898,13 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
     const handleBatchApply = useCallback(
         async (updates: BatchUpdatePayload) => {
-            if (!slug || checkedRowIds.size === 0 || isApplyingBatch) return;
+            const visibleIds = checkedTransactions.map((r) => r.id);
+            if (!slug || visibleIds.length === 0 || isApplyingBatch) return;
             setIsApplyingBatch(true);
             setActionBanner(null);
             try {
                 const body: Record<string, unknown> = {
-                    ids: Array.from(checkedRowIds),
+                    ids: visibleIds,
                     updates,
                 };
                 if (selectedAccountId) {
@@ -951,18 +960,19 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 setIsApplyingBatch(false);
             }
         },
-        [slug, checkedRowIds, selectedAccountId, isApplyingBatch],
+        [slug, checkedTransactions, selectedAccountId, isApplyingBatch],
     );
 
     const handleBatchDeleteConfirm = useCallback(async () => {
-        if (!slug || checkedRowIds.size === 0 || isDeletingBatch) return;
+        const visibleIds = checkedTransactions.map((r) => r.id);
+        if (!slug || visibleIds.length === 0 || isDeletingBatch) return;
         setIsDeletingBatch(true);
         setActionBanner(null);
         try {
             const res = await fetch(workspacePath(slug, '/transactions/batch'), {
                 method: 'DELETE',
                 headers: getCsrfHeaders(),
-                body: JSON.stringify({ ids: Array.from(checkedRowIds) }),
+                body: JSON.stringify({ ids: visibleIds }),
             });
             if (!res.ok) {
                 const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
@@ -1009,7 +1019,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         } finally {
             setIsDeletingBatch(false);
         }
-    }, [slug, checkedRowIds, isDeletingBatch]);
+    }, [slug, checkedTransactions, isDeletingBatch]);
 
     const handleMatchPreview = useCallback(
         async (canonicalId: string, duplicateId: string): Promise<MatchPreviewResult> => {
@@ -1430,6 +1440,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                     loadingMoreAccountId={loadingMoreAccountId}
                                     isMobile={isMobile}
                                     editMode={pageMode === 'edit'}
+                                    canPost={canPost}
                                     closedThroughDate={closedThroughDate}
                                     checkedRowIds={checkedRowIds}
                                     onToggleCheckRow={handleToggleCheckRow}
@@ -1494,7 +1505,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                                     }
                                                     isLocked={lock.locked}
                                                     lockReason={lock.reason}
-                                                    pendingEdit={pendingEdits[row.id]}
+                                                    pendingEdit={pendingEdits[`${row.id}::${selectedAccountId}`]}
                                                     onInlineChange={
                                                         lock.locked
                                                             ? undefined

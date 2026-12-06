@@ -15,6 +15,7 @@ interface AccountGroupedListProps {
     loadingMoreAccountId?: string | null;
     isMobile?: boolean;
     editMode?: boolean;
+    canPost?: boolean;
     closedThroughDate?: string | null;
     checkedRowIds?: Set<string>;
     onToggleCheckRow?: (rowId: string) => void;
@@ -46,6 +47,7 @@ export default function AccountGroupedList({
     loadingMoreAccountId,
     isMobile = false,
     editMode = false,
+    canPost = true,
     closedThroughDate,
     checkedRowIds,
     onToggleCheckRow,
@@ -104,6 +106,7 @@ export default function AccountGroupedList({
                         (r) =>
                             r.status !== 'void' &&
                             r.status !== 'voided' &&
+                            !(r.status === 'posted' && !canPost) &&
                             !(closedThroughDate && r.entry_date <= closedThroughDate),
                     )
                     .map((r) => r.id);
@@ -195,12 +198,16 @@ export default function AccountGroupedList({
                                 {group.transactions.map((row) => {
                                     const isClosed = Boolean(closedThroughDate && row.entry_date <= closedThroughDate);
                                     const isVoid = row.status === 'void' || row.status === 'voided';
-                                    const isLocked = isClosed || isVoid;
+                                    const isPostedLocked = row.status === 'posted' && !canPost;
+                                    const isLocked = isClosed || isVoid || isPostedLocked;
                                     const lockReason = isClosed
                                         ? `Closed period (through ${closedThroughDate})`
                                         : isVoid
                                           ? 'Voided journal'
-                                          : undefined;
+                                          : isPostedLocked
+                                            ? 'Requires post_journals permission to edit posted journals'
+                                            : undefined;
+                                    const editKey = `${row.id}::${group.account_id}`;
 
                                     return (
                                         <LedgerRow
@@ -213,12 +220,16 @@ export default function AccountGroupedList({
                                             mobile={isMobile}
                                             editMode={editMode}
                                             isChecked={checkedRowIds?.has(row.id) ?? false}
-                                            onToggleCheck={() => onToggleCheckRow?.(row.id)}
+                                            onToggleCheck={
+                                                !isLocked && onToggleCheckRow
+                                                    ? () => onToggleCheckRow(row.id)
+                                                    : undefined
+                                            }
                                             isLocked={isLocked}
                                             lockReason={lockReason}
-                                            pendingEdit={pendingEdits?.[row.id]}
+                                            pendingEdit={pendingEdits?.[editKey]}
                                             onInlineChange={
-                                                onInlineChange
+                                                !isLocked && onInlineChange
                                                     ? (patch) => onInlineChange(row.id, group.account_id, patch)
                                                     : undefined
                                             }
