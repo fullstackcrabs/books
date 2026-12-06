@@ -6,6 +6,9 @@ import AccountSidebar, { buildAccountTree } from '@/components/ledger/AccountSid
 import AccountSummaryCard from '@/components/ledger/AccountSummaryCard';
 import BatchActionBar, { type BatchUpdatePayload } from '@/components/ledger/BatchActionBar';
 import DateRangeNavigator from '@/components/ledger/DateRangeNavigator';
+import FinancialPackageModal, { type FinancialPackageOptions } from '@/components/ledger/FinancialPackageModal';
+import ImportBankTransactionsModal from '@/components/ledger/ImportBankTransactionsModal';
+import ImportJournalEntriesModal from '@/components/ledger/ImportJournalEntriesModal';
 import InlineEditBar from '@/components/ledger/InlineEditBar';
 import LedgerFilters, {
     type FilterOption,
@@ -27,6 +30,7 @@ import { useSidebar } from '@/components/SidebarContext';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import { getCsrfHeaders } from '@/lib/csrf';
+import { parseContentDispositionFilename, triggerBlobDownload } from '@/lib/csv';
 import { formatMoney } from '@/lib/money';
 import type {
     AccountItem,
@@ -449,6 +453,10 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const [filtersOpen, setFiltersOpen] = useState(false);
     const [allCollapsed, setAllCollapsed] = useState(false);
     const [closeModalOpen, setCloseModalOpen] = useState(false);
+    const [financialPkgOpen, setFinancialPkgOpen] = useState(false);
+    const [importBankOpen, setImportBankOpen] = useState(false);
+    const [importJournalOpen, setImportJournalOpen] = useState(false);
+    const [exportLoading, setExportLoading] = useState<'csv' | 'package' | null>(null);
     const [isMobile, setIsMobile] = useState(false);
     const [extraGroupRows, setExtraGroupRows] = useState<
         Record<string, { transactions: LedgerRowData[]; has_more: boolean }>
@@ -1241,6 +1249,84 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         [slug],
     );
 
+    const handleDownloadCSV = useCallback(async () => {
+        if (!slug || exportLoading) return;
+        setExportLoading('csv');
+        setActionBanner(null);
+        try {
+            const params = new URLSearchParams(buildQueryParams());
+            params.delete('mode');
+            params.delete('selected');
+            const qs = params.toString();
+            const url = `${workspacePath(slug, '/transactions/export.csv')}${qs ? `?${qs}` : ''}`;
+            const res = await fetch(url, { credentials: 'same-origin' });
+            if (!res.ok) {
+                const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                setActionBanner({
+                    tone: 'error',
+                    message: errBody?.message || errBody?.error || `CSV export failed (${res.status}).`,
+                });
+                return;
+            }
+            const blob = await res.blob();
+            const filename = parseContentDispositionFilename(
+                res.headers.get('Content-Disposition'),
+                `transactions-${dateFrom}-to-${dateTo}.csv`,
+            );
+            triggerBlobDownload(blob, filename);
+        } catch (err) {
+            setActionBanner({
+                tone: 'error',
+                message: err instanceof Error ? err.message : 'CSV export failed.',
+            });
+        } finally {
+            setExportLoading(null);
+        }
+    }, [slug, exportLoading, buildQueryParams, dateFrom, dateTo]);
+
+    const handleDownloadFinancialPackage = useCallback(
+        async (options: FinancialPackageOptions) => {
+            if (!slug || exportLoading) return;
+            setExportLoading('package');
+            setActionBanner(null);
+            try {
+                const res = await fetch(workspacePath(slug, '/transactions/financial-package'), {
+                    method: 'POST',
+                    headers: getCsrfHeaders(),
+                    body: JSON.stringify({
+                        date_from: dateFrom,
+                        date_to: dateTo,
+                        ...options,
+                    }),
+                });
+                if (!res.ok) {
+                    const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
+                    setActionBanner({
+                        tone: 'error',
+                        message:
+                            errBody?.message || errBody?.error || `Financial package export failed (${res.status}).`,
+                    });
+                    return;
+                }
+                const blob = await res.blob();
+                const filename = parseContentDispositionFilename(
+                    res.headers.get('Content-Disposition'),
+                    `financial-package-${dateFrom}-to-${dateTo}.zip`,
+                );
+                triggerBlobDownload(blob, filename);
+                setFinancialPkgOpen(false);
+            } catch (err) {
+                setActionBanner({
+                    tone: 'error',
+                    message: err instanceof Error ? err.message : 'Financial package export failed.',
+                });
+            } finally {
+                setExportLoading(null);
+            }
+        },
+        [slug, exportLoading, dateFrom, dateTo],
+    );
+
     const handleTogglePanel = useCallback(() => {
         if (isMobile) {
             setMobileDrawerOpen((v) => !v);
@@ -1302,6 +1388,11 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     onAddTransaction={() => slug && router.visit(workspacePath(slug, '/transactions/create'))}
                     canManageClose={canManageClose}
                     onManageClose={() => setCloseModalOpen(true)}
+                    onImportBankTransactions={canCreate ? () => setImportBankOpen(true) : undefined}
+                    onImportJournalEntries={canCreate ? () => setImportJournalOpen(true) : undefined}
+                    onDownloadCSV={() => void handleDownloadCSV()}
+                    onDownloadFinancialPackage={() => setFinancialPkgOpen(true)}
+                    exportLoading={exportLoading}
                     closedDate={closedThroughDate}
                 />
 
@@ -1598,6 +1689,36 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                         if (!isMergingMatch) setMatchPair(null);
                     }}
                 />
+            )}
+
+            <FinancialPackageModal
+                open={financialPkgOpen}
+                onClose={() => setFinancialPkgOpen(false)}
+                onDownload={(opts) => void handleDownloadFinancialPackage(opts)}
+                loading={exportLoading === 'package'}
+                dateFrom={dateFrom}
+                dateTo={dateTo}
+            />
+
+            {slug && (
+                <>
+                    <ImportBankTransactionsModal
+                        open={importBankOpen}
+                        onClose={() => setImportBankOpen(false)}
+                        slug={slug}
+                        accounts={accounts}
+                        canPost={canPost}
+                        onImported={() => router.reload()}
+                    />
+                    <ImportJournalEntriesModal
+                        open={importJournalOpen}
+                        onClose={() => setImportJournalOpen(false)}
+                        slug={slug}
+                        currency={currency}
+                        canPost={canPost}
+                        onImported={() => router.reload()}
+                    />
+                </>
             )}
         </>
     );
