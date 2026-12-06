@@ -177,7 +177,9 @@ export function AiSettingsTab({ slug }: { slug: string }) {
 
     const url = useCallback((path: string) => workspacePath(slug, `/ai${path}`), [slug]);
 
-    const apply = useCallback((payload: AiSettingsPayload) => {
+    const apply = useCallback((payload: AiSettingsPayload) => setSettings(payload), []);
+
+    const applyWithBudget = useCallback((payload: AiSettingsPayload) => {
         setSettings(payload);
         setBudget({
             usd: payload.budget.monthly_budget_usd ?? '',
@@ -188,12 +190,12 @@ export function AiSettingsTab({ slug }: { slug: string }) {
     useEffect(() => {
         let cancelled = false;
         aiRequest<AiSettingsPayload>('GET', url(''))
-            .then((payload) => !cancelled && apply(payload))
+            .then((payload) => !cancelled && applyWithBudget(payload))
             .catch((error: unknown) => !cancelled && setLoadError(errorText(error)));
         return () => {
             cancelled = true;
         };
-    }, [url, apply]);
+    }, [url, applyWithBudget]);
 
     const connectionsById = useMemo(
         () => new Map((settings?.connections ?? []).map((connection) => [connection.id, connection])),
@@ -342,7 +344,7 @@ export function AiSettingsTab({ slug }: { slug: string }) {
             }),
         );
         if (payload) {
-            apply(payload);
+            applyWithBudget(payload);
             showToast('AI limits saved', { icon: 'success' });
         }
     };
