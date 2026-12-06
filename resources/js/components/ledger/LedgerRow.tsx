@@ -298,7 +298,11 @@ export default function LedgerRow({
 
             {/* 8. Debit */}
             <div className="tabular-figures min-w-0 overflow-hidden px-1.5 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasDebit && <div className="truncate">{formatMoney(row.debit, functionalCurrency)}</div>}
+                {hasDebit && (
+                    <div className="truncate" title={formatMoney(row.debit, functionalCurrency)}>
+                        {formatMoney(row.debit, functionalCurrency)}
+                    </div>
+                )}
                 {isForeignCurrency && hasForeignDebit && (
                     <div
                         className="truncate text-[9px] leading-tight font-normal tracking-tight text-slate-400 dark:text-slate-500"
@@ -311,7 +315,11 @@ export default function LedgerRow({
 
             {/* 9. Credit */}
             <div className="tabular-figures min-w-0 overflow-hidden px-1.5 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasCredit && <div className="truncate">{formatMoney(row.credit, functionalCurrency)}</div>}
+                {hasCredit && (
+                    <div className="truncate" title={formatMoney(row.credit, functionalCurrency)}>
+                        {formatMoney(row.credit, functionalCurrency)}
+                    </div>
+                )}
                 {isForeignCurrency && hasForeignCredit && (
                     <div
                         className="truncate text-[9px] leading-tight font-normal tracking-tight text-slate-400 dark:text-slate-500"
