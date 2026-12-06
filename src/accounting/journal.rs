@@ -112,6 +112,9 @@ pub struct PostedLineMetadataUpdate {
     /// `None` = omitted (preserve existing), `Some(None)` = explicit `null` (clear), `Some(Some(id))` = set.
     #[serde(default, deserialize_with = "deserialize_optional_nullable_uuid")]
     pub dimension_id: Option<Option<Uuid>>,
+    /// `None` = omitted (preserve existing), `Some(None)` = explicit `null` (clear), `Some(Some(id))` = set.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_uuid")]
+    pub location_dimension_id: Option<Option<Uuid>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,6 +164,12 @@ struct ResolvedLine {
     party_id: Option<Uuid>,
     tax_code_id: Option<Uuid>,
     dimension_id: Option<Uuid>,
+}
+
+#[derive(laravel::db::FromRow)]
+struct LineNumberLocationRow {
+    line_number: i32,
+    location_dimension_id: Option<Uuid>,
 }
 
 #[derive(laravel::db::FromRow)]
@@ -473,11 +482,35 @@ impl JournalService {
         .await?
         .ok_or_else(|| laravel::Error::msg("Draft journal not found"))?;
 
+        let preserved_locs: Vec<LineNumberLocationRow> = db::query!(
+            "SELECT line_number, location_dimension_id
+             FROM journal_lines
+             WHERE journal_header_id = {journal_id} AND workspace_id = {workspace_id}
+               AND location_dimension_id IS NOT NULL"
+        )
+        .select_as()
+        .await?;
+
         db::query!("DELETE FROM journal_lines WHERE journal_header_id = {journal_id}")
             .delete()
             .await?;
 
         let lines = Self::insert_lines(workspace_id, journal_id, &resolved_lines).await?;
+
+        for row in preserved_locs {
+            if let Some(loc_id) = row.location_dimension_id {
+                let ln = row.line_number;
+                db::query!(
+                    "UPDATE journal_lines
+                     SET location_dimension_id = {loc_id}, updated_at = now()
+                     WHERE journal_header_id = {journal_id}
+                       AND workspace_id = {workspace_id}
+                       AND line_number = {ln}"
+                )
+                .update()
+                .await?;
+            }
+        }
 
         Self::log_activity(
             workspace_id,
@@ -639,6 +672,24 @@ impl JournalService {
                 ));
             }
         }
+        let loc_ids: HashSet<Uuid> = input
+            .line_updates
+            .iter()
+            .filter_map(|u| u.location_dimension_id.flatten())
+            .collect();
+        for loc_id in loc_ids {
+            let exists: Option<i64> = db::query!(
+                "SELECT 1::BIGINT FROM dimensions
+                 WHERE workspace_id = {workspace_id} AND id = {loc_id} AND dimension_type = 'location'"
+            )
+            .scalar()
+            .await?;
+            if exists.is_none() {
+                return Err(laravel::Error::msg(
+                    "One or more location dimension references do not belong to this workspace",
+                ));
+            }
+        }
 
         let kind: TransactionKind = existing.transaction_type.parse().map_err(laravel::Error::msg)?;
 
@@ -667,26 +718,54 @@ impl JournalService {
             let desc = line_upd.description.clone();
             let update_dim = line_upd.dimension_id.is_some();
             let dim_id = line_upd.dimension_id.flatten();
+            let update_loc = line_upd.location_dimension_id.is_some();
+            let loc_id = line_upd.location_dimension_id.flatten();
 
-            let updated = if update_dim {
-                db::query!(
-                    "UPDATE journal_lines
-                     SET description = COALESCE({desc}, description),
-                         dimension_id = {dim_id},
-                         updated_at = now()
-                     WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
-                )
-                .update()
-                .await?
-            } else {
-                db::query!(
-                    "UPDATE journal_lines
-                     SET description = COALESCE({desc}, description),
-                         updated_at = now()
-                     WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
-                )
-                .update()
-                .await?
+            let updated = match (update_dim, update_loc) {
+                (true, true) => {
+                    db::query!(
+                        "UPDATE journal_lines
+                         SET description = COALESCE({desc}, description),
+                             dimension_id = {dim_id},
+                             location_dimension_id = {loc_id},
+                             updated_at = now()
+                         WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                    )
+                    .update()
+                    .await?
+                }
+                (true, false) => {
+                    db::query!(
+                        "UPDATE journal_lines
+                         SET description = COALESCE({desc}, description),
+                             dimension_id = {dim_id},
+                             updated_at = now()
+                         WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                    )
+                    .update()
+                    .await?
+                }
+                (false, true) => {
+                    db::query!(
+                        "UPDATE journal_lines
+                         SET description = COALESCE({desc}, description),
+                             location_dimension_id = {loc_id},
+                             updated_at = now()
+                         WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                    )
+                    .update()
+                    .await?
+                }
+                (false, false) => {
+                    db::query!(
+                        "UPDATE journal_lines
+                         SET description = COALESCE({desc}, description),
+                             updated_at = now()
+                         WHERE id = {line_id} AND journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                    )
+                    .update()
+                    .await?
+                }
             };
 
             if updated == 0 {
@@ -699,6 +778,15 @@ impl JournalService {
                 db::query!(
                     "UPDATE journal_lines
                      SET dimension_id = {dim_id}, updated_at = now()
+                     WHERE journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
+                )
+                .update()
+                .await?;
+            }
+            if update_loc && kind.cascades_analytical_tags() {
+                db::query!(
+                    "UPDATE journal_lines
+                     SET location_dimension_id = {loc_id}, updated_at = now()
                      WHERE journal_header_id = {journal_id} AND workspace_id = {workspace_id}"
                 )
                 .update()
@@ -792,7 +880,30 @@ impl JournalService {
             })
             .collect();
 
+        let orig_locs: Vec<LineNumberLocationRow> = db::query!(
+            "SELECT line_number, location_dimension_id
+             FROM journal_lines
+             WHERE journal_header_id = {original_id} AND workspace_id = {workspace_id}
+               AND location_dimension_id IS NOT NULL"
+        )
+        .select_as()
+        .await?;
+
         let rev_lines = Self::insert_lines(workspace_id, rev_id, &reversed_resolved).await?;
+        for row in orig_locs {
+            if let Some(loc_id) = row.location_dimension_id {
+                let ln = row.line_number;
+                db::query!(
+                    "UPDATE journal_lines
+                     SET location_dimension_id = {loc_id}, updated_at = now()
+                     WHERE journal_header_id = {rev_id}
+                       AND workspace_id = {workspace_id}
+                       AND line_number = {ln}"
+                )
+                .update()
+                .await?;
+            }
+        }
         let rev_header = Self::transition_draft_to_posted(workspace_id, rev_id, actor_user_id).await?;
 
         db::query!(

@@ -4,8 +4,8 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
-    ai_settings, auth, invitations, periods, reconciliations, reference, reports, transactions, webhooks, welcome,
-    workspaces,
+    ai_settings, auth, invitations, ledger_batch, periods, reconciliations, reference, reports, transactions, webhooks,
+    welcome, workspaces,
 };
 use crate::http::middleware::resolve_workspace;
 
@@ -83,11 +83,16 @@ pub fn routes(route: &mut Router) {
             route.delete("/members/{member_id}", workspaces::members_destroy);
             route.post("/invitations", invitations::store);
 
-            // Core accounting engine (Phase 2)
+            // Core accounting engine (Phase 2) & Ledger Parity (Phases 1-2)
             route.get("/transactions", transactions::index);
+            route.get("/transactions/grouped/{account_id}", transactions::grouped_page);
             route.get("/transactions/create", transactions::create);
             route.get("/transactions/new", transactions::create);
             route.post("/transactions/batch", transactions::batch);
+            route.patch("/transactions/batch", ledger_batch::batch_update);
+            route.delete("/transactions/batch", ledger_batch::batch_delete);
+            route.post("/transactions/match/preview", ledger_batch::match_preview);
+            route.post("/transactions/match", ledger_batch::match_confirm);
             route.post("/transactions", transactions::store);
             route.get("/transactions/{id}", transactions::show);
             route.put("/transactions/{id}", transactions::update);

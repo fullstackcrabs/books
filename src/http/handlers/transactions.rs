@@ -13,9 +13,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{
-    AccountService, AmendJournalInput, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
-    JournalWithLines, PeriodCloseService, PostedLineMetadataUpdate, TransactionKind, UpdateDraftInput,
-    UpdatePostedMetadataInput, parse_strict_decimal,
+    AccountService, AmendJournalInput, CreateJournalInput, DEFAULT_GROUP_LIMIT, JournalLineInput, JournalListFilter,
+    JournalService, JournalWithLines, LedgerQueryFilter, LedgerReadContext, LedgerReadService, PeriodCloseService,
+    PostedLineMetadataUpdate, TransactionKind, UpdateDraftInput, UpdatePostedMetadataInput, parse_csv_strings,
+    parse_csv_uuids, parse_optional_date, parse_optional_decimal as parse_query_decimal, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props, wants_inertia_or_html};
 use crate::models::{Account, Dimension, JournalLine, Party, TaxCode, User, WorkspacePolicy};
@@ -25,6 +26,81 @@ use crate::tenancy::with_workspace_context;
 pub struct TransactionsIndexQuery {
     #[serde(default)]
     pub view: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub types: Option<String>,
+    #[serde(default)]
+    pub statuses: Option<String>,
+    #[serde(default)]
+    pub sources: Option<String>,
+    #[serde(default)]
+    pub matched: Option<String>,
+    #[serde(default)]
+    pub amount_min: Option<String>,
+    #[serde(default)]
+    pub amount_max: Option<String>,
+    #[serde(default)]
+    pub party_ids: Option<String>,
+    #[serde(default)]
+    pub department_ids: Option<String>,
+    #[serde(default)]
+    pub location_ids: Option<String>,
+    #[serde(default)]
+    pub account_ids: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub selected: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceGroupedAccountParam {
+    #[serde(rename = "slug")]
+    pub _slug: String,
+    pub account_id: Uuid,
+}
+
+fn build_ledger_query_filter(q: &TransactionsIndexQuery) -> laravel::Result<LedgerQueryFilter> {
+    let account_id = match q.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            Some(Uuid::parse_str(raw).map_err(|_| laravel::Error::msg(format!("Invalid account_id '{raw}'")))?)
+        }
+        None => None,
+    };
+    let date_from = parse_optional_date(q.date_from.as_deref(), "date_from")?;
+    let date_to = parse_optional_date(q.date_to.as_deref(), "date_to")?;
+    if let (Some(f), Some(t)) = (date_from, date_to)
+        && f > t
+    {
+        return Err(laravel::Error::msg("date_from must be on or before date_to"));
+    }
+    Ok(LedgerQueryFilter {
+        account_id,
+        date_from,
+        date_to,
+        q: q.q.clone(),
+        types: parse_csv_strings(q.types.as_deref()),
+        statuses: parse_csv_strings(q.statuses.as_deref()),
+        sources: parse_csv_strings(q.sources.as_deref()),
+        matched: parse_csv_strings(q.matched.as_deref()),
+        amount_min: parse_query_decimal(q.amount_min.as_deref(), "amount_min")?,
+        amount_max: parse_query_decimal(q.amount_max.as_deref(), "amount_max")?,
+        party_ids: parse_csv_uuids(q.party_ids.as_deref())?,
+        department_ids: parse_csv_uuids(q.department_ids.as_deref())?,
+        location_ids: parse_csv_uuids(q.location_ids.as_deref())?,
+        account_ids: parse_csv_uuids(q.account_ids.as_deref())?,
+    })
 }
 
 #[laravel::query]
@@ -270,13 +346,30 @@ pub async fn index(
 
     let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
+    let timezone = current.workspace.timezone.clone();
+    let functional_currency = current.workspace.functional_currency.clone();
+    let filter = match build_ledger_query_filter(&q) {
+        Ok(f) => f,
+        Err(err) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "message": err.to_string() })),
+            )
+                .into_response());
+        }
+    };
+
+    let can_draft = current.role.can_draft_journals();
+    let can_post = current.role.can_post_journals();
+    let can_void = current.role.can_void_or_reverse_journals();
+    let can_close_period = current.role.can_close_periods();
 
     if is_inertia {
         let initial_view = match q.view.as_deref() {
             Some("general_ledger") => "general_ledger",
             _ => "ledger",
         };
-        let (journals, all_lines, accounts, parties, tax_codes, dimensions) =
+        let (journals, all_lines, accounts, parties, tax_codes, dimensions, ledger) =
             with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
                 let journals = JournalService::list_journals(ws_id, JournalListFilter::default()).await?;
                 let all_lines: Vec<JournalLine> = db::query!(
@@ -290,7 +383,19 @@ pub async fn index(
                 .select_as()
                 .await?;
                 let (accounts, parties, tax_codes, dimensions) = load_transaction_form_options(ws_id).await?;
-                Ok((journals, all_lines, accounts, parties, tax_codes, dimensions))
+                let ledger = LedgerReadService::query(
+                    &LedgerReadContext {
+                        workspace_id: ws_id,
+                        timezone: &timezone,
+                        functional_currency: &functional_currency,
+                        accounts: &accounts,
+                        parties: &parties,
+                        dimensions: &dimensions,
+                    },
+                    &filter,
+                )
+                .await?;
+                Ok((journals, all_lines, accounts, parties, tax_codes, dimensions, ledger))
             })
             .await?;
 
@@ -318,6 +423,20 @@ pub async fn index(
                 )
             })
             .collect();
+        let party_options: Vec<Value> = parties
+            .iter()
+            .map(|p| json!({ "id": p.id, "name": p.name, "party_type": p.party_type }))
+            .collect();
+        let department_options: Vec<Value> = dimensions
+            .iter()
+            .filter(|d| d.dimension_type == "department")
+            .map(|d| json!({ "id": d.id, "name": d.name }))
+            .collect();
+        let location_options: Vec<Value> = dimensions
+            .iter()
+            .filter(|d| d.dimension_type == "location")
+            .map(|d| json!({ "id": d.id, "name": d.name }))
+            .collect();
         let (ws_prop, rt_prop) = shared_workspace_props(&current);
         return Ok(inertia
             .render(
@@ -325,20 +444,130 @@ pub async fn index(
                 props! {
                     workspace => ws_prop,
                     realtime => rt_prop,
-                    entries => entries,
+                    can_draft => can_draft,
+                    can_post => can_post,
+                    can_void => can_void,
+                    can_close_period => can_close_period,
+                    date_range => ledger.date_range,
                     accounts => accounts,
+                    parties => party_options,
+                    departments => department_options,
+                    locations => location_options,
+                    account_balances => ledger.account_balances,
+                    rows => ledger.rows,
+                    opening_balance => ledger.opening_balance,
+                    groups => ledger.groups,
+                    entries => entries,
                     initialView => initial_view,
                 },
             )
             .into_response());
     }
 
-    let journals = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
-        JournalService::list_journals(ws_id, JournalListFilter::default()).await
+    let (journals, accounts, parties, dimensions, ledger) =
+        with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+            let journals = JournalService::list_journals(ws_id, JournalListFilter::default()).await?;
+            let (accounts, parties, _tax_codes, dimensions) = load_transaction_form_options(ws_id).await?;
+            let ledger = LedgerReadService::query(
+                &LedgerReadContext {
+                    workspace_id: ws_id,
+                    timezone: &timezone,
+                    functional_currency: &functional_currency,
+                    accounts: &accounts,
+                    parties: &parties,
+                    dimensions: &dimensions,
+                },
+                &filter,
+            )
+            .await?;
+            Ok((journals, accounts, parties, dimensions, ledger))
+        })
+        .await?;
+
+    let party_options: Vec<Value> = parties
+        .iter()
+        .map(|p| json!({ "id": p.id, "name": p.name, "party_type": p.party_type }))
+        .collect();
+    let department_options: Vec<Value> = dimensions
+        .iter()
+        .filter(|d| d.dimension_type == "department")
+        .map(|d| json!({ "id": d.id, "name": d.name }))
+        .collect();
+    let location_options: Vec<Value> = dimensions
+        .iter()
+        .filter(|d| d.dimension_type == "location")
+        .map(|d| json!({ "id": d.id, "name": d.name }))
+        .collect();
+
+    Ok(Json(json!({
+        "transactions": journals,
+        "can_draft": can_draft,
+        "can_post": can_post,
+        "can_void": can_void,
+        "can_close_period": can_close_period,
+        "date_range": ledger.date_range,
+        "accounts": accounts,
+        "parties": party_options,
+        "departments": department_options,
+        "locations": location_options,
+        "account_balances": ledger.account_balances,
+        "rows": ledger.rows,
+        "opening_balance": ledger.opening_balance,
+        "groups": ledger.groups,
+    }))
+    .into_response())
+}
+
+pub async fn grouped_page(
+    auth: Auth<User>,
+    Params(params): Params<WorkspaceGroupedAccountParam>,
+    Query(q): Query<TransactionsIndexQuery>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let filter = match build_ledger_query_filter(&q) {
+        Ok(f) => f,
+        Err(err) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "message": err.to_string() })),
+            )
+                .into_response());
+        }
+    };
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(DEFAULT_GROUP_LIMIT);
+    let ws_id = current.workspace.id;
+    let timezone = current.workspace.timezone.clone();
+    let functional_currency = current.workspace.functional_currency.clone();
+    let account_id = params.account_id;
+
+    let page = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+        let (accounts, parties, _tax_codes, dimensions) = load_transaction_form_options(ws_id).await?;
+        LedgerReadService::grouped_page(
+            &LedgerReadContext {
+                workspace_id: ws_id,
+                timezone: &timezone,
+                functional_currency: &functional_currency,
+                accounts: &accounts,
+                parties: &parties,
+                dimensions: &dimensions,
+            },
+            account_id,
+            &filter,
+            offset,
+            limit,
+        )
+        .await
     })
     .await?;
 
-    Ok(Json(json!({ "transactions": journals })).into_response())
+    Ok(Json(page).into_response())
 }
 
 pub async fn create(

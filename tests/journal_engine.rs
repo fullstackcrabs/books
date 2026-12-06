@@ -255,6 +255,7 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
                     line_id: fx_posted.lines[0].id,
                     description: Some("Updated deposit note".into()),
                     dimension_id: Some(Some(dim_id)),
+                    location_dimension_id: None,
                 }],
             },
         )
@@ -282,6 +283,7 @@ async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency
                     line_id: first_line_id,
                     description: Some("Second note".into()),
                     dimension_id: None,
+                    location_dimension_id: None,
                 }],
             },
         )

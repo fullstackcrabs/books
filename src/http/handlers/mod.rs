@@ -8,6 +8,7 @@ pub mod ai_models;
 pub mod ai_settings;
 pub mod auth;
 pub mod invitations;
+pub mod ledger_batch;
 pub mod periods;
 pub mod reconciliations;
 pub mod reference;
