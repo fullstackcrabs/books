@@ -412,12 +412,16 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast('Category created', { icon: 'success' });
-                    updateListState({
-                        panelMode: selectedId ? 'view' : 'empty',
-                        createParentId: undefined,
-                    });
+                    updateListState(
+                        {
+                            panelMode: selectedId ? 'view' : 'empty',
+                            createParentId: undefined,
+                        },
+                        true,
+                    );
                 },
                 onError: () => {
                     showToast('Could not create category', { icon: 'error' });
@@ -447,9 +451,10 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast('Category updated', { icon: 'success' });
-                    updateListState({ panelMode: 'view' });
+                    updateListState({ panelMode: 'view' }, true);
                 },
                 onError: () => {
                     showToast('Could not update category', { icon: 'error' });
@@ -471,11 +476,12 @@ export default function AccountsIndex({
             },
             {
                 preserveScroll: true,
+                replace: true,
                 onSuccess: () => {
                     showToast(currentlyActive ? 'Category deactivated' : 'Category activated', {
                         icon: 'success',
                     });
-                    updateListState({ panelMode: 'view' });
+                    updateListState({ panelMode: 'view' }, true);
                 },
                 onError: () => {
                     showToast('Could not update category status', { icon: 'error' });
@@ -490,10 +496,11 @@ export default function AccountsIndex({
         setIsSubmitting(true);
         router.delete(workspacePath(slug, `/accounts/${deleteTarget.id}`), {
             preserveScroll: true,
+            replace: true,
             onSuccess: () => {
                 showToast('Category deleted', { icon: 'success' });
                 if (selectedId === deleteTarget.id) {
-                    updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined });
+                    updateListState({ selectedId: null, panelMode: 'empty', createParentId: undefined }, true);
                 }
                 setDeleteTarget(null);
             },
