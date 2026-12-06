@@ -322,6 +322,14 @@ pub struct LedgerReadService;
 
 impl LedgerReadService {
     pub async fn query(ctx: &LedgerReadContext<'_>, filter: &LedgerQueryFilter) -> laravel::Result<LedgerReadResult> {
+        Self::query_with_limit(ctx, filter, Some(DEFAULT_GROUP_LIMIT)).await
+    }
+
+    pub async fn query_with_limit(
+        ctx: &LedgerReadContext<'_>,
+        filter: &LedgerQueryFilter,
+        group_limit: Option<usize>,
+    ) -> laravel::Result<LedgerReadResult> {
         let ws_id = ctx.workspace_id;
         let timezone = ctx.timezone;
         let functional_currency = ctx.functional_currency;
@@ -702,12 +710,11 @@ impl LedgerReadService {
                     .then_with(|| b.2.line_id.cmp(&a.2.line_id))
             });
             let total_count = acct_rows.len();
-            let has_more = total_count > DEFAULT_GROUP_LIMIT;
-            let transactions: Vec<LedgerRowItem> = acct_rows
-                .into_iter()
-                .take(DEFAULT_GROUP_LIMIT)
-                .map(|(_, _, r)| r)
-                .collect();
+            let has_more = group_limit.is_some_and(|lim| total_count > lim);
+            let transactions: Vec<LedgerRowItem> = match group_limit {
+                Some(lim) => acct_rows.into_iter().take(lim).map(|(_, _, r)| r).collect(),
+                None => acct_rows.into_iter().map(|(_, _, r)| r).collect(),
+            };
             let bal = ending_balance_by_account
                 .get(&acct.id)
                 .cloned()
