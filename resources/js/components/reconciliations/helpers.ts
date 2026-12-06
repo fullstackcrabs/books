@@ -19,6 +19,22 @@ export const RECON_STATUS_STYLES: Record<ReconciliationStatus, string> = {
     cancelled: 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300',
 };
 
+export const EDITABLE_DECIMAL_RE = /^-?\d+(?:\.\d{1,8})?$/;
+
+/**
+ * Formats a stored decimal string for balance inputs using pure string math:
+ * shows 2 decimal places by default (e.g. "686900.00000000" -> "686900.00")
+ * while keeping significant digits beyond 2 decimals up to 8 (e.g. "12.34500000" -> "12.345").
+ */
+export function formatEditableDecimal(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed || !EDITABLE_DECIMAL_RE.test(trimmed)) return trimmed;
+    const [intPart, fracPart = ''] = trimmed.split('.');
+    const stripped = fracPart.replace(/0+$/, '');
+    const displayFrac = stripped.length >= 2 ? stripped : stripped.padEnd(2, '0');
+    return `${intPart}.${displayFrac}`;
+}
+
 export interface ReconComputedSummary {
     bankDeposits: string;
     bankWithdrawals: string;

@@ -1,6 +1,7 @@
 import { ArrowRight, Check, ChevronRight, Landmark, MoreHorizontal } from 'lucide-react';
 import { type MutableRefObject, useCallback, useEffect, useState } from 'react';
 import type { ReconciliationCommentItem, ReconciliationDetail } from '@/types/books';
+import { EDITABLE_DECIMAL_RE, formatEditableDecimal } from './helpers';
 import type { ReconfigureReconciliationPayload } from './ReconfigureReconciliationModal';
 import { ReconciliationActivityTab, ReconciliationNotesTab } from './ReconciliationNotesActivityTabs';
 
@@ -28,8 +29,6 @@ interface ReconciliationStatementDetailsPanelProps {
 
 type StatementTab = 'details' | 'notes' | 'activity';
 
-const DECIMAL_RE = /^-?\d+(?:\.\d{1,8})?$/;
-
 export default function ReconciliationStatementDetailsPanel({
     reconciliation,
     currency,
@@ -51,19 +50,22 @@ export default function ReconciliationStatementDetailsPanel({
     onDeleteComment,
     saveRef,
 }: ReconciliationStatementDetailsPanelProps) {
+    const initialOpening = formatEditableDecimal(reconciliation.opening_balance);
+    const initialEnding = formatEditableDecimal(reconciliation.statement_ending_balance);
+
     const [tab, setTab] = useState<StatementTab>('details');
     const [startDate, setStartDate] = useState(reconciliation.statement_start_date);
     const [endDate, setEndDate] = useState(reconciliation.statement_end_date);
-    const [openingBalance, setOpeningBalance] = useState(reconciliation.opening_balance);
-    const [endingBalance, setEndingBalance] = useState(reconciliation.statement_ending_balance);
+    const [openingBalance, setOpeningBalance] = useState(initialOpening);
+    const [endingBalance, setEndingBalance] = useState(initialEnding);
     const [error, setError] = useState<string | null>(null);
     const [saving, setSaving] = useState(false);
 
     useEffect(() => {
         setStartDate(reconciliation.statement_start_date);
         setEndDate(reconciliation.statement_end_date);
-        setOpeningBalance(reconciliation.opening_balance);
-        setEndingBalance(reconciliation.statement_ending_balance);
+        setOpeningBalance(formatEditableDecimal(reconciliation.opening_balance));
+        setEndingBalance(formatEditableDecimal(reconciliation.statement_ending_balance));
         setError(null);
     }, [
         reconciliation.statement_start_date,
@@ -72,11 +74,13 @@ export default function ReconciliationStatementDetailsPanel({
         reconciliation.statement_ending_balance,
     ]);
 
+    const openingDirty = openingBalance.trim() !== initialOpening;
+    const endingDirty = endingBalance.trim() !== initialEnding;
     const isDirty =
         startDate !== reconciliation.statement_start_date ||
         endDate !== reconciliation.statement_end_date ||
-        openingBalance.trim() !== reconciliation.opening_balance ||
-        endingBalance.trim() !== reconciliation.statement_ending_balance;
+        openingDirty ||
+        endingDirty;
 
     const saveIfDirty = useCallback(async (): Promise<boolean> => {
         if (!readOnly && isDirty) {
@@ -90,12 +94,12 @@ export default function ReconciliationStatementDetailsPanel({
             }
             const trimmedOpening = openingBalance.trim();
             const trimmedEnding = endingBalance.trim();
-            if (trimmedOpening && !DECIMAL_RE.test(trimmedOpening)) {
-                setError('Opening balance must be a valid decimal amount.');
+            if (openingDirty && trimmedOpening && !EDITABLE_DECIMAL_RE.test(trimmedOpening)) {
+                setError('Opening balance must be a valid decimal amount (up to 8 decimals).');
                 return false;
             }
-            if (!DECIMAL_RE.test(trimmedEnding)) {
-                setError('Statement ending balance must be a valid decimal amount.');
+            if (endingDirty && !EDITABLE_DECIMAL_RE.test(trimmedEnding)) {
+                setError('Statement ending balance must be a valid decimal amount (up to 8 decimals).');
                 return false;
             }
             setError(null);
@@ -104,8 +108,8 @@ export default function ReconciliationStatementDetailsPanel({
                 await onSaveDetails({
                     statement_start_date: startDate,
                     statement_end_date: endDate,
-                    beginning_balance: trimmedOpening || null,
-                    statement_ending_balance: trimmedEnding,
+                    beginning_balance: openingDirty ? trimmedOpening || null : reconciliation.opening_balance || null,
+                    statement_ending_balance: endingDirty ? trimmedEnding : reconciliation.statement_ending_balance,
                 });
                 return true;
             } catch (err) {
@@ -116,7 +120,19 @@ export default function ReconciliationStatementDetailsPanel({
             }
         }
         return true;
-    }, [readOnly, isDirty, startDate, endDate, openingBalance, endingBalance, onSaveDetails]);
+    }, [
+        readOnly,
+        isDirty,
+        openingDirty,
+        endingDirty,
+        startDate,
+        endDate,
+        openingBalance,
+        endingBalance,
+        reconciliation.opening_balance,
+        reconciliation.statement_ending_balance,
+        onSaveDetails,
+    ]);
 
     useEffect(() => {
         if (!saveRef) return;
