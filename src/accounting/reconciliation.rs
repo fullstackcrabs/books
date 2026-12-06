@@ -467,12 +467,14 @@ impl ReconciliationService {
             Some(bal) => bal,
             None => {
                 let fa_id = input.financial_account_id;
+                let start = input.statement_start_date;
                 let prev: Option<Decimal> = db::query!(
                     "SELECT statement_ending_balance
                      FROM reconciliations
                      WHERE workspace_id = {workspace_id}
                        AND financial_account_id = {fa_id}
                        AND status = 'completed'
+                       AND statement_end_date < {start}
                      ORDER BY statement_end_date DESC, completed_at DESC
                      LIMIT 1"
                 )
@@ -1835,9 +1837,10 @@ impl ReconciliationService {
                 .join(" ");
             if !norm_desc.is_empty() {
                 if !norm_party.is_empty() {
-                    history.party_stmt_pairs.insert((norm_party, norm_desc.clone()));
+                    history.party_stmt_pairs.insert((norm_party, norm_desc));
+                } else {
+                    history.stmt_descriptions.insert(norm_desc);
                 }
-                history.stmt_descriptions.insert(norm_desc);
             }
         }
         Ok(history)
@@ -1935,6 +1938,17 @@ impl ReconciliationService {
         min_confidence: &str,
         ledger_lines: &[crate::accounting::reconciliation_smart::LedgerCandidate],
     ) -> laravel::Result<AutoMatchResult> {
+        let locked: Option<Uuid> = db::query!(
+            "SELECT id FROM reconciliations
+             WHERE id = {reconciliation_id} AND workspace_id = {workspace_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?;
+        if locked.is_none() {
+            return Err(laravel::Error::msg("Reconciliation not found"));
+        }
+
         let detail = Self::get_detail(workspace_id, reconciliation_id).await?;
         if detail.reconciliation.status != "in_progress" {
             return Err(laravel::Error::msg(
