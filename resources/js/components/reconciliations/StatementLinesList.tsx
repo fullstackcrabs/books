@@ -123,7 +123,7 @@ export function StatementLinesList({
                                         {line.description}
                                     </div>
                                     {line.reference && (
-                                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                        <div className="break-all font-mono text-[11px] text-slate-500 dark:text-slate-400">
                                             Ref: {line.reference}
                                         </div>
                                     )}
