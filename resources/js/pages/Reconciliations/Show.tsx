@@ -1213,9 +1213,9 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                             <div
                                 className={`grid grid-cols-1 overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900 ${
                                     showLeftPanel && showRightPanel
-                                        ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_268px] 2xl:grid-cols-[minmax(360px,1fr)_minmax(440px,1.25fr)_320px]'
+                                        ? 'xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)_268px] 2xl:grid-cols-[minmax(480px,1.4fr)_minmax(380px,1fr)_310px]'
                                         : showLeftPanel
-                                          ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] 2xl:grid-cols-[minmax(360px,1fr)_minmax(460px,1.4fr)]'
+                                          ? 'lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] 2xl:grid-cols-[minmax(480px,1.4fr)_minmax(420px,1fr)]'
                                           : showRightPanel
                                             ? 'xl:grid-cols-[minmax(0,1fr)_268px] 2xl:grid-cols-[minmax(0,1fr)_320px]'
                                             : ''

@@ -302,7 +302,7 @@ export function ReconciliationDocumentViewer({
         <div
             tabIndex={0}
             onKeyDown={handleKeyDown}
-            className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-app-header-teal)] dark:border-slate-700 dark:bg-slate-800/80"
+            className="flex h-full flex-col overflow-hidden bg-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-app-header-teal)] dark:bg-slate-900"
         >
             {/* Viewer Toolbar */}
             <div
@@ -639,14 +639,14 @@ export function ReconciliationDocumentViewer({
                             handleMouseUp();
                             schedulePopoverClose();
                         }}
-                        className={`min-h-0 flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
+                        className={`min-h-0 flex-1 overflow-auto bg-slate-100/70 p-1 select-none dark:bg-slate-950/70 ${
                             zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
                         }`}
                     >
                         <svg
                             ref={svgRef}
                             viewBox={viewBox}
-                            className="h-auto w-full rounded-lg bg-white shadow-xs"
+                            className="block h-auto w-full rounded-md bg-white shadow-2xs"
                             role="img"
                             aria-label={`Bank statement page ${currentPage} of ${totalPages}`}
                         >
