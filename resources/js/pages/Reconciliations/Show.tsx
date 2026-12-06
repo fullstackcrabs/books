@@ -1305,6 +1305,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                                         onSelect={(id) => {
                                                             setReconcileTargetLedgerId(null);
                                                             setSelectedStatementId(id);
+                                                            setChosenLedgerLineId(null);
                                                         }}
                                                         onHoverMatch={(id) => {
                                                             if (id) setHoverSource('statement');
@@ -1331,6 +1332,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                                 onSelect={(id) => {
                                                     setReconcileTargetLedgerId(null);
                                                     setSelectedStatementId(id);
+                                                    setChosenLedgerLineId(null);
                                                 }}
                                                 onHoverMatch={(id) => {
                                                     if (id) setHoverSource('statement');
