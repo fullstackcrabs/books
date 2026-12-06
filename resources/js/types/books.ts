@@ -60,6 +60,13 @@ export interface SharedProps {
     flash?: FlashMessages;
     status?: string | null;
     realtime?: RealtimeConfig | null;
+    ai?: AiSharedProps | null;
+}
+
+export type AiCapability = 'text' | 'vision' | 'image_generation' | 'decision' | 'embeddings';
+
+export interface AiSharedProps {
+    capabilities: Record<AiCapability, boolean>;
 }
 
 export interface WorkspaceMember {
