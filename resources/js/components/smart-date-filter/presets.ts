@@ -93,3 +93,67 @@ export function stepRange(from: string, to: string, direction: -1 | 1): { from: 
     const nextEnd = new Date(end.getFullYear(), end.getMonth(), end.getDate() + direction * diffDays);
     return { from: fmt(nextStart), to: fmt(nextEnd) };
 }
+
+export function formatRangeLabel(from: string, to: string): string {
+    if (!from || !to) return 'Select date range';
+    const dFrom = new Date(`${from}T00:00:00`);
+    const dTo = new Date(`${to}T00:00:00`);
+    if (Number.isNaN(dFrom.getTime()) || Number.isNaN(dTo.getTime())) return `${from} – ${to}`;
+
+    const monthShort = (d: Date) => d.toLocaleDateString('en-US', { month: 'short' });
+    const monthLong = (d: Date) => d.toLocaleDateString('en-US', { month: 'long' });
+
+    if (from === to) {
+        return `${monthShort(dFrom)} ${dFrom.getDate()}, ${dFrom.getFullYear()}`;
+    }
+
+    const fromDay = dFrom.getDate();
+    const toLastDay = new Date(dTo.getFullYear(), dTo.getMonth() + 1, 0).getDate();
+    const isFullMonths = fromDay === 1 && dTo.getDate() === toLastDay;
+
+    if (isFullMonths) {
+        if (dFrom.getFullYear() === dTo.getFullYear()) {
+            if (dFrom.getMonth() === dTo.getMonth()) {
+                return `${monthLong(dFrom)} ${dFrom.getFullYear()}`;
+            }
+            if (dFrom.getMonth() === 0 && dTo.getMonth() === 11) {
+                return String(dFrom.getFullYear());
+            }
+            return `${monthShort(dFrom)} – ${monthShort(dTo)} ${dFrom.getFullYear()}`;
+        }
+        return `${monthShort(dFrom)} ${dFrom.getFullYear()} – ${monthShort(dTo)} ${dTo.getFullYear()}`;
+    }
+
+    if (dFrom.getFullYear() === dTo.getFullYear()) {
+        if (dFrom.getMonth() === dTo.getMonth()) {
+            return `${monthShort(dFrom)} ${dFrom.getDate()} – ${dTo.getDate()}, ${dFrom.getFullYear()}`;
+        }
+        return `${monthShort(dFrom)} ${dFrom.getDate()} – ${monthShort(dTo)} ${dTo.getDate()}, ${dFrom.getFullYear()}`;
+    }
+
+    return `${monthShort(dFrom)} ${dFrom.getDate()}, ${dFrom.getFullYear()} – ${monthShort(dTo)} ${dTo.getDate()}, ${dTo.getFullYear()}`;
+}
+
+export function computePrevRange(from: string, to: string): { from: string; to: string } {
+    return stepRange(from, to, -1);
+}
+
+export function computeNextRange(from: string, to: string): { from: string; to: string } {
+    return stepRange(from, to, 1);
+}
+
+export function isPrevDisabled(from: string, to: string): boolean {
+    if (!from || !to) return true;
+    const dFrom = new Date(`${from}T00:00:00`);
+    return Number.isNaN(dFrom.getTime()) || dFrom.getFullYear() <= 1990;
+}
+
+export function isNextDisabled(from: string, to: string): boolean {
+    if (!from || !to) return true;
+    const next = computeNextRange(from, to);
+    const nextStart = new Date(`${next.from}T00:00:00`);
+    if (Number.isNaN(nextStart.getTime())) return true;
+    const today = new Date();
+    const todayEnd = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+    return nextStart > todayEnd;
+}

@@ -244,7 +244,9 @@ export function CategoryDetailSidebar({
                                 comments.map((c) => {
                                     const canDelete =
                                         isWorkspaceAdmin ||
-                                        (currentUserId != null && String(c.user_id) === String(currentUserId));
+                                        (canComment &&
+                                            currentUserId != null &&
+                                            String(c.user_id) === String(currentUserId));
                                     return (
                                         <div
                                             key={c.id}

@@ -1,11 +1,13 @@
 import { Head, Link, router, usePage } from '@inertiajs/react';
-import { ChevronLeft, ChevronRight, DollarSign, LayoutGrid, Maximize2, Minimize2 } from 'lucide-react';
+import { DollarSign, LayoutGrid, Maximize2, Minimize2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { CategoryAreaChart } from '@/components/accounts/category-detail/CategoryAreaChart';
 import { CategoryDetailSidebar } from '@/components/accounts/category-detail/CategoryDetailSidebar';
 import { NestedSubcategoryTree } from '@/components/accounts/category-detail/NestedSubcategoryTree';
-import { computeNextRange, computePrevRange, isNextDisabled, isPrevDisabled } from '@/components/ui/dateRangePresets';
-import SmartDateFilter from '@/components/ui/SmartDateFilter';
+import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
+import { formatRangeLabel } from '@/components/smart-date-filter/presets';
+import { SmartDateFilter } from '@/components/smart-date-filter/SmartDateFilter';
+import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import { type EntityDetailBack, EntityDetailLayout, EntityDetailNotFound } from '@/layouts/EntityDetailLayout';
 import { formatMoney, getCurrencyMeta, minorUnitsToMoney, moneyToMinorUnits } from '@/lib/money';
@@ -49,8 +51,16 @@ export default function CategoryDetailPage({
     const minorUnits = getCurrencyMeta(currency).minorUnits;
     const allowComment = can_comment ?? canManageAccounts(workspace?.role);
 
-    const [activeTab, setActiveTab] = useState<'transactions' | 'subcategories'>('transactions');
+    const [activeTab, setActiveTab] = useState<'transactions' | 'subcategories'>(() => {
+        if (typeof window === 'undefined') return 'transactions';
+        const param = new URLSearchParams(window.location.search).get('tab');
+        return param === 'subcategories' && childTree.length > 0 ? 'subcategories' : 'transactions';
+    });
     const [isMaximized, setIsMaximized] = useState(false);
+
+    const { hasPendingUpdate, lastEvent, refreshNow, dismissUpdate } = useWorkspaceRealtime({
+        events: ['journal.posted', 'journal.voided', 'journal.amended', 'account.updated'],
+    });
 
     const dateFrom = date_range?.from ?? '';
     const dateTo = date_range?.to ?? '';
@@ -139,8 +149,6 @@ export default function CategoryDetailPage({
     }
 
     const totalAmount = summary?.total_amount ?? '0';
-    const prevDisabled = isPrevDisabled(dateFrom, dateTo);
-    const nextDisabled = isNextDisabled(dateFrom, dateTo);
 
     const renderTransactionContent = () => {
         if (transactionsByYear.length === 0) {
@@ -216,7 +224,7 @@ export default function CategoryDetailPage({
 
                             {/* Transaction rows */}
                             {item.transactions.map((tx) => {
-                                const displayParty = tx.party_name || tx.description || 'Unknown Party';
+                                const displayParty = tx.party_name || 'Unknown Party';
                                 const amountMinor = safeMinorUnits(tx.total_amount, minorUnits);
                                 const isNeg = amountMinor < 0n;
                                 const sourceInitials =
@@ -326,47 +334,17 @@ export default function CategoryDetailPage({
 
                         {/* Row 2: Date Controls + Maximize */}
                         <div className="relative flex h-8 items-center gap-3">
-                            <div className="z-10 flex shrink-0 items-center gap-0 rounded-lg bg-white/10">
-                                <button
-                                    type="button"
-                                    aria-label="Previous period"
-                                    disabled={prevDisabled}
-                                    onClick={() => {
-                                        const prev = computePrevRange(dateFrom, dateTo);
-                                        handleDateChange(prev.from, prev.to);
-                                    }}
-                                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-l-lg transition-colors ${
-                                        prevDisabled
-                                            ? 'cursor-not-allowed text-white/20'
-                                            : 'cursor-pointer text-white/75 hover:bg-white/10 hover:text-white'
-                                    }`}
-                                >
-                                    <ChevronLeft className="h-3.5 w-3.5" />
-                                </button>
-
+                            <div className="z-10 flex shrink-0 items-center">
                                 <SmartDateFilter
-                                    dateFrom={dateFrom}
-                                    dateTo={dateTo}
-                                    onChange={handleDateChange}
-                                    className="h-8 rounded-none border-none bg-transparent px-2 text-xs font-medium text-white/80 hover:bg-white/10 hover:text-white"
-                                />
-
-                                <button
-                                    type="button"
-                                    aria-label="Next period"
-                                    disabled={nextDisabled}
-                                    onClick={() => {
-                                        const next = computeNextRange(dateFrom, dateTo);
-                                        handleDateChange(next.from, next.to);
+                                    variant="header"
+                                    showSteppers
+                                    value={{
+                                        from: dateFrom,
+                                        to: dateTo,
+                                        label: formatRangeLabel(dateFrom, dateTo),
                                     }}
-                                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-r-lg transition-colors ${
-                                        nextDisabled
-                                            ? 'cursor-not-allowed text-white/20'
-                                            : 'cursor-pointer text-white/75 hover:bg-white/10 hover:text-white'
-                                    }`}
-                                >
-                                    <ChevronRight className="h-3.5 w-3.5" />
-                                </button>
+                                    onChange={(next) => handleDateChange(next.from, next.to)}
+                                />
                             </div>
 
                             <div className="flex-1" />
@@ -387,6 +365,18 @@ export default function CategoryDetailPage({
                             </div>
                         </div>
                     </div>
+
+                    {/* Realtime Banner */}
+                    {hasPendingUpdate && (
+                        <div className="px-5 pt-3">
+                            <RealtimeBanner
+                                visible={hasPendingUpdate}
+                                lastEvent={lastEvent}
+                                onRefresh={refreshNow}
+                                onDismiss={dismissUpdate}
+                            />
+                        </div>
+                    )}
 
                     {/* Summary + Area Chart */}
                     <div className="max-h-[500px] overflow-hidden border-b border-[#e2e8f0] bg-white px-5 py-4 transition-all duration-300 dark:border-slate-700 dark:bg-[#1e293b]">
