@@ -1314,45 +1314,78 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                             )}
                                         </div>
                                     ) : (
-                                        <div className="grid h-full min-h-0 grid-cols-1 gap-3 overflow-y-auto p-3 lg:grid-cols-2">
-                                            <StatementLinesList
-                                                lines={filteredStatementLines}
-                                                matches={reconciliation.matches}
-                                                currency={currency}
-                                                totalCount={reconciliation.statement_lines.length}
-                                                selectedStatementId={selectedStatementId}
-                                                hoveredMatchId={hoveredMatchId}
-                                                readOnly={readOnly}
-                                                onSelect={(id) => {
-                                                    setReconcileTargetLedgerId(null);
-                                                    setSelectedStatementId(id);
-                                                    setChosenLedgerLineId(null);
-                                                }}
-                                                onHoverMatch={(id) => {
-                                                    if (id) setHoverSource('statement');
-                                                    setHoveredMatchId(id);
-                                                }}
-                                                onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                                onToggleIgnore={(lineId, ignored) =>
-                                                    void handleToggleIgnore(lineId, ignored)
-                                                }
-                                            />
-                                            <LedgerTransactionsList
-                                                slug={slug}
-                                                lines={filteredLedgerLines}
-                                                matches={reconciliation.matches}
-                                                currency={currency}
-                                                totalCount={reconciliation.ledger_lines.length}
-                                                selectedStatementId={selectedStatementId}
-                                                hoveredMatchId={hoveredMatchId}
-                                                readOnly={readOnly}
-                                                onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
-                                                onHoverMatch={(id) => {
-                                                    setHoverSource(id ? 'ledger' : null);
-                                                    setHoveredMatchId(id);
-                                                }}
-                                                onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                            />
+                                        <div className="flex h-full min-h-0 flex-col">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                                                <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/70 p-0.5 dark:bg-slate-800">
+                                                    {(
+                                                        [
+                                                            { id: 'all', label: 'All' },
+                                                            { id: 'unmatched', label: 'Unmatched' },
+                                                            { id: 'matched', label: 'Matched' },
+                                                        ] as const
+                                                    ).map((tabOption) => (
+                                                        <button
+                                                            key={tabOption.id}
+                                                            type="button"
+                                                            onClick={() => setMatchFilter(tabOption.id)}
+                                                            className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${
+                                                                matchFilter === tabOption.id
+                                                                    ? 'bg-white text-slate-900 shadow-2xs dark:bg-slate-900 dark:text-slate-100'
+                                                                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                                                            }`}
+                                                        >
+                                                            {tabOption.label}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                                <input
+                                                    type="text"
+                                                    value={search}
+                                                    onChange={(e) => setSearch(e.target.value)}
+                                                    placeholder="Filter CSV & ledger lines..."
+                                                    className="w-52 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-800 focus:border-[#1E7E5F] focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                                                />
+                                            </div>
+                                            <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-3 lg:grid-cols-2">
+                                                <StatementLinesList
+                                                    lines={filteredStatementLines}
+                                                    matches={reconciliation.matches}
+                                                    currency={currency}
+                                                    totalCount={reconciliation.statement_lines.length}
+                                                    selectedStatementId={selectedStatementId}
+                                                    hoveredMatchId={hoveredMatchId}
+                                                    readOnly={readOnly}
+                                                    onSelect={(id) => {
+                                                        setReconcileTargetLedgerId(null);
+                                                        setSelectedStatementId(id);
+                                                        setChosenLedgerLineId(null);
+                                                    }}
+                                                    onHoverMatch={(id) => {
+                                                        if (id) setHoverSource('statement');
+                                                        setHoveredMatchId(id);
+                                                    }}
+                                                    onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                    onToggleIgnore={(lineId, ignored) =>
+                                                        void handleToggleIgnore(lineId, ignored)
+                                                    }
+                                                />
+                                                <LedgerTransactionsList
+                                                    slug={slug}
+                                                    lines={filteredLedgerLines}
+                                                    matches={reconciliation.matches}
+                                                    currency={currency}
+                                                    totalCount={reconciliation.ledger_lines.length}
+                                                    selectedStatementId={selectedStatementId}
+                                                    hoveredMatchId={hoveredMatchId}
+                                                    readOnly={readOnly}
+                                                    onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
+                                                    onHoverMatch={(id) => {
+                                                        setHoverSource(id ? 'ledger' : null);
+                                                        setHoveredMatchId(id);
+                                                    }}
+                                                    onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                />
+                                            </div>
                                         </div>
                                     )}
                                 </div>
