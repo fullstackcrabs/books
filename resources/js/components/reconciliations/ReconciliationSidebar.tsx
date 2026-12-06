@@ -445,6 +445,7 @@ export function ReconciliationSidebar({
                                         ? statementLineMap.get(comment.statement_line_id)
                                         : null;
                                     const canDelete =
+                                        allowComment &&
                                         Boolean(onDeleteComment) &&
                                         (canDeleteAnyComment ||
                                             (currentUserId !== null &&
@@ -521,7 +522,8 @@ export function ReconciliationSidebar({
                                         <option value="">General note (no line linked)</option>
                                         {reconciliation.statement_lines.map((line) => (
                                             <option key={line.id} value={line.id}>
-                                                {line.transaction_date} · {line.description} ({line.amount})
+                                                {line.transaction_date} · {line.description} (
+                                                {formatMoney(line.amount, currency)})
                                             </option>
                                         ))}
                                     </select>
