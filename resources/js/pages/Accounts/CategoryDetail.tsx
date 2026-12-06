@@ -215,13 +215,15 @@ export default function CategoryDetailPage({
 
                             {/* Column headers */}
                             {idx === 0 || items[idx - 1]?.type === 'noActivity' ? (
-                                <div className="grid grid-cols-12 gap-2 border-b border-[#f1f5f9] px-5 py-2 text-[11px] font-medium uppercase tracking-wide text-[#94a3b8] dark:border-slate-800">
-                                    <span className="col-span-2 sm:col-span-1">Date</span>
-                                    <span className="col-span-4 sm:col-span-3">Party</span>
-                                    <span className="col-span-1">Source</span>
-                                    <span className="hidden sm:col-span-3 sm:block">Category</span>
-                                    <span className="col-span-2">Department</span>
-                                    <span className="col-span-3 text-right sm:col-span-2">Amount</span>
+                                <div className="grid grid-cols-12 items-center gap-3 border-b border-[#f1f5f9] px-5 py-2 text-[11px] font-medium uppercase tracking-wide text-[#94a3b8] sm:grid-cols-[58px_minmax(0,2.2fr)_56px_minmax(0,1.8fr)_minmax(0,1.2fr)_minmax(88px,auto)] dark:border-slate-800">
+                                    <span className="col-span-2 whitespace-nowrap sm:col-span-1">Date</span>
+                                    <span className="col-span-4 truncate sm:col-span-1">Party</span>
+                                    <span className="col-span-1 whitespace-nowrap">Source</span>
+                                    <span className="hidden truncate sm:col-span-1 sm:block">Category</span>
+                                    <span className="col-span-2 truncate sm:col-span-1">Department</span>
+                                    <span className="col-span-3 whitespace-nowrap text-right sm:col-span-1">
+                                        Amount
+                                    </span>
                                 </div>
                             ) : null}
 
@@ -241,15 +243,15 @@ export default function CategoryDetailPage({
                                     <Link
                                         key={tx.line_group_id || tx.id}
                                         href={workspacePath(slug, `/transactions/${tx.id}`)}
-                                        className="group grid grid-cols-12 items-center gap-2 border-b border-[#f8fafc] px-5 py-3 no-underline transition-colors hover:bg-[#f8fafc] dark:border-slate-800/30 dark:hover:bg-slate-800/50"
+                                        className="group grid grid-cols-12 items-center gap-3 border-b border-[#f8fafc] px-5 py-3 no-underline transition-colors hover:bg-[#f8fafc] sm:grid-cols-[58px_minmax(0,2.2fr)_56px_minmax(0,1.8fr)_minmax(0,1.2fr)_minmax(88px,auto)] dark:border-slate-800/30 dark:hover:bg-slate-800/50"
                                     >
                                         {/* Date */}
-                                        <span className="col-span-2 text-xs text-[#64748b] sm:col-span-1 dark:text-slate-400">
+                                        <span className="col-span-2 whitespace-nowrap text-xs text-[#64748b] sm:col-span-1 dark:text-slate-400">
                                             {formatShortDate(tx.entry_date)}
                                         </span>
 
                                         {/* Party */}
-                                        <div className="col-span-4 flex min-w-0 items-center gap-2 sm:col-span-3">
+                                        <div className="col-span-4 flex min-w-0 items-center gap-2 sm:col-span-1">
                                             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#d35400] text-xs font-bold text-white">
                                                 {displayParty.charAt(0).toUpperCase()}
                                             </div>
@@ -271,7 +273,7 @@ export default function CategoryDetailPage({
                                         </div>
 
                                         {/* Category */}
-                                        <div className="hidden min-w-0 items-center gap-1.5 sm:col-span-3 sm:flex">
+                                        <div className="hidden min-w-0 items-center gap-1.5 sm:col-span-1 sm:flex">
                                             <div className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#cbd5e1]" />
                                             <span className="truncate text-sm text-[#475569] dark:text-slate-300">
                                                 {tx.category_name || 'Uncategorized'}
@@ -279,14 +281,14 @@ export default function CategoryDetailPage({
                                         </div>
 
                                         {/* Department */}
-                                        <span className="col-span-2 truncate text-xs text-[#64748b] dark:text-slate-400">
+                                        <span className="col-span-2 truncate text-xs text-[#64748b] sm:col-span-1 dark:text-slate-400">
                                             {tx.department_name || '—'}
                                         </span>
 
                                         {/* Amount */}
-                                        <div className="col-span-3 flex items-center justify-end gap-1 sm:col-span-2">
+                                        <div className="col-span-3 flex items-center justify-end gap-1 sm:col-span-1">
                                             <span
-                                                className={`tabular-figures text-sm font-semibold ${
+                                                className={`tabular-figures whitespace-nowrap text-sm font-semibold ${
                                                     isNeg
                                                         ? 'text-red-600 dark:text-red-400'
                                                         : 'text-[#1e293b] dark:text-white'
@@ -409,6 +411,8 @@ export default function CategoryDetailPage({
                                     childStats={child_stats}
                                     timeSeriesData={child_time_series}
                                     currency={currency}
+                                    dateFrom={dateFrom}
+                                    dateTo={dateTo}
                                 />
                             </div>
                         )}

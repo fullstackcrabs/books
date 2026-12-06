@@ -157,11 +157,16 @@ export const CategoryManagerLayout: React.FC<CategoryManagerLayoutProps> = ({
     const [filterOpen, setFilterOpen] = useState(false);
     const filterBtnRef = useRef<HTMLButtonElement>(null);
 
-    const hasActiveFilters = filters.status.length > 0 || filters.types.length > 0 || filters.subtypes.length > 0;
+    const isDefaultStatus = filters.status.length === 1 && filters.status[0] === 'active';
+    const hasActiveFilters =
+        !isDefaultStatus || filters.types.length > 0 || filters.subtypes.length > 0 || Boolean(searchValue?.trim());
 
     const clearAll = () => {
+        if (onClearAll) {
+            onClearAll();
+            return;
+        }
         onFiltersChange({ status: ['active'], types: [], subtypes: [] });
-        onClearAll?.();
     };
 
     return (
@@ -255,10 +260,11 @@ export const CategoryManagerLayout: React.FC<CategoryManagerLayoutProps> = ({
                         {hasActiveFilters && (
                             <button
                                 type="button"
+                                data-clear-all-filters
                                 onClick={clearAll}
                                 className="h-11 shrink-0 cursor-pointer whitespace-nowrap border-none bg-transparent px-2 text-xs font-semibold text-teal-600 transition-colors hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300"
                             >
-                                Clear
+                                Clear all
                             </button>
                         )}
                     </div>

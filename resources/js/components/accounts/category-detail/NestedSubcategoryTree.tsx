@@ -10,8 +10,61 @@ import {
     workspacePath,
 } from '@/types/books';
 
-function Sparkline({ data }: { data: ChildCategoryMonthPoint[] }) {
-    if (!data || data.length === 0) {
+function buildMonthlySeries(data: ChildCategoryMonthPoint[], dateFrom?: string, dateTo?: string): number[] {
+    if (!data || data.length === 0) return [];
+
+    // Build a dense monthly sequence across the requested range (capped to last 24 months)
+    // so sparse single-month activity renders a real peak instead of a flat line.
+    if (dateFrom && dateTo) {
+        const startYear = Number(dateFrom.slice(0, 4));
+        const startMonth = Number(dateFrom.slice(5, 7));
+        const endYear = Number(dateTo.slice(0, 4));
+        const endMonth = Number(dateTo.slice(5, 7));
+
+        if (
+            Number.isInteger(startYear) &&
+            Number.isInteger(startMonth) &&
+            Number.isInteger(endYear) &&
+            Number.isInteger(endMonth) &&
+            startMonth >= 1 &&
+            startMonth <= 12 &&
+            endMonth >= 1 &&
+            endMonth <= 12
+        ) {
+            const byKey = new Map<string, number>();
+            for (const pt of data) {
+                byKey.set(`${pt.year}-${pt.month}`, Number(pt.value) || 0);
+            }
+            const totalMonths = (endYear - startYear) * 12 + (endMonth - startMonth) + 1;
+            if (totalMonths >= 2 && totalMonths <= 60) {
+                const count = Math.min(totalMonths, 24);
+                const offset = totalMonths - count;
+                const series: number[] = [];
+                for (let i = 0; i < count; i++) {
+                    const idx = startYear * 12 + (startMonth - 1) + offset + i;
+                    const y = Math.floor(idx / 12);
+                    const m = (idx % 12) + 1;
+                    series.push(byKey.get(`${y}-${m}`) ?? 0);
+                }
+                return series;
+            }
+        }
+    }
+
+    return data.map((d) => Number(d.value) || 0);
+}
+
+function Sparkline({
+    data,
+    dateFrom,
+    dateTo,
+}: {
+    data: ChildCategoryMonthPoint[];
+    dateFrom?: string;
+    dateTo?: string;
+}) {
+    const values = buildMonthlySeries(data, dateFrom, dateTo);
+    if (values.length === 0) {
         return (
             <div className="flex h-8 w-24 shrink-0 items-center justify-center">
                 <div className="h-0.5 w-full rounded-full bg-slate-200 dark:bg-slate-700" />
@@ -19,7 +72,6 @@ function Sparkline({ data }: { data: ChildCategoryMonthPoint[] }) {
         );
     }
 
-    const values = data.map((d) => Number(d.value) || 0);
     const max = Math.max(...values);
     const min = Math.min(...values);
     const range = max - min;
@@ -68,6 +120,8 @@ interface NestedSubcategoryTreeProps {
     childStats: Record<string, ChildCategoryStat>;
     timeSeriesData: Record<string, ChildCategoryMonthPoint[]>;
     currency: string;
+    dateFrom?: string;
+    dateTo?: string;
     depth?: number;
 }
 
@@ -77,6 +131,8 @@ export function NestedSubcategoryTree({
     childStats,
     timeSeriesData,
     currency,
+    dateFrom,
+    dateTo,
     depth = 0,
 }: NestedSubcategoryTreeProps) {
     const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set(nodes.map((n) => n.id)));
@@ -138,7 +194,7 @@ export function NestedSubcategoryTree({
                                     )}
                                 </div>
 
-                                <Sparkline data={sparklineData} />
+                                <Sparkline data={sparklineData} dateFrom={dateFrom} dateTo={dateTo} />
 
                                 <span className="tabular-figures w-28 shrink-0 text-right text-sm font-semibold text-[#1e293b] dark:text-white">
                                     {formatMoney(absBalance, currency)}
@@ -165,6 +221,8 @@ export function NestedSubcategoryTree({
                                 childStats={childStats}
                                 timeSeriesData={timeSeriesData}
                                 currency={currency}
+                                dateFrom={dateFrom}
+                                dateTo={dateTo}
                                 depth={depth + 1}
                             />
                         )}
