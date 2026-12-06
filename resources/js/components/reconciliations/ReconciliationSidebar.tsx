@@ -103,11 +103,12 @@ export function ReconciliationSidebar({
     return (
         <aside className="flex h-full flex-col overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-800/80">
             {/* Tabs */}
-            <div className="grid grid-cols-4 border-b border-slate-200 bg-slate-50 text-[11px] font-semibold dark:border-slate-700 dark:bg-slate-800">
+            <div className="grid grid-cols-4 border-b border-slate-200 bg-slate-50 text-[10px] font-semibold dark:border-slate-700 dark:bg-slate-800">
                 <button
                     type="button"
+                    title="Summary"
                     onClick={() => setTab('summary')}
-                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
+                    className={`flex min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 border-b-2 px-1 py-2 transition-colors ${
                         tab === 'summary'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
@@ -118,43 +119,50 @@ export function ReconciliationSidebar({
                 </button>
                 <button
                     type="button"
+                    title="Flags"
                     onClick={() => setTab('unmatched')}
-                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
+                    className={`flex min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 border-b-2 px-1 py-2 transition-colors ${
                         tab === 'unmatched'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                 >
-                    <Flag className="h-3.5 w-3.5 shrink-0" />
+                    <div className="flex items-center gap-0.5">
+                        <Flag className="h-3.5 w-3.5 shrink-0" />
+                        {unmatchedStatementLines.length > 0 && (
+                            <span className="rounded-full bg-amber-100 px-1 font-mono text-[9px] font-bold text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
+                                {unmatchedStatementLines.length}
+                            </span>
+                        )}
+                    </div>
                     <span className="truncate">Flags</span>
-                    {unmatchedStatementLines.length > 0 && (
-                        <span className="rounded-full bg-amber-100 px-1 py-0.2 font-mono text-[10px] font-bold text-amber-800 dark:bg-amber-900/50 dark:text-amber-200">
-                            {unmatchedStatementLines.length}
-                        </span>
-                    )}
                 </button>
                 <button
                     type="button"
+                    title="Notes"
                     data-sidebar-tab="comments"
                     onClick={() => setTab('comments')}
-                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
+                    className={`flex min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 border-b-2 px-1 py-2 transition-colors ${
                         tab === 'comments'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
                     }`}
                 >
-                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                    <div className="flex items-center gap-0.5">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                        {comments.length > 0 && (
+                            <span className="rounded-full bg-teal-100 px-1 font-mono text-[9px] font-bold text-teal-800 dark:bg-teal-900/50 dark:text-teal-200">
+                                {comments.length}
+                            </span>
+                        )}
+                    </div>
                     <span className="truncate">Notes</span>
-                    {comments.length > 0 && (
-                        <span className="rounded-full bg-teal-100 px-1 py-0.2 font-mono text-[10px] font-bold text-teal-800 dark:bg-teal-900/50 dark:text-teal-200">
-                            {comments.length}
-                        </span>
-                    )}
                 </button>
                 <button
                     type="button"
+                    title="Activity"
                     onClick={() => setTab('activity')}
-                    className={`flex cursor-pointer items-center justify-center gap-1 border-b-2 px-1.5 py-2.5 transition-colors ${
+                    className={`flex min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 border-b-2 px-1 py-2 transition-colors ${
                         tab === 'activity'
                             ? 'border-[var(--color-app-header-teal)] text-[var(--color-app-header-teal)]'
                             : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
