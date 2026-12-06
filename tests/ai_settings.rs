@@ -54,7 +54,7 @@ async fn add_member(ws_id: Uuid, user: &User, role: WorkspaceRole) -> laravel::R
 
 async fn add_openai(app: &Application, owner: &User, slug: &str) -> String {
     let resp = app
-        .post(&format!("/w/{slug}/ai/connections"))
+        .post(format!("/w/{slug}/ai/connections"))
         .acting_as(owner)
         .json(json!({ "kind": "openai", "label": "OpenAI", "api_key": FAKE_KEY }))
         .await;
@@ -64,7 +64,7 @@ async fn add_openai(app: &Application, owner: &User, slug: &str) -> String {
 
 async fn add_model(app: &Application, owner: &User, slug: &str, connection_id: &str, capabilities: Value) -> String {
     let resp = app
-        .post(&format!("/w/{slug}/ai/models"))
+        .post(format!("/w/{slug}/ai/models"))
         .acting_as(owner)
         .json(json!({
             "connection_id": connection_id,
@@ -137,7 +137,7 @@ async fn owner_sets_up_connections_models_defaults_and_budget_without_seeing_key
     assert!(AiCapabilities::for_workspace(ws_id).await?.vision);
 
     let resp = app
-        .patch(&format!("/w/ai-settings/ai/models/{model_id}"))
+        .patch(format!("/w/ai-settings/ai/models/{model_id}"))
         .acting_as(&owner)
         .json(json!({ "capabilities": ["text"], "enabled": true, "input_price_per_mtok": "0.40" }))
         .await;
@@ -155,7 +155,7 @@ async fn owner_sets_up_connections_models_defaults_and_budget_without_seeing_key
     assert_eq!(resp.json()["budget"]["monthly_request_cap"], 500);
 
     let resp = app
-        .delete(&format!("/w/ai-settings/ai/connections/{connection_id}"))
+        .delete(format!("/w/ai-settings/ai/connections/{connection_id}"))
         .acting_as(&owner)
         .await;
     resp.assert_status(200);
@@ -177,7 +177,7 @@ async fn testing_a_connection_lists_models_and_flags_bad_keys(app: Application) 
         )
         .prevent_stray_requests();
     let resp = app
-        .post(&format!("/w/ai-test/ai/connections/{connection_id}/test"))
+        .post(format!("/w/ai-test/ai/connections/{connection_id}/test"))
         .acting_as(&owner)
         .await;
     resp.assert_status(200);
@@ -191,7 +191,7 @@ async fn testing_a_connection_lists_models_and_flags_bad_keys(app: Application) 
         )
         .prevent_stray_requests();
     let resp = app
-        .post(&format!("/w/ai-test/ai/connections/{connection_id}/test"))
+        .post(format!("/w/ai-test/ai/connections/{connection_id}/test"))
         .acting_as(&owner)
         .await;
     resp.assert_status(200);
@@ -276,7 +276,7 @@ async fn only_owners_and_admins_can_manage_ai_settings(app: Application) -> lara
         .json(json!({ "kind": "openai", "label": "Mine", "api_key": FAKE_KEY }))
         .await
         .assert_status(403);
-    app.post(&format!("/w/ai-rbac/ai/connections/{connection_id}/test"))
+    app.post(format!("/w/ai-rbac/ai/connections/{connection_id}/test"))
         .acting_as(&bookkeeper)
         .await
         .assert_status(403);
