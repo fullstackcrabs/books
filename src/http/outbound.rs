@@ -1,4 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use laravel::http::client::{PendingRequest, reqwest};
 
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
@@ -41,6 +43,8 @@ pub struct ParsedOutboundUrl {
     pub normalized: String,
     pub host: String,
     pub port: u16,
+    /// Addresses `verify_outbound_target` resolved and checked; empty when it did not resolve.
+    pub addrs: Vec<SocketAddr>,
 }
 
 /// Validates a URL for scheme and SSRF safety (blocks loopback, private, link-local,
@@ -110,6 +114,7 @@ pub fn validate_outbound_url(raw_url: &str, allow_local_dev: bool) -> laravel::R
         normalized: url.to_string(),
         host: host_lower,
         port,
+        addrs: Vec::new(),
     })
 }
 
@@ -130,9 +135,8 @@ pub async fn verify_outbound_target(raw_url: &str, allow_local_dev: bool) -> lar
         .await
         .map_err(|e| laravel::Error::msg(format!("Failed to resolve host '{}': {e}", parsed.host)))?;
 
-    let mut resolved_any = false;
-    for addr in addrs {
-        resolved_any = true;
+    let addrs: Vec<SocketAddr> = addrs.collect();
+    for addr in &addrs {
         if is_blocked_ip(addr.ip()) {
             return Err(laravel::Error::msg(format!(
                 "Host '{}' resolved to blocked IP '{}'",
@@ -142,12 +146,27 @@ pub async fn verify_outbound_target(raw_url: &str, allow_local_dev: bool) -> lar
         }
     }
 
-    if !resolved_any {
+    if addrs.is_empty() {
         return Err(laravel::Error::msg(format!(
             "Host '{}' did not resolve to any IP address",
             parsed.host
         )));
     }
 
-    Ok(parsed)
+    Ok(ParsedOutboundUrl { addrs, ..parsed })
+}
+
+/// Connects to the addresses `verify_outbound_target` checked instead of resolving the host again,
+/// and refuses redirects, which could otherwise lead to a host that was never checked.
+pub fn pin_to_checked_addrs(request: PendingRequest, target: &ParsedOutboundUrl) -> PendingRequest {
+    let host = target.host.clone();
+    let addrs = target.addrs.clone();
+    request.configure_transport(move |transport| {
+        let transport = transport.redirect(reqwest::redirect::Policy::none());
+        if addrs.is_empty() {
+            transport
+        } else {
+            transport.resolve_to_addrs(&host, &addrs)
+        }
+    })
 }

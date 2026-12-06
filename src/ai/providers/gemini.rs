@@ -9,6 +9,7 @@ use laravel::http::client;
 pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Result<ProviderReply, AiError> {
     let model = target.model_id.trim_start_matches("models/");
     let response = send(
+        target,
         client::post(endpoint(target, "models/{model}:generateContent"))
             .url_parameters([("model", model)])
             .header("x-goog-api-key", target.api_key)
@@ -70,6 +71,7 @@ pub(crate) fn generate_body(request: &AiRequest) -> Value {
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
     let response = send(
+        target,
         client::get(endpoint(target, "models"))
             .header("x-goog-api-key", target.api_key)
             .query([("pageSize", "1000")])
