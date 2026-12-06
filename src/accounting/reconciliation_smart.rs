@@ -65,6 +65,8 @@ pub struct PriorMatchHistory {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatementDetectionResult {
+    pub is_statement: bool,
+    pub rejection_reason: Option<String>,
     pub detected_financial_account_id: Option<Uuid>,
     pub detected_financial_account_name: Option<String>,
     pub detected_year: Option<i32>,
@@ -461,14 +463,36 @@ pub fn compute_exceptions(
     exceptions
 }
 
-fn extract_searchable_text(filename: &str, bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(filename.len() + bytes.len().min(65_536) + 16);
-    out.push_str(filename);
-    out.push('\n');
+fn is_raster_image_mime(content_type: &str) -> bool {
+    matches!(
+        content_type.trim().to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+    )
+}
+
+fn is_generic_capture_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.starts_with("screenshot")
+        || lower.starts_with("screen shot")
+        || lower.starts_with("cleanshot")
+        || lower.starts_with("capture")
+        || lower.starts_with("img_")
+        || lower.starts_with("pxl_")
+        || lower.starts_with("photo_")
+        || lower.starts_with("image")
+}
+
+fn extract_document_text(content_type: &str, bytes: &[u8]) -> String {
+    if is_raster_image_mime(content_type) {
+        return String::new();
+    }
 
     let slice = &bytes[..bytes.len().min(256 * 1024)];
-    if let Ok(utf8) = std::str::from_utf8(slice) {
-        // Strip XML/SVG tags lightly so text nodes stay readable
+    let mut out = String::with_capacity(slice.len().min(65_536) + 16);
+
+    if content_type.eq_ignore_ascii_case("image/svg+xml")
+        && let Ok(utf8) = std::str::from_utf8(slice)
+    {
         let mut in_tag = false;
         for ch in utf8.chars() {
             match ch {
@@ -484,10 +508,15 @@ fn extract_searchable_text(filename: &str, bytes: &[u8]) -> String {
                 _ => {}
             }
         }
-        return out;
+        return out
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'");
     }
 
-    // Binary fallback (e.g. PDF): collect printable ASCII runs of length >= 4
+    // PDF / text fallback: collect printable ASCII runs of length >= 4
     let mut run = String::new();
     for &b in slice {
         if b.is_ascii_graphic() || b == b' ' {
@@ -504,6 +533,37 @@ fn extract_searchable_text(filename: &str, bytes: &[u8]) -> String {
         out.push_str(&run);
     }
     out
+}
+
+fn count_statement_keyword_hits(content_lower: &str) -> usize {
+    const STATEMENT_KEYWORDS: &[&str] = &[
+        "bank statement",
+        "statement of account",
+        "account statement",
+        "statement period",
+        "billing period",
+        "statement for",
+        "opening balance",
+        "beginning balance",
+        "ending balance",
+        "closing balance",
+        "new balance",
+        "available balance",
+        "ledger balance",
+        "running balance",
+        "account summary",
+        "account number",
+        "transaction history",
+        "total deposits",
+        "total withdrawals",
+        "withdrawals",
+        "deposits",
+    ];
+
+    STATEMENT_KEYWORDS
+        .iter()
+        .filter(|kw| content_lower.contains(**kw))
+        .count()
 }
 
 fn scan_numeric_year_months(text: &str, weight: usize, counts: &mut HashMap<(i32, u8), usize>) {
@@ -659,61 +719,138 @@ fn try_parse_balance_token(raw: &str) -> Option<String> {
     Some(cleaned)
 }
 
+fn account_identifier_tokens(s: &str) -> HashSet<String> {
+    const GENERIC: &[&str] = &[
+        "checking",
+        "savings",
+        "account",
+        "accounts",
+        "current",
+        "business",
+        "corporate",
+        "personal",
+        "cash",
+        "fund",
+        "card",
+        "statement",
+        "balance",
+        "period",
+        "banking",
+        "commercial",
+        "international",
+        "national",
+        "philippine",
+        "philippines",
+        "islands",
+    ];
+    meaningful_tokens(s)
+        .into_iter()
+        .filter(|tok| !GENERIC.contains(&tok.as_str()))
+        .collect()
+}
+
 pub fn detect_statement_metadata(
     filename: &str,
+    content_type: &str,
     bytes: &[u8],
     accounts: &[FinancialAccount],
 ) -> StatementDetectionResult {
-    let text = extract_searchable_text(filename, bytes);
-    let text_lower = text.to_ascii_lowercase();
-    let text_tokens = meaningful_tokens(&text);
+    if is_raster_image_mime(content_type) {
+        return StatementDetectionResult {
+            is_statement: false,
+            rejection_reason: Some(
+                "Smart upload cannot read raster images (PNG/JPEG/WebP) without OCR. Upload a text-based bank statement PDF or SVG, or open a reconciliation and attach the image manually."
+                    .to_string(),
+            ),
+            detected_financial_account_id: None,
+            detected_financial_account_name: None,
+            detected_year: None,
+            detected_month: None,
+            statement_start_date: None,
+            statement_end_date: None,
+            statement_ending_balance: None,
+            confidence: "none",
+            reasons: Vec::new(),
+        };
+    }
 
-    let mut best_account: Option<(&FinancialAccount, u16, Vec<String>)> = None;
+    let content_text = extract_document_text(content_type, bytes);
+    let content_lower = content_text.to_ascii_lowercase();
+    let content_tokens = account_identifier_tokens(&content_text);
+
+    let safe_filename_hint = if is_generic_capture_filename(filename) {
+        ""
+    } else {
+        filename
+    };
+    let combined_text = if safe_filename_hint.is_empty() {
+        content_text.clone()
+    } else {
+        format!("{safe_filename_hint}\n{content_text}")
+    };
+    let text_lower = combined_text.to_ascii_lowercase();
+    let text_tokens = account_identifier_tokens(&combined_text);
+
+    let mut best_account: Option<(&FinancialAccount, u16, Vec<String>, bool)> = None;
     let mut account_tied = false;
 
     for fa in accounts.iter().filter(|a| a.is_active) {
         let mut score: u16 = 0;
         let mut reasons: Vec<String> = Vec::new();
+        let mut matched_in_content = false;
 
         if let Some(mask) = fa.account_mask.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             let digits: String = mask.chars().filter(char::is_ascii_digit).collect();
             if digits.len() >= 4 && text_lower.contains(&digits) {
                 score += 55;
                 reasons.push(format!("Matched account mask {digits}"));
+                if content_lower.contains(&digits) {
+                    matched_in_content = true;
+                }
             }
         }
 
         if let Some(inst) = fa.institution_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let inst_lower = inst.to_ascii_lowercase();
-            let inst_tokens = meaningful_tokens(inst);
+            let inst_tokens = account_identifier_tokens(inst);
             if text_lower.contains(&inst_lower) || inst_tokens.iter().any(|t| text_tokens.contains(t)) {
                 score += 30;
                 reasons.push(format!("Matched institution {inst}"));
+                if content_lower.contains(&inst_lower) || inst_tokens.iter().any(|t| content_tokens.contains(t)) {
+                    matched_in_content = true;
+                }
             }
         }
 
         let name_lower = fa.name.to_ascii_lowercase();
-        let name_tokens = meaningful_tokens(&fa.name);
+        let name_tokens = account_identifier_tokens(&fa.name);
         let name_hits = name_tokens.iter().filter(|t| text_tokens.contains(*t)).count();
+        let content_name_hits = name_tokens.iter().filter(|t| content_tokens.contains(*t)).count();
         if text_lower.contains(&name_lower) {
             score += 35;
             reasons.push(format!("Matched account name {}", fa.name));
+            if content_lower.contains(&name_lower) {
+                matched_in_content = true;
+            }
         } else if name_hits > 0 {
             score += (name_hits as u16 * 15).min(30);
             reasons.push(format!("Matched account keywords for {}", fa.name));
+            if content_name_hits > 0 {
+                matched_in_content = true;
+            }
         }
 
         if score > 0 {
             match best_account.as_ref() {
                 None => {
-                    best_account = Some((fa, score, reasons));
+                    best_account = Some((fa, score, reasons, matched_in_content));
                     account_tied = false;
                 }
-                Some((_, best_score, _)) if score > *best_score => {
-                    best_account = Some((fa, score, reasons));
+                Some((_, best_score, _, _)) if score > *best_score => {
+                    best_account = Some((fa, score, reasons, matched_in_content));
                     account_tied = false;
                 }
-                Some((_, best_score, _)) if score == *best_score => {
+                Some((_, best_score, _, _)) if score == *best_score => {
                     account_tied = true;
                 }
                 _ => {}
@@ -721,14 +858,41 @@ pub fn detect_statement_metadata(
         }
     }
 
-    let period = detect_year_month(&text);
-    let ending_balance = detect_ending_balance(&text);
+    let content_period = detect_year_month(&content_text);
+    let period = content_period.clone().or_else(|| detect_year_month(&combined_text));
+    let ending_balance = detect_ending_balance(&content_text);
+    let statement_keyword_hits = count_statement_keyword_hits(&content_lower);
+    let content_account_matched = best_account.as_ref().is_some_and(|(_, _, _, in_content)| *in_content);
+
+    let is_statement = (content_account_matched
+        && (statement_keyword_hits >= 1 || content_period.is_some() || ending_balance.is_some()))
+        || statement_keyword_hits >= 2
+        || (ending_balance.is_some() && (statement_keyword_hits >= 1 || content_period.is_some()));
+
+    if !is_statement {
+        return StatementDetectionResult {
+            is_statement: false,
+            rejection_reason: Some(
+                "This file does not appear to be a bank statement (no account details, statement period, or balance summary found in document text). Upload a text-based bank statement PDF or SVG."
+                    .to_string(),
+            ),
+            detected_financial_account_id: None,
+            detected_financial_account_name: None,
+            detected_year: None,
+            detected_month: None,
+            statement_start_date: None,
+            statement_end_date: None,
+            statement_ending_balance: None,
+            confidence: "none",
+            reasons: Vec::new(),
+        };
+    }
 
     let mut reasons = Vec::new();
     let (detected_financial_account_id, detected_financial_account_name, acct_score) = if account_tied {
         reasons.push("Multiple financial accounts matched equally; select target account".to_string());
         (None, None, 0)
-    } else if let Some((fa, score, mut r)) = best_account {
+    } else if let Some((fa, score, mut r, _)) = best_account {
         reasons.append(&mut r);
         (Some(fa.id), Some(fa.name.clone()), score)
     } else {
@@ -762,6 +926,8 @@ pub fn detect_statement_metadata(
     };
 
     StatementDetectionResult {
+        is_statement: true,
+        rejection_reason: None,
         detected_financial_account_id,
         detected_financial_account_name,
         detected_year,

@@ -312,6 +312,22 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
         Some("enterprise@meralco.ph"),
     )
     .await?;
+    let globe = ensure_party(
+        ws_id,
+        "Globe Telecom Inc.",
+        "vendor",
+        Some("000-312-901-000"),
+        Some("enterprise@globe.com.ph"),
+    )
+    .await?;
+    let aws_cloud = ensure_party(
+        ws_id,
+        "Amazon Web Services (AWS)",
+        "vendor",
+        Some("009-441-210-000"),
+        Some("billing@aws.amazon.com"),
+    )
+    .await?;
 
     let dim_ops = ensure_dimension(ws_id, "department", "OPS", "Operations").await?;
     let dim_sales = ensure_dimension(ws_id, "department", "SALES", "Commercial & Sales").await?;
@@ -582,15 +598,29 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
     .await?;
     let ap_id = ctx.acct("20100")?;
 
-    let is_already_closed_oct: bool = db::query!(
-        "SELECT books_closed_through IS NOT NULL AND books_closed_through >= DATE '2026-10-31'
-         FROM workspaces WHERE id = {ws_id}"
+    let has_hist_subcat: bool = db::query!(
+        "SELECT EXISTS(
+            SELECT 1 FROM journal_headers
+            WHERE workspace_id = {ws_id}
+              AND idempotency_key = 'demo-ph-2025-11-18-elec'
+        )"
     )
     .scalar::<bool>()
     .await?
     .unwrap_or(false);
 
-    if !is_already_closed_oct {
+    let prev_closed_through: Option<Date> =
+        db::query!("SELECT books_closed_through FROM workspaces WHERE id = {ws_id}")
+            .scalar()
+            .await?
+            .flatten();
+
+    if !has_hist_subcat {
+        let reopened_for_seed = prev_closed_through.is_some_and(|dt| dt >= d(2025, 11, 18).unwrap_or(dt));
+        if reopened_for_seed {
+            PeriodCloseService::reopen_period(ws_id, None, "Seed historical utility sub-category activity", owner_id)
+                .await?;
+        }
         let historical_subcat_entries: &[(&str, Date, Uuid, &str, &str, &str, Uuid)] = &[
             (
                 "demo-ph-2025-11-18-elec",
@@ -934,7 +964,18 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
     }
 
     // Helper for VAT-12 operating/COGS expenses paid via BPI Checking
-    type VatExpenseSeed<'a> = (&'a str, i8, &'a str, &'a str, &'a str, &'a str, &'a str, &'a str, bool);
+    type VatExpenseSeed<'a> = (
+        &'a str,
+        i8,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        bool,
+        Option<Uuid>,
+    );
     let nov_vat_expenses: &[VatExpenseSeed<'_>] = &[
         (
             "demo-ph-2026-11-03-meralco",
@@ -946,6 +987,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1800.00",
             "Bills Payment — Meralco Commercial",
             true,
+            Some(meralco),
         ),
         (
             "demo-ph-2026-11-04-cogs",
@@ -957,6 +999,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "6000.00",
             "InstaPay — Metro Manila Distributors",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-06-pldt",
@@ -968,6 +1011,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1320.00",
             "Auto-Debit — PLDT Enterprise Fiber",
             false,
+            Some(meralco),
         ),
         (
             "demo-ph-2026-11-10-lbc",
@@ -979,6 +1023,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "960.00",
             "InstaPay — LBC Express Logistics",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-12-supplies",
@@ -990,6 +1035,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1200.00",
             "BPI Online — Office Warehouse Supplies",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-18-cogs",
@@ -1001,6 +1047,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "4800.00",
             "InstaPay — Metro Manila Distributors",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-19-globe",
@@ -1012,6 +1059,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "600.00",
             "Auto-Debit — Globe Business Mobile",
             true,
+            Some(globe),
         ),
         (
             "demo-ph-2026-11-23-lbc",
@@ -1023,6 +1071,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1080.00",
             "BPI Online — LBC Express Logistics",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-26-cogs",
@@ -1034,6 +1083,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "2400.00",
             "InstaPay — Metro Manila Distributors",
             true,
+            None,
         ),
         (
             "demo-ph-2026-11-27-saas",
@@ -1045,10 +1095,11 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "720.00",
             "BPI Online — Cloud & SaaS Subscriptions",
             false,
+            Some(aws_cloud),
         ),
     ];
 
-    for (key, day, desc, ref_no, exp_acct, net_s, vat_s, stmt_desc, matched) in nov_vat_expenses {
+    for (key, day, desc, ref_no, exp_acct, net_s, vat_s, stmt_desc, matched, vendor_party) in nov_vat_expenses {
         let gross = dec(net_s)? + dec(vat_s)?;
         let gross_s = gross.to_string();
         let j = ctx
@@ -1060,23 +1111,35 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                 Some(ref_no),
                 "PHP",
                 None,
-                None,
+                *vendor_party,
                 vec![
-                    ctx.line(exp_acct, net_s, "0", None, None, None, Some(dim_ops))?,
+                    ctx.line(exp_acct, net_s, "0", None, *vendor_party, None, Some(dim_ops))?,
                     ctx.line(
                         "12000",
                         vat_s,
                         "0",
                         Some("12% Input VAT"),
-                        None,
+                        *vendor_party,
                         Some("VAT-12"),
                         Some(dim_ops),
                     )?,
-                    ctx.line("10200", "0", &gross_s, None, None, None, Some(dim_ops))?,
+                    ctx.line("10200", "0", &gross_s, None, *vendor_party, None, Some(dim_ops))?,
                 ],
                 true,
             )
             .await?;
+        if let Some(pid) = *vendor_party {
+            let j_id = j.header.id;
+            db::query!(
+                "UPDATE journal_headers
+                 SET party_id = {pid}
+                 WHERE workspace_id = {ws_id}
+                   AND id = {j_id}
+                   AND party_id IS NULL"
+            )
+            .update()
+            .await?;
+        }
         nov_stmt_lines.push((
             StatementLineInput {
                 transaction_date: d(2026, 11, *day)?,

@@ -161,6 +161,7 @@ Accepts `multipart/form-data` (`file` plus optional form fields) or `application
 - `file` (multipart) or `{ filename, content_type, data_base64 }` (JSON, up to 15 MB decoded)
 - `commit?: boolean` (default `false` — dry-run probe)
 - Optional overrides when `commit=true`: `financial_account_id`, `statement_start_date`, `statement_end_date`, `statement_ending_balance`, `auto_match?: boolean` (default `true` when committing)
+- **Non-statement rejection (`422`)**: Because OCR is not enabled yet, `smart-upload` rejects raster images (`image/png`, `image/jpeg`, `image/webp`) and PDF/SVG files whose document text lacks bank-statement signals (account details, statement keywords, or balance summary) with HTTP `422` and a clear error message, ignoring generic screenshot capture timestamps (`Screenshot YYYY-MM-DD...`). Manual image attachment remains available on `POST /w/{slug}/reconciliations/{id}/statement-document`.
 
 ### Dry-Run Probe Response (`commit=false`, `200 OK`)
 
