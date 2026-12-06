@@ -646,8 +646,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         }
     };
 
-    const handleAddComment = async (body: string, statementLineId: string | null) => {
-        if (!allowReconcile) return;
+    const handleAddComment = async (body: string, statementLineId: string | null): Promise<boolean> => {
+        if (!allowReconcile) return false;
         setIsBusy(true);
         try {
             await jsonMutation(workspacePath(slug, `/reconciliations/${reconciliation.id}/comments`), 'POST', {
@@ -655,8 +655,10 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                 statement_line_id: statementLineId,
             });
             showToast('Note posted', { icon: 'success' });
+            return true;
         } catch {
             showToast('Could not post note', { icon: 'error' });
+            return false;
         } finally {
             setIsBusy(false);
         }

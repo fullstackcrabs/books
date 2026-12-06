@@ -37,7 +37,7 @@ interface ReconciliationSidebarProps {
     onHoverStatementLine: (statementLineId: string | null) => void;
     onQuickMatch?: (statementLineId: string, journalLineId: string) => void;
     onToggleIgnore?: (statementLineId: string, ignored: boolean) => void;
-    onAddComment?: (body: string, statementLineId: string | null) => Promise<void> | void;
+    onAddComment?: (body: string, statementLineId: string | null) => Promise<boolean> | boolean;
     onDeleteComment?: (commentId: string) => Promise<void> | void;
     onOpenImportCsv: () => void;
     onOpenFinalize: () => void;
@@ -79,9 +79,11 @@ export function ReconciliationSidebar({
         e.preventDefault();
         const trimmed = commentBody.trim();
         if (!trimmed || !onAddComment || isBusy) return;
-        await onAddComment(trimmed, commentLineId || null);
-        setCommentBody('');
-        setCommentLineId('');
+        const ok = await onAddComment(trimmed, commentLineId || null);
+        if (ok) {
+            setCommentBody('');
+            setCommentLineId('');
+        }
     };
 
     const matchedStatementIds = new Set(reconciliation.matches.map((m) => m.statement_line_id));
