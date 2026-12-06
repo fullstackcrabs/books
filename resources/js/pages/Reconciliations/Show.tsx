@@ -2,23 +2,18 @@ import { Head, Link, router, usePage } from '@inertiajs/react';
 import {
     ArrowLeft,
     CheckCircle2,
-    Clock,
-    Lock,
+    ChevronRight,
+    MoreHorizontal,
     PanelLeft,
     PanelRight,
-    Plus,
     RotateCcw,
-    Search,
-    ShieldCheck,
     SlidersHorizontal,
     Upload,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     canPairLines,
     computeReconciliationSummary,
-    RECON_STATUS_LABELS,
-    RECON_STATUS_STYLES,
     type ParsedStatementCsvRow,
 } from '@/components/reconciliations/helpers';
 import { ImportStatementCsvModal } from '@/components/reconciliations/ImportStatementCsvModal';
@@ -28,11 +23,17 @@ import {
     type BboxMatchCandidate,
     type StatementBoundingBox,
 } from '@/components/reconciliations/ReconciliationDocumentViewer';
-import { ReconciliationSidebar } from '@/components/reconciliations/ReconciliationSidebar';
+import ReconciliationMatchPanel from '@/components/reconciliations/ReconciliationMatchPanel';
+import ReconciliationReviewStep from '@/components/reconciliations/ReconciliationReviewStep';
+import ReconciliationStatementDetailsPanel from '@/components/reconciliations/ReconciliationStatementDetailsPanel';
+import ReconciliationStepperBar, {
+    type ReconciliationStep,
+} from '@/components/reconciliations/ReconciliationStepperBar';
 import {
     ReconfigureReconciliationModal,
     type ReconfigureReconciliationPayload,
 } from '@/components/reconciliations/ReconfigureReconciliationModal';
+import ReconJournalWorkbench, { type JournalFilterTab } from '@/components/reconciliations/ReconJournalWorkbench';
 import { ReconSummary } from '@/components/reconciliations/ReconSummary';
 import { StatementLinesList } from '@/components/reconciliations/StatementLinesList';
 import { ConfirmModal } from '@/components/shared/ConfirmModal';
@@ -52,11 +53,30 @@ import {
     type ReconciliationCommentItem,
     type ReconciliationDetail,
     type SharedProps,
+    type StatementLineItem,
 } from '@/types/books';
 
 interface ReconciliationsShowProps {
     reconciliation: ReconciliationDetail;
     comments?: ReconciliationCommentItem[];
+}
+
+function formatPeriodLabel(start: string, end: string): string {
+    if (!start || !end) return `${start} – ${end}`;
+    try {
+        const s = new Date(`${start}T00:00:00`);
+        const e = new Date(`${end}T00:00:00`);
+        if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return `${start} – ${end}`;
+        const sameMonth = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth();
+        const monthShort = e.toLocaleString('en-US', { month: 'short' });
+        if (sameMonth) {
+            return `${String(s.getDate()).padStart(2, '0')}–${String(e.getDate()).padStart(2, '0')} ${monthShort} ${e.getFullYear()}`;
+        }
+        const startMonth = s.toLocaleString('en-US', { month: 'short' });
+        return `${String(s.getDate()).padStart(2, '0')} ${startMonth} – ${String(e.getDate()).padStart(2, '0')} ${monthShort} ${e.getFullYear()}`;
+    } catch {
+        return `${start} – ${end}`;
+    }
 }
 
 export default function ReconciliationsShow({ reconciliation, comments = [] }: ReconciliationsShowProps) {
@@ -70,10 +90,26 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
     const canDeleteAnyComment = canManageWorkspace(workspace?.role);
     const readOnly = !allowReconcile || reconciliation.status !== 'in_progress';
 
+    const hasStatementSnapshot = Boolean(
+        reconciliation.statement_preview_image_url ||
+        (reconciliation.statement_page_image_urls && reconciliation.statement_page_image_urls.length > 0),
+    );
+    const statementConfirmed = hasStatementSnapshot || reconciliation.statement_lines.length > 0;
+
+    // Smart default step: Step 3 if finalized, Step 2 if statement already confirmed, else Step 1
+    const [step, setStep] = useState<ReconciliationStep>(() => {
+        if (reconciliation.status === 'completed') return 3;
+        if (statementConfirmed) return 2;
+        return 1;
+    });
+
     const [selectedStatementId, setSelectedStatementId] = useState<string | null>(null);
+    const [chosenLedgerLineId, setChosenLedgerLineId] = useState<string | null>(null);
     const [reconcileTargetLedgerId, setReconcileTargetLedgerId] = useState<string | null>(null);
     const [matchingLineId, setMatchingLineId] = useState<string | null>(null);
+    const [flashMatchedLedgerId, setFlashMatchedLedgerId] = useState<string | null>(null);
     const [hoveredStatementLineId, setHoveredStatementLineId] = useState<string | null>(null);
+    const [hoveredLedgerLineId, setHoveredLedgerLineId] = useState<string | null>(null);
     const [hoverSource, setHoverSource] = useState<'viewer' | 'statement' | 'ledger' | 'sidebar' | null>(null);
     const [pendingScrollTarget, setPendingScrollTarget] = useState<{
         type: 'statement' | 'ledger';
@@ -84,13 +120,17 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
     const [showRightPanel, setShowRightPanel] = useState(true);
     const [statementPage, setStatementPage] = useState(1);
     const [search, setSearch] = useState('');
-    const [matchFilter, setMatchFilter] = useState<'all' | 'unmatched' | 'matched'>('all');
+    const [matchFilter, setMatchFilter] = useState<JournalFilterTab>('unmatched');
+    const [menuOpen, setMenuOpen] = useState(false);
     const [importOpen, setImportOpen] = useState(false);
     const [reconfigureOpen, setReconfigureOpen] = useState(false);
     const [finalizeOpen, setFinalizeOpen] = useState(false);
     const [reopenOpen, setReopenOpen] = useState(false);
     const [reopenReason, setReopenReason] = useState('');
     const [isBusy, setIsBusy] = useState(false);
+
+    const searchInputRef = useRef<HTMLInputElement | null>(null);
+    const menuRef = useRef<HTMLDivElement | null>(null);
 
     useWorkspaceRealtime({
         events: [
@@ -102,6 +142,17 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         ],
         isDirty: false,
     });
+
+    useEffect(() => {
+        if (!menuOpen) return;
+        const onClickOutside = (e: MouseEvent) => {
+            if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+                setMenuOpen(false);
+            }
+        };
+        document.addEventListener('mousedown', onClickOutside);
+        return () => document.removeEventListener('mousedown', onClickOutside);
+    }, [menuOpen]);
 
     const summary = useMemo(
         () =>
@@ -131,18 +182,42 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         return map;
     }, [reconciliation.matches]);
 
+    const matchByJournalLineId = useMemo(() => {
+        const map = new Map<string, (typeof reconciliation.matches)[number]>();
+        for (const m of reconciliation.matches) map.set(m.journal_line_id, m);
+        return map;
+    }, [reconciliation.matches]);
+
     const matchById = useMemo(() => {
         const map = new Map<string, (typeof reconciliation.matches)[number]>();
         for (const m of reconciliation.matches) map.set(m.id, m);
         return map;
     }, [reconciliation.matches]);
 
+    const statementLineById = useMemo(
+        () => new Map(reconciliation.statement_lines.map((l) => [l.id, l])),
+        [reconciliation.statement_lines],
+    );
+
+    const ledgerLineById = useMemo(
+        () => new Map(reconciliation.ledger_lines.map((l) => [l.journal_line_id, l])),
+        [reconciliation.ledger_lines],
+    );
+
+    const unmatchedStatementLines = useMemo(
+        () => reconciliation.statement_lines.filter((l) => l.status !== 'ignored' && !matchedStatementIds.has(l.id)),
+        [reconciliation.statement_lines, matchedStatementIds],
+    );
+
+    const ignoredStatementLines = useMemo(
+        () => reconciliation.statement_lines.filter((l) => l.status === 'ignored'),
+        [reconciliation.statement_lines],
+    );
+
     const boundingBoxes = useMemo<StatementBoundingBox[]>(() => {
         const byLineId = new Map<string, StatementBoundingBox>();
-        const lineById = new Map(reconciliation.statement_lines.map((l) => [l.id, l]));
-
         for (const b of reconciliation.statement_line_bounding_boxes ?? []) {
-            const sl = lineById.get(b.statement_line_id);
+            const sl = statementLineById.get(b.statement_line_id);
             const status: StatementBoundingBox['status'] =
                 sl?.status === 'ignored'
                     ? 'ignored'
@@ -175,28 +250,57 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         }
 
         return Array.from(byLineId.values());
-    }, [reconciliation.statement_line_bounding_boxes, reconciliation.statement_lines, matchedStatementIds, currency]);
+    }, [
+        reconciliation.statement_line_bounding_boxes,
+        reconciliation.statement_lines,
+        statementLineById,
+        matchedStatementIds,
+        currency,
+    ]);
 
     const boxedStatementIds = useMemo(() => new Set(boundingBoxes.map((b) => b.statementLineId)), [boundingBoxes]);
 
-    const hasStatementSnapshot = Boolean(
-        reconciliation.statement_preview_image_url ||
-        (reconciliation.statement_page_image_urls && reconciliation.statement_page_image_urls.length > 0),
+    const pageByLineId = useMemo(() => {
+        const map = new Map<string, number>();
+        for (const b of boundingBoxes) {
+            map.set(b.statementLineId, b.page);
+        }
+        return map;
+    }, [boundingBoxes]);
+
+    const statementPageCount = Math.max(
+        reconciliation.statement_page_count ?? 1,
+        reconciliation.statement_page_image_urls?.length ?? 1,
     );
 
-    const statementLineById = useMemo(
-        () => new Map(reconciliation.statement_lines.map((l) => [l.id, l])),
-        [reconciliation.statement_lines],
-    );
+    // Auto-select the first unmatched statement line (and jump to its page) when entering Step 2
+    useEffect(() => {
+        if (step !== 2) return;
+        if (selectedStatementId && statementLineById.has(selectedStatementId)) return;
+        if (unmatchedStatementLines.length > 0) {
+            const firstUnmatched = unmatchedStatementLines[0];
+            setSelectedStatementId(firstUnmatched.id);
+            setChosenLedgerLineId(null);
+            const targetBox = boundingBoxes.find((b) => b.statementLineId === firstUnmatched.id);
+            if (targetBox) {
+                const targetPage = targetBox.page + 1;
+                if (targetPage >= 1 && targetPage <= statementPageCount) {
+                    setStatementPage(targetPage);
+                }
+            }
+        }
+    }, [step, selectedStatementId, statementLineById, unmatchedStatementLines, boundingBoxes, statementPageCount]);
 
     const selectedStatementLine = selectedStatementId ? (statementLineById.get(selectedStatementId) ?? null) : null;
+    const selectedStatementIndex = useMemo(() => {
+        if (!selectedStatementId) return null;
+        const idx = reconciliation.statement_lines.findIndex((l) => l.id === selectedStatementId);
+        return idx >= 0 ? idx : null;
+    }, [reconciliation.statement_lines, selectedStatementId]);
 
     const reconcileTargetLedgerLine = useMemo(
-        () =>
-            reconcileTargetLedgerId
-                ? (reconciliation.ledger_lines.find((l) => l.journal_line_id === reconcileTargetLedgerId) ?? null)
-                : null,
-        [reconcileTargetLedgerId, reconciliation.ledger_lines],
+        () => (reconcileTargetLedgerId ? (ledgerLineById.get(reconcileTargetLedgerId) ?? null) : null),
+        [reconcileTargetLedgerId, ledgerLineById],
     );
 
     const matchCandidateByLineId = useMemo(() => {
@@ -206,7 +310,6 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             if (matchedLedgerIds.has(ll.journal_line_id)) continue;
             const key = safeMoneyToMinorUnits(ll.signed_amount, minor).toString();
             if (unmatchedLedgerByMinor.has(key)) {
-                // Ambiguous: multiple unmatched ledger entries share this exact amount — do not auto-suggest one.
                 unmatchedLedgerByMinor.set(key, null);
             } else {
                 unmatchedLedgerByMinor.set(key, {
@@ -229,15 +332,24 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         return map;
     }, [reconciliation.ledger_lines, reconciliation.statement_lines, matchedLedgerIds, matchedStatementIds, currency]);
 
-    const unmatchedLedgerCount = useMemo(
-        () => reconciliation.ledger_lines.filter((l) => !matchedLedgerIds.has(l.journal_line_id)).length,
-        [reconciliation.ledger_lines, matchedLedgerIds],
-    );
+    const suggestedLedgerLineId = useMemo(() => {
+        if (!selectedStatementLine || selectedStatementLine.status !== 'unmatched') return null;
+        if (matchedStatementIds.has(selectedStatementLine.id)) return null;
+        return matchCandidateByLineId.get(selectedStatementLine.id)?.journalLineId ?? null;
+    }, [selectedStatementLine, matchedStatementIds, matchCandidateByLineId]);
 
-    const statementPageCount = Math.max(
-        reconciliation.statement_page_count ?? 1,
-        reconciliation.statement_page_image_urls?.length ?? 1,
-    );
+    const candidateLedgerLine = useMemo(() => {
+        const id = chosenLedgerLineId ?? suggestedLedgerLineId;
+        if (!id || matchedLedgerIds.has(id)) return null;
+        return ledgerLineById.get(id) ?? null;
+    }, [chosenLedgerLineId, suggestedLedgerLineId, matchedLedgerIds, ledgerLineById]);
+
+    const selectedMatchedRecord = selectedStatementLine
+        ? (matchByStatementId.get(selectedStatementLine.id) ?? null)
+        : null;
+    const selectedMatchedLedgerLine = selectedMatchedRecord
+        ? (ledgerLineById.get(selectedMatchedRecord.journal_line_id) ?? null)
+        : null;
 
     const activeStatementLineId = useMemo(() => {
         if (hoveredStatementLineId) return hoveredStatementLineId;
@@ -245,9 +357,62 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         return null;
     }, [hoveredStatementLineId, hoveredMatchId, matchById]);
 
-    // Bidirectional hover: auto-switch statement viewer page (without snapping back on manual page turns);
-    // when hovering a bounding box on the left statement, smoothly auto-scroll its matched Journal Entry
-    // ONLY within its own scroll container (never scrolling the outer window under a stationary cursor).
+    const filteredStatementLines = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return reconciliation.statement_lines.filter((line) => {
+            const isMatched = matchedStatementIds.has(line.id);
+            if (matchFilter === 'matched' && !isMatched) return false;
+            if (matchFilter === 'unmatched' && isMatched) return false;
+            if (q && !`${line.description} ${line.reference ?? ''} ${line.amount}`.toLowerCase().includes(q)) {
+                return false;
+            }
+            return true;
+        });
+    }, [reconciliation.statement_lines, matchedStatementIds, matchFilter, search]);
+
+    const visibleBoundingBoxes = useMemo(() => {
+        // On Step 1 (Statement preview), always show all bounding boxes cleanly.
+        if (step === 1) return boundingBoxes;
+        // On Step 2, keep matched + unmatched boxes visible unless searching, so hovering/selecting any box works seamlessly.
+        if (!search.trim()) return boundingBoxes;
+        const visibleIds = new Set(filteredStatementLines.map((l) => l.id));
+        return boundingBoxes.filter((b) => visibleIds.has(b.statementLineId));
+    }, [step, boundingBoxes, filteredStatementLines, search]);
+
+    const unboxedStatementLines = useMemo(
+        () => reconciliation.statement_lines.filter((line) => !boxedStatementIds.has(line.id)),
+        [reconciliation.statement_lines, boxedStatementIds],
+    );
+
+    const unboxedMatchedCount = useMemo(
+        () => unboxedStatementLines.filter((line) => matchedStatementIds.has(line.id)).length,
+        [unboxedStatementLines, matchedStatementIds],
+    );
+
+    const unboxedFilteredStatementLines = useMemo(
+        () => filteredStatementLines.filter((line) => !boxedStatementIds.has(line.id)),
+        [filteredStatementLines, boxedStatementIds],
+    );
+
+    const filteredLedgerLines = useMemo(() => {
+        const q = search.trim().toLowerCase();
+        return reconciliation.ledger_lines.filter((line) => {
+            const isMatched = matchedLedgerIds.has(line.journal_line_id);
+            if (matchFilter === 'matched' && !isMatched) return false;
+            if (matchFilter === 'unmatched' && isMatched) return false;
+            if (
+                q &&
+                !`${line.entry_number} ${line.description} ${line.party_name ?? ''} ${line.reference ?? ''} ${line.signed_amount}`
+                    .toLowerCase()
+                    .includes(q)
+            ) {
+                return false;
+            }
+            return true;
+        });
+    }, [reconciliation.ledger_lines, matchedLedgerIds, matchFilter, search]);
+
+    // Bidirectional hover: auto-switch statement page + container-scoped smooth scroll (never scrolling outer window)
     useEffect(() => {
         if (!activeStatementLineId) return;
         const box = boundingBoxes.find((b) => b.statementLineId === activeStatementLineId);
@@ -299,7 +464,6 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         matchByStatementId,
     ]);
 
-    // Deferred scroll after revealing a previously filtered-out row
     useEffect(() => {
         if (!pendingScrollTarget) return;
         const selector =
@@ -319,8 +483,10 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         if (lineId) {
             const m = matchByStatementId.get(lineId);
             setHoveredMatchId(m ? m.id : null);
+            setHoveredLedgerLineId(m ? m.journal_line_id : null);
         } else {
             setHoveredMatchId(null);
+            setHoveredLedgerLineId(null);
         }
     };
 
@@ -330,14 +496,38 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         if (lineId) {
             const m = matchByStatementId.get(lineId);
             setHoveredMatchId(m ? m.id : null);
+            setHoveredLedgerLineId(m ? m.journal_line_id : null);
         } else {
             setHoveredMatchId(null);
+            setHoveredLedgerLineId(null);
         }
     };
 
-    const handleSelectFromViewer = (lineId: string) => {
-        setReconcileTargetLedgerId(null);
-        if (hasStatementSnapshot) {
+    const handleHoverLedgerLine = (journalLineId: string | null) => {
+        setHoveredLedgerLineId(journalLineId);
+        if (!journalLineId) {
+            setHoverSource(null);
+            setHoveredMatchId(null);
+            setHoveredStatementLineId(null);
+            return;
+        }
+        const m = matchByJournalLineId.get(journalLineId);
+        if (m) {
+            setHoverSource('ledger');
+            setHoveredMatchId(m.id);
+            setHoveredStatementLineId(m.statement_line_id);
+        } else {
+            setHoverSource(null);
+            setHoveredMatchId(null);
+            setHoveredStatementLineId(null);
+        }
+    };
+
+    const selectStatementLineAndJump = useCallback(
+        (lineId: string) => {
+            setReconcileTargetLedgerId(null);
+            setChosenLedgerLineId(null);
+            setSelectedStatementId(lineId);
             const targetBox = boundingBoxes.find((b) => b.statementLineId === lineId);
             if (targetBox) {
                 const targetPage = targetBox.page + 1;
@@ -347,93 +537,21 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             }
             const matched = matchByStatementId.get(lineId);
             if (matched) {
-                const isLedgerVisible = filteredLedgerLines.some((l) => l.journal_line_id === matched.journal_line_id);
-                if (!isLedgerVisible) {
+                if (matchFilter === 'unmatched') {
                     setMatchFilter('all');
-                    setSearch('');
-                    setPendingScrollTarget({ type: 'ledger', id: matched.journal_line_id });
-                } else {
-                    const row = document.querySelector(`[data-journal-line-id="${matched.journal_line_id}"]`);
-                    if (row && typeof row.scrollIntoView === 'function') {
-                        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
                 }
-                return;
+                setPendingScrollTarget({ type: 'ledger', id: matched.journal_line_id });
             }
-            if (readOnly) return;
-            // Selecting an unmatched statement box: ensure unmatched journal entries are visible to pair with
-            if (matchFilter === 'matched') {
-                setMatchFilter('all');
-            }
-            setSelectedStatementId((prev) => (prev === lineId ? null : lineId));
-            return;
-        }
+        },
+        [boundingBoxes, statementPageCount, matchByStatementId, matchFilter],
+    );
 
-        const isCurrentlyVisible = filteredStatementLines.some((l) => l.id === lineId);
-        if (!isCurrentlyVisible) {
-            setMatchFilter('all');
-            setSearch('');
-            setPendingScrollTarget({ type: 'statement', id: lineId });
-        } else {
-            const row = document.querySelector(`[data-statement-line-id="${lineId}"]`);
-            if (row && typeof row.scrollIntoView === 'function') {
-                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }
+    const handleSelectFromViewer = (lineId: string) => {
+        if (step !== 2) {
+            setStep(2);
         }
-        if (readOnly || matchedStatementIds.has(lineId)) return;
-        setSelectedStatementId((prev) => (prev === lineId ? null : lineId));
+        selectStatementLineAndJump(lineId);
     };
-
-    const filteredStatementLines = useMemo(() => {
-        const q = search.trim().toLowerCase();
-        return reconciliation.statement_lines.filter((line) => {
-            const isMatched = matchedStatementIds.has(line.id);
-            if (matchFilter === 'matched' && !isMatched) return false;
-            if (matchFilter === 'unmatched' && isMatched) return false;
-            if (q && !`${line.description} ${line.reference ?? ''} ${line.amount}`.toLowerCase().includes(q)) {
-                return false;
-            }
-            return true;
-        });
-    }, [reconciliation.statement_lines, matchedStatementIds, matchFilter, search]);
-
-    const visibleBoundingBoxes = useMemo(() => {
-        const visibleIds = new Set(filteredStatementLines.map((l) => l.id));
-        return boundingBoxes.filter((b) => visibleIds.has(b.statementLineId));
-    }, [boundingBoxes, filteredStatementLines]);
-
-    const unboxedStatementLines = useMemo(
-        () => reconciliation.statement_lines.filter((line) => !boxedStatementIds.has(line.id)),
-        [reconciliation.statement_lines, boxedStatementIds],
-    );
-
-    const unboxedMatchedCount = useMemo(
-        () => unboxedStatementLines.filter((line) => matchedStatementIds.has(line.id)).length,
-        [unboxedStatementLines, matchedStatementIds],
-    );
-
-    const unboxedFilteredStatementLines = useMemo(
-        () => filteredStatementLines.filter((line) => !boxedStatementIds.has(line.id)),
-        [filteredStatementLines, boxedStatementIds],
-    );
-
-    const filteredLedgerLines = useMemo(() => {
-        const q = search.trim().toLowerCase();
-        return reconciliation.ledger_lines.filter((line) => {
-            const isMatched = matchedLedgerIds.has(line.journal_line_id);
-            if (matchFilter === 'matched' && !isMatched) return false;
-            if (matchFilter === 'unmatched' && isMatched) return false;
-            if (
-                q &&
-                !`${line.entry_number} ${line.description} ${line.party_name ?? ''} ${line.reference ?? ''} ${line.signed_amount}`
-                    .toLowerCase()
-                    .includes(q)
-            ) {
-                return false;
-            }
-            return true;
-        });
-    }, [reconciliation.ledger_lines, matchedLedgerIds, matchFilter, search]);
 
     const jsonMutation = async (url: string, method: 'POST' | 'DELETE', body?: unknown) => {
         const res = await fetch(url, {
@@ -450,42 +568,75 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         router.reload({ preserveUrl: true });
     };
 
-    const handleMatchPair = async (statementLineId: string, journalLineId: string) => {
-        if (readOnly) return;
-        const sl = reconciliation.statement_lines.find((l) => l.id === statementLineId);
-        const ll = reconciliation.ledger_lines.find((l) => l.journal_line_id === journalLineId);
-        if (!sl || !ll) return;
-        if (
-            matchedLedgerIds.has(journalLineId) ||
-            matchedStatementIds.has(statementLineId) ||
-            sl.status === 'ignored'
-        ) {
-            return;
-        }
+    const handleMatchPair = useCallback(
+        async (statementLineId: string, journalLineId: string) => {
+            if (readOnly) return;
+            const sl = reconciliation.statement_lines.find((l) => l.id === statementLineId);
+            const ll = reconciliation.ledger_lines.find((l) => l.journal_line_id === journalLineId);
+            if (!sl || !ll) return;
+            if (
+                matchedLedgerIds.has(journalLineId) ||
+                matchedStatementIds.has(statementLineId) ||
+                sl.status === 'ignored'
+            ) {
+                return;
+            }
 
-        const check = canPairLines(sl, ll, currency);
-        if (!check.ok || !check.matchedAmount) {
-            showToast(check.reason ?? 'Lines cannot be matched', { icon: 'error' });
-            return;
-        }
+            const check = canPairLines(sl, ll, currency);
+            if (!check.ok || !check.matchedAmount) {
+                showToast(check.reason ?? 'Lines cannot be matched', { icon: 'error' });
+                return;
+            }
 
-        setIsBusy(true);
-        try {
-            await jsonMutation(
-                workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${sl.id}/match`),
-                'POST',
-                { journal_line_ids: [ll.journal_line_id] },
-            );
-            setSelectedStatementId(null);
-            setReconcileTargetLedgerId(null);
-            setMatchingLineId(sl.id);
-            showToast('Lines matched & cleared', { icon: 'success' });
-        } catch {
-            showToast('Could not create reconciliation match', { icon: 'error' });
-        } finally {
-            setIsBusy(false);
-        }
-    };
+            // Pick the next unmatched statement line to auto-advance smoothly
+            const nextUnmatched = unmatchedStatementLines.find((l) => l.id !== statementLineId) ?? null;
+
+            setIsBusy(true);
+            try {
+                await jsonMutation(
+                    workspacePath(slug, `/reconciliations/${reconciliation.id}/statement-lines/${sl.id}/match`),
+                    'POST',
+                    { journal_line_ids: [ll.journal_line_id] },
+                );
+                setReconcileTargetLedgerId(null);
+                setChosenLedgerLineId(null);
+                setMatchingLineId(sl.id);
+                setFlashMatchedLedgerId(ll.journal_line_id);
+                setTimeout(() => setFlashMatchedLedgerId(null), 900);
+                if (nextUnmatched) {
+                    setSelectedStatementId(nextUnmatched.id);
+                    const nextBox = boundingBoxes.find((b) => b.statementLineId === nextUnmatched.id);
+                    if (nextBox) {
+                        const nextPage = nextBox.page + 1;
+                        if (nextPage >= 1 && nextPage <= statementPageCount) {
+                            setStatementPage(nextPage);
+                        }
+                    }
+                } else {
+                    setSelectedStatementId(null);
+                }
+                showToast('Lines matched & cleared', { icon: 'success' });
+            } catch {
+                showToast('Could not create reconciliation match', { icon: 'error' });
+            } finally {
+                setIsBusy(false);
+            }
+        },
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [
+            readOnly,
+            reconciliation.statement_lines,
+            reconciliation.ledger_lines,
+            reconciliation.id,
+            matchedLedgerIds,
+            matchedStatementIds,
+            currency,
+            unmatchedStatementLines,
+            slug,
+            boundingBoxes,
+            statementPageCount,
+        ],
+    );
 
     const handleMatchWithSelected = async (journalLineId: string) => {
         if (!selectedStatementId) return;
@@ -497,11 +648,27 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         await handleMatchPair(statementLineId, reconcileTargetLedgerId);
     };
 
-    const handleSelectLedgerForReconcile = (journalLineId: string | null) => {
+    const handleSelectLedgerInWorkbench = (journalLineId: string) => {
+        const match = matchByJournalLineId.get(journalLineId);
+        if (match) {
+            selectStatementLineAndJump(match.statement_line_id);
+            return;
+        }
+        if (readOnly) return;
+        if (
+            selectedStatementLine &&
+            selectedStatementLine.status === 'unmatched' &&
+            !matchedStatementIds.has(selectedStatementLine.id)
+        ) {
+            setReconcileTargetLedgerId(null);
+            setChosenLedgerLineId(journalLineId);
+            return;
+        }
+        // Bidirectional Reconcile Mode when no unmatched statement line is selected
         setSelectedStatementId(null);
-        setReconcileTargetLedgerId(journalLineId);
-        if (!journalLineId) return;
-        const ll = reconciliation.ledger_lines.find((l) => l.journal_line_id === journalLineId);
+        setChosenLedgerLineId(null);
+        setReconcileTargetLedgerId((prev) => (prev === journalLineId ? null : journalLineId));
+        const ll = ledgerLineById.get(journalLineId);
         if (!ll) return;
         const minor = getCurrencyMeta(currency).minorUnits;
         const targetMinor = safeMoneyToMinorUnits(ll.signed_amount, minor);
@@ -511,11 +678,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             return sl && safeMoneyToMinorUnits(sl.amount, minor) === targetMinor;
         });
         if (matchingBox) {
-            const isBoxVisible = visibleBoundingBoxes.some((b) => b.statementLineId === matchingBox.statementLineId);
-            if (!isBoxVisible) {
-                if (search.trim()) setSearch('');
-                if (matchFilter === 'matched') setMatchFilter('all');
-            }
+            if (search.trim()) setSearch('');
             const targetPage = matchingBox.page + 1;
             if (targetPage >= 1 && targetPage <= statementPageCount) {
                 setStatementPage(targetPage);
@@ -546,6 +709,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
 
     const handleToggleIgnore = async (statementLineId: string, ignored: boolean) => {
         if (readOnly) return;
+        const nextUnmatched = ignored ? (unmatchedStatementLines.find((l) => l.id !== statementLineId) ?? null) : null;
         setIsBusy(true);
         try {
             await jsonMutation(
@@ -554,7 +718,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                 { ignored },
             );
             if (ignored && selectedStatementId === statementLineId) {
-                setSelectedStatementId(null);
+                setSelectedStatementId(nextUnmatched ? nextUnmatched.id : null);
+                setChosenLedgerLineId(null);
             }
             showToast(ignored ? 'Statement line ignored' : 'Statement line restored', { icon: 'info' });
         } catch {
@@ -659,13 +824,16 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                     // ignore non-JSON error body
                 }
                 showToast(message, { icon: 'error' });
-                return;
+                throw new Error(message);
             }
             setReconfigureOpen(false);
             router.reload();
             showToast('Reconciliation configuration updated', { icon: 'success' });
-        } catch {
-            showToast('Could not update reconciliation configuration', { icon: 'error' });
+        } catch (err) {
+            if (!(err instanceof Error)) {
+                showToast('Could not update reconciliation configuration', { icon: 'error' });
+            }
+            throw err;
         } finally {
             setIsBusy(false);
         }
@@ -737,457 +905,581 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         }
     };
 
+    const handleCreateTransaction = (statementLine?: StatementLineItem) => {
+        const params = new URLSearchParams();
+        if (statementLine) {
+            params.set('date', statementLine.transaction_date);
+            params.set('description', statementLine.description);
+            params.set('amount', statementLine.amount);
+            if (statementLine.reference) params.set('reference', statementLine.reference);
+        }
+        const qs = params.toString();
+        router.visit(workspacePath(slug, `/transactions/create${qs ? `?${qs}` : ''}`));
+    };
+
+    // Keyboard shortcuts on Step 2: J/K next/prev line, M confirm & next, / focus search, Esc clear
+    useEffect(() => {
+        if (step !== 2) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            const target = e.target as HTMLElement | null;
+            if (
+                target &&
+                (target.tagName === 'INPUT' ||
+                    target.tagName === 'TEXTAREA' ||
+                    target.tagName === 'SELECT' ||
+                    target.isContentEditable)
+            ) {
+                return;
+            }
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+            if (e.key === '/') {
+                e.preventDefault();
+                searchInputRef.current?.focus();
+            } else if (e.key === 'Escape') {
+                setReconcileTargetLedgerId(null);
+                setChosenLedgerLineId(null);
+            } else if (e.key === 'j' || e.key === 'J') {
+                if (unmatchedStatementLines.length === 0) return;
+                e.preventDefault();
+                const idx = unmatchedStatementLines.findIndex((l) => l.id === selectedStatementId);
+                const next = unmatchedStatementLines[(idx + 1) % unmatchedStatementLines.length];
+                selectStatementLineAndJump(next.id);
+            } else if (e.key === 'k' || e.key === 'K') {
+                if (unmatchedStatementLines.length === 0) return;
+                e.preventDefault();
+                const idx = unmatchedStatementLines.findIndex((l) => l.id === selectedStatementId);
+                const prev =
+                    unmatchedStatementLines[
+                        (idx - 1 + unmatchedStatementLines.length) % unmatchedStatementLines.length
+                    ];
+                selectStatementLineAndJump(prev.id);
+            } else if (
+                (e.key === 'm' || e.key === 'M') &&
+                !readOnly &&
+                !isBusy &&
+                selectedStatementLine &&
+                selectedStatementLine.status === 'unmatched' &&
+                candidateLedgerLine
+            ) {
+                e.preventDefault();
+                void handleMatchPair(selectedStatementLine.id, candidateLedgerLine.journal_line_id);
+            }
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [
+        step,
+        unmatchedStatementLines,
+        selectedStatementId,
+        selectStatementLineAndJump,
+        readOnly,
+        isBusy,
+        selectedStatementLine,
+        candidateLedgerLine,
+        handleMatchPair,
+    ]);
+
+    const periodLabel = formatPeriodLabel(reconciliation.statement_start_date, reconciliation.statement_end_date);
+    const totalStatementCount = reconciliation.statement_lines.length;
+    const matchedStatementCount = reconciliation.matches.length;
+
+    const statusBadge =
+        reconciliation.status === 'completed'
+            ? {
+                  label: 'Finalized',
+                  dot: 'bg-[#1E7E5F]',
+                  cls: 'bg-emerald-50 text-[#1E7E5F] ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800',
+              }
+            : summary.isBalanced && unmatchedStatementLines.length === 0
+              ? {
+                    label: 'Ready to finalize',
+                    dot: 'bg-[#1E7E5F]',
+                    cls: 'bg-emerald-50 text-[#1E7E5F] ring-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-300 dark:ring-emerald-800',
+                }
+              : {
+                    label: 'In progress',
+                    dot: 'bg-amber-500',
+                    cls: 'bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-800',
+                };
+
     return (
         <AppLayout>
             <Head title={`Reconcile · ${reconciliation.financial_account_name}`} />
-            <div className="min-h-dvh bg-[linear-gradient(135deg,var(--color-app-bg-start)_0%,var(--color-app-bg-mid)_50%,var(--color-app-bg-end)_100%)] p-4 sm:p-5">
-                <div className="mx-auto max-w-[1680px] space-y-4">
-                    {/* Top Nav */}
-                    <div className="flex flex-wrap items-center justify-between gap-2.5">
-                        <Link
-                            href={workspacePath(slug, '/reconciliations')}
-                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-[var(--color-app-text-navy)] hover:text-[var(--color-app-header-teal)] dark:text-slate-200"
-                        >
-                            <ArrowLeft className="h-4 w-4 shrink-0" />
-                            Back to Reconciliations
-                        </Link>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setShowLeftPanel((v) => !v)}
-                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap shadow-xs transition-colors ${
-                                    showLeftPanel
-                                        ? 'border-[var(--color-app-header-teal)]/50 bg-teal-50/90 text-[var(--color-app-header-teal)] dark:bg-teal-950/50 dark:text-teal-300'
-                                        : 'border-slate-200 bg-white/90 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                }`}
+            <div className="min-h-dvh bg-[#F7F8FA] px-4 py-3.5 sm:px-5 sm:py-4 dark:bg-slate-950">
+                <div className="mx-auto max-w-[1680px] space-y-3.5">
+                    {/* Top Breadcrumb & Save Status Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <nav aria-label="Breadcrumb" className="flex items-center gap-1.5">
+                            <Link
+                                href={workspacePath(slug, '/reconciliations')}
+                                className="font-medium hover:text-[#1E7E5F] dark:hover:text-emerald-300"
                             >
-                                <PanelLeft className="h-3.5 w-3.5 shrink-0" />
-                                Statement
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setShowRightPanel((v) => !v)}
-                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap shadow-xs transition-colors ${
-                                    showRightPanel
-                                        ? 'border-[var(--color-app-header-teal)]/50 bg-teal-50/90 text-[var(--color-app-header-teal)] dark:bg-teal-950/50 dark:text-teal-300'
-                                        : 'border-slate-200 bg-white/90 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                                }`}
-                            >
-                                <PanelRight className="h-3.5 w-3.5 shrink-0" />
-                                Sidebar
-                            </button>
-                            {!readOnly && (
-                                <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => setReconfigureOpen(true)}
-                                    data-reconfigure-recon-button
-                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                >
-                                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--color-app-header-teal)]" />
-                                    Reconfigure
-                                </button>
-                            )}
-                            {!readOnly && (
-                                <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => setImportOpen(true)}
-                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                                >
-                                    <Upload className="h-3.5 w-3.5 shrink-0 text-[var(--color-app-header-teal)]" />
-                                    Import Statement CSV
-                                </button>
-                            )}
-                            {!readOnly && (
-                                <button
-                                    type="button"
-                                    disabled={isBusy || !summary.isBalanced}
-                                    onClick={() => setFinalizeOpen(true)}
-                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold whitespace-nowrap text-white shadow-sm hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
-                                >
-                                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                                    Finalize Reconciliation
-                                </button>
-                            )}
-                            {reconciliation.status === 'completed' && allowReopen && (
-                                <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => setReopenOpen(true)}
-                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-amber-800 shadow-xs hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
-                                >
-                                    <RotateCcw className="h-3.5 w-3.5 shrink-0" />
-                                    Reopen Reconciliation
-                                </button>
-                            )}
+                                Reconciliations
+                            </Link>
+                            <ChevronRight className="h-3.5 w-3.5 text-slate-300 dark:text-slate-600" />
+                            <span className="font-medium text-slate-700 dark:text-slate-200">{periodLabel}</span>
+                        </nav>
+                        <div className="flex items-center gap-1.5 text-[11px] text-slate-400 dark:text-slate-500">
+                            <CheckCircle2 className="h-3.5 w-3.5 text-[#1E7E5F]" />
+                            <span>{isBusy ? 'Saving changes…' : 'All changes saved'}</span>
                         </div>
                     </div>
 
-                    {/* Teal Summary Header */}
-                    <div className="overflow-hidden rounded-2xl bg-[var(--color-app-header-teal)] p-5 text-white shadow-[0_4px_24px_rgba(0,0,0,0.1)]">
-                        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                            <div>
-                                <div className="flex items-center gap-2.5">
-                                    <h1 className="text-lg font-bold">{reconciliation.financial_account_name}</h1>
-                                    <span
-                                        className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${RECON_STATUS_STYLES[reconciliation.status]}`}
-                                    >
-                                        {RECON_STATUS_LABELS[reconciliation.status]}
-                                    </span>
-                                </div>
-                                <p className="tabular-figures mt-0.5 font-mono text-xs text-white/80">
-                                    Statement period {reconciliation.statement_start_date} →{' '}
-                                    {reconciliation.statement_end_date} · {currency}
-                                </p>
+                    {/* Account Title Header */}
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2.5">
+                                <h1 className="truncate text-xl font-bold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
+                                    {reconciliation.financial_account_name}
+                                </h1>
+                                <span
+                                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${statusBadge.cls}`}
+                                >
+                                    <span className={`h-1.5 w-1.5 rounded-full ${statusBadge.dot}`} />
+                                    {statusBadge.label}
+                                </span>
                             </div>
-                            {reconciliation.status === 'completed' && (
-                                <div className="inline-flex items-center gap-1.5 rounded-full bg-white/15 px-3 py-1 text-xs font-medium">
-                                    <Lock className="h-3.5 w-3.5" />
-                                    Finalized — cleared ledger lines are locked
-                                </div>
-                            )}
+                            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                {periodLabel} · {currency}
+                            </p>
                         </div>
 
-                        <ReconSummary accountKind={reconciliation.account_kind} currency={currency} summary={summary} />
-                    </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                            <Link
+                                href={workspacePath(slug, '/reconciliations')}
+                                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-2xs transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                                Save &amp; leave
+                            </Link>
 
-                    {/* Filter Bar */}
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-[var(--color-app-card)] px-4 py-3 shadow-xs">
-                        <div className="relative min-w-[220px] flex-1">
-                            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
-                            <input
-                                type="text"
-                                value={search}
-                                onChange={(e) => setSearch(e.target.value)}
-                                placeholder="Filter statement or ledger lines by description, ref, or amount…"
-                                className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-3 pl-9 text-sm text-slate-900 outline-none focus:border-[var(--color-app-header-teal)] dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                            />
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2">
-                            {(search || matchFilter !== 'all') && (
+                            {/* Overflow Menu */}
+                            <div ref={menuRef} className="relative">
                                 <button
                                     type="button"
-                                    onClick={() => {
-                                        setSearch('');
-                                        setMatchFilter('all');
-                                    }}
-                                    className="cursor-pointer rounded-lg px-2 py-1 text-xs font-semibold text-[var(--color-app-header-teal)] hover:bg-teal-50 dark:text-teal-300 dark:hover:bg-teal-950/40"
+                                    aria-label="More reconciliation actions"
+                                    onClick={() => setMenuOpen((v) => !v)}
+                                    className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-2xs transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                                 >
-                                    Clear
+                                    <MoreHorizontal className="h-4 w-4" />
                                 </button>
-                            )}
-
-                            {/* Clickable Matched / Unmatched status counters */}
-                            <button
-                                type="button"
-                                title="Filter matched entries"
-                                onClick={() => setMatchFilter((prev) => (prev === 'matched' ? 'all' : 'matched'))}
-                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                                    matchFilter === 'matched'
-                                        ? 'border-emerald-500 bg-emerald-50 text-emerald-700 ring-1 ring-emerald-500/30 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                        : 'border-transparent bg-emerald-50/70 text-emerald-700 hover:border-emerald-300 dark:bg-emerald-950/30 dark:text-emerald-400'
-                                }`}
-                            >
-                                <ShieldCheck className="h-3.5 w-3.5" />
-                                <span className="tabular-figures">{matchedLedgerIds.size}</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                title="Filter unmatched entries"
-                                onClick={() => setMatchFilter((prev) => (prev === 'unmatched' ? 'all' : 'unmatched'))}
-                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-colors ${
-                                    matchFilter === 'unmatched'
-                                        ? 'border-amber-500 bg-amber-50 text-amber-800 ring-1 ring-amber-500/30 dark:bg-amber-950/50 dark:text-amber-300'
-                                        : 'border-transparent bg-amber-50/70 text-amber-700 hover:border-amber-300 dark:bg-amber-950/30 dark:text-amber-400'
-                                }`}
-                            >
-                                <Clock className="h-3.5 w-3.5" />
-                                <span className="tabular-figures">{unmatchedLedgerCount}</span>
-                            </button>
-
-                            <div className="inline-flex rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
-                                {(['all', 'unmatched', 'matched'] as const).map((tab) => (
-                                    <button
-                                        key={tab}
-                                        type="button"
-                                        onClick={() => setMatchFilter(tab)}
-                                        className={`cursor-pointer rounded-lg px-3 py-1 text-xs font-semibold capitalize transition-colors ${
-                                            matchFilter === tab
-                                                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
-                                        }`}
-                                    >
-                                        {tab}
-                                    </button>
-                                ))}
+                                {menuOpen && (
+                                    <div className="absolute right-0 z-30 mt-1.5 w-52 overflow-hidden rounded-xl border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+                                        {!readOnly && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setMenuOpen(false);
+                                                        setReconfigureOpen(true);
+                                                    }}
+                                                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                >
+                                                    <SlidersHorizontal className="h-3.5 w-3.5 text-slate-400" />
+                                                    Reconfigure dates &amp; balances
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setMenuOpen(false);
+                                                        setImportOpen(true);
+                                                    }}
+                                                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                >
+                                                    <Upload className="h-3.5 w-3.5 text-slate-400" />
+                                                    Import Statement CSV
+                                                </button>
+                                            </>
+                                        )}
+                                        {step === 2 && (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setShowLeftPanel((v) => !v);
+                                                        setMenuOpen(false);
+                                                    }}
+                                                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                >
+                                                    <PanelLeft className="h-3.5 w-3.5 text-slate-400" />
+                                                    {showLeftPanel ? 'Hide bank statement' : 'Show bank statement'}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setShowRightPanel((v) => !v);
+                                                        setMenuOpen(false);
+                                                    }}
+                                                    className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                >
+                                                    <PanelRight className="h-3.5 w-3.5 text-slate-400" />
+                                                    {showRightPanel ? 'Hide right inspector' : 'Show right inspector'}
+                                                </button>
+                                            </>
+                                        )}
+                                        {reconciliation.status === 'completed' && allowReopen && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setMenuOpen(false);
+                                                    setReopenOpen(true);
+                                                }}
+                                                className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left text-xs font-medium text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/40"
+                                            >
+                                                <RotateCcw className="h-3.5 w-3.5" />
+                                                Reopen reconciliation
+                                            </button>
+                                        )}
+                                    </div>
+                                )}
                             </div>
-
-                            {!readOnly && (
-                                <Link
-                                    href={workspacePath(slug, '/transactions/create')}
-                                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-3 py-1.5 text-xs font-semibold text-white shadow-2xs hover:bg-[#248f82]"
-                                >
-                                    <Plus className="h-3.5 w-3.5" />
-                                    New Transaction
-                                </Link>
-                            )}
                         </div>
                     </div>
 
-                    {/* Three-Column Reconciliation Workspace */}
-                    <div
-                        className={`grid grid-cols-1 items-start gap-3 2xl:gap-4 ${
-                            showLeftPanel && showRightPanel
-                                ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_268px] 2xl:grid-cols-[minmax(360px,1fr)_minmax(440px,1.25fr)_310px]'
-                                : showLeftPanel
-                                  ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] 2xl:grid-cols-[minmax(360px,1fr)_minmax(460px,1.4fr)]'
-                                  : showRightPanel
-                                    ? 'xl:grid-cols-[minmax(0,1fr)_268px] 2xl:grid-cols-[minmax(0,1fr)_310px]'
-                                    : ''
-                        }`}
-                    >
-                        {/* Left Column: Statement Snapshot + Bounding Boxes */}
-                        {showLeftPanel && (
-                            <div className="h-[70vh] min-w-0 xl:sticky xl:top-4 xl:h-[calc(100dvh-2rem)]">
+                    {/* 3-Step Progress Bar (steps + match count ONLY) */}
+                    <ReconciliationStepperBar
+                        step={step}
+                        onStepChange={setStep}
+                        statementConfirmed={statementConfirmed}
+                        matchedCount={matchedStatementCount}
+                        totalCount={totalStatementCount}
+                        isBalanced={summary.isBalanced}
+                        isCompleted={reconciliation.status === 'completed'}
+                    />
+
+                    {/* STEP 1: Statement */}
+                    {step === 1 && (
+                        <div className="grid grid-cols-1 overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs xl:grid-cols-[minmax(0,1fr)_320px] 2xl:grid-cols-[minmax(0,1fr)_360px] dark:border-slate-800 dark:bg-slate-900">
+                            <div className="h-[72vh] min-w-0 border-b border-slate-200 xl:h-[calc(100dvh-14rem)] xl:min-h-[540px] xl:border-r xl:border-b-0 dark:border-slate-800">
                                 <ReconciliationDocumentViewer
                                     imageUrl={reconciliation.statement_preview_image_url ?? null}
                                     imageUrls={reconciliation.statement_page_image_urls}
+                                    totalPages={statementPageCount}
                                     documentUrl={reconciliation.statement_document_url}
+                                    currentPage={statementPage}
+                                    onPageChange={setStatementPage}
                                     boundingBoxes={visibleBoundingBoxes}
                                     activeLineId={activeStatementLineId}
                                     selectedLineId={selectedStatementId}
-                                    currentPage={statementPage}
-                                    totalPages={statementPageCount}
                                     readOnly={readOnly}
                                     isBusy={isBusy}
-                                    reconcileMode={Boolean(reconcileTargetLedgerId)}
-                                    matchingLineId={matchingLineId}
-                                    matchCandidateByLineId={matchCandidateByLineId}
-                                    onPageChange={setStatementPage}
                                     onLineHover={handleHoverFromViewer}
-                                    onLineSelect={(lineId) => {
-                                        setReconcileTargetLedgerId(null);
-                                        handleSelectFromViewer(lineId);
-                                    }}
-                                    onReconcileSelect={(lineId) => void handleReconcileFromBbox(lineId)}
-                                    onQuickMatchFromBbox={(slId, jlId) => void handleMatchPair(slId, jlId)}
-                                    onCreateFromBbox={() => router.visit(workspacePath(slug, '/transactions/create'))}
+                                    onLineSelect={handleSelectFromViewer}
                                     onUploadStatement={(file) => void handleUploadStatement(file)}
                                     onRemoveStatement={(clearLines) => void handleRemoveStatement(clearLines)}
                                     onOpenImportCsv={() => setImportOpen(true)}
                                 />
                             </div>
-                        )}
-
-                        {/* Center Column: Journal Entries (matched directly against left Statement bounding boxes) */}
-                        <div className="max-h-[70vh] min-w-0 space-y-3 overflow-y-auto pr-1 xl:max-h-[calc(100dvh-2rem)]">
-                            {hasStatementSnapshot && selectedStatementLine && !readOnly && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--color-app-header-teal)]/40 bg-teal-50/90 px-3.5 py-2.5 text-xs dark:bg-teal-950/50">
-                                    <div className="min-w-0">
-                                        <span className="font-semibold text-[var(--color-app-header-teal)] dark:text-teal-300">
-                                            {selectedStatementLine.status === 'ignored'
-                                                ? 'Ignored statement line: '
-                                                : 'Select a Journal Entry to match: '}
-                                        </span>
-                                        <span className="font-medium text-slate-900 dark:text-slate-100">
-                                            {selectedStatementLine.description}
-                                        </span>{' '}
-                                        <span className="tabular-figures font-mono font-semibold text-slate-700 dark:text-slate-200">
-                                            ({formatMoney(selectedStatementLine.amount, currency)})
-                                        </span>
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                        {selectedStatementLine.status === 'ignored' ? (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    void handleToggleIgnore(selectedStatementLine.id, false);
-                                                    setSelectedStatementId(null);
-                                                }}
-                                                className="cursor-pointer rounded-md border border-[var(--color-app-header-teal)]/50 bg-white px-2 py-1 text-[11px] font-semibold text-[var(--color-app-header-teal)] hover:bg-teal-50 dark:bg-slate-800 dark:text-teal-300"
-                                            >
-                                                Restore line
-                                            </button>
-                                        ) : (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    void handleToggleIgnore(selectedStatementLine.id, true);
-                                                    setSelectedStatementId(null);
-                                                }}
-                                                className="cursor-pointer rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-200"
-                                            >
-                                                Ignore line
-                                            </button>
-                                        )}
-                                        <button
-                                            type="button"
-                                            onClick={() => setSelectedStatementId(null)}
-                                            className="cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-                                        >
-                                            Cancel
-                                        </button>
-                                    </div>
-                                </div>
-                            )}
-
-                            {hasStatementSnapshot && reconcileTargetLedgerLine && !readOnly && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-300 bg-cyan-50/90 px-3.5 py-2.5 text-xs dark:border-cyan-700/60 dark:bg-cyan-950/50">
-                                    <div className="min-w-0">
-                                        <span className="font-semibold text-cyan-800 dark:text-cyan-300">
-                                            Reconciling {reconcileTargetLedgerLine.entry_number}:{' '}
-                                        </span>
-                                        <span className="font-medium text-slate-900 dark:text-slate-100">
-                                            {reconcileTargetLedgerLine.description}
-                                        </span>{' '}
-                                        <span className="tabular-figures font-mono font-semibold text-slate-700 dark:text-slate-200">
-                                            ({formatMoney(reconcileTargetLedgerLine.signed_amount, currency)})
-                                        </span>
-                                        <span className="ml-1.5 text-cyan-700 dark:text-cyan-300">
-                                            — click an unmatched box on the left statement.
-                                        </span>
-                                    </div>
-                                    <button
-                                        type="button"
-                                        onClick={() => setReconcileTargetLedgerId(null)}
-                                        className="cursor-pointer rounded-md px-2 py-1 text-[11px] font-semibold text-cyan-800 hover:bg-cyan-100 dark:text-cyan-200 dark:hover:bg-cyan-900/50"
-                                    >
-                                        Cancel
-                                    </button>
-                                </div>
-                            )}
-
-                            {hasStatementSnapshot ? (
-                                <>
-                                    <LedgerTransactionsList
-                                        slug={slug}
-                                        lines={filteredLedgerLines}
-                                        matches={reconciliation.matches}
-                                        currency={currency}
-                                        totalCount={reconciliation.ledger_lines.length}
-                                        selectedStatementId={
-                                            selectedStatementLine?.status === 'ignored' ? null : selectedStatementId
-                                        }
-                                        reconcileTargetLedgerId={reconcileTargetLedgerId}
-                                        hoveredMatchId={hoveredMatchId}
-                                        readOnly={readOnly}
-                                        onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
-                                        onSelectLedgerForReconcile={handleSelectLedgerForReconcile}
-                                        onHoverMatch={(id) => {
-                                            setHoverSource(id ? 'ledger' : null);
-                                            setHoveredMatchId(id);
-                                        }}
-                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                    />
-                                    {unboxedFilteredStatementLines.length > 0 && (
-                                        <StatementLinesList
-                                            lines={unboxedFilteredStatementLines}
-                                            matches={reconciliation.matches}
-                                            currency={currency}
-                                            totalCount={unboxedStatementLines.length}
-                                            matchedCount={unboxedMatchedCount}
-                                            selectedStatementId={selectedStatementId}
-                                            hoveredStatementLineId={activeStatementLineId}
-                                            hoveredMatchId={hoveredMatchId}
-                                            readOnly={readOnly}
-                                            onSelect={(id) =>
-                                                setSelectedStatementId((prev) => (prev === id ? null : id))
-                                            }
-                                            onHoverStatementLine={(id) => {
-                                                setHoverSource(id ? 'statement' : null);
-                                                setHoveredStatementLineId(id);
-                                            }}
-                                            onHoverMatch={(id) => {
-                                                if (id) setHoverSource('statement');
-                                                setHoveredMatchId(id);
-                                            }}
-                                            onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                            onToggleIgnore={(lineId, ignored) =>
-                                                void handleToggleIgnore(lineId, ignored)
-                                            }
-                                        />
-                                    )}
-                                </>
-                            ) : (
-                                <div
-                                    className={`grid grid-cols-1 gap-4 ${
-                                        !showLeftPanel && !showRightPanel ? 'lg:grid-cols-2' : ''
-                                    }`}
-                                >
-                                    <StatementLinesList
-                                        lines={filteredStatementLines}
-                                        matches={reconciliation.matches}
-                                        currency={currency}
-                                        totalCount={reconciliation.statement_lines.length}
-                                        selectedStatementId={selectedStatementId}
-                                        hoveredStatementLineId={activeStatementLineId}
-                                        hoveredMatchId={hoveredMatchId}
-                                        readOnly={readOnly}
-                                        onSelect={(id) => setSelectedStatementId((prev) => (prev === id ? null : id))}
-                                        onHoverStatementLine={(id) => {
-                                            setHoverSource(id ? 'statement' : null);
-                                            setHoveredStatementLineId(id);
-                                        }}
-                                        onHoverMatch={(id) => {
-                                            if (id) setHoverSource('statement');
-                                            setHoveredMatchId(id);
-                                        }}
-                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                        onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
-                                    />
-                                    <LedgerTransactionsList
-                                        slug={slug}
-                                        lines={filteredLedgerLines}
-                                        matches={reconciliation.matches}
-                                        currency={currency}
-                                        totalCount={reconciliation.ledger_lines.length}
-                                        selectedStatementId={selectedStatementId}
-                                        hoveredMatchId={hoveredMatchId}
-                                        readOnly={readOnly}
-                                        onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
-                                        onHoverMatch={(id) => {
-                                            setHoverSource(id ? 'ledger' : null);
-                                            setHoveredMatchId(id);
-                                        }}
-                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
-                                    />
-                                </div>
-                            )}
-                        </div>
-
-                        {/* Right Column: Reconciliation Sidebar (Summary / Flags / Activity) */}
-                        {showRightPanel && (
-                            <div className="min-w-0 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)]">
-                                <ReconciliationSidebar
-                                    slug={slug}
+                            <div className="min-w-0 xl:h-[calc(100dvh-14rem)] xl:min-h-[540px]">
+                                <ReconciliationStatementDetailsPanel
                                     reconciliation={reconciliation}
-                                    summary={summary}
                                     currency={currency}
+                                    pageCount={statementPageCount}
+                                    matchedCount={matchedStatementCount}
                                     readOnly={readOnly}
-                                    allowReopen={allowReopen}
                                     allowComment={allowReconcile}
                                     canDeleteAnyComment={canDeleteAnyComment}
                                     currentUserId={auth?.user?.id ?? null}
                                     comments={comments}
                                     isBusy={isBusy}
-                                    matchCandidateByLineId={matchCandidateByLineId}
+                                    onSaveDetails={(payload) => handleReconfigure(payload)}
+                                    onContinueToMatching={() => setStep(2)}
+                                    onOpenImportCsv={() => setImportOpen(true)}
+                                    onOpenReconfigureModal={() => setReconfigureOpen(true)}
                                     onFocusStatementLine={handleSelectFromViewer}
                                     onHoverStatementLine={handleHoverFromSidebar}
-                                    onQuickMatch={(slId, jlId) => void handleMatchPair(slId, jlId)}
-                                    onToggleIgnore={(lineId, ignored) => void handleToggleIgnore(lineId, ignored)}
                                     onAddComment={(body, lineId) => handleAddComment(body, lineId)}
                                     onDeleteComment={(commentId) => handleDeleteComment(commentId)}
-                                    onOpenImportCsv={() => setImportOpen(true)}
-                                    onOpenFinalize={() => setFinalizeOpen(true)}
-                                    onOpenReopen={() => setReopenOpen(true)}
                                 />
                             </div>
-                        )}
-                    </div>
+                        </div>
+                    )}
+
+                    {/* STEP 2: Match entries (with original Deposits / Withdrawals / Ending Balance teal banner) */}
+                    {step === 2 && (
+                        <>
+                            <div
+                                data-recon-summary-banner
+                                className="rounded-xl bg-[#0F766E] p-3 text-white shadow-2xs dark:bg-[#0D5F59]"
+                            >
+                                <ReconSummary
+                                    accountKind={reconciliation.account_kind}
+                                    currency={currency}
+                                    summary={summary}
+                                />
+                            </div>
+
+                            <div
+                                className={`grid grid-cols-1 overflow-hidden rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-slate-800 dark:bg-slate-900 ${
+                                    showLeftPanel && showRightPanel
+                                        ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_268px] 2xl:grid-cols-[minmax(360px,1fr)_minmax(440px,1.25fr)_320px]'
+                                        : showLeftPanel
+                                          ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)] 2xl:grid-cols-[minmax(360px,1fr)_minmax(460px,1.4fr)]'
+                                          : showRightPanel
+                                            ? 'xl:grid-cols-[minmax(0,1fr)_268px] 2xl:grid-cols-[minmax(0,1fr)_320px]'
+                                            : ''
+                                }`}
+                            >
+                                {/* Left Column: Bank Statement Snapshot Viewer */}
+                                {showLeftPanel && (
+                                    <div className="h-[70vh] min-w-0 border-b border-slate-200 xl:h-[calc(100dvh-16rem)] xl:min-h-[540px] xl:border-r xl:border-b-0 dark:border-slate-800">
+                                        <ReconciliationDocumentViewer
+                                            imageUrl={reconciliation.statement_preview_image_url ?? null}
+                                            imageUrls={reconciliation.statement_page_image_urls}
+                                            totalPages={statementPageCount}
+                                            documentUrl={reconciliation.statement_document_url}
+                                            currentPage={statementPage}
+                                            onPageChange={setStatementPage}
+                                            boundingBoxes={visibleBoundingBoxes}
+                                            activeLineId={activeStatementLineId}
+                                            selectedLineId={selectedStatementId}
+                                            reconcileMode={Boolean(reconcileTargetLedgerLine)}
+                                            matchingLineId={matchingLineId}
+                                            matchCandidateByLineId={matchCandidateByLineId}
+                                            readOnly={readOnly}
+                                            isBusy={isBusy}
+                                            onLineHover={handleHoverFromViewer}
+                                            onLineSelect={handleSelectFromViewer}
+                                            onQuickMatchFromBbox={(slId, jlId) => void handleMatchPair(slId, jlId)}
+                                            onReconcileSelect={(slId) => void handleReconcileFromBbox(slId)}
+                                            onCreateFromBbox={(slId) => {
+                                                const sl = statementLineById.get(slId);
+                                                handleCreateTransaction(sl);
+                                            }}
+                                            onUploadStatement={(file) => void handleUploadStatement(file)}
+                                            onRemoveStatement={(clearLines) => void handleRemoveStatement(clearLines)}
+                                            onOpenImportCsv={() => setImportOpen(true)}
+                                        />
+                                    </div>
+                                )}
+
+                                {/* Center Column: Journal Entries (or CSV fallback) */}
+                                <div className="h-[70vh] min-w-0 border-b border-slate-200 xl:h-[calc(100dvh-16rem)] xl:min-h-[540px] xl:border-r xl:border-b-0 dark:border-slate-800">
+                                    {hasStatementSnapshot ? (
+                                        <div className="flex h-full min-h-0 flex-col">
+                                            <div className="min-h-0 flex-1">
+                                                <ReconJournalWorkbench
+                                                    slug={slug}
+                                                    currency={currency}
+                                                    ledgerLines={reconciliation.ledger_lines}
+                                                    matches={reconciliation.matches}
+                                                    ignoredStatementLines={ignoredStatementLines}
+                                                    filterTab={matchFilter}
+                                                    onFilterTabChange={setMatchFilter}
+                                                    searchQuery={search}
+                                                    onSearchChange={setSearch}
+                                                    searchInputRef={searchInputRef}
+                                                    selectedStatementLine={selectedStatementLine}
+                                                    suggestedLedgerLineId={suggestedLedgerLineId}
+                                                    chosenLedgerLineId={chosenLedgerLineId}
+                                                    reconcileTargetLedgerId={reconcileTargetLedgerId}
+                                                    hoveredLedgerLineId={hoveredLedgerLineId}
+                                                    flashMatchedLedgerLineId={flashMatchedLedgerId}
+                                                    readOnly={readOnly}
+                                                    isBusy={isBusy}
+                                                    onSelectLedgerLine={handleSelectLedgerInWorkbench}
+                                                    onHoverLedgerLine={handleHoverLedgerLine}
+                                                    onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                    onCancelReconcileMode={() => setReconcileTargetLedgerId(null)}
+                                                    onCreateTransaction={() =>
+                                                        handleCreateTransaction(selectedStatementLine ?? undefined)
+                                                    }
+                                                    onRestoreIgnoredLine={(lineId) =>
+                                                        void handleToggleIgnore(lineId, false)
+                                                    }
+                                                    onHoverStatementLine={handleHoverFromSidebar}
+                                                />
+                                            </div>
+                                            {unboxedStatementLines.length > 0 && (
+                                                <div className="max-h-52 shrink-0 overflow-y-auto border-t border-slate-200 p-2 dark:border-slate-800">
+                                                    <StatementLinesList
+                                                        lines={unboxedFilteredStatementLines}
+                                                        matches={reconciliation.matches}
+                                                        currency={currency}
+                                                        totalCount={unboxedStatementLines.length}
+                                                        matchedCount={unboxedMatchedCount}
+                                                        selectedStatementId={selectedStatementId}
+                                                        hoveredMatchId={hoveredMatchId}
+                                                        readOnly={readOnly}
+                                                        onSelect={(id) => {
+                                                            setReconcileTargetLedgerId(null);
+                                                            setSelectedStatementId(id);
+                                                        }}
+                                                        onHoverMatch={(id) => {
+                                                            if (id) setHoverSource('statement');
+                                                            setHoveredMatchId(id);
+                                                        }}
+                                                        onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                        onToggleIgnore={(lineId, ignored) =>
+                                                            void handleToggleIgnore(lineId, ignored)
+                                                        }
+                                                    />
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div className="grid h-full min-h-0 grid-cols-1 gap-3 overflow-y-auto p-3 lg:grid-cols-2">
+                                            <StatementLinesList
+                                                lines={filteredStatementLines}
+                                                matches={reconciliation.matches}
+                                                currency={currency}
+                                                totalCount={reconciliation.statement_lines.length}
+                                                selectedStatementId={selectedStatementId}
+                                                hoveredMatchId={hoveredMatchId}
+                                                readOnly={readOnly}
+                                                onSelect={(id) => {
+                                                    setReconcileTargetLedgerId(null);
+                                                    setSelectedStatementId(id);
+                                                }}
+                                                onHoverMatch={(id) => {
+                                                    if (id) setHoverSource('statement');
+                                                    setHoveredMatchId(id);
+                                                }}
+                                                onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                                onToggleIgnore={(lineId, ignored) =>
+                                                    void handleToggleIgnore(lineId, ignored)
+                                                }
+                                            />
+                                            <LedgerTransactionsList
+                                                slug={slug}
+                                                lines={filteredLedgerLines}
+                                                matches={reconciliation.matches}
+                                                currency={currency}
+                                                totalCount={reconciliation.ledger_lines.length}
+                                                selectedStatementId={selectedStatementId}
+                                                hoveredMatchId={hoveredMatchId}
+                                                readOnly={readOnly}
+                                                onMatchWithSelected={(jlId) => void handleMatchWithSelected(jlId)}
+                                                onHoverMatch={(id) => {
+                                                    setHoverSource(id ? 'ledger' : null);
+                                                    setHoveredMatchId(id);
+                                                }}
+                                                onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                            />
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Right Column: Confirm Match Inspector */}
+                                {showRightPanel && (
+                                    <div className="min-w-0 xl:h-[calc(100dvh-16rem)] xl:min-h-[540px]">
+                                        <ReconciliationMatchPanel
+                                            reconciliation={reconciliation}
+                                            currency={currency}
+                                            selectedStatementLine={selectedStatementLine}
+                                            selectedStatementPage={
+                                                selectedStatementLine
+                                                    ? (pageByLineId.get(selectedStatementLine.id) ?? null)
+                                                    : null
+                                            }
+                                            selectedStatementLineIndex={selectedStatementIndex}
+                                            candidateLedgerLine={candidateLedgerLine}
+                                            matchedLedgerLine={selectedMatchedLedgerLine}
+                                            matchedRecord={selectedMatchedRecord}
+                                            unmatchedStatementLines={unmatchedStatementLines}
+                                            ignoredStatementLines={ignoredStatementLines}
+                                            readOnly={readOnly}
+                                            allowComment={allowReconcile}
+                                            canDeleteAnyComment={canDeleteAnyComment}
+                                            currentUserId={auth?.user?.id ?? null}
+                                            comments={comments}
+                                            isBusy={isBusy}
+                                            onConfirmMatch={(slId, jlId) => void handleMatchPair(slId, jlId)}
+                                            onUnmatch={(matchId) => void handleUnmatch(matchId)}
+                                            onChooseDifferentEntry={() => {
+                                                setChosenLedgerLineId(null);
+                                                setMatchFilter('unmatched');
+                                                searchInputRef.current?.focus();
+                                            }}
+                                            onToggleIgnore={(lineId, ignored) =>
+                                                void handleToggleIgnore(lineId, ignored)
+                                            }
+                                            onCreateTransaction={(sl) => handleCreateTransaction(sl)}
+                                            onSelectStatementLine={selectStatementLineAndJump}
+                                            onFocusStatementLine={handleSelectFromViewer}
+                                            onHoverStatementLine={handleHoverFromSidebar}
+                                            onContinueToReview={() => setStep(3)}
+                                            onAddComment={(body, lineId) => handleAddComment(body, lineId)}
+                                            onDeleteComment={(commentId) => handleDeleteComment(commentId)}
+                                        />
+                                    </div>
+                                )}
+                            </div>
+
+                            {/* Subtle Keyboard Shortcut Legend */}
+                            <div className="hidden flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-400 sm:flex dark:text-slate-500">
+                                <div className="flex flex-wrap items-center gap-4">
+                                    <span>
+                                        <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                            J
+                                        </kbd>{' '}
+                                        /{' '}
+                                        <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                            K
+                                        </kbd>{' '}
+                                        Next / previous line
+                                    </span>
+                                    <span>
+                                        <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                            M
+                                        </kbd>{' '}
+                                        Confirm &amp; next
+                                    </span>
+                                    <span>
+                                        <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                            /
+                                        </kbd>{' '}
+                                        Search entries
+                                    </span>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setStep(3)}
+                                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-[#1E7E5F] hover:underline dark:text-emerald-400"
+                                >
+                                    Go to Review &amp; finalize
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                </button>
+                            </div>
+                        </>
+                    )}
+
+                    {/* STEP 3: Review & finalize */}
+                    {step === 3 && (
+                        <ReconciliationReviewStep
+                            reconciliation={reconciliation}
+                            currency={currency}
+                            summary={summary}
+                            pageCount={statementPageCount}
+                            pageByLineId={pageByLineId}
+                            unmatchedStatementLines={unmatchedStatementLines}
+                            ignoredStatementLines={ignoredStatementLines}
+                            matchedCount={matchedStatementCount}
+                            totalCount={totalStatementCount}
+                            readOnly={readOnly}
+                            allowReopen={allowReopen}
+                            allowComment={allowReconcile}
+                            canDeleteAnyComment={canDeleteAnyComment}
+                            currentUserId={auth?.user?.id ?? null}
+                            comments={comments}
+                            isBusy={isBusy}
+                            onGoToStatement={() => setStep(1)}
+                            onGoToMatching={(lineId) => {
+                                setStep(2);
+                                if (lineId) {
+                                    selectStatementLineAndJump(lineId);
+                                }
+                            }}
+                            onOpenFinalizeModal={() => setFinalizeOpen(true)}
+                            onOpenReopenModal={() => setReopenOpen(true)}
+                            onOpenReconfigureModal={() => setReconfigureOpen(true)}
+                            onFocusStatementLine={handleSelectFromViewer}
+                            onHoverStatementLine={handleHoverFromSidebar}
+                            onAddComment={(body, lineId) => handleAddComment(body, lineId)}
+                            onDeleteComment={(commentId) => handleDeleteComment(commentId)}
+                        />
+                    )}
                 </div>
             </div>
 
