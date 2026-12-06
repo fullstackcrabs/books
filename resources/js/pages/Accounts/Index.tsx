@@ -299,7 +299,11 @@ export default function AccountsIndex({
             if (patch.panelMode !== undefined) setPanelModeState(next.panelMode);
             if ('createParentId' in patch) setCreateParentIdState(next.createParentId);
             const isEditingForm = panelMode === 'edit' || panelMode === 'create';
-            const staysInSameForm = isEditingForm && next.panelMode === panelMode && next.selectedId === selectedId;
+            const staysInSameForm =
+                isEditingForm &&
+                next.panelMode === panelMode &&
+                next.selectedId === selectedId &&
+                next.createParentId === createParentId;
             syncUrl(next, replace || staysInSameForm);
         },
         [search, filters, selectedId, panelMode, createParentId, syncUrl],
