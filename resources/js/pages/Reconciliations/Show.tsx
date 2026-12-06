@@ -370,14 +370,8 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
         });
     }, [reconciliation.statement_lines, matchedStatementIds, matchFilter, search]);
 
-    const visibleBoundingBoxes = useMemo(() => {
-        // On Step 1 (Statement preview), always show all bounding boxes cleanly.
-        if (step === 1) return boundingBoxes;
-        // On Step 2, keep matched + unmatched boxes visible unless searching, so hovering/selecting any box works seamlessly.
-        if (!search.trim()) return boundingBoxes;
-        const visibleIds = new Set(filteredStatementLines.map((l) => l.id));
-        return boundingBoxes.filter((b) => visibleIds.has(b.statementLineId));
-    }, [step, boundingBoxes, filteredStatementLines, search]);
+    // Keep all statement bounding boxes visible on Steps 1 & 2 so journal searches never hide statement lines.
+    const visibleBoundingBoxes = boundingBoxes;
 
     const unboxedStatementLines = useMemo(
         () => reconciliation.statement_lines.filter((line) => !boxedStatementIds.has(line.id)),
