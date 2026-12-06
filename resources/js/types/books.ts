@@ -811,6 +811,8 @@ export interface LedgerRowData {
     line_count: number;
     debit: string;
     credit: string;
+    foreign_debit?: string | null;
+    foreign_credit?: string | null;
     running_balance: string | null;
     currency_code: string;
     functional_total_debit: string | null;
