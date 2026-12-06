@@ -626,4 +626,14 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     .await
     .expect("recount journal drafts");
     assert_eq!(j_draft_count, 1, "journal re-commit must not create duplicates");
+
+    // 7. Regression checks for parser & dimension hardening
+    assert!(app::accounting::parse_import_decimal("123,45").is_err());
+    assert!(app::accounting::parse_import_decimal("1,234.56").is_ok());
+    assert!(app::accounting::parse_import_decimal("0.123456789").is_err());
+    assert!(app::accounting::parse_import_decimal("0.12345678").is_ok());
+    assert!(app::accounting::parse_import_date("67562-01-01", "YYYY-MM-DD").is_err());
+    assert!(app::accounting::parse_import_date("2026-257-01", "YYYY-MM-DD").is_err());
+    assert!(app::accounting::parse_import_date("Dec 5, 26", "MMM D, YYYY").is_err());
+    assert!(app::accounting::parse_import_date("Dec 5, 2026", "MMM D, YYYY").is_ok());
 }

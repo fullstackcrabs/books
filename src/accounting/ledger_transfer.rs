@@ -229,8 +229,21 @@ fn csv_num(raw: &str) -> String {
     }
 }
 
+/// Format an exact decimal with at least 2 fractional digits while preserving any
+/// non-zero precision beyond 2 decimal places (never truncating or rounding).
 fn fmt_dec2(d: &Decimal) -> String {
-    format!("{:.2}", d)
+    let s = d.to_string();
+    match s.split_once('.') {
+        Some((whole, frac)) => {
+            let trimmed = frac.trim_end_matches('0');
+            if trimmed.len() >= 2 {
+                format!("{whole}.{trimmed}")
+            } else {
+                format!("{whole}.{trimmed:0<2}")
+            }
+        }
+        None => format!("{s}.00"),
+    }
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -326,11 +339,14 @@ pub fn parse_import_date(raw: &str, format: &str) -> Result<Date, String> {
     }
     let fmt = format.trim().to_uppercase();
 
-    let parse_ymd = |y: i16, m: i8, d: i8| -> Result<Date, String> {
+    let parse_ymd = |y: i32, m: i32, d: i32| -> Result<Date, String> {
         if !(1900..=2200).contains(&y) {
             return Err(format!("Date '{s}' has out-of-range year {y}"));
         }
-        Date::new(y, m, d).map_err(|_| format!("Invalid calendar date '{s}'"))
+        let y16 = i16::try_from(y).map_err(|_| format!("Date '{s}' has invalid year {y}"))?;
+        let m8 = i8::try_from(m).map_err(|_| format!("Invalid month in date '{s}'"))?;
+        let d8 = i8::try_from(d).map_err(|_| format!("Invalid day in date '{s}'"))?;
+        Date::new(y16, m8, d8).map_err(|_| format!("Invalid calendar date '{s}'"))
     };
 
     let split_numeric = |input: &str, sep: char| -> Option<(i32, i32, i32)> {
@@ -348,37 +364,37 @@ pub fn parse_import_date(raw: &str, format: &str) -> Result<Date, String> {
     match fmt.as_str() {
         "" | "YYYY-MM-DD" => {
             if let Some((y, m, d)) = split_numeric(s, '-') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match YYYY-MM-DD"))
         }
         "YYYY/MM/DD" => {
             if let Some((y, m, d)) = split_numeric(s, '/') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match YYYY/MM/DD"))
         }
         "MM/DD/YYYY" => {
             if let Some((m, d, y)) = split_numeric(s, '/') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match MM/DD/YYYY"))
         }
         "DD/MM/YYYY" => {
             if let Some((d, m, y)) = split_numeric(s, '/') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match DD/MM/YYYY"))
         }
         "MM-DD-YYYY" => {
             if let Some((m, d, y)) = split_numeric(s, '-') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match MM-DD-YYYY"))
         }
         "DD-MM-YYYY" => {
             if let Some((d, m, y)) = split_numeric(s, '-') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Date '{s}' does not match DD-MM-YYYY"))
         }
@@ -387,22 +403,22 @@ pub fn parse_import_date(raw: &str, format: &str) -> Result<Date, String> {
             if let Some((y, m, d)) = split_numeric(s, '-')
                 && y >= 1000
             {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             if let Some((y, m, d)) = split_numeric(s, '/')
                 && y >= 1000
             {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             if let Some((m, d, y)) = split_numeric(s, '/') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             parse_month_name_date(s).map_err(|_| format!("Unable to parse date '{s}'"))
         }
         _ => {
             // Fall back to ISO YYYY-MM-DD if unrecognized format token
             if let Some((y, m, d)) = split_numeric(s, '-') {
-                return parse_ymd(y as i16, m as i8, d as i8);
+                return parse_ymd(y, m, d);
             }
             Err(format!("Unsupported date_format '{format}' for date '{s}'"))
         }
@@ -436,10 +452,14 @@ fn parse_month_name_date(s: &str) -> Result<Date, String> {
     let year: i16 = parts[2]
         .parse()
         .map_err(|_| format!("Invalid year '{}' in date '{s}'", parts[2]))?;
+    if !(1900..=2200).contains(&year) {
+        return Err(format!("Date '{s}' has out-of-range year {year}"));
+    }
     Date::new(year, month, day).map_err(|_| format!("Invalid calendar date '{s}'"))
 }
 
-/// Parse an exact decimal amount string (handles commas, currency symbols, and accounting parentheses).
+/// Parse an exact decimal amount string (handles validated thousands commas, currency symbols,
+/// and accounting parentheses; rejects European decimal commas and >8 decimal places).
 pub fn parse_import_decimal(raw: &str) -> Result<Decimal, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -452,15 +472,44 @@ pub fn parse_import_decimal(raw: &str) -> Result<Decimal, String> {
         (false, trimmed)
     };
 
-    let stripped = inner
-        .replace([',', '₱', '$', '€', '£', ' '], "")
+    let no_sym = inner
+        .replace(['₱', '$', '€', '£', ' '], "")
         .trim_start_matches("PHP")
         .trim_start_matches("USD")
         .trim()
         .to_string();
 
-    if stripped.is_empty() {
+    if no_sym.is_empty() {
         return Err(format!("Invalid amount '{raw}'"));
+    }
+
+    if no_sym.contains(',') {
+        let mut dot_parts = no_sym.split('.');
+        let int_part = dot_parts.next().unwrap_or("");
+        let frac_part = dot_parts.next();
+        if dot_parts.next().is_some() || frac_part.is_some_and(|f| f.contains(',')) {
+            return Err(format!("Invalid decimal format '{raw}'"));
+        }
+        let unsigned_int = int_part.strip_prefix(['+', '-']).unwrap_or(int_part);
+        let groups: Vec<&str> = unsigned_int.split(',').collect();
+        let valid_grouping = groups.len() >= 2
+            && (1..=3).contains(&groups[0].len())
+            && groups[0].bytes().all(|b| b.is_ascii_digit())
+            && groups[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_grouping {
+            return Err(format!(
+                "Invalid decimal format '{raw}' (use '.' as the decimal separator)"
+            ));
+        }
+    }
+
+    let stripped = no_sym.replace(',', "");
+    if let Some((_, frac)) = stripped.split_once('.')
+        && frac.trim_end_matches('0').len() > 8
+    {
+        return Err(format!("Amount '{raw}' exceeds maximum precision of 8 decimal places"));
     }
 
     let parsed = Decimal::from_str(&stripped).map_err(|_| format!("Invalid decimal amount '{raw}'"))?;
@@ -474,7 +523,7 @@ pub fn parse_import_decimal(raw: &str) -> Result<Decimal, String> {
 struct WorkspaceLookups {
     accounts_by_id: HashMap<Uuid, Account>,
     accounts_by_number: HashMap<String, Uuid>,
-    accounts_by_name: HashMap<String, Uuid>,
+    accounts_by_name: HashMap<String, Option<Uuid>>,
     departments_by_name: HashMap<String, Uuid>,
     locations_by_name: HashMap<String, Uuid>,
     parties_by_name: HashMap<String, Uuid>,
@@ -499,11 +548,15 @@ impl WorkspaceLookups {
 
         let mut accounts_by_id = HashMap::new();
         let mut accounts_by_number = HashMap::new();
-        let mut accounts_by_name = HashMap::new();
+        let mut accounts_by_name: HashMap<String, Option<Uuid>> = HashMap::new();
         for a in accounts {
             if a.is_active {
                 accounts_by_number.insert(a.account_number.trim().to_ascii_lowercase(), a.id);
-                accounts_by_name.insert(a.name.trim().to_ascii_lowercase(), a.id);
+                let name_key = a.name.trim().to_ascii_lowercase();
+                accounts_by_name
+                    .entry(name_key)
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(a.id));
             }
             accounts_by_id.insert(a.id, a);
         }
@@ -512,9 +565,9 @@ impl WorkspaceLookups {
         let mut locations_by_name = HashMap::new();
         for d in dimensions {
             let key = d.name.trim().to_ascii_lowercase();
-            if d.dimension_type == "location" {
+            if d.dimension_type.eq_ignore_ascii_case("location") {
                 locations_by_name.insert(key, d.id);
-            } else {
+            } else if d.dimension_type.eq_ignore_ascii_case("department") {
                 departments_by_name.insert(key, d.id);
             }
         }
@@ -601,10 +654,17 @@ impl WorkspaceLookups {
             return Ok(acct);
         }
         if let Some(name) = category_name.map(str::trim).filter(|s| !s.is_empty())
-            && let Some(&id) = self.accounts_by_name.get(&name.to_ascii_lowercase())
-            && let Some(acct) = self.accounts_by_id.get(&id)
+            && let Some(slot) = self.accounts_by_name.get(&name.to_ascii_lowercase())
         {
-            return Ok(acct);
+            return match slot {
+                Some(id) => self
+                    .accounts_by_id
+                    .get(id)
+                    .ok_or_else(|| format!("Unknown or non-postable account '{name}'")),
+                None => Err(format!(
+                    "Ambiguous account name '{name}'; specify category_number to disambiguate"
+                )),
+            };
         }
         let label = category_number
             .filter(|s| !s.trim().is_empty())
@@ -654,7 +714,7 @@ impl LedgerTransferService {
                 csv_text(row.location_name.as_deref().unwrap_or("")),
                 csv_num(&row.debit),
                 csv_num(&row.credit),
-                csv_text(&row.currency_code),
+                csv_text(ctx.functional_currency),
             ));
         };
 
