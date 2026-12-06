@@ -800,7 +800,7 @@ pub fn parse_money(raw: &str) -> Option<Decimal> {
         match c {
             '0'..='9' | '.' => core.push(c),
             ',' | ' ' if !core.is_empty() => {}
-            '-' if core.is_empty() && !minus => minus = true,
+            '-' | '\u{2212}' | '\u{2013}' if core.is_empty() && !minus => minus = true,
             '+' | ' ' if core.is_empty() => {}
             c if core.is_empty() && (c.is_ascii_alphabetic() || c == '$' || !c.is_ascii()) => {}
             _ => return None,

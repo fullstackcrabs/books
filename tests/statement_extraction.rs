@@ -268,6 +268,8 @@ fn money_is_parsed_exactly() {
     assert_eq!(parse_money("$125.00"), Some(dec("125")));
     assert_eq!(parse_money("US$-125.00"), Some(dec("-125")));
     assert_eq!(parse_money("-125.00 DR"), Some(dec("-125")));
+    assert_eq!(parse_money("−$125.00"), Some(dec("-125")));
+    assert_eq!(parse_money("–1,250.50"), Some(dec("-1250.5")));
     assert!(parse_money("1e3").is_none());
     assert!(parse_money("12-34").is_none());
     assert!(parse_money("1,000.00 USD").is_none());
