@@ -259,6 +259,66 @@ async fn verifying_vision_adds_and_removes_the_badge(app: Application) -> larave
 }
 
 #[laravel::test]
+async fn budget_refusal_keeps_badges_and_disabled_models_leave_chains(app: Application) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@ai-chain.test").await?;
+    create_workspace(&app, &owner, "ai-chain").await;
+    let connection_id = add_openai(&app, &owner, "ai-chain").await;
+    let primary = add_model(&app, &owner, "ai-chain", &connection_id, json!(["text", "vision"])).await;
+    let resp = app
+        .post("/w/ai-chain/ai/models")
+        .acting_as(&owner)
+        .json(json!({ "connection_id": connection_id, "model_id": "gpt-4.1", "capabilities": ["vision"] }))
+        .await;
+    resp.assert_status(201);
+    let fallback = resp.json()["model_id"].as_str().unwrap().to_string();
+
+    let correct = r#"{"code":"K7P3Q","rows":[{"description":"Office rent","amount":"18,500.00"},{"description":"Internet bill","amount":"2,199.00"},{"description":"Client payment","amount":"45,000.00"}]}"#;
+    let _http = client::fake()
+        .with("api.openai.com/v1/chat/completions", openai_reply(correct))
+        .prevent_stray_requests();
+    let verify = format!("/w/ai-chain/ai/models/{primary}/verifications");
+    app.post(&verify)
+        .acting_as(&owner)
+        .json(json!({ "capability": "vision" }))
+        .await
+        .assert_status(200);
+    app.patch("/w/ai-chain/ai")
+        .acting_as(&owner)
+        .json(json!({ "monthly_request_cap": 1 }))
+        .await
+        .assert_status(200);
+    let resp = app
+        .post(&verify)
+        .acting_as(&owner)
+        .json(json!({ "capability": "vision" }))
+        .await;
+    resp.assert_status(200);
+    assert_eq!(resp.json()["verification"]["error"], "budget");
+    let models = resp.json()["models"].as_array().unwrap().clone();
+    let badges = models.iter().find(|m| m["id"] == primary.as_str()).unwrap();
+    assert_eq!(badges["verified_capabilities"], json!(["vision"]));
+
+    app.put("/w/ai-chain/ai/defaults/vision")
+        .acting_as(&owner)
+        .json(json!({ "model_ids": [primary, fallback] }))
+        .await
+        .assert_status(200);
+    let resp = app
+        .patch(format!("/w/ai-chain/ai/models/{primary}"))
+        .acting_as(&owner)
+        .json(json!({ "capabilities": ["text", "vision"], "enabled": false }))
+        .await;
+    resp.assert_status(200);
+    assert_eq!(resp.json()["defaults"]["vision"], json!([fallback]));
+    app.put("/w/ai-chain/ai/defaults/vision")
+        .acting_as(&owner)
+        .json(json!({ "model_ids": [fallback] }))
+        .await
+        .assert_status(200);
+    Ok(())
+}
+
+#[laravel::test]
 async fn only_owners_and_admins_can_manage_ai_settings(app: Application) -> laravel::Result<()> {
     let owner = make_user("Owner", "owner@ai-rbac.test").await?;
     let admin = make_user("Admin", "admin@ai-rbac.test").await?;

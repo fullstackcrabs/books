@@ -168,6 +168,7 @@ pub async fn update(
             )
             .update()
             .await?;
+            prune_from_chains(ws_id, id, enabled.then_some(&capabilities)).await?;
             settings_payload(ws_id).await
         })
         .await?;
@@ -188,10 +189,44 @@ pub async fn destroy(
             db::query!("DELETE FROM ai_models WHERE workspace_id = {ws_id} AND id = {id}")
                 .delete()
                 .await?;
+            prune_from_chains(ws_id, id, None).await?;
             settings_payload(ws_id).await
         })
         .await?;
     Ok(Json(payload))
+}
+
+/// Drops a model from every chain it can no longer serve, so saved chains only hold eligible models.
+/// `capabilities` is the model's remaining declarations, or `None` when it is disabled or deleted.
+async fn prune_from_chains(ws_id: Uuid, id: Uuid, capabilities: Option<&DbJson<Vec<String>>>) -> laravel::Result<()> {
+    let id_text = id.to_string();
+    let keep_all = capabilities.is_none();
+    let declared = capabilities.cloned().unwrap_or(DbJson(Vec::new()));
+    db::query!(
+        "UPDATE ai_capability_defaults
+         SET model_ids = model_ids - {id_text}::text, updated_at = now()
+         WHERE workspace_id = {ws_id}
+           AND model_ids @> jsonb_build_array({id_text}::text)
+           AND ({keep_all} OR NOT ({declared}::jsonb @> jsonb_build_array(capability)))"
+    )
+    .update()
+    .await?;
+    db::query!("DELETE FROM ai_capability_defaults WHERE workspace_id = {ws_id} AND model_ids = '[]'::jsonb")
+        .delete()
+        .await?;
+    if keep_all {
+        db::query!(
+            "UPDATE ai_task_overrides
+             SET model_ids = model_ids - {id_text}::text, updated_at = now()
+             WHERE workspace_id = {ws_id} AND model_ids @> jsonb_build_array({id_text}::text)"
+        )
+        .update()
+        .await?;
+        db::query!("DELETE FROM ai_task_overrides WHERE workspace_id = {ws_id} AND model_ids = '[]'::jsonb")
+            .delete()
+            .await?;
+    }
+    Ok(())
 }
 
 pub async fn find_model(ws_id: Uuid, id: Uuid) -> laravel::Result<AiModel> {
