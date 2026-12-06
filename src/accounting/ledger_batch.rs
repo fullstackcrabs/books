@@ -132,9 +132,15 @@ impl LedgerBatchService {
             if !seen.insert(journal_id) {
                 continue;
             }
+            db::query!("SAVEPOINT ledger_batch_item").statement().await?;
             match Self::apply_single_update(&req, journal_id, &accounts_by_id).await {
-                Ok(()) => updated_count += 1,
+                Ok(()) => {
+                    db::query!("RELEASE SAVEPOINT ledger_batch_item").statement().await?;
+                    updated_count += 1;
+                }
                 Err(err) => {
+                    let _ = db::query!("ROLLBACK TO SAVEPOINT ledger_batch_item").statement().await;
+                    let _ = db::query!("RELEASE SAVEPOINT ledger_batch_item").statement().await;
                     skipped_ids.push(journal_id);
                     errors.push(BatchItemError {
                         id: journal_id,
@@ -201,6 +207,18 @@ impl LedgerBatchService {
             }
         }
         Ok(())
+    }
+
+    async fn load_location_dimension_ids(ws_id: Uuid) -> laravel::Result<HashSet<Uuid>> {
+        #[derive(FromRow)]
+        struct IdRow {
+            id: Uuid,
+        }
+        let rows: Vec<IdRow> =
+            db::query!("SELECT id FROM dimensions WHERE workspace_id = {ws_id} AND dimension_type = 'location'")
+                .select_as()
+                .await?;
+        Ok(rows.into_iter().map(|r| r.id).collect())
     }
 
     async fn load_line_locations(ws_id: Uuid, journal_id: Uuid) -> laravel::Result<HashMap<Uuid, Option<Uuid>>> {
@@ -286,6 +304,17 @@ impl LedgerBatchService {
         };
 
         let existing_locs = Self::load_line_locations(ws_id, journal_id).await?;
+        let location_dim_ids = Self::load_location_dimension_ids(ws_id).await?;
+        let kind: TransactionKind = header.transaction_type.parse().map_err(laravel::Error::msg)?;
+        let line_matches_dim_scope = |line: &crate::models::JournalLine| -> bool {
+            if kind.cascades_analytical_tags() {
+                true
+            } else if let Some(anchor_acct) = req.line_account_id {
+                line.account_id == anchor_acct
+            } else {
+                true
+            }
+        };
 
         if header.status == "draft" {
             let new_party = match req.updates.party_id {
@@ -303,13 +332,33 @@ impl LedgerBatchService {
                 } else {
                     line.account_id
                 };
-                let dim_id = match req.updates.department_id {
-                    Some(d) => d,
-                    None => line.dimension_id,
-                };
-                let loc_id = match req.updates.location_id {
-                    Some(l) => l,
-                    None => existing_locs.get(&line.id).copied().flatten(),
+                let in_dim_scope = line_matches_dim_scope(line);
+                let legacy_loc_in_dim = line.dimension_id.filter(|d| location_dim_ids.contains(d));
+                let cur_loc = existing_locs.get(&line.id).copied().flatten();
+                let (dim_id, loc_id) = if in_dim_scope {
+                    let next_dim = match req.updates.department_id {
+                        Some(d) => d,
+                        None => {
+                            if req.updates.location_id == Some(None) && legacy_loc_in_dim.is_some() {
+                                None
+                            } else {
+                                line.dimension_id
+                            }
+                        }
+                    };
+                    let next_loc = match req.updates.location_id {
+                        Some(l) => l,
+                        None => {
+                            if req.updates.department_id.is_some() && cur_loc.is_none() && legacy_loc_in_dim.is_some() {
+                                legacy_loc_in_dim
+                            } else {
+                                cur_loc
+                            }
+                        }
+                    };
+                    (next_dim, next_loc)
+                } else {
+                    (line.dimension_id, cur_loc)
                 };
                 let line_party = match req.updates.party_id {
                     Some(p) => p,
@@ -350,52 +399,73 @@ impl LedgerBatchService {
             .await?;
 
             for (line, loc_id) in updated.lines.iter().zip(desired_locs) {
-                if loc_id.is_some() {
-                    let lid = line.id;
-                    db::query!(
-                        "UPDATE journal_lines SET location_dimension_id = {loc_id}, updated_at = now()
-                         WHERE id = {lid} AND workspace_id = {ws_id}"
-                    )
-                    .update()
-                    .await?;
-                }
+                let lid = line.id;
+                db::query!(
+                    "UPDATE journal_lines SET location_dimension_id = {loc_id}, updated_at = now()
+                     WHERE id = {lid} AND workspace_id = {ws_id}"
+                )
+                .update()
+                .await?;
             }
             return Ok(());
         }
 
         // Posted journal path:
+        // Requires posting permission (matching single-journal PUT /transactions/{id}).
         // - Dimension-only edits use existing `JournalService::update_posted_metadata` (which enforces
         //   `PeriodCloseService::assert_date_open`, workspace dimension ownership, and writes an audit log).
         // - `party_id` or `account_id` edits MUST go through `JournalService::amend_journal` (reversal + replacement).
+        if !req.role.can_post_journals() {
+            return Err(laravel::Error::msg(
+                "Posting permission is required to edit or amend posted journals",
+            ));
+        }
+
         if !req.updates.has_financial_or_party_change() {
             let line_updates: Vec<PostedLineMetadataUpdate> = jwl
                 .lines
                 .iter()
-                .map(|line| PostedLineMetadataUpdate {
-                    line_id: line.id,
-                    description: None,
-                    dimension_id: req.updates.department_id,
-                    location_dimension_id: req.updates.location_id,
+                .filter(|line| line_matches_dim_scope(line))
+                .map(|line| {
+                    let legacy_loc_in_dim = line.dimension_id.filter(|d| location_dim_ids.contains(d));
+                    let cur_loc = existing_locs.get(&line.id).copied().flatten();
+                    let next_dim = match req.updates.department_id {
+                        Some(d) => Some(d),
+                        None if req.updates.location_id == Some(None) && legacy_loc_in_dim.is_some() => Some(None),
+                        None => None,
+                    };
+                    let next_loc = match req.updates.location_id {
+                        Some(l) => Some(l),
+                        None if req.updates.department_id.is_some()
+                            && cur_loc.is_none()
+                            && legacy_loc_in_dim.is_some() =>
+                        {
+                            Some(legacy_loc_in_dim)
+                        }
+                        None => None,
+                    };
+                    PostedLineMetadataUpdate {
+                        line_id: line.id,
+                        description: None,
+                        dimension_id: next_dim,
+                        location_dimension_id: next_loc,
+                    }
                 })
                 .collect();
 
-            JournalService::update_posted_metadata(
-                ws_id,
-                req.actor_user_id,
-                journal_id,
-                UpdatePostedMetadataInput {
-                    reference: None,
-                    line_updates,
-                },
-            )
-            .await?;
+            if !line_updates.is_empty() {
+                JournalService::update_posted_metadata(
+                    ws_id,
+                    req.actor_user_id,
+                    journal_id,
+                    UpdatePostedMetadataInput {
+                        reference: None,
+                        line_updates,
+                    },
+                )
+                .await?;
+            }
             return Ok(());
-        }
-
-        if !req.role.can_post_journals() {
-            return Err(laravel::Error::msg(
-                "Posting permission is required to amend posted journals",
-            ));
         }
 
         let new_party = match req.updates.party_id {
@@ -413,13 +483,25 @@ impl LedgerBatchService {
             } else {
                 line.account_id
             };
-            let dim_id = match req.updates.department_id {
-                Some(d) => d,
-                None => line.dimension_id,
-            };
-            let loc_id = match req.updates.location_id {
-                Some(l) => l,
-                None => existing_locs.get(&line.id).copied().flatten(),
+            let in_dim_scope = line_matches_dim_scope(line);
+            let legacy_loc_in_dim = line.dimension_id.filter(|d| location_dim_ids.contains(d));
+            let cur_loc = existing_locs.get(&line.id).copied().flatten();
+            let (dim_id, loc_id) = if in_dim_scope {
+                let next_dim = match req.updates.department_id {
+                    Some(d) => d,
+                    None if req.updates.location_id == Some(None) && legacy_loc_in_dim.is_some() => None,
+                    None => line.dimension_id,
+                };
+                let next_loc = match req.updates.location_id {
+                    Some(l) => l,
+                    None if req.updates.department_id.is_some() && cur_loc.is_none() && legacy_loc_in_dim.is_some() => {
+                        legacy_loc_in_dim
+                    }
+                    None => cur_loc,
+                };
+                (next_dim, next_loc)
+            } else {
+                (line.dimension_id, cur_loc)
             };
             let line_party = match req.updates.party_id {
                 Some(p) => p,
@@ -442,7 +524,6 @@ impl LedgerBatchService {
             desired_locs.push(loc_id);
         }
 
-        let kind: TransactionKind = header.transaction_type.parse().map_err(laravel::Error::msg)?;
         let reason = req
             .reason
             .as_deref()
@@ -618,6 +699,12 @@ impl LedgerBatchService {
             can_merge = false;
             warnings.push("Cannot supersede a reversal journal".to_string());
         }
+        if canonical_jwl.header.status == "draft" && duplicate_jwl.header.status == "posted" {
+            can_merge = false;
+            warnings.push(
+                "Cannot keep a draft as canonical while superseding a posted journal; pick the posted entry as canonical or post the draft first".to_string(),
+            );
+        }
         if PeriodCloseService::assert_date_open(ws_id, duplicate_jwl.header.entry_date)
             .await
             .is_err()
@@ -726,6 +813,11 @@ impl LedgerBatchService {
         }
         if duplicate.header.reverses_journal_id.is_some() {
             return Err(laravel::Error::msg("Cannot supersede a reversal journal"));
+        }
+        if canonical.header.status == "draft" && duplicate.header.status == "posted" {
+            return Err(laravel::Error::msg(
+                "Cannot keep a draft as canonical while superseding a posted journal; pick the posted entry as canonical or post the draft first",
+            ));
         }
 
         PeriodCloseService::assert_date_open(workspace_id, duplicate.header.entry_date).await?;

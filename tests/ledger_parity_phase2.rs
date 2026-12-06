@@ -258,7 +258,20 @@ async fn test_ledger_phase2_batch_update_delete_and_period_lock(app: Application
         .await;
     v_resp.assert_status(403);
 
-    // 2. Dimension-only batch edit on posted + closed:
+    // 2. Bookkeeper cannot retag posted journals (dimension-only edit skipped)
+    let bk_dim_resp = app
+        .patch("/w/ledger-p2-co/transactions/batch")
+        .acting_as(&bookkeeper)
+        .json(json!({
+            "ids": [posted_id],
+            "updates": { "department_id": dept_id, "location_id": loc_id }
+        }))
+        .await;
+    bk_dim_resp.assert_status(200);
+    assert_eq!(bk_dim_resp.json()["updated_count"], 0);
+    assert_eq!(bk_dim_resp.json()["skipped_ids"][0], posted_id.to_string());
+
+    // 2b. Dimension-only batch edit on posted + closed:
     //    - posted uses update_posted_metadata (audit-logged & period-lock checked, NO reversal)
     //    - closed is skipped with period-lock error
     let dim_resp = app
@@ -330,20 +343,35 @@ async fn test_ledger_phase2_batch_update_delete_and_period_lock(app: Application
     assert_eq!(amend_body["updated_count"], 2);
     assert!(amend_body["errors"].as_array().unwrap().is_empty());
 
-    let amended_rev: Option<Uuid> =
+    let (amended_rev, rev_loc_count): (Option<Uuid>, i64) =
         with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
             let rev: Option<Uuid> =
                 db::query!("SELECT reversed_by_journal_id FROM journal_headers WHERE id = {posted_id}")
                     .scalar()
                     .await?
                     .flatten();
-            Ok(rev)
+            let rev_locs: i64 = if let Some(rid) = rev {
+                db::query!(
+                    "SELECT COUNT(*) FROM journal_lines
+                     WHERE journal_header_id = {rid} AND location_dimension_id = {loc_id}"
+                )
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            Ok((rev, rev_locs))
         })
         .await
         .expect("check reversal");
     assert!(
         amended_rev.is_some(),
         "posted financial/party batch edit must amend via reversal"
+    );
+    assert!(
+        rev_loc_count > 0,
+        "amendment reversal lines must preserve location_dimension_id"
     );
 
     // 5. Batch delete deletes draft_id, rejects posted_id & closed_id without ever deleting posted entries

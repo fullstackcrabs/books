@@ -167,6 +167,12 @@ struct ResolvedLine {
 }
 
 #[derive(laravel::db::FromRow)]
+struct LineNumberLocationRow {
+    line_number: i32,
+    location_dimension_id: Option<Uuid>,
+}
+
+#[derive(laravel::db::FromRow)]
 struct AccountCheckRow {
     id: Uuid,
     account_type: String,
@@ -476,11 +482,35 @@ impl JournalService {
         .await?
         .ok_or_else(|| laravel::Error::msg("Draft journal not found"))?;
 
+        let preserved_locs: Vec<LineNumberLocationRow> = db::query!(
+            "SELECT line_number, location_dimension_id
+             FROM journal_lines
+             WHERE journal_header_id = {journal_id} AND workspace_id = {workspace_id}
+               AND location_dimension_id IS NOT NULL"
+        )
+        .select_as()
+        .await?;
+
         db::query!("DELETE FROM journal_lines WHERE journal_header_id = {journal_id}")
             .delete()
             .await?;
 
         let lines = Self::insert_lines(workspace_id, journal_id, &resolved_lines).await?;
+
+        for row in preserved_locs {
+            if let Some(loc_id) = row.location_dimension_id {
+                let ln = row.line_number;
+                db::query!(
+                    "UPDATE journal_lines
+                     SET location_dimension_id = {loc_id}, updated_at = now()
+                     WHERE journal_header_id = {journal_id}
+                       AND workspace_id = {workspace_id}
+                       AND line_number = {ln}"
+                )
+                .update()
+                .await?;
+            }
+        }
 
         Self::log_activity(
             workspace_id,
@@ -850,7 +880,30 @@ impl JournalService {
             })
             .collect();
 
+        let orig_locs: Vec<LineNumberLocationRow> = db::query!(
+            "SELECT line_number, location_dimension_id
+             FROM journal_lines
+             WHERE journal_header_id = {original_id} AND workspace_id = {workspace_id}
+               AND location_dimension_id IS NOT NULL"
+        )
+        .select_as()
+        .await?;
+
         let rev_lines = Self::insert_lines(workspace_id, rev_id, &reversed_resolved).await?;
+        for row in orig_locs {
+            if let Some(loc_id) = row.location_dimension_id {
+                let ln = row.line_number;
+                db::query!(
+                    "UPDATE journal_lines
+                     SET location_dimension_id = {loc_id}, updated_at = now()
+                     WHERE journal_header_id = {rev_id}
+                       AND workspace_id = {workspace_id}
+                       AND line_number = {ln}"
+                )
+                .update()
+                .await?;
+            }
+        }
         let rev_header = Self::transition_draft_to_posted(workspace_id, rev_id, actor_user_id).await?;
 
         db::query!(
