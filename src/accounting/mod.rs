@@ -4,6 +4,7 @@ pub mod category_resolver;
 pub mod coa;
 pub mod exchange_rate;
 pub mod journal;
+pub mod ledger_batch;
 pub mod ledger_read;
 pub mod money;
 pub mod period_close;
@@ -32,6 +33,10 @@ pub use journal::{
     AmendJournalInput, AmendJournalResult, CreateJournalInput, JournalLineInput, JournalListFilter, JournalService,
     JournalWithLines, PostedLineMetadataUpdate, SugarLine, TransactionKind, UpdateDraftInput,
     UpdatePostedMetadataInput,
+};
+pub use ledger_batch::{
+    BatchDeleteResult, BatchItemError, BatchJournalUpdates, BatchUpdateRequest, BatchUpdateResult,
+    DuplicateMatchPreview, DuplicateMatchResult, LedgerBatchService,
 };
 pub use ledger_read::{
     AccountBalanceSummary, AccountGroupItem, DEFAULT_GROUP_LIMIT, GroupedPageResult, LedgerDateRange,
