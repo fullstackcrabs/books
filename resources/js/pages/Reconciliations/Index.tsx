@@ -378,7 +378,11 @@ export default function ReconciliationsIndex({
 
                     {/* Drag-Drop Smart Statement Upload */}
                     {allowReconcile && financialAccounts.length > 0 && (
-                        <SmartStatementUploadCard slug={slug} financialAccounts={financialAccounts} />
+                        <SmartStatementUploadCard
+                            slug={slug}
+                            financialAccounts={financialAccounts}
+                            reconciliations={reconciliations}
+                        />
                     )}
 
                     {/* 12-Month Matrix Card */}

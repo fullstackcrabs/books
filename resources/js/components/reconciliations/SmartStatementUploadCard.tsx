@@ -1,24 +1,31 @@
 import { router } from '@inertiajs/react';
 import { AlertCircle, ArrowRight, CheckCircle2, FileUp, Loader2, Upload, X } from 'lucide-react';
-import { type ChangeEvent, type DragEvent, useRef, useState } from 'react';
+import { type ChangeEvent, type DragEvent, useMemo, useRef, useState } from 'react';
 import { useToast } from '@/components/ui/Toast';
 import { getCsrfHeaders } from '@/lib/csrf';
 import {
     type FinancialAccountOption,
+    type ReconciliationSummary,
     type SmartUploadCommitResult,
     type SmartUploadProbeResult,
     workspacePath,
 } from '@/types/books';
+import { EDITABLE_DECIMAL_RE, formatEditableDecimal } from './helpers';
 
 interface SmartStatementUploadCardProps {
     slug: string;
     financialAccounts: FinancialAccountOption[];
+    reconciliations?: ReconciliationSummary[];
 }
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
-const DECIMAL_RE = /^-?\d+(?:\.\d{1,8})?$/;
+const EMPTY_RECONS: ReconciliationSummary[] = [];
 
-export default function SmartStatementUploadCard({ slug, financialAccounts }: SmartStatementUploadCardProps) {
+export default function SmartStatementUploadCard({
+    slug,
+    financialAccounts,
+    reconciliations = EMPTY_RECONS,
+}: SmartStatementUploadCardProps) {
     const { showToast } = useToast();
     const inputRef = useRef<HTMLInputElement | null>(null);
     const probeSeqRef = useRef(0);
@@ -37,6 +44,7 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
     const [endDate, setEndDate] = useState('');
     const [endingBalance, setEndingBalance] = useState('');
     const [autoMatch, setAutoMatch] = useState(true);
+    const [confirmReplaceStatement, setConfirmReplaceStatement] = useState(false);
 
     const reset = () => {
         probeSeqRef.current += 1;
@@ -50,6 +58,7 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
         setStartDate('');
         setEndDate('');
         setEndingBalance('');
+        setConfirmReplaceStatement(false);
     };
 
     const runProbe = async (pickedFile: File) => {
@@ -66,6 +75,7 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
         setFile(pickedFile);
         setProbe(null);
         setError(null);
+        setConfirmReplaceStatement(false);
         setProbing(true);
 
         try {
@@ -90,10 +100,12 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
             const data = (await res.json()) as SmartUploadProbeResult;
             if (seq !== probeSeqRef.current) return;
             setProbe(data);
-            setAccountId(data.detected_financial_account_id ?? financialAccounts[0]?.id ?? '');
+            setAccountId(
+                data.detected_financial_account_id ?? (financialAccounts.length === 1 ? financialAccounts[0].id : ''),
+            );
             setStartDate(data.statement_start_date ?? '');
             setEndDate(data.statement_end_date ?? '');
-            setEndingBalance(data.statement_ending_balance ?? '');
+            setEndingBalance(data.statement_ending_balance ? formatEditableDecimal(data.statement_ending_balance) : '');
         } catch (err) {
             if (seq !== probeSeqRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
                 return;
@@ -119,6 +131,46 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
         if (picked) void runProbe(picked);
     };
 
+    // Dynamically match any existing reconciliation overlapping the currently selected account & period
+    const overlappingRecon = useMemo(() => {
+        if (!accountId || !startDate || !endDate || startDate > endDate) return null;
+        return (
+            reconciliations.find(
+                (r) =>
+                    r.financial_account_id === accountId &&
+                    r.status !== 'cancelled' &&
+                    r.statement_start_date <= endDate &&
+                    r.statement_end_date >= startDate,
+            ) ?? null
+        );
+    }, [reconciliations, accountId, startDate, endDate]);
+
+    const probeSelectionUnchanged = Boolean(
+        probe &&
+            accountId === (probe.detected_financial_account_id ?? '') &&
+            startDate === (probe.statement_start_date ?? '') &&
+            endDate === (probe.statement_end_date ?? ''),
+    );
+
+    const effectiveExistingStatus = overlappingRecon
+        ? overlappingRecon.status
+        : probeSelectionUnchanged
+          ? probe?.existing_reconciliation_status ?? null
+          : null;
+
+    const isCompletedConflict = effectiveExistingStatus === 'completed';
+    const isAttachingExisting = effectiveExistingStatus === 'in_progress';
+    const willReplaceExistingDocument = Boolean(isAttachingExisting && overlappingRecon?.has_statement_document);
+
+    // Prevent creating a second concurrent open reconciliation for the same account (which would capture a stale opening balance)
+    const otherOpenReconForAccount = useMemo(() => {
+        if (!accountId || isAttachingExisting || isCompletedConflict) return null;
+        return reconciliations.find((r) => r.financial_account_id === accountId && r.status === 'in_progress') ?? null;
+    }, [reconciliations, accountId, isAttachingExisting, isCompletedConflict]);
+
+    const trimmedBalance = endingBalance.trim();
+    const needsEndingBalance = !isAttachingExisting && !isCompletedConflict && !otherOpenReconForAccount;
+
     const handleCommit = async () => {
         if (!file || !accountId || !startDate || !endDate) {
             setError('Select an account and statement date range before uploading.');
@@ -128,10 +180,29 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
             setError('Statement start date must be on or before end date.');
             return;
         }
-        const trimmedBalance = endingBalance.trim();
-        if (trimmedBalance && !DECIMAL_RE.test(trimmedBalance)) {
-            setError('Statement ending balance must be a valid decimal amount.');
+        if (isCompletedConflict) {
+            setError('This period is already finalized — reopen it first or choose another period.');
             return;
+        }
+        if (otherOpenReconForAccount) {
+            setError(
+                `Finish or reopen the open reconciliation (${otherOpenReconForAccount.statement_start_date} – ${otherOpenReconForAccount.statement_end_date}) for this account first so opening balances stay accurate.`,
+            );
+            return;
+        }
+        if (willReplaceExistingDocument && !confirmReplaceStatement) {
+            setError('Confirm that you want to replace the existing statement file on this reconciliation.');
+            return;
+        }
+        if (needsEndingBalance) {
+            if (!trimmedBalance) {
+                setError('Statement ending balance is required when creating a new reconciliation.');
+                return;
+            }
+            if (!EDITABLE_DECIMAL_RE.test(trimmedBalance)) {
+                setError('Statement ending balance must be a valid decimal amount (up to 8 decimals).');
+                return;
+            }
         }
         setError(null);
         setCommitting(true);
@@ -142,7 +213,7 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
             form.append('financial_account_id', accountId);
             form.append('statement_start_date', startDate);
             form.append('statement_end_date', endDate);
-            if (trimmedBalance) {
+            if (!isAttachingExisting && trimmedBalance) {
                 form.append('statement_ending_balance', trimmedBalance);
             }
             form.append('auto_match', autoMatch ? 'true' : 'false');
@@ -179,7 +250,16 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
         }
     };
 
-    const isCompletedConflict = probe?.existing_reconciliation_status === 'completed';
+    const commitDisabled =
+        committing ||
+        probing ||
+        isCompletedConflict ||
+        Boolean(otherOpenReconForAccount) ||
+        (willReplaceExistingDocument && !confirmReplaceStatement) ||
+        !accountId ||
+        !startDate ||
+        !endDate ||
+        (needsEndingBalance && !trimmedBalance);
 
     return (
         <div
@@ -286,11 +366,14 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
                         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                             <div>
                                 <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                    Account
+                                    Account *
                                 </label>
                                 <select
                                     value={accountId}
-                                    onChange={(e) => setAccountId(e.target.value)}
+                                    onChange={(e) => {
+                                        setAccountId(e.target.value);
+                                        setConfirmReplaceStatement(false);
+                                    }}
                                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                                 >
                                     <option value="">Select account…</option>
@@ -304,39 +387,77 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
                             </div>
                             <div>
                                 <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                    Start date
+                                    Start date *
                                 </label>
                                 <input
                                     type="date"
                                     value={startDate}
-                                    onChange={(e) => setStartDate(e.target.value)}
+                                    onChange={(e) => {
+                                        setStartDate(e.target.value);
+                                        setConfirmReplaceStatement(false);
+                                    }}
                                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                                 />
                             </div>
                             <div>
                                 <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                    End date
+                                    End date *
                                 </label>
                                 <input
                                     type="date"
                                     value={endDate}
-                                    onChange={(e) => setEndDate(e.target.value)}
+                                    onChange={(e) => {
+                                        setEndDate(e.target.value);
+                                        setConfirmReplaceStatement(false);
+                                    }}
                                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                                 />
                             </div>
                             <div>
                                 <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                                    Ending balance
+                                    {isAttachingExisting ? 'Ending balance (existing session)' : 'Ending balance *'}
                                 </label>
                                 <input
                                     type="text"
                                     inputMode="decimal"
-                                    placeholder="Optional"
-                                    value={endingBalance}
+                                    disabled={isAttachingExisting}
+                                    placeholder={isAttachingExisting ? 'Kept from open session' : 'e.g. 954520.00'}
+                                    value={
+                                        isAttachingExisting && overlappingRecon
+                                            ? formatEditableDecimal(overlappingRecon.statement_ending_balance)
+                                            : endingBalance
+                                    }
                                     onChange={(e) => setEndingBalance(e.target.value)}
-                                    className="tabular-figures w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-[var(--color-app-header-teal)] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                    className="tabular-figures w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-[var(--color-app-header-teal)] focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-50 disabled:text-slate-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:disabled:bg-slate-800/60 dark:disabled:text-slate-400"
                                 />
                             </div>
+                        </div>
+                    )}
+
+                    {probe && willReplaceExistingDocument && overlappingRecon && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                            <p className="font-medium">
+                                The open reconciliation ({overlappingRecon.statement_start_date} –{' '}
+                                {overlappingRecon.statement_end_date}) already has a statement attached.
+                            </p>
+                            <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 font-semibold">
+                                <input
+                                    type="checkbox"
+                                    checked={confirmReplaceStatement}
+                                    onChange={(e) => setConfirmReplaceStatement(e.target.checked)}
+                                    className="rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                                />
+                                Replace the existing statement file on this reconciliation
+                            </label>
+                        </div>
+                    )}
+
+                    {probe && otherOpenReconForAccount && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                            This account already has an in-progress reconciliation (
+                            {otherOpenReconForAccount.statement_start_date} –{' '}
+                            {otherOpenReconForAccount.statement_end_date}). Finalize it before starting a later month so
+                            opening balances stay accurate.
                         </div>
                     )}
 
@@ -352,25 +473,20 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
                                     />
                                     Auto-match exact suggestions on upload
                                 </label>
-                                {probe.existing_reconciliation_id && (
-                                    <span
-                                        className={`text-xs font-medium ${
-                                            isCompletedConflict
-                                                ? 'text-rose-600 dark:text-rose-400'
-                                                : 'text-amber-700 dark:text-amber-300'
-                                        }`}
-                                    >
-                                        {isCompletedConflict
-                                            ? 'This period is already finalized — reopen it first or choose another period.'
-                                            : 'Will attach to the existing in-progress reconciliation for this period.'}
+                                {isCompletedConflict && (
+                                    <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
+                                        This period is already finalized — reopen it first or choose another period.
+                                    </span>
+                                )}
+                                {isAttachingExisting && !willReplaceExistingDocument && (
+                                    <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                                        Will attach to the existing in-progress reconciliation (edit balances in Step 1).
                                     </span>
                                 )}
                             </div>
                             <button
                                 type="button"
-                                disabled={
-                                    committing || probing || isCompletedConflict || !accountId || !startDate || !endDate
-                                }
+                                disabled={commitDisabled}
                                 onClick={() => void handleCommit()}
                                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-4 py-2 text-xs font-semibold text-white shadow-xs hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
                             >
@@ -381,7 +497,11 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
                                     </>
                                 ) : (
                                     <>
-                                        {autoMatch ? 'Upload & auto-match' : 'Upload statement'}
+                                        {willReplaceExistingDocument
+                                            ? 'Replace statement & auto-match'
+                                            : autoMatch
+                                              ? 'Upload & auto-match'
+                                              : 'Upload statement'}
                                         <ArrowRight className="h-3.5 w-3.5" />
                                     </>
                                 )}
