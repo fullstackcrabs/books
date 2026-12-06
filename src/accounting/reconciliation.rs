@@ -1797,7 +1797,7 @@ impl ReconciliationService {
              JOIN statement_lines sl ON sl.id = rm.statement_line_id
              JOIN journal_lines jl ON jl.id = rm.journal_line_id
              JOIN journal_headers jh ON jh.id = jl.journal_header_id
-             LEFT JOIN parties p ON p.id = jh.party_id
+             LEFT JOIN parties p ON p.id = COALESCE(jl.party_id, jh.party_id)
              WHERE rm.workspace_id = {workspace_id}
                AND r.status = 'completed'
                AND r.id <> {reconciliation_id}"
