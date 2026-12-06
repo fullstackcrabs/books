@@ -1,14 +1,29 @@
-import { AlertTriangle, ArrowRight, Check, CheckCircle2, EyeOff, Link2, Plus, RotateCcw, Unlink } from 'lucide-react';
-import { useState } from 'react';
+import {
+    AlertTriangle,
+    ArrowRight,
+    Check,
+    CheckCircle2,
+    EyeOff,
+    Link2,
+    Plus,
+    RotateCcw,
+    Sparkles,
+    Unlink,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
 import type {
+    MatchSuggestion,
     ReconciliationCommentItem,
     ReconciliationDetail,
+    ReconciliationException,
     ReconciliationLedgerLine,
     ReconciliationMatchItem,
     StatementLineItem,
+    SuggestedTransactionPrefill,
 } from '@/types/books';
 import { safeMoneyToMinorUnits } from '@/components/transactions/helpers';
 import { formatMoney, getCurrencyMeta } from '@/lib/money';
+import ReconciliationExceptionsTab from './ReconciliationExceptionsTab';
 import { ReconciliationActivityTab, ReconciliationNotesTab } from './ReconciliationNotesActivityTabs';
 
 interface ReconciliationMatchPanelProps {
@@ -18,6 +33,8 @@ interface ReconciliationMatchPanelProps {
     selectedStatementPage: number | null;
     selectedStatementLineIndex: number | null;
     candidateLedgerLine: ReconciliationLedgerLine | null;
+    activeSuggestion?: MatchSuggestion | null;
+    exceptions?: ReconciliationException[];
     matchedLedgerLine: ReconciliationLedgerLine | null;
     matchedRecord: ReconciliationMatchItem | null;
     unmatchedStatementLines: StatementLineItem[];
@@ -33,6 +50,8 @@ interface ReconciliationMatchPanelProps {
     onChooseDifferentEntry: () => void;
     onToggleIgnore: (statementLineId: string, ignored: boolean) => void;
     onCreateTransaction: (statementLine: StatementLineItem) => void;
+    onCreateFromException?: (prefill: SuggestedTransactionPrefill | null, statementLine?: StatementLineItem) => void;
+    onInspectException?: (statementLineId: string, journalLineId?: string | null) => void;
     onSelectStatementLine: (statementLineId: string) => void;
     onFocusStatementLine: (lineId: string) => void;
     onHoverStatementLine: (lineId: string | null) => void;
@@ -41,7 +60,7 @@ interface ReconciliationMatchPanelProps {
     onDeleteComment?: (commentId: string) => Promise<void>;
 }
 
-type MatchSidebarTab = 'match' | 'notes' | 'activity';
+type MatchSidebarTab = 'match' | 'issues' | 'notes' | 'activity';
 
 function normalizeRef(ref: string | null | undefined): string {
     return (ref ?? '')
@@ -57,6 +76,8 @@ export default function ReconciliationMatchPanel({
     selectedStatementPage,
     selectedStatementLineIndex,
     candidateLedgerLine,
+    activeSuggestion = null,
+    exceptions = [],
     matchedLedgerLine,
     matchedRecord,
     unmatchedStatementLines,
@@ -72,6 +93,8 @@ export default function ReconciliationMatchPanel({
     onChooseDifferentEntry,
     onToggleIgnore,
     onCreateTransaction,
+    onCreateFromException,
+    onInspectException,
     onSelectStatementLine,
     onFocusStatementLine,
     onHoverStatementLine,
@@ -99,6 +122,20 @@ export default function ReconciliationMatchPanel({
         Boolean(normalizeRef(selectedStatementLine.reference)) &&
         normalizeRef(selectedStatementLine.reference) === normalizeRef(candidateLedgerLine.reference);
 
+    const statementLineById = useMemo(
+        () => new Map(reconciliation.statement_lines.map((line) => [line.id, line])),
+        [reconciliation.statement_lines],
+    );
+
+    const candidateSuggestion =
+        activeSuggestion &&
+        selectedStatementLine &&
+        candidateLedgerLine &&
+        activeSuggestion.statement_line_id === selectedStatementLine.id &&
+        activeSuggestion.journal_line_id === candidateLedgerLine.journal_line_id
+            ? activeSuggestion
+            : null;
+
     return (
         <aside data-recon-match-panel className="flex h-full min-w-0 flex-col bg-white dark:bg-slate-900">
             {/* Header */}
@@ -112,22 +149,24 @@ export default function ReconciliationMatchPanel({
             </div>
 
             {/* Underline Tabs */}
-            <div className="flex items-center gap-4 border-b border-slate-200 px-3.5 text-xs font-medium dark:border-slate-800">
-                {(['match', 'notes', 'activity'] as const).map((t) => {
+            <div className="flex items-center gap-2.5 border-b border-slate-200 px-3 text-[11px] font-medium dark:border-slate-800">
+                {(['match', 'issues', 'notes', 'activity'] as const).map((t) => {
                     const active = tab === t;
                     const label =
                         t === 'match'
                             ? 'Match'
-                            : t === 'notes'
-                              ? `Notes${comments.length > 0 ? ` (${comments.length})` : ''}`
-                              : 'Activity';
+                            : t === 'issues'
+                              ? `Issues${exceptions.length > 0 ? ` (${exceptions.length})` : ''}`
+                              : t === 'notes'
+                                ? `Notes${comments.length > 0 ? ` (${comments.length})` : ''}`
+                                : 'Activity';
                     return (
                         <button
                             key={t}
                             type="button"
                             data-sidebar-tab={t === 'notes' ? 'comments' : t}
                             onClick={() => setTab(t)}
-                            className={`cursor-pointer border-b-2 py-2 transition-colors ${
+                            className={`shrink-0 cursor-pointer border-b-2 py-2 whitespace-nowrap transition-colors ${
                                 active
                                     ? 'border-[#1E7E5F] font-semibold text-slate-900 dark:text-white'
                                     : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
@@ -321,45 +360,71 @@ export default function ReconciliationMatchPanel({
                                             )}
                                         </div>
 
-                                        {/* Verification chips */}
-                                        {candidateLedgerLine && (
-                                            <div className="flex flex-wrap items-center gap-1.5">
-                                                <span
-                                                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                                        amountMatches
-                                                            ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
-                                                            : 'bg-amber-50 text-amber-700 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-800'
-                                                    }`}
-                                                >
-                                                    {amountMatches ? (
-                                                        <Check className="h-3 w-3" />
-                                                    ) : (
-                                                        <AlertTriangle className="h-3 w-3" />
-                                                    )}
-                                                    Amount
-                                                </span>
-                                                <span
-                                                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                                        dateMatches
-                                                            ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
-                                                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                                                    }`}
-                                                >
-                                                    {dateMatches && <Check className="h-3 w-3" />}
-                                                    Date
-                                                </span>
-                                                <span
-                                                    className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                                        refMatches
-                                                            ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
-                                                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                                                    }`}
-                                                >
-                                                    {refMatches && <Check className="h-3 w-3" />}
-                                                    Reference
-                                                </span>
-                                            </div>
-                                        )}
+                                        {/* Suggestion reasons / verification chips */}
+                                        {candidateLedgerLine &&
+                                            (candidateSuggestion && candidateSuggestion.reasons.length > 0 ? (
+                                                <div className="space-y-1.5" data-match-panel-reasons>
+                                                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                                                        <span className="inline-flex items-center gap-1 font-semibold text-[#1E7E5F] dark:text-emerald-300">
+                                                            <Sparkles className="h-3 w-3" />
+                                                            Why suggested
+                                                        </span>
+                                                        <span className="tabular-figures rounded bg-emerald-50 px-1.5 py-0.5 font-mono font-semibold text-[#1E7E5F] dark:bg-emerald-950/50 dark:text-emerald-300">
+                                                            {candidateSuggestion.exact_match
+                                                                ? `Exact · ${candidateSuggestion.score}%`
+                                                                : `${candidateSuggestion.confidence} · ${candidateSuggestion.score}%`}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex flex-wrap items-center gap-1">
+                                                        {candidateSuggestion.reasons.map((reason) => (
+                                                            <span
+                                                                key={`${reason.code}:${reason.label}`}
+                                                                className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800"
+                                                            >
+                                                                <Check className="h-3 w-3 shrink-0" />
+                                                                {reason.label}
+                                                            </span>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            ) : (
+                                                <div className="flex flex-wrap items-center gap-1.5">
+                                                    <span
+                                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                                            amountMatches
+                                                                ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
+                                                                : 'bg-amber-50 text-amber-700 ring-1 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-800'
+                                                        }`}
+                                                    >
+                                                        {amountMatches ? (
+                                                            <Check className="h-3 w-3" />
+                                                        ) : (
+                                                            <AlertTriangle className="h-3 w-3" />
+                                                        )}
+                                                        Amount
+                                                    </span>
+                                                    <span
+                                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                                            dateMatches
+                                                                ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
+                                                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                                        }`}
+                                                    >
+                                                        {dateMatches && <Check className="h-3 w-3" />}
+                                                        Date
+                                                    </span>
+                                                    <span
+                                                        className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                                            refMatches
+                                                                ? 'bg-emerald-50 text-[#1E7E5F] ring-1 ring-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:ring-emerald-800'
+                                                                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                                                        }`}
+                                                    >
+                                                        {refMatches && <Check className="h-3 w-3" />}
+                                                        Reference
+                                                    </span>
+                                                </div>
+                                            ))}
 
                                         {/* Actions */}
                                         {!readOnly && (
@@ -476,6 +541,34 @@ export default function ReconciliationMatchPanel({
                             </div>
                         )}
                     </div>
+                )}
+
+                {tab === 'issues' && (
+                    <ReconciliationExceptionsTab
+                        exceptions={exceptions}
+                        statementLineById={statementLineById}
+                        currency={currency}
+                        readOnly={readOnly}
+                        isBusy={isBusy}
+                        onInspectLine={(lineId, journalLineId) => {
+                            if (onInspectException) {
+                                onInspectException(lineId, journalLineId);
+                            } else {
+                                onSelectStatementLine(lineId);
+                                onFocusStatementLine(lineId);
+                            }
+                            setTab('match');
+                        }}
+                        onHoverLine={onHoverStatementLine}
+                        onCreateFromException={(prefill, stmt) => {
+                            if (onCreateFromException) {
+                                onCreateFromException(prefill, stmt);
+                            } else if (stmt) {
+                                onCreateTransaction(stmt);
+                            }
+                        }}
+                        onDismissException={(lineId) => onToggleIgnore(lineId, true)}
+                    />
                 )}
 
                 {tab === 'notes' && (
