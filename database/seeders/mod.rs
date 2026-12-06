@@ -328,6 +328,54 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
         Some("billing@aws.amazon.com"),
     )
     .await?;
+    let metro_dist = ensure_party(
+        ws_id,
+        "Metro Manila Distributors",
+        "vendor",
+        Some("005-221-840-000"),
+        Some("ar@metromaniladist.ph"),
+    )
+    .await?;
+    let lbc_express = ensure_party(
+        ws_id,
+        "LBC Express Logistics",
+        "vendor",
+        Some("000-418-920-000"),
+        Some("corporate@lbcexpress.com"),
+    )
+    .await?;
+    let office_warehouse = ensure_party(
+        ws_id,
+        "Office Warehouse Inc.",
+        "vendor",
+        Some("004-712-330-000"),
+        Some("billing@officewarehouse.com.ph"),
+    )
+    .await?;
+    let founder_owner = ensure_party(
+        ws_id,
+        "Marco Reyes (Owner)",
+        "other",
+        Some("198-440-112-000"),
+        Some("marco@manilatrading.ph"),
+    )
+    .await?;
+    let petty_custodian = ensure_party(
+        ws_id,
+        "Elena Cruz (Petty Cash Custodian)",
+        "employee",
+        Some("214-882-510-000"),
+        Some("elena.cruz@manilatrading.ph"),
+    )
+    .await?;
+    let payroll_staff = ensure_party(
+        ws_id,
+        "Manila Trading Payroll",
+        "employee",
+        None,
+        Some("payroll@manilatrading.ph"),
+    )
+    .await?;
 
     let dim_ops = ensure_dimension(ws_id, "department", "OPS", "Operations").await?;
     let dim_sales = ensure_dimension(ws_id, "department", "SALES", "Commercial & Sales").await?;
@@ -372,10 +420,26 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             Some("CAP-2026-01"),
             "PHP",
             None,
-            None,
+            Some(founder_owner),
             vec![
-                ctx.line("10200", "500000.00", "0", None, None, None, Some(dim_ops))?,
-                ctx.line("30100", "0", "500000.00", None, None, None, Some(dim_ops))?,
+                ctx.line(
+                    "10200",
+                    "500000.00",
+                    "0",
+                    None,
+                    Some(founder_owner),
+                    None,
+                    Some(dim_ops),
+                )?,
+                ctx.line(
+                    "30100",
+                    "0",
+                    "500000.00",
+                    None,
+                    Some(founder_owner),
+                    None,
+                    Some(dim_ops),
+                )?,
             ],
             true,
         )
@@ -390,10 +454,26 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             Some("TRF-2026-01"),
             "PHP",
             None,
-            None,
+            Some(petty_custodian),
             vec![
-                ctx.line("10100", "25000.00", "0", None, None, None, Some(dim_ops))?,
-                ctx.line("10200", "0", "25000.00", None, None, None, Some(dim_ops))?,
+                ctx.line(
+                    "10100",
+                    "25000.00",
+                    "0",
+                    None,
+                    Some(petty_custodian),
+                    None,
+                    Some(dim_ops),
+                )?,
+                ctx.line(
+                    "10200",
+                    "0",
+                    "25000.00",
+                    None,
+                    Some(petty_custodian),
+                    None,
+                    Some(dim_ops),
+                )?,
             ],
             true,
         )
@@ -999,7 +1079,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "6000.00",
             "InstaPay — Metro Manila Distributors",
             true,
-            None,
+            Some(metro_dist),
         ),
         (
             "demo-ph-2026-11-06-pldt",
@@ -1023,7 +1103,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "960.00",
             "InstaPay — LBC Express Logistics",
             true,
-            None,
+            Some(lbc_express),
         ),
         (
             "demo-ph-2026-11-12-supplies",
@@ -1035,7 +1115,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1200.00",
             "BPI Online — Office Warehouse Supplies",
             true,
-            None,
+            Some(office_warehouse),
         ),
         (
             "demo-ph-2026-11-18-cogs",
@@ -1047,7 +1127,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "4800.00",
             "InstaPay — Metro Manila Distributors",
             true,
-            None,
+            Some(metro_dist),
         ),
         (
             "demo-ph-2026-11-19-globe",
@@ -1071,7 +1151,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "1080.00",
             "BPI Online — LBC Express Logistics",
             true,
-            None,
+            Some(lbc_express),
         ),
         (
             "demo-ph-2026-11-26-cogs",
@@ -1083,7 +1163,7 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             "2400.00",
             "InstaPay — Metro Manila Distributors",
             true,
-            None,
+            Some(metro_dist),
         ),
         (
             "demo-ph-2026-11-27-saas",
@@ -1156,10 +1236,26 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             Some("TRF-2026-1113"),
             "PHP",
             None,
-            None,
+            Some(petty_custodian),
             vec![
-                ctx.line("10100", "15000.00", "0", None, None, None, Some(dim_ops))?,
-                ctx.line("10200", "0", "15000.00", None, None, None, Some(dim_ops))?,
+                ctx.line(
+                    "10100",
+                    "15000.00",
+                    "0",
+                    None,
+                    Some(petty_custodian),
+                    None,
+                    Some(dim_ops),
+                )?,
+                ctx.line(
+                    "10200",
+                    "0",
+                    "15000.00",
+                    None,
+                    Some(petty_custodian),
+                    None,
+                    Some(dim_ops),
+                )?,
             ],
             true,
         )
@@ -1186,10 +1282,10 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             Some("PR-2026-11A"),
             "PHP",
             None,
-            None,
+            Some(payroll_staff),
             vec![
-                ctx.line("60100", "85000.00", "0", None, None, None, Some(dim_ops))?,
-                ctx.line("10200", "0", "85000.00", None, None, None, Some(dim_ops))?,
+                ctx.line("60100", "85000.00", "0", None, Some(payroll_staff), None, Some(dim_ops))?,
+                ctx.line("10200", "0", "85000.00", None, Some(payroll_staff), None, Some(dim_ops))?,
             ],
             true,
         )
@@ -1216,10 +1312,10 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
             Some("PR-2026-11B"),
             "PHP",
             None,
-            None,
+            Some(payroll_staff),
             vec![
-                ctx.line("60100", "85000.00", "0", None, None, None, Some(dim_ops))?,
-                ctx.line("10200", "0", "85000.00", None, None, None, Some(dim_ops))?,
+                ctx.line("60100", "85000.00", "0", None, Some(payroll_staff), None, Some(dim_ops))?,
+                ctx.line("10200", "0", "85000.00", None, Some(payroll_staff), None, Some(dim_ops))?,
             ],
             true,
         )
@@ -1658,6 +1754,15 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
     )
     .await?;
 
+    let us_founder = ensure_party(
+        ws_id,
+        "Pacific Digital Founders",
+        "other",
+        None,
+        Some("founders@pacificdigital.example"),
+    )
+    .await?;
+
     let dim_eng = ensure_dimension(ws_id, "department", "ENG", "Engineering").await?;
     let dim_gtm = ensure_dimension(ws_id, "department", "GTM", "Go-To-Market").await?;
 
@@ -1700,10 +1805,10 @@ async fn seed_pacific_digital(ws_id: Uuid, owner_id: i64) -> laravel::Result<()>
             Some("CAP-US-01"),
             "USD",
             None,
-            None,
+            Some(us_founder),
             vec![
-                ctx.line("10200", "25000.00", "0", None, None, None, Some(dim_gtm))?,
-                ctx.line("30100", "0", "25000.00", None, None, None, Some(dim_gtm))?,
+                ctx.line("10200", "25000.00", "0", None, Some(us_founder), None, Some(dim_gtm))?,
+                ctx.line("30100", "0", "25000.00", None, Some(us_founder), None, Some(dim_gtm))?,
             ],
             true,
         )
