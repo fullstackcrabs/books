@@ -101,7 +101,7 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
     // Verify enriched demo data for both workspaces (posted entries, draft, linked accounts,
     // finalized + in-progress reconciliations, closed October period, and non-zero PH VAT/EWT)
     for (slug, expected_posted, expected_pages) in
-        [("manila-trading", 32_i64, 6_i64), ("pacific-digital", 9_i64, 4_i64)]
+        [("manila-trading", 43_i64, 6_i64), ("pacific-digital", 9_i64, 4_i64)]
     {
         let ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = {slug}")
             .scalar()

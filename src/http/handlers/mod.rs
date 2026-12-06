@@ -1,3 +1,4 @@
+pub mod account_activity;
 pub mod accounts;
 pub mod auth;
 pub mod invitations;

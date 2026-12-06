@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
-use laravel::http::{IntoResponse, Json, Request, Response, StatusCode, header};
+use laravel::http::{IntoResponse, Json, Redirect, Request, Response, StatusCode, header};
 use laravel::inertia::{Inertia, props};
 use laravel::prelude::Params;
 use laravel::str::Uuid;
@@ -30,8 +30,8 @@ pub struct WorkspaceItemParam {
 pub struct CreateAccountPayload {
     #[serde(default)]
     pub parent_id: Option<Uuid>,
-    #[validate(required, max_length(32))]
-    pub account_number: String,
+    #[serde(default)]
+    pub account_number: Option<String>,
     #[validate(required, max_length(160))]
     pub name: String,
     #[validate(required)]
@@ -150,21 +150,20 @@ pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> lara
     Ok(Json(json!({ "accounts": accounts })).into_response())
 }
 
-pub async fn store(
-    auth: Auth<User>,
-    input: ValidRequest<CreateAccountPayload>,
-) -> laravel::Result<(StatusCode, Json<Value>)> {
+pub async fn store(auth: Auth<User>, input: ValidRequest<CreateAccountPayload>) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
     };
+    let is_inertia = input.request().headers().contains_key("x-inertia");
     let current = current_workspace(input.request())?;
     user.authorize(WorkspacePolicy::manage_coa, &current.workspace).await?;
 
     let ws_id = current.workspace.id;
+    let ws_slug = current.workspace.slug.clone();
     let func_ccy = current.workspace.functional_currency.clone();
     let payload = CreateAccountInput {
         parent_id: input.parent_id,
-        account_number: input.account_number.clone(),
+        account_number: input.account_number.clone().unwrap_or_default(),
         name: input.name.clone(),
         account_type: input.account_type.clone(),
         subtype: input.subtype.clone(),
@@ -189,7 +188,11 @@ pub async fn store(
         Err(err) => laravel::abort!(422, "{err}"),
     };
 
-    Ok((StatusCode::CREATED, Json(json!({ "account": account }))))
+    if is_inertia {
+        return Ok(Redirect::to(format!("/w/{ws_slug}/accounts")).into_response());
+    }
+
+    Ok((StatusCode::CREATED, Json(json!({ "account": account }))).into_response())
 }
 
 pub async fn update(

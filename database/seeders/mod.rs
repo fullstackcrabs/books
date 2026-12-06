@@ -8,7 +8,8 @@ use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 
 use crate::accounting::{
-    CoaPreset, CreateFinancialAccountInput, CreateJournalInput, CreateReconciliationInput, ExchangeRateService,
+    AccountCommentService, AccountService, AmendJournalInput, CoaPreset, CreateAccountInput,
+    CreateFinancialAccountInput, CreateJournalInput, CreateReconciliationInput, ExchangeRateService,
     FinancialAccountService, JournalLineInput, JournalService, JournalWithLines, PeriodCloseService,
     ReconciliationService, StatementLineInput, TransactionKind, apply_coa_preset, seed_ph_bir_tax_codes,
 };
@@ -553,6 +554,144 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
         true,
     )
     .await?;
+
+    // Seed sub-categories under 60400 (Utilities & Communications) with multi-year / multi-month activity
+    // against 20100 (Accounts Payable) so 10200 BPI reconciliation balances remain untouched.
+    let utilities_parent_id = ctx.acct("60400")?;
+    let elec_id = ensure_child_account(
+        ws_id,
+        "PHP",
+        utilities_parent_id,
+        "60410",
+        "Electricity & Power",
+        "expense",
+        Some("utilities"),
+        Some("Monthly power and building electricity charges"),
+    )
+    .await?;
+    let telecom_id = ensure_child_account(
+        ws_id,
+        "PHP",
+        utilities_parent_id,
+        "60420",
+        "Internet & Cloud Telecom",
+        "expense",
+        Some("utilities"),
+        Some("Dedicated fiber internet, VoIP, and cloud telecom"),
+    )
+    .await?;
+    let ap_id = ctx.acct("20100")?;
+
+    let is_already_closed_oct: bool = db::query!(
+        "SELECT books_closed_through IS NOT NULL AND books_closed_through >= DATE '2026-10-31'
+         FROM workspaces WHERE id = {ws_id}"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false);
+
+    if !is_already_closed_oct {
+        let historical_subcat_entries: &[(&str, Date, Uuid, &str, &str, &str, Uuid)] = &[
+            (
+                "demo-ph-2025-11-18-elec",
+                d(2025, 11, 18)?,
+                elec_id,
+                "November 2025 Meralco commercial power accrual",
+                "UTIL-2025-11A",
+                "14200.00",
+                dim_ops,
+            ),
+            (
+                "demo-ph-2025-11-22-telecom",
+                d(2025, 11, 22)?,
+                telecom_id,
+                "November 2025 PLDT enterprise fiber accrual",
+                "UTIL-2025-11B",
+                "9800.00",
+                dim_sales,
+            ),
+            (
+                "demo-ph-2025-12-19-elec",
+                d(2025, 12, 19)?,
+                elec_id,
+                "December 2025 Meralco peak-season power accrual",
+                "UTIL-2025-12A",
+                "16400.00",
+                dim_ops,
+            ),
+            (
+                "demo-ph-2025-12-23-telecom",
+                d(2025, 12, 23)?,
+                telecom_id,
+                "December 2025 PLDT fiber & SIP trunk accrual",
+                "UTIL-2025-12B",
+                "10500.00",
+                dim_sales,
+            ),
+            (
+                "demo-ph-2026-07-15-elec",
+                d(2026, 7, 15)?,
+                elec_id,
+                "July 2026 Meralco power accrual",
+                "UTIL-2026-07A",
+                "15100.00",
+                dim_ops,
+            ),
+            (
+                "demo-ph-2026-08-15-telecom",
+                d(2026, 8, 15)?,
+                telecom_id,
+                "August 2026 PLDT fiber & backup line accrual",
+                "UTIL-2026-08B",
+                "11200.00",
+                dim_sales,
+            ),
+            (
+                "demo-ph-2026-09-16-elec",
+                d(2026, 9, 16)?,
+                elec_id,
+                "September 2026 Meralco power accrual",
+                "UTIL-2026-09A",
+                "15850.00",
+                dim_ops,
+            ),
+        ];
+
+        for &(key, entry_date, expense_id, desc, reference, amt, dept_id) in historical_subcat_entries {
+            ctx.seed_journal(
+                key,
+                entry_date,
+                TransactionKind::Journal,
+                desc,
+                Some(reference),
+                "PHP",
+                None,
+                Some(meralco),
+                vec![
+                    JournalLineInput {
+                        account_id: expense_id,
+                        description: Some(desc.to_string()),
+                        debit: dec(amt)?,
+                        credit: Decimal::from(0),
+                        party_id: Some(meralco),
+                        tax_code_id: None,
+                        dimension_id: Some(dept_id),
+                    },
+                    JournalLineInput {
+                        account_id: ap_id,
+                        description: Some(format!("AP accrual — {desc}")),
+                        debit: Decimal::from(0),
+                        credit: dec(amt)?,
+                        party_id: Some(meralco),
+                        tax_code_id: None,
+                        dimension_id: Some(dept_id),
+                    },
+                ],
+                true,
+            )
+            .await?;
+        }
+    }
 
     ensure_period_closed(ws_id, d(2026, 10, 31)?, owner_id).await?;
 
@@ -1260,6 +1399,151 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
     )
     .await?;
 
+    // Sub-category activity in open period (Nov 2026) + one amended entry + sample category comments
+    ctx.seed_journal(
+        "demo-ph-2026-11-17-elec-accrual",
+        d(2026, 11, 17)?,
+        TransactionKind::Journal,
+        "November 2026 Meralco commercial power accrual",
+        Some("UTIL-2026-11A"),
+        "PHP",
+        None,
+        Some(meralco),
+        vec![
+            JournalLineInput {
+                account_id: elec_id,
+                description: Some("Manila HQ power consumption".to_string()),
+                debit: dec("17250.00")?,
+                credit: Decimal::from(0),
+                party_id: Some(meralco),
+                tax_code_id: None,
+                dimension_id: Some(dim_ops),
+            },
+            JournalLineInput {
+                account_id: ap_id,
+                description: Some("AP accrual — Meralco".to_string()),
+                debit: Decimal::from(0),
+                credit: dec("17250.00")?,
+                party_id: Some(meralco),
+                tax_code_id: None,
+                dimension_id: Some(dim_ops),
+            },
+        ],
+        true,
+    )
+    .await?;
+
+    let telecom_orig = ctx
+        .seed_journal(
+            "demo-ph-2026-11-19-telecom-orig",
+            d(2026, 11, 19)?,
+            TransactionKind::Journal,
+            "November 2026 PLDT enterprise fiber accrual (initial estimate)",
+            Some("UTIL-2026-11B"),
+            "PHP",
+            None,
+            Some(meralco),
+            vec![
+                JournalLineInput {
+                    account_id: telecom_id,
+                    description: Some("PLDT enterprise fiber initial estimate".to_string()),
+                    debit: dec("9500.00")?,
+                    credit: Decimal::from(0),
+                    party_id: Some(meralco),
+                    tax_code_id: None,
+                    dimension_id: Some(dim_sales),
+                },
+                JournalLineInput {
+                    account_id: ap_id,
+                    description: Some("AP accrual — PLDT".to_string()),
+                    debit: Decimal::from(0),
+                    credit: dec("9500.00")?,
+                    party_id: Some(meralco),
+                    tax_code_id: None,
+                    dimension_id: Some(dim_sales),
+                },
+            ],
+            true,
+        )
+        .await?;
+
+    let revised_exists: bool = db::query!(
+        "SELECT EXISTS(
+             SELECT 1 FROM journal_headers
+             WHERE workspace_id = {ws_id}
+               AND reference = 'UTIL-2026-11B-REV'
+         )"
+    )
+    .scalar::<bool>()
+    .await?
+    .unwrap_or(false);
+
+    if !revised_exists
+        && telecom_orig.header.reversed_by_journal_id.is_none()
+        && telecom_orig.header.reverses_journal_id.is_none()
+    {
+        JournalService::amend_journal(
+            ws_id,
+            "PHP",
+            owner_id,
+            telecom_orig.header.id,
+            AmendJournalInput {
+                amendment_date: d(2026, 11, 19)?,
+                reason: "Adjusted to final PLDT enterprise fiber billing tier".to_string(),
+                replacement: Some(CreateJournalInput {
+                    entry_date: d(2026, 11, 19)?,
+                    transaction_type: TransactionKind::Journal,
+                    description: "November 2026 PLDT enterprise fiber accrual (revised)".to_string(),
+                    reference: Some("UTIL-2026-11B-REV".to_string()),
+                    currency_code: "PHP".to_string(),
+                    exchange_rate: None,
+                    party_id: Some(meralco),
+                    idempotency_key: Some("demo-ph-2026-11-19-telecom-rev".to_string()),
+                    lines: vec![
+                        JournalLineInput {
+                            account_id: telecom_id,
+                            description: Some("PLDT enterprise fiber revised billing".to_string()),
+                            debit: dec("10200.00")?,
+                            credit: Decimal::from(0),
+                            party_id: Some(meralco),
+                            tax_code_id: None,
+                            dimension_id: Some(dim_sales),
+                        },
+                        JournalLineInput {
+                            account_id: ap_id,
+                            description: Some("AP accrual — PLDT revised".to_string()),
+                            debit: Decimal::from(0),
+                            credit: dec("10200.00")?,
+                            party_id: Some(meralco),
+                            tax_code_id: None,
+                            dimension_id: Some(dim_sales),
+                        },
+                    ],
+                }),
+            },
+        )
+        .await?;
+    }
+
+    let existing_comments = AccountCommentService::list(ws_id, utilities_parent_id).await?;
+    if existing_comments.is_empty() {
+        AccountCommentService::create(
+            ws_id,
+            utilities_parent_id,
+            owner_id,
+            "Split power (60410) and fiber telecom (60420) so Operations and Commercial & Sales costs roll up cleanly."
+                .to_string(),
+        )
+        .await?;
+        AccountCommentService::create(
+            ws_id,
+            utilities_parent_id,
+            owner_id,
+            "Nov 2026 PLDT accrual was amended to PHP 10,200.00 after the enterprise fiber tier upgrade.".to_string(),
+        )
+        .await?;
+    }
+
     // One draft journal awaiting review
     ctx.seed_journal(
         "demo-ph-2026-12-06-draft-accrual",
@@ -1663,6 +1947,49 @@ async fn ensure_party(
     .await?;
 
     Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_child_account(
+    workspace_id: Uuid,
+    functional_currency: &str,
+    parent_id: Uuid,
+    account_number: &str,
+    name: &str,
+    account_type: &str,
+    subtype: Option<&str>,
+    description: Option<&str>,
+) -> laravel::Result<Uuid> {
+    if let Some(id) = db::query!(
+        "SELECT id FROM accounts
+         WHERE workspace_id = {workspace_id} AND account_number = {account_number}
+         LIMIT 1"
+    )
+    .scalar::<Uuid>()
+    .await?
+    {
+        return Ok(id);
+    }
+
+    let created = AccountService::create(
+        workspace_id,
+        functional_currency,
+        CreateAccountInput {
+            parent_id: Some(parent_id),
+            account_number: account_number.to_string(),
+            name: name.to_string(),
+            account_type: account_type.to_string(),
+            subtype: subtype.map(ToString::to_string),
+            currency_code: Some(functional_currency.to_string()),
+            description: description.map(ToString::to_string),
+            bir_income_category: None,
+            vat_classification: None,
+            is_vat_exempt: false,
+            default_atc_code: None,
+        },
+    )
+    .await?;
+    Ok(created.id)
 }
 
 async fn ensure_dimension(workspace_id: Uuid, dimension_type: &str, code: &str, name: &str) -> laravel::Result<Uuid> {
