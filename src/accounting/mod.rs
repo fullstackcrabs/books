@@ -1,4 +1,5 @@
 pub mod accounts_service;
+pub mod category_activity;
 pub mod category_resolver;
 pub mod coa;
 pub mod exchange_rate;
@@ -13,6 +14,12 @@ pub mod sequences;
 pub use accounts_service::{
     AccountService, CategoryMappingService, CreateAccountInput, ImportAccountRowInput, UpdateAccountInput,
     expected_account_type_for_mapping, normal_balance_for_type,
+};
+pub use category_activity::{
+    AccountCommentService, AccountCommentView, AccountTreeNode, CategoryActivityService, CategoryDateRange,
+    CategorySummary, CategorySummaryBucket, CategoryTransactionRow, ChildCategoryMonthPoint, ChildCategoryStat,
+    TimeGranularity, build_children_tree, default_category_date_range, generate_next_account_number,
+    is_debit_normal_type, resolve_granularity, signed_normal_amount,
 };
 pub use category_resolver::CategoryResolver;
 pub use coa::{

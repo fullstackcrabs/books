@@ -119,15 +119,29 @@ impl AccountService {
     ) -> laravel::Result<Account> {
         let normal_balance = normal_balance_for_type(&input.account_type)?;
         let currency = normalize_currency(input.currency_code.as_deref().unwrap_or(functional_currency))?;
-        let account_number = input.account_number.trim().to_string();
         let name = input.name.trim().to_string();
-        if account_number.is_empty() || name.is_empty() {
-            return Err(laravel::Error::msg("Account number and name are required"));
+        if name.is_empty() {
+            return Err(laravel::Error::msg("Account name is required"));
         }
 
         if let Some(parent_id) = input.parent_id {
             Self::validate_parent(workspace_id, None, parent_id, &input.account_type).await?;
         }
+
+        let requested_number = input.account_number.trim().to_string();
+        let account_number = if requested_number.is_empty() {
+            let existing = Self::list(workspace_id).await?;
+            crate::accounting::category_activity::generate_next_account_number(
+                &existing,
+                input.parent_id,
+                &input.account_type,
+            )
+        } else {
+            if requested_number.chars().count() > 20 {
+                return Err(laravel::Error::msg("Account number must be at most 20 characters"));
+            }
+            requested_number
+        };
 
         let id = str::uuid();
         let parent_id = input.parent_id;

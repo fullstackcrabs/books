@@ -3,8 +3,8 @@ use laravel::http::middleware::Throttle;
 use laravel::prelude::*;
 
 use crate::http::handlers::{
-    accounts, auth, invitations, periods, reconciliations, reference, reports, transactions, webhooks, welcome,
-    workspaces,
+    account_activity, accounts, auth, invitations, periods, reconciliations, reference, reports, transactions,
+    webhooks, welcome, workspaces,
 };
 use crate::http::middleware::resolve_workspace;
 
@@ -86,6 +86,13 @@ pub fn routes(route: &mut Router) {
             route.post("/accounts/presets/preview", accounts::presets_preview);
             route.post("/accounts/presets/apply", accounts::presets_apply);
             route.post("/accounts/import", accounts::import);
+            route.get("/accounts/category/{id}", account_activity::show);
+            route.get("/accounts/{id}/comments", account_activity::comments_index);
+            route.post("/accounts/{id}/comments", account_activity::comments_store);
+            route.delete(
+                "/accounts/{id}/comments/{comment_id}",
+                account_activity::comments_destroy,
+            );
             route.post("/accounts", accounts::store);
             route.put("/accounts/{id}", accounts::update);
             route.delete("/accounts/{id}", accounts::destroy);

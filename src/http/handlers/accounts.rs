@@ -30,8 +30,8 @@ pub struct WorkspaceItemParam {
 pub struct CreateAccountPayload {
     #[serde(default)]
     pub parent_id: Option<Uuid>,
-    #[validate(required, max_length(32))]
-    pub account_number: String,
+    #[serde(default)]
+    pub account_number: Option<String>,
     #[validate(required, max_length(160))]
     pub name: String,
     #[validate(required)]
@@ -164,7 +164,7 @@ pub async fn store(
     let func_ccy = current.workspace.functional_currency.clone();
     let payload = CreateAccountInput {
         parent_id: input.parent_id,
-        account_number: input.account_number.clone(),
+        account_number: input.account_number.clone().unwrap_or_default(),
         name: input.name.clone(),
         account_type: input.account_type.clone(),
         subtype: input.subtype.clone(),
