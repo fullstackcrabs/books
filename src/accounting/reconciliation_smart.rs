@@ -253,9 +253,11 @@ pub fn compute_match_suggestions(
             }
 
             let party_key = jl.party_name.as_deref().map(normalize_text).unwrap_or_default();
-            let past_hit = (!party_key.is_empty()
-                && history.party_stmt_pairs.contains(&(party_key, sl_norm_desc.clone())))
-                || history.stmt_descriptions.contains(&sl_norm_desc);
+            let past_hit = if !party_key.is_empty() {
+                history.party_stmt_pairs.contains(&(party_key, sl_norm_desc.clone()))
+            } else {
+                history.stmt_descriptions.contains(&sl_norm_desc)
+            };
             if past_hit {
                 score += 15;
                 corroborated = true;
@@ -504,10 +506,9 @@ fn extract_searchable_text(filename: &str, bytes: &[u8]) -> String {
     out
 }
 
-fn detect_year_month(text: &str) -> Option<(i32, u8, String)> {
-    // 1. Scan for YYYY-MM-DD or YYYY-MM patterns
+fn scan_numeric_year_months(text: &str, weight: usize, counts: &mut HashMap<(i32, u8), usize>) {
     let bytes = text.as_bytes();
-    let mut counts: HashMap<(i32, u8), usize> = HashMap::new();
+    let lower = text.to_ascii_lowercase();
     let mut i = 0usize;
     while i + 7 <= bytes.len() {
         if bytes[i..i + 4].iter().all(u8::is_ascii_digit)
@@ -525,17 +526,22 @@ fn detect_year_month(text: &str) -> Option<(i32, u8, String)> {
                 && (2000..=2099).contains(&y)
                 && (1..=12).contains(&m)
             {
-                *counts.entry((y, m)).or_insert(0) += 1;
+                let prefix_start = i.saturating_sub(28);
+                let prefix = lower.get(prefix_start..i).unwrap_or("");
+                let is_issue_date = prefix.contains("issue")
+                    || prefix.contains("generated")
+                    || prefix.contains("printed")
+                    || prefix.contains("as of");
+                if !is_issue_date {
+                    *counts.entry((y, m)).or_insert(0) += weight;
+                }
             }
         }
         i += 1;
     }
+}
 
-    if let Some(((y, m), _)) = counts.into_iter().max_by_key(|((y, m), c)| (*c, *y, *m)) {
-        return Some((y, m, format!("Detected period {y:04}-{m:02}")));
-    }
-
-    // 2. Month name + 4-digit year (e.g. "November 2026" or "Nov 2026")
+fn scan_named_year_months(text: &str, weight: usize, counts: &mut HashMap<(i32, u8), usize>) {
     const MONTH_NAMES: &[(&str, u8)] = &[
         ("january", 1),
         ("february", 2),
@@ -565,22 +571,47 @@ fn detect_year_month(text: &str) -> Option<(i32, u8, String)> {
 
     let norm = normalize_text(text);
     let words: Vec<&str> = norm.split_whitespace().collect();
-    for win in words.windows(2) {
+    for (idx, win) in words.windows(2).enumerate() {
+        let prev_word = idx.checked_sub(1).and_then(|p| words.get(p)).copied().unwrap_or("");
+        if matches!(prev_word, "issued" | "issue" | "generated" | "printed") {
+            continue;
+        }
         if let Some((_, m)) = MONTH_NAMES.iter().find(|(name, _)| *name == win[0])
             && let Ok(y) = win[1].parse::<i32>()
             && (2000..=2099).contains(&y)
         {
-            return Some((y, *m, format!("Detected month {} {y}", win[0])));
-        }
-        if let Some((_, m)) = MONTH_NAMES.iter().find(|(name, _)| *name == win[1])
+            *counts.entry((y, *m)).or_insert(0) += weight;
+        } else if let Some((_, m)) = MONTH_NAMES.iter().find(|(name, _)| *name == win[1])
             && let Ok(y) = win[0].parse::<i32>()
             && (2000..=2099).contains(&y)
         {
-            return Some((y, *m, format!("Detected month {} {y}", win[1])));
+            *counts.entry((y, *m)).or_insert(0) += weight;
+        }
+    }
+}
+
+fn detect_year_month(text: &str) -> Option<(i32, u8, String)> {
+    let mut counts: HashMap<(i32, u8), usize> = HashMap::new();
+
+    let upper = text.to_ascii_uppercase();
+    for marker in ["STATEMENT PERIOD", "BILLING PERIOD", "STATEMENT FOR", "PERIOD:"] {
+        let mut search_from = 0usize;
+        while let Some(pos) = upper[search_from..].find(marker) {
+            let start = search_from + pos + marker.len();
+            let snippet: String = upper[start..].chars().take(64).collect();
+            scan_numeric_year_months(&snippet, 6, &mut counts);
+            scan_named_year_months(&snippet, 6, &mut counts);
+            search_from = start;
         }
     }
 
-    None
+    scan_named_year_months(text, 3, &mut counts);
+    scan_numeric_year_months(text, 1, &mut counts);
+
+    counts
+        .into_iter()
+        .max_by_key(|((y, m), c)| (*c, *y, *m))
+        .map(|((y, m), _)| (y, m, format!("Detected period {y:04}-{m:02}")))
 }
 
 fn detect_ending_balance(text: &str) -> Option<String> {
@@ -640,6 +671,7 @@ pub fn detect_statement_metadata(
     let text_tokens = meaningful_tokens(&text);
 
     let mut best_account: Option<(&FinancialAccount, u16, Vec<String>)> = None;
+    let mut account_tied = false;
 
     for fa in accounts.iter().filter(|a| a.is_active) {
         let mut score: u16 = 0;
@@ -673,12 +705,21 @@ pub fn detect_statement_metadata(
             reasons.push(format!("Matched account keywords for {}", fa.name));
         }
 
-        if score > 0
-            && best_account
-                .as_ref()
-                .is_none_or(|(_, best_score, _)| score > *best_score)
-        {
-            best_account = Some((fa, score, reasons));
+        if score > 0 {
+            match best_account.as_ref() {
+                None => {
+                    best_account = Some((fa, score, reasons));
+                    account_tied = false;
+                }
+                Some((_, best_score, _)) if score > *best_score => {
+                    best_account = Some((fa, score, reasons));
+                    account_tied = false;
+                }
+                Some((_, best_score, _)) if score == *best_score => {
+                    account_tied = true;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -686,13 +727,15 @@ pub fn detect_statement_metadata(
     let ending_balance = detect_ending_balance(&text);
 
     let mut reasons = Vec::new();
-    let (detected_financial_account_id, detected_financial_account_name, acct_score) =
-        if let Some((fa, score, mut r)) = best_account {
-            reasons.append(&mut r);
-            (Some(fa.id), Some(fa.name.clone()), score)
-        } else {
-            (None, None, 0)
-        };
+    let (detected_financial_account_id, detected_financial_account_name, acct_score) = if account_tied {
+        reasons.push("Multiple financial accounts matched equally; select target account".to_string());
+        (None, None, 0)
+    } else if let Some((fa, score, mut r)) = best_account {
+        reasons.append(&mut r);
+        (Some(fa.id), Some(fa.name.clone()), score)
+    } else {
+        (None, None, 0)
+    };
 
     let (detected_year, detected_month, statement_start_date, statement_end_date) = if let Some((y, m, reason)) = period
     {
