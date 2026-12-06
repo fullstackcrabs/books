@@ -137,7 +137,8 @@ pub async fn update(
                 }
                 _ => (connection.api_key_encrypted.clone(), connection.key_mask.clone(), false),
             };
-            let reset_status = reset_status || base_url != connection.base_url;
+            let endpoint_changed = base_url != connection.base_url;
+            let reset_status = reset_status || endpoint_changed;
             let supports_json_schema = payload.supports_json_schema.unwrap_or(connection.supports_json_schema);
 
             db::query!(
@@ -153,6 +154,14 @@ pub async fn update(
             )
             .update()
             .await?;
+            if endpoint_changed {
+                db::query!(
+                    "UPDATE ai_models SET verified_capabilities = '[]'::jsonb, updated_at = now()
+                     WHERE workspace_id = {ws_id} AND connection_id = {id}"
+                )
+                .update()
+                .await?;
+            }
             settings_payload(ws_id).await
         })
         .await?;
