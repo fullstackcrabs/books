@@ -136,7 +136,7 @@ export function formatRangeLabel(from: string, to: string): string {
 
 function isYearToDate(from: string, to: string, preset?: DatePreset): boolean {
     if (preset === 'year_to_date') return true;
-    if (preset && preset !== 'custom') return false;
+    if (preset) return false;
 
     const f = new Date(`${from}T00:00:00`);
     const t = new Date(`${to}T00:00:00`);
