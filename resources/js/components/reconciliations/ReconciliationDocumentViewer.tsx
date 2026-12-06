@@ -414,7 +414,10 @@ export function ReconciliationDocumentViewer({
                         <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => setRemoveConfirmOpen((v) => !v)}
+                            onClick={() => {
+                                setClearLinesOnRemove(false);
+                                setRemoveConfirmOpen((v) => !v);
+                            }}
                             aria-label="Remove statement document"
                             title="Remove statement document"
                             className="cursor-pointer rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:hover:bg-red-950/40 dark:hover:text-red-400"
