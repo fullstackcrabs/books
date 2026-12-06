@@ -665,6 +665,8 @@ impl LedgerBatchService {
             created_by_initials: None,
             debit: format!("{:.2}", total_debit),
             credit: format!("{:.2}", total_credit),
+            foreign_debit: None,
+            foreign_credit: None,
             running_balance: None,
             currency_code: jwl.header.currency_code.clone(),
             functional_total_debit: Some(format!("{:.2}", total_debit)),
