@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use laravel::auth::Auth;
-use laravel::db::{self, Json as DbJson};
+use laravel::db;
 use laravel::http::{Json, Request};
 use laravel::prelude::Params;
 use laravel::str;
@@ -230,21 +230,22 @@ pub async fn store(
     };
 
     let passed = matches!(outcome, Ok(true));
+    let ran = !matches!(outcome, Err(AiError::Budget));
     let name = capability.as_str().to_string();
     let mut payload = admin
         .run(async move || {
-            let mut verified = model.verified_capabilities.0.clone();
-            verified.retain(|existing| *existing != name);
-            if passed {
-                verified.push(name);
+            if ran {
+                db::query!(
+                    "UPDATE ai_models
+                     SET verified_capabilities = CASE WHEN {passed}
+                             THEN (verified_capabilities - {name}::text) || jsonb_build_array({name}::text)
+                             ELSE verified_capabilities - {name}::text END,
+                         updated_at = now()
+                     WHERE workspace_id = {ws_id} AND id = {id}"
+                )
+                .update()
+                .await?;
             }
-            let verified = DbJson(verified);
-            db::query!(
-                "UPDATE ai_models SET verified_capabilities = {verified}, updated_at = now()
-                 WHERE workspace_id = {ws_id} AND id = {id}"
-            )
-            .update()
-            .await?;
             settings_payload(ws_id).await
         })
         .await?;
