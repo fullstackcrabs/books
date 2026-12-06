@@ -1762,7 +1762,12 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     if !commit {
         let probe_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
             let accounts = FinancialAccountService::list(ws_id).await?;
-            let detection = detect_statement_metadata(&safe_filename, &bytes, &accounts);
+            let detection = detect_statement_metadata(&safe_filename, content_type, &bytes, &accounts);
+            if !detection.is_statement {
+                return Err(laravel::Error::msg(detection.rejection_reason.unwrap_or_else(|| {
+                    "Uploaded file does not appear to be a bank statement".to_string()
+                })));
+            }
             let existing = if let (Some(fa_id), Some(s_str), Some(e_str)) = (
                 detection.detected_financial_account_id,
                 detection.statement_start_date.as_deref(),
@@ -1796,7 +1801,14 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
 
     let commit_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
         let accounts = FinancialAccountService::list(ws_id).await?;
-        let detection = detect_statement_metadata(&safe_filename, &bytes, &accounts);
+        let detection = detect_statement_metadata(&safe_filename, content_type, &bytes, &accounts);
+        if !detection.is_statement {
+            return Err(laravel::Error::msg(
+                detection
+                    .rejection_reason
+                    .unwrap_or_else(|| "Uploaded file does not appear to be a bank statement".to_string()),
+            ));
+        }
 
         let fa_id = override_fa_id
             .or(detection.detected_financial_account_id)

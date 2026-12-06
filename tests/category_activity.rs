@@ -668,6 +668,21 @@ async fn test_manila_trading_seed_populates_category_detail_demo_data(_app: Appl
             txs.iter().any(|t| t.department_name.as_deref() == Some("Operations")),
             "department_name must be populated"
         );
+        assert!(
+            txs.iter()
+                .all(|t| t.party_name.as_deref().is_some_and(|p| !p.trim().is_empty())),
+            "every 60400 Utilities & Communications transaction must have a real vendor party"
+        );
+        let ws_id = ws.id;
+        let null_party_count: i64 =
+            db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id} AND party_id IS NULL")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(
+            null_party_count, 0,
+            "every seeded Manila Trading journal must have a real party"
+        );
 
         let comments = AccountCommentService::list(ws.id, utilities.id).await?;
         assert_eq!(comments.len(), 2, "expected 2 idempotent demo comments");

@@ -708,4 +708,174 @@ async fn smart_upload_detects_account_month_balance_and_commits_safely(app: Appl
         .json();
     assert_eq!(issue_probe["detected_year"], 2026);
     assert_eq!(issue_probe["detected_month"], 11);
+
+    // 9. Unreadable image fallback & non-statement rejection (TASK-17):
+    // 9a. macOS screenshot PNG ("Screenshot 2026-12-06 at 7.33.58 PM.png") returns 200 with confidence="none" and all detected_* = null (never guesses 2026-12 from filename)
+    let minimal_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE,
+    ];
+    let (ct_png, body_png) = build_multipart_smart_upload(
+        "Screenshot 2026-12-06 at 7.33.58 PM.png",
+        "image/png",
+        minimal_png,
+        &[("commit", "false")],
+    );
+    let png_probe = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_png)
+        .header("accept", "application/json")
+        .body(body_png)
+        .await;
+    png_probe.assert_status(200);
+    let png_json: Value = png_probe.json();
+    assert_eq!(png_json["confidence"], "none");
+    assert_eq!(png_json["detected_financial_account_id"], Value::Null);
+    assert_eq!(png_json["detected_year"], Value::Null);
+    assert_eq!(png_json["detected_month"], Value::Null);
+    assert_eq!(png_json["statement_start_date"], Value::Null);
+    assert_eq!(png_json["statement_end_date"], Value::Null);
+    assert_eq!(png_json["statement_ending_balance"], Value::Null);
+
+    // 9a-commit. Raster image with explicit manual overrides commits cleanly (e.g. phone photo of a BPI statement)
+    let (ct_png_c, body_png_c) = build_multipart_smart_upload(
+        "IMG_20261206_bpi_photo.png",
+        "image/png",
+        minimal_png,
+        &[
+            ("commit", "true"),
+            ("financial_account_id", &fa_id.to_string()),
+            ("statement_start_date", "2026-11-01"),
+            ("statement_end_date", "2026-11-30"),
+        ],
+    );
+    let png_commit = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_png_c)
+        .header("accept", "application/json")
+        .body(body_png_c)
+        .await;
+    png_commit.assert_status(200);
+
+    // 9a-image-pdf. Image-only PDF (no readable human text) returns 200 with confidence="none" and null detections
+    let image_only_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Page /Filter /FlateDecode /Length 4 >>\nstream\n\x00\x01\x02\x03\nendstream\nendobj\n%%EOF\n";
+    let (ct_ipdf, body_ipdf) = build_multipart_smart_upload(
+        "Screenshot 2026-12-06.pdf",
+        "application/pdf",
+        image_only_pdf,
+        &[("commit", "false")],
+    );
+    let ipdf_probe = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_ipdf)
+        .header("accept", "application/json")
+        .body(body_ipdf)
+        .await;
+    ipdf_probe.assert_status(200);
+    let ipdf_json: Value = ipdf_probe.json();
+    assert_eq!(ipdf_json["confidence"], "none");
+    assert_eq!(ipdf_json["detected_year"], Value::Null);
+    assert_eq!(ipdf_json["detected_financial_account_id"], Value::Null);
+
+    // 9b. Non-statement SVG (benchmark table with date) is rejected with 422
+    let benchmark_svg = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <text>Raw single-isolate workerd serve results for benchmarks/compare/workers</text>
+        <text>Counter page GET / 2,796 Req/s p50 5.30 ms p99 21.59 ms</text>
+        <text>Run date 2026-12-06</text>
+    </svg>"#;
+    let (ct_bench, body_bench) = build_multipart_smart_upload(
+        "Screenshot 2026-12-06 at 7.33.58 PM.svg",
+        "image/svg+xml",
+        benchmark_svg,
+        &[("commit", "false")],
+    );
+    app.post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_bench)
+        .header("accept", "application/json")
+        .body(body_bench)
+        .await
+        .assert_status(422);
+
+    // 9b2. Non-statement report with a single "Total deposits" label must not double-count substrings
+    let single_label_svg = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <text>Weekly KPI Snapshot - 2026-12-06</text>
+        <text>Total deposits: 10,000</text>
+    </svg>"#;
+    let (ct_sl, body_sl) = build_multipart_smart_upload(
+        "kpi-snapshot.svg",
+        "image/svg+xml",
+        single_label_svg,
+        &[("commit", "false")],
+    );
+    app.post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_sl)
+        .header("accept", "application/json")
+        .body(body_sl)
+        .await
+        .assert_status(422);
+
+    // 9c. Non-statement PDF (even with a date in filename & body) is rejected with 422
+    let benchmark_pdf =
+        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\n(Benchmark results 2026-12-06: 3,377 req/s)\n%%EOF\n";
+    let (ct_bpdf, body_bpdf) = build_multipart_smart_upload(
+        "Screenshot 2026-12-06.pdf",
+        "application/pdf",
+        benchmark_pdf,
+        &[("commit", "false")],
+    );
+    app.post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_bpdf)
+        .header("accept", "application/json")
+        .body(body_bpdf)
+        .await
+        .assert_status(422);
+
+    // 9d. Valid text-based bank statement PDF still succeeds with high confidence
+    let valid_pdf = b"%PDF-1.4\n1 0 obj\n(Statement of Account - BPI Corporate Checking ****8821)\n(Statement Period: November 2026)\n(Opening Balance: 686,900.00)\n(Ending Balance: 954,520.00)\n%%EOF\n";
+    let (ct_vpdf, body_vpdf) =
+        build_multipart_smart_upload("statement.pdf", "application/pdf", valid_pdf, &[("commit", "false")]);
+    let vpdf_probe = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_vpdf)
+        .body(body_vpdf)
+        .await;
+    vpdf_probe.assert_status(200);
+    let vpdf_json: Value = vpdf_probe.json();
+    assert_eq!(vpdf_json["detected_financial_account_id"], json!(fa_id));
+    assert_eq!(vpdf_json["detected_year"], 2026);
+    assert_eq!(vpdf_json["detected_month"], 11);
+    assert_eq!(vpdf_json["statement_ending_balance"], "954520.00");
+    assert_eq!(vpdf_json["confidence"], "high");
+
+    // 9e. Valid bank statement SVG whose bank isn't linked yet still passes (200) so user can pick account
+    let unlinked_stmt_svg = br#"<svg xmlns="http://www.w3.org/2000/svg">
+        <text>UnionBank Business Checking - Statement of Account</text>
+        <text>Statement Period: 2026-11-01 to 2026-11-30</text>
+        <text>Opening Balance: 10,000.00 | Ending Balance: 12,500.00</text>
+    </svg>"#;
+    let (ct_u, body_u) = build_multipart_smart_upload(
+        "unionbank_nov.svg",
+        "image/svg+xml",
+        unlinked_stmt_svg,
+        &[("commit", "false")],
+    );
+    let u_probe = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner)
+        .header("content-type", &ct_u)
+        .body(body_u)
+        .await;
+    u_probe.assert_status(200);
+    let uj: Value = u_probe.json();
+    assert_eq!(uj["detected_financial_account_id"], Value::Null);
+    assert_eq!(uj["detected_year"], 2026);
+    assert_eq!(uj["detected_month"], 11);
+    assert_eq!(uj["statement_ending_balance"], "12500.00");
 }

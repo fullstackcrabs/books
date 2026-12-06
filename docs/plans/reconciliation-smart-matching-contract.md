@@ -161,6 +161,9 @@ Accepts `multipart/form-data` (`file` plus optional form fields) or `application
 - `file` (multipart) or `{ filename, content_type, data_base64 }` (JSON, up to 15 MB decoded)
 - `commit?: boolean` (default `false` — dry-run probe)
 - Optional overrides when `commit=true`: `financial_account_id`, `statement_start_date`, `statement_end_date`, `statement_ending_balance`, `auto_match?: boolean` (default `true` when committing)
+- **Unreadable images & non-statement rejection**:
+  - Raster images (`image/png`, `image/jpeg`, `image/webp`) and image-only PDFs/SVGs with no readable text layer return `200 OK` with `confidence: "none"`, all `detected_*` / `statement_*` fields `null` (generic screenshot capture timestamps like `Screenshot YYYY-MM-DD...` are ignored), and an explanatory reason so the UI falls back to manual account/period/balance selection (`commit=true` succeeds with explicit overrides). Direct image upload/replace on `POST /w/{slug}/reconciliations/{id}/statement-document` remains unchanged.
+  - Files with **readable text** that lacks bank-statement signals (no matched workspace account in content, no balance summary, and fewer than 2 statement keywords — e.g. benchmark tables or non-statement PDFs/SVGs) are rejected with HTTP `422`.
 
 ### Dry-Run Probe Response (`commit=false`, `200 OK`)
 
