@@ -1364,7 +1364,7 @@ impl ReconciliationService {
 
         if clear_lines {
             let earliest_candidate: Option<Date> = db::query!(
-                "SELECT MIN(transaction_date)
+                "SELECT transaction_date
                  FROM statement_lines
                  WHERE workspace_id = {workspace_id}
                    AND reconciliation_id = {reconciliation_id}
@@ -1374,7 +1374,9 @@ impl ReconciliationService {
                        FROM reconciliation_matches
                        WHERE workspace_id = {workspace_id}
                          AND reconciliation_id = {reconciliation_id}
-                   )"
+                   )
+                 ORDER BY transaction_date ASC
+                 LIMIT 1"
             )
             .scalar()
             .await?;
