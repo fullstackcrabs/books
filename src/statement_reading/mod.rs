@@ -332,6 +332,21 @@ impl StatementReading {
         Ok(result)
     }
 
+    /// Marks an extraction the job gave up on as failed, so the upload falls
+    /// back to the manual flow and a re-upload starts a fresh read.
+    pub async fn abandon(workspace_id: Uuid, extraction_id: Uuid, error: &laravel::Error) -> laravel::Result<()> {
+        let still_processing = Self::load(workspace_id, extraction_id)
+            .await?
+            .is_some_and(|row| row.status == ExtractionStatus::Processing.as_str());
+        if !still_processing {
+            return Ok(());
+        }
+        tracing::warn!(%extraction_id, %error, "statement extraction failed");
+        let failed =
+            StatementExtraction::failed("The statement couldn't be read. Enter the statement details manually.");
+        Self::finish(workspace_id, extraction_id, &failed, Some("job_failed")).await
+    }
+
     pub async fn find(
         workspace_id: Uuid,
         extraction_id: Uuid,

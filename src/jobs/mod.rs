@@ -256,10 +256,16 @@ pub struct ExtractStatementJob {
     pub extraction_id: Uuid,
 }
 
-#[job(tries = 3)]
+// Pages are read one after another at up to 90 seconds each, and a retry
+// resumes from the first unread page.
+#[job(tries = 3, backoff = 30.seconds(), timeout = 15.minutes())]
 impl ExtractStatementJob {
     pub async fn handle(self) -> laravel::Result<()> {
         crate::statement_reading::StatementReading::run(self.workspace_id, self.extraction_id).await?;
         Ok(())
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        crate::statement_reading::StatementReading::abandon(self.workspace_id, self.extraction_id, error).await
     }
 }
