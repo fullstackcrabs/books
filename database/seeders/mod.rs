@@ -1128,18 +1128,6 @@ async fn seed_manila_trading(ws_id: Uuid, owner_id: i64) -> laravel::Result<()> 
                 true,
             )
             .await?;
-        if let Some(pid) = *vendor_party {
-            let j_id = j.header.id;
-            db::query!(
-                "UPDATE journal_headers
-                 SET party_id = {pid}
-                 WHERE workspace_id = {ws_id}
-                   AND id = {j_id}
-                   AND party_id IS NULL"
-            )
-            .update()
-            .await?;
-        }
         nov_stmt_lines.push((
             StatementLineInput {
                 transaction_date: d(2026, 11, *day)?,
