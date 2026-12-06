@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { inputClass, labelClass } from '@/components/transactions/constants';
 import { Modal } from '@/components/ui/Modal';
+import { EDITABLE_DECIMAL_RE, formatEditableDecimal } from './helpers';
 
 export interface ReconfigureReconciliationPayload {
     statement_start_date: string;
@@ -32,18 +33,21 @@ export function ReconfigureReconciliationModal({
     currency,
     isBusy,
 }: ReconfigureReconciliationModalProps) {
+    const formattedInitialBeginning = formatEditableDecimal(initialBeginningBalance);
+    const formattedInitialEnding = formatEditableDecimal(initialEndingBalance);
+
     const [startDate, setStartDate] = useState(initialStartDate);
     const [endDate, setEndDate] = useState(initialEndDate);
-    const [beginningBalance, setBeginningBalance] = useState(initialBeginningBalance);
-    const [endingBalance, setEndingBalance] = useState(initialEndingBalance);
+    const [beginningBalance, setBeginningBalance] = useState(formattedInitialBeginning);
+    const [endingBalance, setEndingBalance] = useState(formattedInitialEnding);
     const [error, setError] = useState<string | null>(null);
 
     useEffect(() => {
         if (!open) return;
         setStartDate(initialStartDate);
         setEndDate(initialEndDate);
-        setBeginningBalance(initialBeginningBalance);
-        setEndingBalance(initialEndingBalance);
+        setBeginningBalance(formatEditableDecimal(initialBeginningBalance));
+        setEndingBalance(formatEditableDecimal(initialEndingBalance));
         setError(null);
     }, [open, initialStartDate, initialEndDate, initialBeginningBalance, initialEndingBalance]);
 
@@ -58,21 +62,23 @@ export function ReconfigureReconciliationModal({
             return;
         }
         const trimmedEnding = endingBalance.trim();
-        if (!trimmedEnding || !/^-?\d+(\.\d+)?$/.test(trimmedEnding)) {
-            setError('Enter a valid decimal ending balance.');
+        const endingDirty = trimmedEnding !== formattedInitialEnding;
+        if (endingDirty && (!trimmedEnding || !EDITABLE_DECIMAL_RE.test(trimmedEnding))) {
+            setError('Enter a valid decimal ending balance (up to 8 decimals).');
             return;
         }
         const trimmedBeginning = beginningBalance.trim();
-        if (trimmedBeginning && !/^-?\d+(\.\d+)?$/.test(trimmedBeginning)) {
-            setError('Enter a valid decimal beginning balance or leave blank.');
+        const beginningDirty = trimmedBeginning !== formattedInitialBeginning;
+        if (beginningDirty && trimmedBeginning && !EDITABLE_DECIMAL_RE.test(trimmedBeginning)) {
+            setError('Enter a valid decimal beginning balance (up to 8 decimals) or leave blank.');
             return;
         }
         setError(null);
         void onSave({
             statement_start_date: startDate,
             statement_end_date: endDate,
-            beginning_balance: trimmedBeginning ? trimmedBeginning : null,
-            statement_ending_balance: trimmedEnding,
+            beginning_balance: beginningDirty ? trimmedBeginning || null : initialBeginningBalance || null,
+            statement_ending_balance: endingDirty ? trimmedEnding : initialEndingBalance,
         });
     };
 
