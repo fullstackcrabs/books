@@ -21,6 +21,8 @@ const DECIMAL_RE = /^-?\d+(?:\.\d{1,8})?$/;
 export default function SmartStatementUploadCard({ slug, financialAccounts }: SmartStatementUploadCardProps) {
     const { showToast } = useToast();
     const inputRef = useRef<HTMLInputElement | null>(null);
+    const probeSeqRef = useRef(0);
+    const probeAbortRef = useRef<AbortController | null>(null);
 
     const [isDragging, setIsDragging] = useState(false);
     const [file, setFile] = useState<File | null>(null);
@@ -37,6 +39,10 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
     const [autoMatch, setAutoMatch] = useState(true);
 
     const reset = () => {
+        probeSeqRef.current += 1;
+        probeAbortRef.current?.abort();
+        probeAbortRef.current = null;
+        setProbing(false);
         setFile(null);
         setProbe(null);
         setError(null);
@@ -51,6 +57,12 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
             setError('Statement file exceeds the 15 MB limit.');
             return;
         }
+        probeSeqRef.current += 1;
+        const seq = probeSeqRef.current;
+        probeAbortRef.current?.abort();
+        const controller = new AbortController();
+        probeAbortRef.current = controller;
+
         setFile(pickedFile);
         setProbe(null);
         setError(null);
@@ -64,6 +76,7 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
             const res = await fetch(workspacePath(slug, '/reconciliations/smart-upload'), {
                 method: 'POST',
                 credentials: 'same-origin',
+                signal: controller.signal,
                 headers: {
                     Accept: 'application/json',
                     ...getCsrfHeaders(),
@@ -75,15 +88,21 @@ export default function SmartStatementUploadCard({ slug, financialAccounts }: Sm
                 throw new Error(payload?.error || payload?.message || `HTTP ${res.status}`);
             }
             const data = (await res.json()) as SmartUploadProbeResult;
+            if (seq !== probeSeqRef.current) return;
             setProbe(data);
             setAccountId(data.detected_financial_account_id ?? financialAccounts[0]?.id ?? '');
             setStartDate(data.statement_start_date ?? '');
             setEndDate(data.statement_end_date ?? '');
             setEndingBalance(data.statement_ending_balance ?? '');
         } catch (err) {
+            if (seq !== probeSeqRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+                return;
+            }
             setError(err instanceof Error ? err.message : 'Could not inspect statement file.');
         } finally {
-            setProbing(false);
+            if (seq === probeSeqRef.current) {
+                setProbing(false);
+            }
         }
     };
 
