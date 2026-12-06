@@ -298,7 +298,9 @@ export default function AccountsIndex({
             if (patch.selectedId !== undefined) setSelectedIdState(next.selectedId);
             if (patch.panelMode !== undefined) setPanelModeState(next.panelMode);
             if ('createParentId' in patch) setCreateParentIdState(next.createParentId);
-            syncUrl(next, replace);
+            const isEditingForm = panelMode === 'edit' || panelMode === 'create';
+            const staysInSameForm = isEditingForm && next.panelMode === panelMode && next.selectedId === selectedId;
+            syncUrl(next, replace || staysInSameForm);
         },
         [search, filters, selectedId, panelMode, createParentId, syncUrl],
     );
