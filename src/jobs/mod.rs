@@ -249,3 +249,17 @@ impl ProcessInboundWebhookJob {
         .await
     }
 }
+
+#[derive(Debug, Clone, Queueable)]
+pub struct ExtractStatementJob {
+    pub workspace_id: Uuid,
+    pub extraction_id: Uuid,
+}
+
+#[job(tries = 3)]
+impl ExtractStatementJob {
+    pub async fn handle(self) -> laravel::Result<()> {
+        crate::statement_reading::StatementReading::run(self.workspace_id, self.extraction_id).await?;
+        Ok(())
+    }
+}
