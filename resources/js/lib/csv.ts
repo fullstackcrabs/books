@@ -60,12 +60,17 @@ export function parseCsv(rawContent: string): ParsedCsv {
 
     if (records.length === 0) return { headers: [], rows: [] };
 
-    const seenCounts = new Map<string, number>();
+    const usedHeaders = new Set<string>();
     const headers = records[0].map((raw, idx) => {
         const base = raw.trim() || `Column ${idx + 1}`;
-        const count = (seenCounts.get(base) ?? 0) + 1;
-        seenCounts.set(base, count);
-        return count === 1 ? base : `${base} (${count})`;
+        let candidate = base;
+        let suffix = 2;
+        while (usedHeaders.has(candidate)) {
+            candidate = `${base} (${suffix})`;
+            suffix++;
+        }
+        usedHeaders.add(candidate);
+        return candidate;
     });
     const rows: Record<string, string>[] = [];
     for (let r = 1; r < records.length; r++) {

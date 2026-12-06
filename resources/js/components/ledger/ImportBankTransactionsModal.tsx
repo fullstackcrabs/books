@@ -43,6 +43,7 @@ interface EditableBankRow {
     normalized_amount?: string | null;
     errors: string[];
     selected: boolean;
+    dirty?: boolean;
 }
 
 interface BankValidateResponse {
@@ -287,7 +288,7 @@ export default function ImportBankTransactionsModal({
     }, [mapping, rawRows, runValidate]);
 
     const handleCommit = useCallback(async () => {
-        const selectedRows = editableRows.filter((r) => r.valid && r.selected);
+        const selectedRows = editableRows.filter((r) => r.valid && !r.dirty && r.selected);
         if (!slug || selectedRows.length === 0 || isCommitting) return;
         setIsCommitting(true);
         setErrorMsg(null);
@@ -339,13 +340,16 @@ export default function ImportBankTransactionsModal({
         postImmediately,
     ]);
 
-    const validCount = useMemo(() => editableRows.filter((r) => r.valid).length, [editableRows]);
-    const invalidCount = useMemo(() => editableRows.filter((r) => !r.valid).length, [editableRows]);
-    const selectedValidCount = useMemo(() => editableRows.filter((r) => r.valid && r.selected).length, [editableRows]);
+    const validCount = useMemo(() => editableRows.filter((r) => r.valid && !r.dirty).length, [editableRows]);
+    const invalidCount = useMemo(() => editableRows.filter((r) => !r.valid || r.dirty).length, [editableRows]);
+    const selectedValidCount = useMemo(
+        () => editableRows.filter((r) => r.valid && !r.dirty && r.selected).length,
+        [editableRows],
+    );
 
     const visibleReviewRows = useMemo(() => {
         if (reviewTab === 'valid') return editableRows.filter((r) => r.valid);
-        if (reviewTab === 'invalid') return editableRows.filter((r) => !r.valid);
+        if (reviewTab === 'invalid') return editableRows.filter((r) => !r.valid || r.dirty);
         return editableRows;
     }, [editableRows, reviewTab]);
 
@@ -707,7 +711,7 @@ export default function ImportBankTransactionsModal({
                                             <td className="px-2 py-1.5">
                                                 <input
                                                     type="checkbox"
-                                                    disabled={!r.valid}
+                                                    disabled={!r.valid || Boolean(r.dirty)}
                                                     checked={r.selected}
                                                     onChange={(e) =>
                                                         setEditableRows((prev) =>
@@ -733,9 +737,8 @@ export default function ImportBankTransactionsModal({
                                                                     ? {
                                                                           ...item,
                                                                           date: e.target.value,
-                                                                          valid: false,
+                                                                          dirty: true,
                                                                           selected: false,
-                                                                          errors: ['Modified — click Re-validate'],
                                                                       }
                                                                     : item,
                                                             ),
@@ -755,9 +758,8 @@ export default function ImportBankTransactionsModal({
                                                                     ? {
                                                                           ...item,
                                                                           amount: e.target.value,
-                                                                          valid: false,
+                                                                          dirty: true,
                                                                           selected: false,
-                                                                          errors: ['Modified — click Re-validate'],
                                                                       }
                                                                     : item,
                                                             ),
@@ -777,9 +779,8 @@ export default function ImportBankTransactionsModal({
                                                                     ? {
                                                                           ...item,
                                                                           description: e.target.value,
-                                                                          valid: false,
+                                                                          dirty: true,
                                                                           selected: false,
-                                                                          errors: ['Modified — click Re-validate'],
                                                                       }
                                                                     : item,
                                                             ),
@@ -789,7 +790,11 @@ export default function ImportBankTransactionsModal({
                                                 />
                                             </td>
                                             <td className="px-2 py-1.5">
-                                                {r.valid ? (
+                                                {r.dirty ? (
+                                                    <span className="text-amber-600 dark:text-amber-400">
+                                                        Modified — click Re-validate
+                                                    </span>
+                                                ) : r.valid ? (
                                                     <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
                                                         <CheckCircle2 className="h-3.5 w-3.5" />
                                                         Valid
