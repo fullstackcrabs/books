@@ -448,7 +448,7 @@ export interface SmartUploadProbeResult {
     statement_ending_balance: string | null;
     existing_reconciliation_id: string | null;
     existing_reconciliation_status: ReconciliationStatus | null;
-    confidence: 'high' | 'medium' | 'low';
+    confidence: 'high' | 'medium' | 'low' | 'none';
     reasons: string[];
 }
 
