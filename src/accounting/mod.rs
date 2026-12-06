@@ -6,6 +6,7 @@ pub mod journal;
 pub mod money;
 pub mod period_close;
 pub mod reconciliation;
+pub mod reconciliation_smart;
 pub mod reports;
 pub mod sequences;
 
@@ -27,9 +28,15 @@ pub use journal::{
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;
 pub use reconciliation::{
-    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationCommentView,
-    ReconciliationDetail, ReconciliationService, ReconfigureReconciliationInput, StatementDocumentMeta,
-    StatementDocumentRecord, StatementLineInput, UpdateFinancialAccountInput,
+    AutoMatchResult, CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService,
+    ReconciliationCommentView, ReconciliationDetail, ReconciliationIndexStats, ReconciliationService,
+    ReconfigureReconciliationInput, StatementDocumentMeta, StatementDocumentRecord, StatementLineInput,
+    UpdateFinancialAccountInput,
+};
+pub use reconciliation_smart::{
+    LedgerCandidate, MatchSuggestion, MatchSuggestionReason, PriorMatchHistory, ReconciliationException,
+    StatementDetectionResult, SuggestedTransactionPrefill, compute_exceptions, compute_match_suggestions,
+    detect_statement_metadata,
 };
 pub use reports::{
     BalanceSheetReport, CanonicalSubtype, CashFlowReport, CashFlowSection, GeneralLedgerReport, ProfitAndLossReport,
