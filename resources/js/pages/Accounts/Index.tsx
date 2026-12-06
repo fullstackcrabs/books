@@ -118,16 +118,17 @@ function parseListUrlState(
 function buildListUrl(basePath: string, state: ListUrlState): string {
     const params = new URLSearchParams();
 
+    if (state.selectedId) {
+        params.set('selected', state.selectedId);
+    }
+
     if (state.panelMode === 'create') {
         params.set('mode', 'create');
         if (state.createParentId) {
             params.set('parentId', state.createParentId);
         }
-    } else if (state.selectedId) {
-        params.set('selected', state.selectedId);
-        if (state.panelMode === 'edit') {
-            params.set('mode', 'edit');
-        }
+    } else if (state.panelMode === 'edit' && state.selectedId) {
+        params.set('mode', 'edit');
     }
 
     const trimmedSearch = state.search.trim();
