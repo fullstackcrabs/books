@@ -278,5 +278,12 @@ async fn guest_only_pages_redirect_signed_in_users_to_their_workspace(app: Appli
         .await
         .assert_ok();
 
+    app.get("/login")
+        .with_cookies_from(&session)
+        .with_ip([127, 0, 0, 1])
+        .header("x-forwarded-proto", "https")
+        .await
+        .assert_header_contains("location", "https://");
+
     Ok(())
 }
