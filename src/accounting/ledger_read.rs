@@ -478,11 +478,22 @@ impl LedgerReadService {
                     continue;
                 }
 
-                // Amount filter (exact Decimal on line magnitude = max(debit, credit))
-                let line_amount = if line.debit >= line.credit {
-                    line.debit.clone()
+                // Amount filter (exact Decimal on displayed line magnitude = max(display_debit, display_credit))
+                let is_foreign_entry = !header.currency_code.eq_ignore_ascii_case(functional_currency);
+                let display_debit = if is_foreign_entry {
+                    &line.foreign_debit
                 } else {
-                    line.credit.clone()
+                    &line.debit
+                };
+                let display_credit = if is_foreign_entry {
+                    &line.foreign_credit
+                } else {
+                    &line.credit
+                };
+                let line_amount = if display_debit >= display_credit {
+                    display_debit.clone()
+                } else {
+                    display_credit.clone()
                 };
                 if let Some(min_a) = &filter.amount_min
                     && &line_amount < min_a
@@ -523,18 +534,6 @@ impl LedgerReadService {
                         continue;
                     }
                 }
-
-                let is_foreign_entry = !header.currency_code.eq_ignore_ascii_case(functional_currency);
-                let display_debit = if is_foreign_entry {
-                    &line.foreign_debit
-                } else {
-                    &line.debit
-                };
-                let display_credit = if is_foreign_entry {
-                    &line.foreign_credit
-                } else {
-                    &line.credit
-                };
 
                 *count_by_account.entry(line.account_id).or_insert(0) += 1;
                 if filter.account_id.is_some_and(|target| line.account_id != target) {
