@@ -133,7 +133,9 @@ export function LedgerTransactionsList({
                                     {(line.party_name || line.reference) && (
                                         <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                                             {line.party_name && <span>{line.party_name}</span>}
-                                            {line.reference && <span className="font-mono">Ref: {line.reference}</span>}
+                                            {line.reference && (
+                                                <span className="break-all font-mono">Ref: {line.reference}</span>
+                                            )}
                                         </div>
                                     )}
                                 </div>

@@ -743,12 +743,12 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
             <div className="min-h-dvh bg-[linear-gradient(135deg,var(--color-app-bg-start)_0%,var(--color-app-bg-mid)_50%,var(--color-app-bg-end)_100%)] p-4 sm:p-5">
                 <div className="mx-auto max-w-[1680px] space-y-4">
                     {/* Top Nav */}
-                    <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
                         <Link
                             href={workspacePath(slug, '/reconciliations')}
-                            className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--color-app-text-navy)] hover:text-[var(--color-app-header-teal)] dark:text-slate-200"
+                            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium text-[var(--color-app-text-navy)] hover:text-[var(--color-app-header-teal)] dark:text-slate-200"
                         >
-                            <ArrowLeft className="h-4 w-4" />
+                            <ArrowLeft className="h-4 w-4 shrink-0" />
                             Back to Reconciliations
                         </Link>
 
@@ -756,25 +756,25 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                             <button
                                 type="button"
                                 onClick={() => setShowLeftPanel((v) => !v)}
-                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold shadow-xs transition-colors ${
+                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap shadow-xs transition-colors ${
                                     showLeftPanel
                                         ? 'border-[var(--color-app-header-teal)]/50 bg-teal-50/90 text-[var(--color-app-header-teal)] dark:bg-teal-950/50 dark:text-teal-300'
                                         : 'border-slate-200 bg-white/90 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
                                 }`}
                             >
-                                <PanelLeft className="h-3.5 w-3.5" />
+                                <PanelLeft className="h-3.5 w-3.5 shrink-0" />
                                 Statement
                             </button>
                             <button
                                 type="button"
                                 onClick={() => setShowRightPanel((v) => !v)}
-                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold shadow-xs transition-colors ${
+                                className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold whitespace-nowrap shadow-xs transition-colors ${
                                     showRightPanel
                                         ? 'border-[var(--color-app-header-teal)]/50 bg-teal-50/90 text-[var(--color-app-header-teal)] dark:bg-teal-950/50 dark:text-teal-300'
                                         : 'border-slate-200 bg-white/90 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
                                 }`}
                             >
-                                <PanelRight className="h-3.5 w-3.5" />
+                                <PanelRight className="h-3.5 w-3.5 shrink-0" />
                                 Sidebar
                             </button>
                             {!readOnly && (
@@ -783,9 +783,9 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                     disabled={isBusy}
                                     onClick={() => setReconfigureOpen(true)}
                                     data-reconfigure-recon-button
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                 >
-                                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[var(--color-app-header-teal)]" />
                                     Reconfigure
                                 </button>
                             )}
@@ -794,9 +794,9 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() => setImportOpen(true)}
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-slate-700 shadow-xs hover:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                                 >
-                                    <Upload className="h-3.5 w-3.5 text-[var(--color-app-header-teal)]" />
+                                    <Upload className="h-3.5 w-3.5 shrink-0 text-[var(--color-app-header-teal)]" />
                                     Import Statement CSV
                                 </button>
                             )}
@@ -805,9 +805,9 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                     type="button"
                                     disabled={isBusy || !summary.isBalanced}
                                     onClick={() => setFinalizeOpen(true)}
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl bg-[var(--color-app-header-teal)] px-4 py-2 text-sm font-semibold whitespace-nowrap text-white shadow-sm hover:bg-[#248f82] disabled:cursor-not-allowed disabled:opacity-50"
                                 >
-                                    <CheckCircle2 className="h-4 w-4" />
+                                    <CheckCircle2 className="h-4 w-4 shrink-0" />
                                     Finalize Reconciliation
                                 </button>
                             )}
@@ -816,9 +816,9 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                                     type="button"
                                     disabled={isBusy}
                                     onClick={() => setReopenOpen(true)}
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 shadow-xs hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold whitespace-nowrap text-amber-800 shadow-xs hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200"
                                 >
-                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    <RotateCcw className="h-3.5 w-3.5 shrink-0" />
                                     Reopen Reconciliation
                                 </button>
                             )}
@@ -940,19 +940,19 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
 
                     {/* Three-Column Reconciliation Workspace */}
                     <div
-                        className={`grid grid-cols-1 items-start gap-4 ${
+                        className={`grid grid-cols-1 items-start gap-3 2xl:gap-4 ${
                             showLeftPanel && showRightPanel
-                                ? 'xl:grid-cols-[minmax(360px,1fr)_minmax(440px,1.25fr)_310px]'
+                                ? 'xl:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_268px] 2xl:grid-cols-[minmax(360px,1fr)_minmax(440px,1.25fr)_310px]'
                                 : showLeftPanel
-                                  ? 'lg:grid-cols-[minmax(360px,1fr)_minmax(460px,1.4fr)]'
+                                  ? 'lg:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] 2xl:grid-cols-[minmax(360px,1fr)_minmax(460px,1.4fr)]'
                                   : showRightPanel
-                                    ? 'xl:grid-cols-[1fr_310px]'
+                                    ? 'xl:grid-cols-[minmax(0,1fr)_268px] 2xl:grid-cols-[minmax(0,1fr)_310px]'
                                     : ''
                         }`}
                     >
                         {/* Left Column: Statement Snapshot + Bounding Boxes */}
                         {showLeftPanel && (
-                            <div className="h-[70vh] xl:sticky xl:top-4 xl:h-[calc(100dvh-2rem)]">
+                            <div className="h-[70vh] min-w-0 xl:sticky xl:top-4 xl:h-[calc(100dvh-2rem)]">
                                 <ReconciliationDocumentViewer
                                     imageUrl={reconciliation.statement_preview_image_url ?? null}
                                     imageUrls={reconciliation.statement_page_image_urls}
@@ -1161,7 +1161,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
 
                         {/* Right Column: Reconciliation Sidebar (Summary / Flags / Activity) */}
                         {showRightPanel && (
-                            <div className="xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)]">
+                            <div className="min-w-0 xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)]">
                                 <ReconciliationSidebar
                                     slug={slug}
                                     reconciliation={reconciliation}
