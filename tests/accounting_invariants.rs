@@ -100,7 +100,9 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
 
     // Verify enriched demo data for both workspaces (posted entries, draft, linked accounts,
     // finalized + in-progress reconciliations, closed October period, and non-zero PH VAT/EWT)
-    for (slug, expected_posted) in [("manila-trading", 13_i64), ("pacific-digital", 9_i64)] {
+    for (slug, expected_posted, expected_pages) in
+        [("manila-trading", 32_i64, 6_i64), ("pacific-digital", 9_i64, 4_i64)]
+    {
         let ws_id: Uuid = db::query!("SELECT id FROM workspaces WHERE slug = {slug}")
             .scalar()
             .await?
@@ -144,13 +146,14 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
         assert_eq!(finalized_recs, 1, "finalized rec count for {slug}");
         assert_eq!(in_progress_recs, 1, "in_progress rec count for {slug}");
 
-        // Every seeded reconciliation has 2 rendered SVG pages and every statement line has a valid bbox + page
+        // Every seeded reconciliation has rendered SVG pages (4 pages for Manila Nov, 2 for others)
+        // and every statement line has a valid bbox + page
         let page_count: i64 =
             db::query!("SELECT COUNT(*) FROM reconciliation_statement_pages WHERE workspace_id = {ws_id}")
                 .scalar::<i64>()
                 .await?
                 .unwrap_or(0);
-        assert_eq!(page_count, 4, "2 pages x 2 reconciliations for {slug}");
+        assert_eq!(page_count, expected_pages, "expected statement pages for {slug}");
 
         let missing_bbox_count: i64 = db::query!(
             "SELECT COUNT(*) FROM statement_lines
@@ -227,6 +230,42 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
     assert_eq!(doc.status(), 200);
     assert_eq!(doc.header("cache-control"), Some("private, no-store"));
     assert!(doc.text().contains("statement-pages/1"));
+
+    // Verify Manila Trading's November 4-page / 22-line bank statement covers pages 0..=3
+    let nov_rec_id: Uuid = db::query!(
+        "SELECT id FROM reconciliations WHERE workspace_id = {ph_ws_id} ORDER BY statement_start_date DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("seeded November reconciliation exists");
+    let nov_json = app
+        .get(format!("/w/manila-trading/reconciliations/{nov_rec_id}"))
+        .acting_as(&demo_user)
+        .header("accept", "application/json")
+        .await;
+    assert_eq!(nov_json.status(), 200);
+    let nov_body = nov_json.json();
+    assert_eq!(nov_body["statement_page_count"], 4);
+    assert_eq!(nov_body["statement_page_image_urls"].as_array().map(Vec::len), Some(4));
+    let nov_boxes = nov_body["statement_line_bounding_boxes"]
+        .as_array()
+        .expect("bounding boxes array");
+    assert_eq!(nov_boxes.len(), 22);
+    for page_idx in 0..4_i64 {
+        assert!(
+            nov_boxes.iter().any(|b| b["page"].as_i64() == Some(page_idx)),
+            "expected at least one statement line bbox on page {page_idx}"
+        );
+        let page_resp = app
+            .get(format!(
+                "/w/manila-trading/reconciliations/{nov_rec_id}/statement-pages/{page_idx}"
+            ))
+            .acting_as(&demo_user)
+            .await;
+        assert_eq!(page_resp.status(), 200);
+        assert_eq!(page_resp.header("cache-control"), Some("private, no-store"));
+        assert!(page_resp.text().contains("<svg"));
+    }
 
     Ok(())
 }
