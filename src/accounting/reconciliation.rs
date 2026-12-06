@@ -1323,6 +1323,18 @@ impl ReconciliationService {
         .delete()
         .await?;
 
+        db::query!(
+            "UPDATE statement_lines
+             SET bbox = NULL,
+                 page = NULL,
+                 updated_at = now()
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND (bbox IS NOT NULL OR page IS NOT NULL)"
+        )
+        .update()
+        .await?;
+
         let page_count = rendered_pages.len();
         for (idx, (page_ct, page_bytes)) in rendered_pages.into_iter().enumerate() {
             Self::upsert_statement_page(workspace_id, reconciliation_id, idx as i32, &page_ct, page_bytes).await?;
@@ -1350,6 +1362,28 @@ impl ReconciliationService {
         }
         PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
 
+        if clear_lines {
+            let earliest_candidate: Option<Date> = db::query!(
+                "SELECT MIN(transaction_date)
+                 FROM statement_lines
+                 WHERE workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}
+                   AND is_ignored = FALSE
+                   AND id NOT IN (
+                       SELECT statement_line_id
+                       FROM reconciliation_matches
+                       WHERE workspace_id = {workspace_id}
+                         AND reconciliation_id = {reconciliation_id}
+                   )"
+            )
+            .scalar()
+            .await?;
+
+            if let Some(min_date) = earliest_candidate {
+                PeriodCloseService::assert_date_open(workspace_id, min_date).await?;
+            }
+        }
+
         db::query!(
             "DELETE FROM reconciliation_statement_documents
              WHERE workspace_id = {workspace_id}
@@ -1371,6 +1405,7 @@ impl ReconciliationService {
                 "DELETE FROM statement_lines
                  WHERE workspace_id = {workspace_id}
                    AND reconciliation_id = {reconciliation_id}
+                   AND is_ignored = FALSE
                    AND id NOT IN (
                        SELECT statement_line_id
                        FROM reconciliation_matches
@@ -1383,6 +1418,18 @@ impl ReconciliationService {
         } else {
             0
         };
+
+        db::query!(
+            "UPDATE statement_lines
+             SET bbox = NULL,
+                 page = NULL,
+                 updated_at = now()
+             WHERE workspace_id = {workspace_id}
+               AND reconciliation_id = {reconciliation_id}
+               AND (bbox IS NOT NULL OR page IS NOT NULL)"
+        )
+        .update()
+        .await?;
 
         Ok(cleared_lines)
     }
@@ -1412,6 +1459,24 @@ impl ReconciliationService {
 
         PeriodCloseService::assert_date_open(workspace_id, new_start).await?;
         PeriodCloseService::assert_date_open(workspace_id, new_end).await?;
+
+        let later_matches: i64 = db::query!(
+            "SELECT COUNT(*)::bigint
+             FROM reconciliation_matches rm
+             JOIN journal_lines jl ON jl.id = rm.journal_line_id
+             JOIN journal_headers jh ON jh.id = jl.journal_header_id
+             WHERE rm.workspace_id = {workspace_id}
+               AND rm.reconciliation_id = {reconciliation_id}
+               AND jh.entry_date > {new_end}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if later_matches > 0 {
+            return Err(laravel::Error::msg(
+                "Cannot move statement_end_date before an already-matched ledger entry; unmatch later entries first",
+            ));
+        }
 
         let new_beginning = match input.beginning_balance {
             Some(Some(val)) => val,

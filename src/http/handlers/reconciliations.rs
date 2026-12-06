@@ -22,6 +22,7 @@ use crate::models::{User, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::with_workspace_context;
 
 const MAX_STATEMENT_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
+const MAX_STATEMENT_BASE64_BYTES: usize = (MAX_STATEMENT_UPLOAD_BYTES / 3 + 2) * 4 + 1024;
 
 #[derive(Deserialize)]
 pub struct WorkspaceIdParam {
@@ -859,7 +860,7 @@ pub async fn statement_page(
     if page_img.content_type.starts_with("image/svg") {
         response = response.with_header(
             "content-security-policy",
-            "default-src 'none'; style-src 'unsafe-inline'",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         );
     }
 
@@ -905,7 +906,7 @@ pub async fn statement_document(
         if doc.content_type.starts_with("image/svg") {
             response = response.with_header(
                 "content-security-policy",
-                "default-src 'none'; style-src 'unsafe-inline'",
+                "default-src 'none'; style-src 'unsafe-inline'; sandbox",
             );
         }
         return Ok(response);
@@ -982,6 +983,9 @@ pub async fn upload_statement_document(
             .map(ToString::to_string);
         (name, ct, bytes)
     } else if let Some(b64) = form.data_base64 {
+        if b64.len() > MAX_STATEMENT_BASE64_BYTES {
+            laravel::abort!(422, "Statement file exceeds maximum allowed size of 15 MB");
+        }
         let bytes = decode_base64(&b64)?;
         let name = form
             .filename

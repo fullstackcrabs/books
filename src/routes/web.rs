@@ -121,10 +121,12 @@ pub fn routes(route: &mut Router) {
                 "/reconciliations/{id}/statement-document",
                 reconciliations::statement_document,
             );
-            route.post(
-                "/reconciliations/{id}/statement-document",
-                reconciliations::upload_statement_document,
-            );
+            route
+                .post(
+                    "/reconciliations/{id}/statement-document",
+                    reconciliations::upload_statement_document,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(22));
             route.delete(
                 "/reconciliations/{id}/statement-document",
                 reconciliations::remove_statement_document,
