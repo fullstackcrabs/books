@@ -71,8 +71,9 @@ pub fn routes(route: &mut Router) {
             route.delete("/members/{member_id}", workspaces::members_destroy);
             route.post("/invitations", invitations::store);
 
-            // Core accounting engine (Phase 2)
+            // Core accounting engine (Phase 2) & Ledger Parity (Phase 1)
             route.get("/transactions", transactions::index);
+            route.get("/transactions/grouped/{account_id}", transactions::grouped_page);
             route.get("/transactions/create", transactions::create);
             route.get("/transactions/new", transactions::create);
             route.post("/transactions/batch", transactions::batch);
