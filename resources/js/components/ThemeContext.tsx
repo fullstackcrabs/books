@@ -30,11 +30,12 @@ const ThemeContext = createContext<ThemeContextValue>({
 });
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-    const [mode, setModeState] = useState<ThemeMode>('light');
+    // 'system' matches the app.html default; the stored choice loads after hydration so SSR markup matches.
+    const [mode, setModeState] = useState<ThemeMode>('system');
 
     useEffect(() => {
         try {
-            const stored = window.localStorage.getItem(STORAGE_KEY) as ThemeMode | null;
+            const stored = window.localStorage.getItem(STORAGE_KEY);
             if (stored === 'light' || stored === 'dark' || stored === 'system') {
                 setModeState(stored);
             }
