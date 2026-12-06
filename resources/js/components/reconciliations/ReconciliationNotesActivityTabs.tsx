@@ -17,6 +17,8 @@ interface NotesTabProps {
     onDeleteComment?: (commentId: string) => Promise<void>;
 }
 
+const noteDraftCache = new Map<string, { body: string; lineId: string }>();
+
 export function ReconciliationNotesTab({
     reconciliation,
     currency,
@@ -30,8 +32,20 @@ export function ReconciliationNotesTab({
     onAddComment,
     onDeleteComment,
 }: NotesTabProps) {
-    const [commentBody, setCommentBody] = useState('');
-    const [commentLineId, setCommentLineId] = useState('');
+    const [commentBody, setCommentBodyState] = useState(() => noteDraftCache.get(reconciliation.id)?.body ?? '');
+    const [commentLineId, setCommentLineIdState] = useState(() => noteDraftCache.get(reconciliation.id)?.lineId ?? '');
+
+    const setCommentBody = (next: string) => {
+        setCommentBodyState(next);
+        const prev = noteDraftCache.get(reconciliation.id) ?? { body: '', lineId: '' };
+        noteDraftCache.set(reconciliation.id, { ...prev, body: next });
+    };
+
+    const setCommentLineId = (next: string) => {
+        setCommentLineIdState(next);
+        const prev = noteDraftCache.get(reconciliation.id) ?? { body: '', lineId: '' };
+        noteDraftCache.set(reconciliation.id, { ...prev, lineId: next });
+    };
 
     const statementLineMap = useMemo(
         () => new Map(reconciliation.statement_lines.map((l) => [l.id, l])),
@@ -44,8 +58,9 @@ export function ReconciliationNotesTab({
         if (!trimmed || !onAddComment) return;
         const ok = await onAddComment(trimmed, commentLineId || null);
         if (ok) {
-            setCommentBody('');
-            setCommentLineId('');
+            setCommentBodyState('');
+            setCommentLineIdState('');
+            noteDraftCache.delete(reconciliation.id);
         }
     };
 
