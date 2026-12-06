@@ -411,4 +411,39 @@ async fn test_ledger_phase1_manila_trading_canonical_seed_and_matched_filter(app
             assert_eq!(tx["is_matched"], true);
         }
     }
+
+    // Foreign-currency USD entry on Cash in Bank (Dec 2026) reports functional PHP debit
+    // tying to running_balance, with original USD amount in foreign_debit.
+    let dec_resp = app
+        .get("/w/manila-trading/transactions?date_from=2026-12-01&date_to=2026-12-31")
+        .acting_as(&demo_user)
+        .await;
+    dec_resp.assert_status(200);
+    let dec_body: Value = dec_resp.json();
+    let cash_in_bank_id = dec_body["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["account_name"].as_str() == Some("Cash in Bank"))
+        .and_then(|g| g["account_id"].as_str())
+        .expect("Cash in Bank group in Dec 2026");
+
+    let cib_resp = app
+        .get(format!(
+            "/w/manila-trading/transactions?account_id={cash_in_bank_id}&date_from=2026-12-01&date_to=2026-12-31"
+        ))
+        .acting_as(&demo_user)
+        .await;
+    cib_resp.assert_status(200);
+    let cib_body: Value = cib_resp.json();
+    assert_eq!(cib_body["opening_balance"].as_str(), Some("954520.00"));
+    let usd_row = cib_body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["currency_code"].as_str() == Some("USD"))
+        .expect("Dec 1 USD row on Cash in Bank");
+    assert_eq!(usd_row["debit"].as_str(), Some("58500.00"));
+    assert_eq!(usd_row["foreign_debit"].as_str(), Some("1000.00"));
+    assert_eq!(usd_row["running_balance"].as_str(), Some("1013020.00"));
 }

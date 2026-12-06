@@ -68,6 +68,8 @@ pub struct LedgerRowItem {
     pub created_by_initials: Option<String>,
     pub debit: String,
     pub credit: String,
+    pub foreign_debit: Option<String>,
+    pub foreign_credit: Option<String>,
     pub running_balance: Option<String>,
     pub currency_code: String,
     pub functional_total_debit: Option<String>,
@@ -478,22 +480,12 @@ impl LedgerReadService {
                     continue;
                 }
 
-                // Amount filter (exact Decimal on displayed line magnitude = max(display_debit, display_credit))
+                // Amount filter (exact Decimal on functional line magnitude = max(line.debit, line.credit))
                 let is_foreign_entry = !header.currency_code.eq_ignore_ascii_case(functional_currency);
-                let display_debit = if is_foreign_entry {
-                    &line.foreign_debit
+                let line_amount = if line.debit >= line.credit {
+                    line.debit.clone()
                 } else {
-                    &line.debit
-                };
-                let display_credit = if is_foreign_entry {
-                    &line.foreign_credit
-                } else {
-                    &line.credit
-                };
-                let line_amount = if display_debit >= display_credit {
-                    display_debit.clone()
-                } else {
-                    display_credit.clone()
+                    line.credit.clone()
                 };
                 if let Some(min_a) = &filter.amount_min
                     && &line_amount < min_a
@@ -564,8 +556,12 @@ impl LedgerReadService {
                         location_name: loc_name,
                         created_by_name: header.created_by_name.clone(),
                         created_by_initials: created_by_initials.clone(),
-                        debit: format_money(display_debit),
-                        credit: format_money(display_credit),
+                        debit: format_money(&line.debit),
+                        credit: format_money(&line.credit),
+                        foreign_debit: (is_foreign_entry && line.foreign_debit > Decimal::from(0))
+                            .then(|| format_money(&line.foreign_debit)),
+                        foreign_credit: (is_foreign_entry && line.foreign_credit > Decimal::from(0))
+                            .then(|| format_money(&line.foreign_credit)),
                         running_balance: None,
                         currency_code: header.currency_code.clone(),
                         functional_total_debit: Some(format_money(&func_total_debit)),
