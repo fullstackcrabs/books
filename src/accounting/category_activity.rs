@@ -905,21 +905,21 @@ pub fn generate_next_account_number(
 
     if let Some(pid) = parent_id
         && let Some(parent) = by_id.get(&pid)
-        && let Ok(parent_num) = parent.account_number.trim().parse::<u32>()
+        && let Ok(parent_num) = parent.account_number.trim().parse::<u64>()
     {
-        let sibling_nums: Vec<u32> = existing_accounts
+        let sibling_nums: Vec<u64> = existing_accounts
             .iter()
             .filter(|a| a.parent_id == Some(pid))
-            .filter_map(|a| a.account_number.trim().parse::<u32>().ok())
+            .filter_map(|a| a.account_number.trim().parse::<u64>().ok())
             .collect();
 
-        let step = if parent_num % 100 == 0 { 10 } else { 1 };
+        let step: u64 = if parent_num % 100 == 0 { 10 } else { 1 };
         let start = sibling_nums
             .iter()
             .copied()
             .max()
-            .map(|m| m + step)
-            .unwrap_or(parent_num + step);
+            .map(|m| m.saturating_add(step))
+            .unwrap_or_else(|| parent_num.saturating_add(step));
 
         for candidate in (start..).take(10_000) {
             let s = candidate.to_string();
@@ -929,7 +929,7 @@ pub fn generate_next_account_number(
         }
     }
 
-    let base: u32 = match account_type {
+    let base: u64 = match account_type {
         "asset" => 1000,
         "liability" => 2000,
         "equity" => 3000,
@@ -941,10 +941,10 @@ pub fn generate_next_account_number(
         _ => 9000,
     };
 
-    let same_type_max: Option<u32> = existing_accounts
+    let same_type_max: Option<u64> = existing_accounts
         .iter()
         .filter(|a| a.account_type == account_type && a.parent_id.is_none())
-        .filter_map(|a| a.account_number.trim().parse::<u32>().ok())
+        .filter_map(|a| a.account_number.trim().parse::<u64>().ok())
         .filter(|&n| n >= base && n < base + 1000)
         .max();
 
