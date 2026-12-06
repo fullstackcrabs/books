@@ -210,11 +210,14 @@ export function ReconciliationDocumentViewer({
         const rectEl = container.querySelector(`[data-bbox-line-id="${activeLineId}"]`);
         if (!rectEl) return;
         const containerRect = container.getBoundingClientRect();
+        const visibleTop = Math.max(containerRect.top, 0);
+        const visibleBottom = Math.min(containerRect.bottom, window.innerHeight);
+        if (visibleBottom <= visibleTop) return;
         const elRect = rectEl.getBoundingClientRect();
-        if (elRect.top < containerRect.top) {
-            container.scrollBy({ top: elRect.top - containerRect.top - 12, behavior: 'smooth' });
-        } else if (elRect.bottom > containerRect.bottom) {
-            container.scrollBy({ top: elRect.bottom - containerRect.bottom + 12, behavior: 'smooth' });
+        if (elRect.top < visibleTop) {
+            container.scrollBy({ top: elRect.top - visibleTop - 12, behavior: 'smooth' });
+        } else if (elRect.bottom > visibleBottom) {
+            container.scrollBy({ top: elRect.bottom - visibleBottom + 12, behavior: 'smooth' });
         }
     }, [activeLineId, pageBoxes]);
 
@@ -624,7 +627,7 @@ export function ReconciliationDocumentViewer({
                     </div>
                 )
             ) : (
-                <div className="relative flex flex-1 flex-col overflow-hidden">
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                     <div
                         ref={containerRef}
                         onMouseDown={handleMouseDown}
@@ -634,7 +637,7 @@ export function ReconciliationDocumentViewer({
                             handleMouseUp();
                             schedulePopoverClose();
                         }}
-                        className={`flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
+                        className={`min-h-0 flex-1 overflow-auto bg-slate-100/80 p-2 select-none dark:bg-slate-950/70 ${
                             zoom > 1 ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : ''
                         }`}
                     >

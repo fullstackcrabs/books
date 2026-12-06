@@ -949,7 +949,7 @@ export default function ReconciliationsShow({ reconciliation, comments = [] }: R
                     >
                         {/* Left Column: Statement Snapshot + Bounding Boxes */}
                         {showLeftPanel && (
-                            <div className="xl:sticky xl:top-4 xl:max-h-[calc(100dvh-2rem)]">
+                            <div className="h-[70vh] xl:sticky xl:top-4 xl:h-[calc(100dvh-2rem)]">
                                 <ReconciliationDocumentViewer
                                     imageUrl={reconciliation.statement_preview_image_url ?? null}
                                     imageUrls={reconciliation.statement_page_image_urls}
