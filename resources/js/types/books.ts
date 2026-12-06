@@ -787,6 +787,76 @@ export interface CategoryDetailPageProps {
     comments: AccountComment[];
 }
 
+export interface LedgerRowData {
+    id: string;
+    line_id?: string | null;
+    entry_number: string;
+    reference: string | null;
+    entry_date: string;
+    transaction_type: string;
+    description: string;
+    status: JournalStatus | 'voided';
+    source: string;
+    is_matched: boolean;
+    party_id: string | null;
+    party_name: string | null;
+    category_account_id: string | null;
+    category_name: string | null;
+    department_id: string | null;
+    department_name: string | null;
+    location_id: string | null;
+    location_name: string | null;
+    created_by_name: string | null;
+    created_by_initials?: string | null;
+    line_count: number;
+    debit: string;
+    credit: string;
+    running_balance: string | null;
+    currency_code: string;
+    functional_total_debit: string | null;
+}
+
+export interface LedgerAccountBalance {
+    balance: string;
+    count: number;
+}
+
+export interface LedgerAccountGroup {
+    account_id: string;
+    account_number: string | null;
+    account_name: string;
+    account_type: string;
+    account_subtype?: string | null;
+    parent_path: string[];
+    balance: string;
+    transaction_count: number;
+    transactions: LedgerRowData[];
+    has_more: boolean;
+}
+
+export interface LedgerIndexPageProps {
+    can_draft?: boolean;
+    can_create?: boolean;
+    can_edit?: boolean;
+    can_delete?: boolean;
+    can_post?: boolean;
+    can_void?: boolean;
+    can_close_period?: boolean;
+    can_manage_close?: boolean;
+    date_range?: { from: string; to: string };
+    closed_through_date?: string | null;
+    accounts?: AccountItem[];
+    parties?: PartyItem[];
+    departments?: DimensionItem[];
+    locations?: DimensionItem[];
+    account_balances?: Record<string, LedgerAccountBalance>;
+    rows?: LedgerRowData[];
+    opening_balance?: string | null;
+    groups?: LedgerAccountGroup[];
+    entries?: JournalEntrySummary[];
+    initialView?: 'ledger' | 'general_ledger';
+}
+
 export function workspacePath(slug: string, path = ''): string {
     const clean = path.startsWith('/') ? path : path ? `/${path}` : '';
     return `/w/${slug}${clean}`;
