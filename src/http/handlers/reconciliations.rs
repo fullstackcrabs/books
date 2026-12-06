@@ -983,10 +983,13 @@ pub async fn upload_statement_document(
             .map(ToString::to_string);
         (name, ct, bytes)
     } else if let Some(b64) = form.data_base64 {
-        if b64.len() > MAX_STATEMENT_BASE64_BYTES {
+        let trimmed = b64.trim();
+        let payload = trimmed.split_once(";base64,").map_or(trimmed, |(_, rest)| rest);
+        let non_ws_len = payload.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+        if non_ws_len > MAX_STATEMENT_BASE64_BYTES {
             laravel::abort!(422, "Statement file exceeds maximum allowed size of 15 MB");
         }
-        let bytes = decode_base64(&b64)?;
+        let bytes = decode_base64(payload)?;
         let name = form
             .filename
             .filter(|s| !s.trim().is_empty())
