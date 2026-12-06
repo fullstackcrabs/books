@@ -5,12 +5,12 @@ import type { LedgerRowData } from '@/types/books';
 
 export const LEDGER_GRID_COLS = '4px 52px minmax(112px, 1fr) 28px 96px 82px 68px 88px 88px 96px 20px';
 export const LEDGER_GRID_COLS_NO_BALANCE = '4px 54px minmax(120px, 1fr) 30px 114px 92px 74px 90px 90px 22px';
-export const LEDGER_GRID_COLS_EDIT = '32px 50px minmax(120px, 1fr) 26px 116px 86px 76px 78px 78px 88px 20px';
-export const LEDGER_GRID_COLS_EDIT_NO_BALANCE = '32px 52px minmax(130px, 1fr) 28px 124px 90px 82px 84px 84px 20px';
+export const LEDGER_GRID_COLS_EDIT = '32px 50px minmax(136px, 1fr) 26px 124px 104px 86px 88px 88px 96px 20px';
+export const LEDGER_GRID_COLS_EDIT_NO_BALANCE = '32px 52px minmax(144px, 1fr) 28px 132px 108px 90px 90px 90px 22px';
 export const LEDGER_GRID_MIN_WIDTH = 734;
 export const LEDGER_GRID_MIN_WIDTH_NO_BALANCE = 690;
-export const LEDGER_GRID_MIN_WIDTH_EDIT = 770;
-export const LEDGER_GRID_MIN_WIDTH_EDIT_NO_BALANCE = 726;
+export const LEDGER_GRID_MIN_WIDTH_EDIT = 850;
+export const LEDGER_GRID_MIN_WIDTH_EDIT_NO_BALANCE = 796;
 
 export interface InlineRowEdit {
     party_id?: string | null;
@@ -275,7 +275,8 @@ export default function LedgerRow({
                                         <span>{formatMoney(row.credit, functionalCurrency)}</span>
                                         {isForeignCurrency && hasForeignCredit && (
                                             <span className="text-[10px] font-normal text-slate-400 dark:text-slate-500">
-                                                {formatMoney(row.foreign_credit!, row.currency_code)} {row.currency_code}
+                                                {formatMoney(row.foreign_credit!, row.currency_code)}{' '}
+                                                {row.currency_code}
                                             </span>
                                         )}
                                     </>
