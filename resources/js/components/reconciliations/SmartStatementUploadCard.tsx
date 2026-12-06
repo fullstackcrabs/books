@@ -147,15 +147,15 @@ export default function SmartStatementUploadCard({
 
     const probeSelectionUnchanged = Boolean(
         probe &&
-            accountId === (probe.detected_financial_account_id ?? '') &&
-            startDate === (probe.statement_start_date ?? '') &&
-            endDate === (probe.statement_end_date ?? ''),
+        accountId === (probe.detected_financial_account_id ?? '') &&
+        startDate === (probe.statement_start_date ?? '') &&
+        endDate === (probe.statement_end_date ?? ''),
     );
 
     const effectiveExistingStatus = overlappingRecon
         ? overlappingRecon.status
         : probeSelectionUnchanged
-          ? probe?.existing_reconciliation_status ?? null
+          ? (probe?.existing_reconciliation_status ?? null)
           : null;
 
     const isCompletedConflict = effectiveExistingStatus === 'completed';
@@ -480,7 +480,8 @@ export default function SmartStatementUploadCard({
                                 )}
                                 {isAttachingExisting && !willReplaceExistingDocument && (
                                     <span className="text-xs font-medium text-amber-700 dark:text-amber-300">
-                                        Will attach to the existing in-progress reconciliation (edit balances in Step 1).
+                                        Will attach to the existing in-progress reconciliation (edit balances in Step
+                                        1).
                                     </span>
                                 )}
                             </div>
