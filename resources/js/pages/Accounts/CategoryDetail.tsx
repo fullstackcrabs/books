@@ -7,6 +7,7 @@ import { NestedSubcategoryTree } from '@/components/accounts/category-detail/Nes
 import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import { formatRangeLabel } from '@/components/smart-date-filter/presets';
 import { SmartDateFilter } from '@/components/smart-date-filter/SmartDateFilter';
+import type { DatePreset } from '@/components/smart-date-filter/types';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
 import { type EntityDetailBack, EntityDetailLayout, EntityDetailNotFound } from '@/layouts/EntityDetailLayout';
@@ -57,6 +58,7 @@ export default function CategoryDetailPage({
         return param === 'subcategories' && childTree.length > 0 ? 'subcategories' : 'transactions';
     });
     const [isMaximized, setIsMaximized] = useState(false);
+    const [selectedPreset, setSelectedPreset] = useState<DatePreset | undefined>(undefined);
 
     const { hasPendingUpdate, lastEvent, refreshNow, dismissUpdate } = useWorkspaceRealtime({
         events: ['journal.posted', 'journal.voided', 'journal.amended', 'account.updated'],
@@ -79,8 +81,9 @@ export default function CategoryDetailPage({
         hoverClassName: 'hover:text-indigo-700 dark:hover:text-indigo-400',
     };
 
-    const handleDateChange = (from: string, to: string) => {
+    const handleDateChange = (from: string, to: string, preset?: DatePreset) => {
         if (!category) return;
+        setSelectedPreset(preset);
         router.get(
             workspacePath(slug, `/accounts/category/${category.id}`),
             { from, to },
@@ -342,8 +345,9 @@ export default function CategoryDetailPage({
                                         from: dateFrom,
                                         to: dateTo,
                                         label: formatRangeLabel(dateFrom, dateTo),
+                                        preset: selectedPreset,
                                     }}
-                                    onChange={(next) => handleDateChange(next.from, next.to)}
+                                    onChange={(next) => handleDateChange(next.from, next.to, next.preset)}
                                 />
                             </div>
 

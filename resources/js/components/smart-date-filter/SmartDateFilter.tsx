@@ -32,7 +32,7 @@ export function SmartDateFilter({
     const [activeField, setActiveField] = useState<'from' | 'to'>('from');
     const [draftFrom, setDraftFrom] = useState(value.from);
     const [draftTo, setDraftTo] = useState(value.to);
-    const [popoverPos, setPopoverPos] = useState<{ top: number; left: number } | null>(null);
+    const [popoverPos, setPopoverPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
     const containerRef = useRef<HTMLDivElement>(null);
     const popoverRef = useRef<HTMLDivElement>(null);
 
@@ -46,8 +46,14 @@ export function SmartDateFilter({
         const pad = 12;
         const preferredLeft = isHeader ? rect.left : rect.right - width;
         const left = Math.max(pad, Math.min(preferredLeft, window.innerWidth - width - pad));
-        const top = Math.min(rect.bottom + 8, window.innerHeight - 360);
-        setPopoverPos({ top: Math.max(pad, top), left });
+        const belowTop = rect.bottom + 8;
+        const availableBelow = window.innerHeight - belowTop - pad;
+        const top =
+            availableBelow >= 280
+                ? belowTop
+                : Math.max(pad, window.innerHeight - Math.min(window.innerHeight - pad * 2, 520) - pad);
+        const maxHeight = Math.max(180, window.innerHeight - top - pad);
+        setPopoverPos({ top, left, maxHeight });
     };
 
     const toggleOpen = () => {
@@ -94,12 +100,14 @@ export function SmartDateFilter({
         setOpen(false);
     };
 
-    const prevDisabled = isHeader && isPrevDisabled(value.from, value.to);
-    const nextDisabled = isHeader && isNextDisabled(value.from, value.to);
+    const prevDisabled = isHeader && isPrevDisabled(value.from, value.to, value.preset);
+    const nextDisabled = isHeader && isNextDisabled(value.from, value.to, value.preset);
 
     const handleStep = (direction: -1 | 1) => {
         const stepped =
-            direction === -1 ? computePrevRange(value.from, value.to) : computeNextRange(value.from, value.to);
+            direction === -1
+                ? computePrevRange(value.from, value.to, value.preset)
+                : computeNextRange(value.from, value.to, value.preset);
         onChange({
             from: stepped.from,
             to: stepped.to,
@@ -130,8 +138,13 @@ export function SmartDateFilter({
         open && popoverPos ? (
             <div
                 ref={popoverRef}
-                style={{ position: 'fixed', top: popoverPos.top, left: popoverPos.left }}
-                className="z-[9999] flex w-[min(92vw,520px)] flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl sm:flex-row dark:border-slate-700 dark:bg-slate-900"
+                style={{
+                    position: 'fixed',
+                    top: popoverPos.top,
+                    left: popoverPos.left,
+                    maxHeight: popoverPos.maxHeight,
+                }}
+                className="z-[9999] flex w-[min(92vw,520px)] flex-col overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-2xl sm:flex-row dark:border-slate-700 dark:bg-slate-900"
             >
                 <div className="w-full border-b border-slate-100 p-2 sm:w-44 sm:border-r sm:border-b-0 dark:border-slate-800">
                     <div className="px-2 py-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase">
