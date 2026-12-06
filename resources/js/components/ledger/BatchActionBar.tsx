@@ -160,7 +160,10 @@ export default function BatchActionBar({
         }
         const nonDraftRows = uniqueRows.filter((r) => r.status !== 'draft');
         if (nonDraftRows.length > 0) {
-            return { allowed: false, reason: 'Only draft journals can be deleted (posted/void journals are immutable)' };
+            return {
+                allowed: false,
+                reason: 'Only draft journals can be deleted (posted/void journals are immutable)',
+            };
         }
         return { allowed: count > 0, reason: 'Delete selected draft journals' };
     }, [uniqueRows, closedThroughDate, count]);

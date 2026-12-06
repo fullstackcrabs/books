@@ -2,11 +2,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { formatMoney } from '@/lib/money';
 import type { LedgerAccountGroup } from '@/types/books';
-import LedgerRow, {
-    type InlineRowEdit,
-    LedgerColumnHeader,
-    type LedgerInlinePickerOptions,
-} from './LedgerRow';
+import LedgerRow, { type InlineRowEdit, LedgerColumnHeader, type LedgerInlinePickerOptions } from './LedgerRow';
 
 interface AccountGroupedListProps {
     groups: LedgerAccountGroup[];

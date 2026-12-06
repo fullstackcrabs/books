@@ -374,7 +374,10 @@ export default function LedgerRow({
                 <div className="flex h-full items-center gap-1.5">
                     <span className={`h-full w-1 shrink-0 ${getStatusColor(row.status)}`} title={row.status} />
                     {isLocked ? (
-                        <span title={lockReason || 'Locked'} className="flex items-center justify-center text-slate-400">
+                        <span
+                            title={lockReason || 'Locked'}
+                            className="flex items-center justify-center text-slate-400"
+                        >
                             <Lock className="h-3 w-3" />
                         </span>
                     ) : (
@@ -422,7 +425,9 @@ export default function LedgerRow({
                             {getInitials(displayParty)}
                         </span>
                         <div className="min-w-0 flex-1">
-                            <div className="truncate font-medium text-slate-900 dark:text-slate-100">{displayParty}</div>
+                            <div className="truncate font-medium text-slate-900 dark:text-slate-100">
+                                {displayParty}
+                            </div>
                             {row.description && (
                                 <div className="truncate text-[11px] text-slate-400 dark:text-slate-500">
                                     {row.description}
