@@ -27,8 +27,9 @@ pub use journal::{
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;
 pub use reconciliation::{
-    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationDetail,
-    ReconciliationService, StatementLineInput, UpdateFinancialAccountInput,
+    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, ReconciliationCommentView,
+    ReconciliationDetail, ReconciliationService, ReconfigureReconciliationInput, StatementDocumentMeta,
+    StatementDocumentRecord, StatementLineInput, UpdateFinancialAccountInput,
 };
 pub use reports::{
     BalanceSheetReport, CanonicalSubtype, CashFlowReport, CashFlowSection, GeneralLedgerReport, ProfitAndLossReport,
