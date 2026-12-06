@@ -89,6 +89,7 @@ fn bpi_account() -> AccountCandidate {
         id: str::uuid(),
         name: "BPI Corporate Checking".into(),
         account_mask: Some("****4821".into()),
+        currency_code: "PHP".into(),
         is_active: true,
     }
 }
@@ -135,6 +136,46 @@ fn the_benchmark_screenshot_is_rejected_whatever_the_model_claims() {
     assert_eq!(fooled.status, ExtractionStatus::Rejected);
     assert!(fooled.lines.is_empty());
     assert_eq!(fooled.account.financial_account_id, None);
+}
+
+#[test]
+fn a_card_statement_balances_as_the_amount_owed() {
+    let mut card = november_page();
+    card["document_type"] = json!("credit_card_statement");
+    card["opening_balance"] = json!("20,000.00");
+    card["closing_balance"] = json!("16,500.00");
+    card["total_credits"] = json!("5,000.00");
+    card["total_debits"] = json!("1,500.00");
+    card["lines"] = json!([
+        line(
+            "2026-11-03",
+            "SHELL MAKATI",
+            "-1500.00",
+            "21500.00",
+            [300, 40, 330, 960]
+        ),
+        line(
+            "2026-11-20",
+            "PAYMENT - THANK YOU",
+            "5000.00",
+            "16500.00",
+            [340, 40, 370, 960]
+        ),
+    ]);
+    let result = read(&[page(0, card)], &[bpi_account()]);
+
+    assert!(result.checks.iter().all(|check| check.passed), "{:?}", result.checks);
+    assert_eq!(result.confidence, Confidence::High);
+}
+
+#[test]
+fn an_account_in_another_currency_is_not_matched() {
+    let mut account = bpi_account();
+    account.currency_code = "USD".into();
+    let result = read(&[page(0, november_page())], &[account]);
+
+    assert_eq!(result.account.financial_account_id, None);
+    assert_eq!(result.confidence, Confidence::Medium);
 }
 
 #[test]
@@ -220,6 +261,13 @@ fn money_is_parsed_exactly() {
     assert_eq!(parse_money("0.1"), Some(dec("0.1")));
     assert!(parse_money("1.2.3").is_none());
     assert!(parse_money("n/a").is_none());
+    assert_eq!(parse_money("₱-1,250.50"), Some(dec("-1250.5")));
+    assert_eq!(parse_money("-₱1,250.50"), Some(dec("-1250.5")));
+    assert_eq!(parse_money("PHP 1,000.00"), Some(dec("1000")));
+    assert_eq!(parse_money("1,250.50 CR"), Some(dec("1250.5")));
+    assert!(parse_money("1e3").is_none());
+    assert!(parse_money("12-34").is_none());
+    assert!(parse_money("1,000.00 USD").is_none());
 }
 
 fn dec(raw: &str) -> Decimal {
@@ -460,6 +508,33 @@ async fn a_spent_budget_fails_without_reading(app: Application) -> laravel::Resu
     assert_eq!(result.status, ExtractionStatus::Failed);
     assert_eq!(result.confidence, Confidence::None);
     http.assert_sent_count(0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_read_the_job_gave_up_on_fails_and_is_not_reused(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-abandon").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+
+    let image = normalize_image(&png(400, 400))?;
+    let id = StatementReading::start(ws_id, owner, "s.png", "image/png", vec![image.clone()])
+        .await?
+        .unwrap();
+    StatementReading::abandon(ws_id, id, &laravel::Error::msg("job timed out")).await?;
+
+    let (status, stored) = StatementReading::find(ws_id, id).await?.unwrap();
+    assert_eq!(status, ExtractionStatus::Failed);
+    assert_eq!(stored.unwrap().confidence, Confidence::None);
+    let retry = StatementReading::start(ws_id, owner, "s.png", "image/png", vec![image]).await?;
+    assert!(
+        retry.is_some_and(|retry| retry != id),
+        "a re-upload starts a fresh read"
+    );
     Ok(())
 }
 

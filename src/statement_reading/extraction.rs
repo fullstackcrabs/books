@@ -115,6 +115,7 @@ pub struct AccountCandidate {
     pub id: Uuid,
     pub name: String,
     pub account_mask: Option<String>,
+    pub currency_code: String,
     pub is_active: bool,
 }
 
@@ -124,6 +125,7 @@ impl From<&FinancialAccount> for AccountCandidate {
             id: account.id,
             name: account.name.clone(),
             account_mask: account.account_mask.clone(),
+            currency_code: account.currency_code.clone(),
             is_active: account.is_active,
         }
     }
@@ -446,7 +448,11 @@ fn derive_period(lines: &[ExtractedLine]) -> Period {
 }
 
 fn match_account(account: &mut AccountInfo, accounts: &[AccountCandidate]) {
-    let active: Vec<&AccountCandidate> = accounts.iter().filter(|a| a.is_active).collect();
+    let currency = account.currency_code.as_deref();
+    let active: Vec<&AccountCandidate> = accounts
+        .iter()
+        .filter(|a| a.is_active && currency.is_none_or(|code| a.currency_code.eq_ignore_ascii_case(code)))
+        .collect();
     let by_mask: Vec<&AccountCandidate> = match &account.account_mask_last4 {
         Some(last4) => active
             .iter()
@@ -490,6 +496,9 @@ fn run_checks(
     let lines = &mut extraction.lines;
     let opening = extraction.balances.opening.as_deref().and_then(parse_money);
     let closing = extraction.balances.closing.as_deref().and_then(parse_money);
+    // Card statements print the amount owed, so a charge (negative line) raises the balance.
+    let owed = extraction.classification.document_type == Some(DocumentType::CreditCardStatement);
+    let toward_balance = |amount: Decimal| if owed { -amount } else { amount };
     let net = total(lines.iter().filter_map(|l| parse_money(&l.amount)));
 
     let missing_pages: Vec<String> = pages
@@ -506,7 +515,7 @@ fn run_checks(
 
     checks.push(match (opening.clone(), closing) {
         (Some(opening), Some(closing)) => {
-            let expected = &opening + &net;
+            let expected = &opening + &toward_balance(net.clone());
             check(
                 "balance_equation",
                 expected == closing,
@@ -515,7 +524,7 @@ fn run_checks(
                     format!(
                         "Opening {} plus lines {} is {}, but the closing balance is {}.",
                         money_string(&opening),
-                        money_string(&net),
+                        money_string(&toward_balance(net.clone())),
                         money_string(&expected),
                         money_string(&closing)
                     )
@@ -533,7 +542,7 @@ fn run_checks(
     let mut running_breaks = 0;
     let mut balance = opening.clone();
     for line in lines.iter_mut() {
-        let amount = parse_money(&line.amount).unwrap_or_default();
+        let amount = toward_balance(parse_money(&line.amount).unwrap_or_default());
         let printed = line.running_balance.as_deref().and_then(parse_money);
         if let (Some(previous), Some(printed)) = (balance.clone(), printed.clone())
             && &previous + &amount != printed
@@ -771,23 +780,41 @@ pub fn valid_bbox(raw: &[i32]) -> Option<[i32; 4]> {
     .then_some([ymin, xmin, ymax, xmax])
 }
 
-/// Accepts the money formats statements print: separators, currency symbols,
-/// trailing CR/DR and parentheses for negatives. Never goes through a float.
+/// Accepts the money formats statements print: separators, a leading currency
+/// symbol or code, a minus before or after it, trailing CR/DR and parentheses for
+/// negatives. Anything else (letters among the digits, `1e3`) is rejected rather
+/// than guessed at. Never goes through a float.
 pub fn parse_money(raw: &str) -> Option<Decimal> {
-    let trimmed = raw.trim();
-    let upper = trimmed.to_uppercase();
-    let negative =
-        trimmed.starts_with('-') || (trimmed.starts_with('(') && trimmed.ends_with(')')) || upper.ends_with("DR");
-    let core: String = upper
-        .trim_end_matches("CR")
-        .trim_end_matches("DR")
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if core.is_empty() || core.chars().filter(|c| *c == '.').count() > 1 {
+    let upper = raw.trim().to_uppercase();
+    let (body, suffix_negative) = match upper.strip_suffix("DR").or_else(|| upper.strip_suffix("CR")) {
+        Some(rest) => (rest.trim_end(), upper.ends_with("DR")),
+        None => (upper.as_str(), false),
+    };
+    let (body, parenthesized) = match body.strip_prefix('(').and_then(|b| b.strip_suffix(')')) {
+        Some(inner) => (inner.trim(), true),
+        None => (body, false),
+    };
+    let mut minus = false;
+    let mut core = String::new();
+    for c in body.chars() {
+        match c {
+            '0'..='9' | '.' => core.push(c),
+            ',' | ' ' if !core.is_empty() => {}
+            '-' if core.is_empty() && !minus => minus = true,
+            '+' | ' ' if core.is_empty() => {}
+            c if core.is_empty() && (c.is_ascii_alphabetic() || !c.is_ascii()) => {}
+            _ => return None,
+        }
+    }
+    if core.is_empty() || core.matches('.').count() > 1 {
         return None;
     }
     let value = parse_strict_decimal(&core).ok()?;
+    let negative = [minus, parenthesized, suffix_negative]
+        .into_iter()
+        .filter(|n| *n)
+        .count()
+        == 1;
     Some(if negative { -value } else { value })
 }
 
