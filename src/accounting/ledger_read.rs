@@ -127,6 +127,8 @@ struct LedgerLineRow {
     description: Option<String>,
     debit: Decimal,
     credit: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
     party_id: Option<Uuid>,
     dimension_id: Option<Uuid>,
     location_dimension_id: Option<Uuid>,
@@ -201,7 +203,13 @@ fn initials_for_name(name: &str) -> String {
 }
 
 fn format_money(d: &Decimal) -> String {
-    format!("{:.2}", d)
+    let norm = d.normalized();
+    let s = norm.to_string();
+    match s.split_once('.') {
+        None => format!("{s}.00"),
+        Some((_, frac)) if frac.len() == 1 => format!("{s}0"),
+        Some(_) => s,
+    }
 }
 
 fn signed_balance(account_type: &str, debit: &Decimal, credit: &Decimal) -> Decimal {
@@ -240,7 +248,7 @@ fn resolve_line_dimensions<'a>(
         if dim.dimension_type == "location" {
             loc_id = Some(dim.id);
             loc_name = Some(dim.name.clone());
-        } else {
+        } else if dim.dimension_type == "department" {
             dept_id = Some(dim.id);
             dept_name = Some(dim.name.clone());
         }
@@ -302,6 +310,7 @@ fn counter_account_for_line<'a>(
 pub struct LedgerReadContext<'a> {
     pub workspace_id: Uuid,
     pub timezone: &'a str,
+    pub functional_currency: &'a str,
     pub accounts: &'a [Account],
     pub parties: &'a [Party],
     pub dimensions: &'a [Dimension],
@@ -313,6 +322,7 @@ impl LedgerReadService {
     pub async fn query(ctx: &LedgerReadContext<'_>, filter: &LedgerQueryFilter) -> laravel::Result<LedgerReadResult> {
         let ws_id = ctx.workspace_id;
         let timezone = ctx.timezone;
+        let functional_currency = ctx.functional_currency;
         let accounts = ctx.accounts;
         let parties = ctx.parties;
         let dimensions = ctx.dimensions;
@@ -374,7 +384,8 @@ impl LedgerReadService {
 
         let all_lines: Vec<LedgerLineRow> = db::query!(
             "SELECT jl.id, jl.journal_header_id, jl.account_id, jl.description,
-                    jl.debit, jl.credit, jl.party_id, jl.dimension_id, jl.location_dimension_id,
+                    jl.debit, jl.credit, jl.foreign_debit, jl.foreign_credit,
+                    jl.party_id, jl.dimension_id, jl.location_dimension_id,
                     EXISTS (
                         SELECT 1 FROM reconciliation_matches rm
                         WHERE rm.workspace_id = {ws_id}
@@ -400,7 +411,7 @@ impl LedgerReadService {
         let q_lower = filter
             .q
             .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
+            .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
         let account_filter_set: HashSet<Uuid> = filter.account_ids.iter().copied().collect();
         let party_filter_set: HashSet<Uuid> = filter.party_ids.iter().copied().collect();
@@ -486,33 +497,44 @@ impl LedgerReadService {
 
                 let (cat_id, cat_name) = counter_account_for_line(line, jlines, &accounts_by_id);
                 let line_acct = accounts_by_id.get(&line.account_id);
+                let cat_acct = cat_id.and_then(|id| accounts_by_id.get(&id));
 
-                // Search query q across entry_number, description, reference, party_name, line description, account name/number
+                // Search query q across entry_number, description, reference, party_name, line description, account & category name/number
                 if let Some(ref needle) = q_lower {
-                    let matches_q = header.entry_number.to_ascii_lowercase().contains(needle)
-                        || header.description.to_ascii_lowercase().contains(needle)
+                    let matches_q = header.entry_number.to_lowercase().contains(needle)
+                        || header.description.to_lowercase().contains(needle)
                         || header
                             .reference
                             .as_deref()
-                            .is_some_and(|r| r.to_ascii_lowercase().contains(needle))
+                            .is_some_and(|r| r.to_lowercase().contains(needle))
                         || eff_party_name
                             .as_deref()
-                            .is_some_and(|p| p.to_ascii_lowercase().contains(needle))
+                            .is_some_and(|p| p.to_lowercase().contains(needle))
                         || line
                             .description
                             .as_deref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(needle))
+                            .is_some_and(|d| d.to_lowercase().contains(needle))
                         || line_acct.is_some_and(|a| {
-                            a.name.to_ascii_lowercase().contains(needle)
-                                || a.account_number.to_ascii_lowercase().contains(needle)
+                            a.name.to_lowercase().contains(needle) || a.account_number.to_lowercase().contains(needle)
                         })
-                        || cat_name
-                            .as_deref()
-                            .is_some_and(|c| c.to_ascii_lowercase().contains(needle));
+                        || cat_acct.is_some_and(|a| a.account_number.to_lowercase().contains(needle))
+                        || cat_name.as_deref().is_some_and(|c| c.to_lowercase().contains(needle));
                     if !matches_q {
                         continue;
                     }
                 }
+
+                let is_foreign_entry = !header.currency_code.eq_ignore_ascii_case(functional_currency);
+                let display_debit = if is_foreign_entry {
+                    &line.foreign_debit
+                } else {
+                    &line.debit
+                };
+                let display_credit = if is_foreign_entry {
+                    &line.foreign_credit
+                } else {
+                    &line.credit
+                };
 
                 *count_by_account.entry(line.account_id).or_insert(0) += 1;
                 if filter.account_id.is_some_and(|target| line.account_id != target) {
@@ -543,8 +565,8 @@ impl LedgerReadService {
                         location_name: loc_name,
                         created_by_name: header.created_by_name.clone(),
                         created_by_initials: created_by_initials.clone(),
-                        debit: format_money(&line.debit),
-                        credit: format_money(&line.credit),
+                        debit: format_money(display_debit),
+                        credit: format_money(display_credit),
                         running_balance: None,
                         currency_code: header.currency_code.clone(),
                         functional_total_debit: Some(format_money(&func_total_debit)),
@@ -682,6 +704,7 @@ impl LedgerReadService {
                 b.0.cmp(&a.0)
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| b.2.id.cmp(&a.2.id))
+                    .then_with(|| b.2.line_id.cmp(&a.2.line_id))
             });
             let total_count = acct_rows.len();
             let has_more = total_count > DEFAULT_GROUP_LIMIT;

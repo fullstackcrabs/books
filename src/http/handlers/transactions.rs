@@ -347,6 +347,7 @@ pub async fn index(
     let is_inertia = wants_inertia_or_html(&request);
     let ws_id = current.workspace.id;
     let timezone = current.workspace.timezone.clone();
+    let functional_currency = current.workspace.functional_currency.clone();
     let filter = match build_ledger_query_filter(&q) {
         Ok(f) => f,
         Err(err) => {
@@ -386,6 +387,7 @@ pub async fn index(
                     &LedgerReadContext {
                         workspace_id: ws_id,
                         timezone: &timezone,
+                        functional_currency: &functional_currency,
                         accounts: &accounts,
                         parties: &parties,
                         dimensions: &dimensions,
@@ -470,6 +472,7 @@ pub async fn index(
                 &LedgerReadContext {
                     workspace_id: ws_id,
                     timezone: &timezone,
+                    functional_currency: &functional_currency,
                     accounts: &accounts,
                     parties: &parties,
                     dimensions: &dimensions,
@@ -541,6 +544,7 @@ pub async fn grouped_page(
     let limit = q.limit.unwrap_or(DEFAULT_GROUP_LIMIT);
     let ws_id = current.workspace.id;
     let timezone = current.workspace.timezone.clone();
+    let functional_currency = current.workspace.functional_currency.clone();
     let account_id = params.account_id;
 
     let page = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
@@ -549,6 +553,7 @@ pub async fn grouped_page(
             &LedgerReadContext {
                 workspace_id: ws_id,
                 timezone: &timezone,
+                functional_currency: &functional_currency,
                 accounts: &accounts,
                 parties: &parties,
                 dimensions: &dimensions,
