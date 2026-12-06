@@ -78,7 +78,10 @@ export default function AccountGroupedList({
                 const collapsed = isGroupCollapsed(group.account_id);
                 const typeConf = TYPE_COLORS[group.account_type] ?? { bg: '#f1f5f9', text: '#64748b', short: '?' };
                 const isNegative = group.balance.trim().startsWith('-');
-                const remaining = Math.max(0, group.total_count - group.rows.length);
+                const remaining = Math.max(0, group.transaction_count - group.transactions.length);
+                const parentPathLabel = Array.isArray(group.parent_path)
+                    ? group.parent_path.join(' › ')
+                    : group.parent_path || '';
 
                 return (
                     <section key={group.account_id} data-testid={`account-group-${group.account_id}`}>
@@ -108,9 +111,9 @@ export default function AccountGroupedList({
                                 </span>
 
                                 <div className="min-w-0">
-                                    {group.parent_path && (
+                                    {parentPathLabel && (
                                         <div className="truncate text-[10px] text-slate-400 dark:text-slate-500">
-                                            {group.parent_path}
+                                            {parentPathLabel}
                                         </div>
                                     )}
                                     <div className="flex items-center gap-1.5">
@@ -132,7 +135,7 @@ export default function AccountGroupedList({
 
                             <div className="flex shrink-0 items-center gap-3">
                                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                                    {group.total_count} tx{group.total_count !== 1 ? 's' : ''}
+                                    {group.transaction_count} tx{group.transaction_count !== 1 ? 's' : ''}
                                 </span>
                                 <span
                                     className={`tabular-figures font-mono text-xs font-bold ${
@@ -150,9 +153,9 @@ export default function AccountGroupedList({
                         {!collapsed && (
                             <div className="overflow-x-auto">
                                 {!isMobile && <LedgerColumnHeader showBalance={false} />}
-                                {group.rows.map((row) => (
+                                {group.transactions.map((row) => (
                                     <LedgerRow
-                                        key={`${group.account_id}-${row.id}`}
+                                        key={row.line_id ?? `${group.account_id}-${row.id}`}
                                         row={row}
                                         currency={currency}
                                         isSelected={selectedRowId === row.id}
@@ -167,7 +170,7 @@ export default function AccountGroupedList({
                                         <button
                                             type="button"
                                             disabled={loadingMoreAccountId === group.account_id}
-                                            onClick={() => onLoadMore(group.account_id, group.rows.length)}
+                                            onClick={() => onLoadMore(group.account_id, group.transactions.length)}
                                             className="cursor-pointer rounded-md px-3 py-1 text-xs font-medium text-[var(--color-app-header-teal)] transition-colors hover:bg-teal-50 disabled:opacity-50 dark:hover:bg-teal-950/40"
                                         >
                                             {loadingMoreAccountId === group.account_id

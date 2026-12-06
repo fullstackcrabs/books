@@ -37,12 +37,10 @@ interface LedgerFiltersProps {
 }
 
 const TRANSACTION_TYPES: FilterOption[] = [
-    { id: 'income', label: 'Income' },
-    { id: 'expense', label: 'Expense' },
+    { id: 'pay_in', label: 'Pay In / Income' },
+    { id: 'pay_out', label: 'Pay Out / Expense' },
     { id: 'transfer', label: 'Transfer' },
     { id: 'journal', label: 'Journal Entry' },
-    { id: 'payment', label: 'Payment' },
-    { id: 'receipt', label: 'Receipt' },
 ];
 
 const STATUS_OPTIONS: FilterOption[] = [

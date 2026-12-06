@@ -49,6 +49,7 @@ function formatShortDate(iso: string): string {
 function formatSourceShort(
     source: string | null | undefined,
     creatorName: string | null | undefined,
+    creatorInitials?: string | null,
 ): {
     label: string;
     title: string;
@@ -87,7 +88,7 @@ function formatSourceShort(
             };
         default:
             return {
-                label: creatorName ? getInitials(creatorName) : 'MN',
+                label: creatorInitials || (creatorName ? getInitials(creatorName) : 'MN'),
                 title: creatorName ? `Manual · ${creatorName}` : 'Manual',
                 bg: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
             };
@@ -132,10 +133,12 @@ export default function LedgerRow({
     mobile = false,
 }: LedgerRowProps) {
     const displayParty = row.party_name || 'Unknown Party';
-    const srcBadge = formatSourceShort(row.source, row.created_by_name);
-    const hasDebit = isPositiveAmount(row.account_debit);
-    const hasCredit = isPositiveAmount(row.account_credit);
-    const rowCurrency = row.currency_code || currency;
+    const srcBadge = formatSourceShort(row.source, row.created_by_name, row.created_by_initials);
+    const hasDebit = isPositiveAmount(row.debit);
+    const hasCredit = isPositiveAmount(row.credit);
+    // Debit, credit, and running_balance are always in workspace functional currency.
+    const functionalCurrency = currency;
+    const isForeignCurrency = Boolean(row.currency_code && row.currency_code !== currency);
 
     if (mobile) {
         return (
@@ -157,10 +160,10 @@ export default function LedgerRow({
                         </span>
                         <span className="tabular-figures shrink-0 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
                             {hasDebit
-                                ? formatMoney(row.account_debit!, rowCurrency)
+                                ? formatMoney(row.debit, functionalCurrency)
                                 : hasCredit
-                                  ? formatMoney(row.account_credit!, rowCurrency)
-                                  : formatMoney(row.total_amount, rowCurrency)}
+                                  ? formatMoney(row.credit, functionalCurrency)
+                                  : formatMoney(row.functional_total_debit ?? '0.00', functionalCurrency)}
                         </span>
                     </div>
                     {row.description && (
@@ -170,6 +173,11 @@ export default function LedgerRow({
                     )}
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
                         <span>{formatShortDate(row.entry_date)}</span>
+                        {isForeignCurrency && (
+                            <span className="rounded bg-indigo-50 px-1 py-0.5 font-mono text-[9px] font-semibold text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                {row.currency_code}
+                            </span>
+                        )}
                         {row.category_name && (
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                                 {row.category_name}
@@ -260,12 +268,12 @@ export default function LedgerRow({
 
             {/* 8. Debit */}
             <div className="tabular-figures px-2 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasDebit ? formatMoney(row.account_debit!, rowCurrency) : ''}
+                {hasDebit ? formatMoney(row.debit, functionalCurrency) : ''}
             </div>
 
             {/* 9. Credit */}
             <div className="tabular-figures px-2 text-right font-mono text-[11px] font-medium whitespace-nowrap text-slate-800 dark:text-slate-200">
-                {hasCredit ? formatMoney(row.account_credit!, rowCurrency) : ''}
+                {hasCredit ? formatMoney(row.credit, functionalCurrency) : ''}
             </div>
 
             {/* 10. Running Balance (single-account view) */}
@@ -277,7 +285,7 @@ export default function LedgerRow({
                             : 'text-slate-900 dark:text-slate-100'
                     }`}
                 >
-                    {row.running_balance ? formatMoney(row.running_balance, rowCurrency) : ''}
+                    {row.running_balance ? formatMoney(row.running_balance, functionalCurrency) : ''}
                 </div>
             )}
 

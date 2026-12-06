@@ -789,6 +789,7 @@ export interface CategoryDetailPageProps {
 
 export interface LedgerRowData {
     id: string;
+    line_id?: string | null;
     entry_number: string;
     reference: string | null;
     entry_date: string;
@@ -806,17 +807,18 @@ export interface LedgerRowData {
     location_id: string | null;
     location_name: string | null;
     created_by_name: string | null;
+    created_by_initials?: string | null;
     line_count: number;
-    account_debit: string | null;
-    account_credit: string | null;
+    debit: string;
+    credit: string;
     running_balance: string | null;
     currency_code: string;
-    total_amount: string;
+    functional_total_debit: string | null;
 }
 
 export interface LedgerAccountBalance {
     balance: string;
-    transaction_count: number;
+    count: number;
 }
 
 export interface LedgerAccountGroup {
@@ -824,18 +826,22 @@ export interface LedgerAccountGroup {
     account_number: string | null;
     account_name: string;
     account_type: string;
-    parent_path: string | null;
+    account_subtype?: string | null;
+    parent_path: string[];
     balance: string;
-    total_count: number;
-    rows: LedgerRowData[];
+    transaction_count: number;
+    transactions: LedgerRowData[];
     has_more: boolean;
 }
 
 export interface LedgerIndexPageProps {
+    can_draft?: boolean;
     can_create?: boolean;
     can_edit?: boolean;
     can_delete?: boolean;
     can_post?: boolean;
+    can_void?: boolean;
+    can_close_period?: boolean;
     can_manage_close?: boolean;
     date_range?: { from: string; to: string };
     closed_through_date?: string | null;

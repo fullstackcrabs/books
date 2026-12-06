@@ -18,7 +18,7 @@ import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import { useSidebar } from '@/components/SidebarContext';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
-import { getCurrencyMeta, minorUnitsToMoney, moneyToMinorUnits } from '@/lib/money';
+import { formatMoney } from '@/lib/money';
 import type {
     AccountItem,
     JournalEntrySummary,
@@ -26,9 +26,36 @@ import type {
     LedgerAccountGroup,
     LedgerIndexPageProps,
     LedgerRowData,
+    PartyItem,
     SharedProps,
 } from '@/types/books';
-import { canClosePeriod, canDraftJournals, canPostJournals, workspacePath } from '@/types/books';
+import { canClosePeriod, canDraftJournals, workspacePath } from '@/types/books';
+
+const SCALE_8 = 100_000_000n;
+
+function parseScale8(raw: string | null | undefined): bigint {
+    if (!raw) return 0n;
+    const trimmed = raw.trim().replaceAll(',', '');
+    if (!trimmed) return 0n;
+    const neg = trimmed.startsWith('-');
+    const clean = neg ? trimmed.slice(1) : trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+    if (!/^\d+(\.\d+)?$/.test(clean)) return 0n;
+    const [intPart, fracPart = ''] = clean.split('.');
+    const padded = (fracPart + '00000000').slice(0, 8);
+    const val = BigInt(intPart) * SCALE_8 + BigInt(padded);
+    return neg ? -val : val;
+}
+
+function formatScale8(value: bigint): string {
+    const neg = value < 0n;
+    const abs = neg ? -value : value;
+    const intPart = abs / SCALE_8;
+    const fracPart = String(abs % SCALE_8)
+        .padStart(8, '0')
+        .replace(/0+$/, '');
+    const frac = fracPart.length >= 2 ? fracPart : fracPart.padEnd(2, '0');
+    return `${neg ? '-' : ''}${intPart.toString()}.${frac}`;
+}
 
 function currentMonthRange(): { from: string; to: string } {
     const now = new Date();
@@ -51,9 +78,31 @@ function readCsvParam(params: URLSearchParams, key: string): string[] {
         .filter(Boolean);
 }
 
+function isNormalCreditAccount(accountType: string): boolean {
+    return (
+        accountType === 'liability' ||
+        accountType === 'equity' ||
+        accountType === 'revenue' ||
+        accountType === 'other_income'
+    );
+}
+
+function buildParentPath(acc: AccountItem, accountMap: Map<string, AccountItem>): string[] {
+    const path: string[] = [];
+    const seen = new Set<string>([acc.id]);
+    let cur = acc.parent_id ? accountMap.get(acc.parent_id) : undefined;
+    while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        path.unshift(cur.name);
+        cur = cur.parent_id ? accountMap.get(cur.parent_id) : undefined;
+    }
+    return path;
+}
+
 function fallbackBuildFromEntries(
     entries: JournalEntrySummary[],
     accounts: AccountItem[],
+    parties: PartyItem[],
     selectedAccountId: string | null,
     currency: string,
     filters: {
@@ -62,66 +111,177 @@ function fallbackBuildFromEntries(
         q: string;
         types: string[];
         statuses: string[];
+        sources: LedgerSourceType[];
+        matched: LedgerMatchedStatus[];
+        amountMin: string;
+        amountMax: string;
+        partyIds: string[];
+        departmentIds: string[];
+        locationIds: string[];
     },
 ): {
     rows: LedgerRowData[];
+    openingBalance: string | null;
     groups: LedgerAccountGroup[];
     accountBalances: Record<string, LedgerAccountBalance>;
+    derivedParties: FilterOption[];
+    derivedDepartments: FilterOption[];
 } {
     const accountMap = new Map(accounts.map((a) => [a.id, a]));
-    const balances: Record<string, LedgerAccountBalance> = {};
-    const minorUnits = getCurrencyMeta(currency).minorUnits;
-    const balanceMinor = new Map<string, bigint>();
-    const counts = new Map<string, number>();
-    const groupRows = new Map<string, LedgerRowData[]>();
+    const partyMap = new Map(parties.map((p) => [p.id, p.name]));
+    const derivedPartyMap = new Map<string, string>();
+    const derivedDeptMap = new Map<string, string>();
 
-    const toMinor = (raw: string): bigint => {
-        try {
-            return moneyToMinorUnits(raw, minorUnits);
-        } catch {
-            return 0n;
-        }
+    const openingMinor = new Map<string, bigint>();
+    const endingMinor = new Map<string, bigint>();
+    const filteredCounts = new Map<string, number>();
+
+    // Sort all entries ASC by entry_date, entry_number for deterministic opening & running balances
+    const sortedEntries = [...entries].sort(
+        (a, b) => a.entry_date.localeCompare(b.entry_date) || a.entry_number.localeCompare(b.entry_number),
+    );
+
+    const resolveParty = (
+        entry: JournalEntrySummary,
+        linePartyId?: string | null,
+        linePartyName?: string | null,
+        counterpartPartyId?: string | null,
+        counterpartPartyName?: string | null,
+    ): { id: string | null; name: string | null } => {
+        const id = linePartyId ?? entry.party_id ?? counterpartPartyId ?? null;
+        const name =
+            linePartyName ?? entry.party_name ?? counterpartPartyName ?? (id ? (partyMap.get(id) ?? null) : null);
+        return { id, name };
     };
 
-    const q = filters.q.trim().toLowerCase();
-    const filteredEntries = entries.filter((entry) => {
-        if (filters.dateFrom && entry.entry_date < filters.dateFrom) return false;
-        if (filters.dateTo && entry.entry_date > filters.dateTo) return false;
-        if (filters.types.length > 0 && !filters.types.includes(entry.transaction_type)) return false;
-        if (filters.statuses.length > 0 && !filters.statuses.includes(entry.status)) return false;
-        if (q) {
-            const hay =
-                `${entry.entry_number} ${entry.description} ${entry.party_name ?? ''} ${entry.reference ?? ''}`.toLowerCase();
-            if (!hay.includes(q)) return false;
-        }
-        return true;
-    });
-
-    for (const entry of filteredEntries) {
+    // Pass 1: compute exact 8-decimal posted opening balances (before dateFrom) and ending balances (<= dateTo)
+    for (const entry of sortedEntries) {
         const lines = entry.lines ?? [];
+        if (entry.party_id && entry.party_name) derivedPartyMap.set(entry.party_id, entry.party_name);
+        for (const l of lines) {
+            if (l.party_id && l.party_name) derivedPartyMap.set(l.party_id, l.party_name);
+            if (l.dimension_id && l.dimension_name) derivedDeptMap.set(l.dimension_id, l.dimension_name);
+        }
+
+        if (entry.status !== 'posted') continue;
+        const beforeFrom = Boolean(filters.dateFrom && entry.entry_date < filters.dateFrom);
+        const upToEnd = !filters.dateTo || entry.entry_date <= filters.dateTo;
+
         for (const line of lines) {
             const acc = accountMap.get(line.account_id);
             if (!acc) continue;
-            const debit = line.debit || '0.00';
-            const credit = line.credit || '0.00';
-            const normalCredit =
-                acc.account_type === 'liability' ||
-                acc.account_type === 'equity' ||
-                acc.account_type === 'revenue' ||
-                acc.account_type === 'other_income';
-            const delta = normalCredit ? toMinor(credit) - toMinor(debit) : toMinor(debit) - toMinor(credit);
-            balanceMinor.set(acc.id, (balanceMinor.get(acc.id) ?? 0n) + delta);
-            counts.set(acc.id, (counts.get(acc.id) ?? 0) + 1);
-            balances[acc.id] = {
-                balance: minorUnitsToMoney(balanceMinor.get(acc.id) ?? 0n, minorUnits),
-                transaction_count: counts.get(acc.id) ?? 0,
-            };
+            const d8 = parseScale8(line.debit);
+            const c8 = parseScale8(line.credit);
+            const delta = isNormalCreditAccount(acc.account_type) ? c8 - d8 : d8 - c8;
+            if (beforeFrom) {
+                openingMinor.set(acc.id, (openingMinor.get(acc.id) ?? 0n) + delta);
+            }
+            if (upToEnd) {
+                endingMinor.set(acc.id, (endingMinor.get(acc.id) ?? 0n) + delta);
+            }
+        }
+    }
 
-            const counterpart = lines.find((l) => l.account_id !== line.account_id);
+    const q = filters.q.trim().toLowerCase();
+    const minAmt8 = filters.amountMin.trim() ? parseScale8(filters.amountMin) : null;
+    const maxAmt8 = filters.amountMax.trim() ? parseScale8(filters.amountMax) : null;
+
+    // Pass 2: build per-(entry_id, account_id) aggregated rows in ASC order, accumulating running balance on posted rows
+    const runningByAccount = new Map<string, bigint>(openingMinor);
+    const groupRowsAsc = new Map<string, LedgerRowData[]>();
+
+    for (const entry of sortedEntries) {
+        if (filters.dateFrom && entry.entry_date < filters.dateFrom) continue;
+        if (filters.dateTo && entry.entry_date > filters.dateTo) continue;
+
+        const lines = entry.lines ?? [];
+
+        // Aggregate split lines on the same account within one journal so each (entry_id, account_id) has 1 unique row
+        const byAccount = new Map<
+            string,
+            {
+                debit8: bigint;
+                credit8: bigint;
+                firstLine: (typeof lines)[number];
+            }
+        >();
+        for (const line of lines) {
+            const acc = accountMap.get(line.account_id);
+            if (!acc) continue;
+            const cur = byAccount.get(acc.id);
+            const d8 = parseScale8(line.debit);
+            const c8 = parseScale8(line.credit);
+            if (cur) {
+                cur.debit8 += d8;
+                cur.credit8 += c8;
+            } else {
+                byAccount.set(acc.id, { debit8: d8, credit8: c8, firstLine: line });
+            }
+        }
+
+        // Advance running balance for posted entries before applying non-date filters
+        const postRunningSnapshot = new Map<string, bigint>();
+        if (entry.status === 'posted') {
+            for (const [accId, agg] of byAccount.entries()) {
+                const acc = accountMap.get(accId)!;
+                const delta = isNormalCreditAccount(acc.account_type)
+                    ? agg.credit8 - agg.debit8
+                    : agg.debit8 - agg.credit8;
+                const nextBal = (runningByAccount.get(accId) ?? 0n) + delta;
+                runningByAccount.set(accId, nextBal);
+                postRunningSnapshot.set(accId, nextBal);
+            }
+        }
+
+        // Apply entry-level filters
+        if (filters.types.length > 0 && !filters.types.includes(entry.transaction_type)) continue;
+        if (filters.statuses.length > 0 && !filters.statuses.includes(entry.status)) continue;
+        if (filters.sources.length > 0 && !filters.sources.includes('manual')) continue;
+        if (filters.matched.length > 0 && !filters.matched.includes('unmatched')) continue;
+
+        const entryTotal8 = parseScale8(entry.total_debit);
+        if (minAmt8 !== null && entryTotal8 < minAmt8) continue;
+        if (maxAmt8 !== null && entryTotal8 > maxAmt8) continue;
+
+        for (const [accId, agg] of byAccount.entries()) {
+            const acc = accountMap.get(accId)!;
+            const counterpart = lines.find((l) => l.account_id !== accId);
             const catAcc = counterpart ? accountMap.get(counterpart.account_id) : acc;
+            const resolvedParty = resolveParty(
+                entry,
+                agg.firstLine.party_id,
+                agg.firstLine.party_name,
+                counterpart?.party_id,
+                counterpart?.party_name,
+            );
+            const deptId = agg.firstLine.dimension_id ?? counterpart?.dimension_id ?? null;
+            const deptName = agg.firstLine.dimension_name ?? counterpart?.dimension_name ?? null;
 
+            if (filters.partyIds.length > 0 && (!resolvedParty.id || !filters.partyIds.includes(resolvedParty.id))) {
+                continue;
+            }
+            if (filters.departmentIds.length > 0 && (!deptId || !filters.departmentIds.includes(deptId))) {
+                continue;
+            }
+            if (filters.locationIds.length > 0) {
+                continue;
+            }
+            if (q) {
+                const lineText = lines
+                    .map((l) => {
+                        const la = accountMap.get(l.account_id);
+                        return `${l.description ?? ''} ${la?.name ?? ''} ${la?.account_number ?? ''} ${l.party_name ?? ''}`;
+                    })
+                    .join(' ');
+                const hay =
+                    `${entry.entry_number} ${entry.description} ${resolvedParty.name ?? ''} ${entry.reference ?? ''} ${lineText}`.toLowerCase();
+                if (!hay.includes(q)) continue;
+            }
+
+            const runBal = postRunningSnapshot.has(accId) ? formatScale8(postRunningSnapshot.get(accId)!) : null;
             const row: LedgerRowData = {
                 id: entry.id,
+                line_id: agg.firstLine.id ?? `${entry.id}:${accId}`,
                 entry_number: entry.entry_number,
                 reference: entry.reference ?? null,
                 entry_date: entry.entry_date,
@@ -130,50 +290,71 @@ function fallbackBuildFromEntries(
                 status: entry.status,
                 source: 'manual',
                 is_matched: false,
-                party_id: entry.party_id ?? null,
-                party_name: entry.party_name ?? null,
+                party_id: resolvedParty.id,
+                party_name: resolvedParty.name,
                 category_account_id: catAcc?.id ?? null,
                 category_name: catAcc?.name ?? null,
-                department_id: null,
-                department_name: null,
+                department_id: deptId,
+                department_name: deptName,
                 location_id: null,
                 location_name: null,
                 created_by_name: null,
+                created_by_initials: null,
                 line_count: lines.length,
-                account_debit: debit,
-                account_credit: credit,
-                running_balance: null,
+                debit: formatScale8(agg.debit8),
+                credit: formatScale8(agg.credit8),
+                running_balance: runBal,
                 currency_code: entry.currency_code || currency,
-                total_amount: entry.total_debit,
+                functional_total_debit: entry.total_debit,
             };
 
-            const list = groupRows.get(acc.id) ?? [];
+            const list = groupRowsAsc.get(accId) ?? [];
             list.push(row);
-            groupRows.set(acc.id, list);
+            groupRowsAsc.set(accId, list);
+            filteredCounts.set(accId, (filteredCounts.get(accId) ?? 0) + 1);
         }
     }
 
+    const accountBalances: Record<string, LedgerAccountBalance> = {};
+    for (const acc of accounts) {
+        accountBalances[acc.id] = {
+            balance: formatScale8(endingMinor.get(acc.id) ?? 0n),
+            count: filteredCounts.get(acc.id) ?? 0,
+        };
+    }
+
     const groups: LedgerAccountGroup[] = [];
-    for (const [accId, rList] of groupRows.entries()) {
+    for (const [accId, ascList] of groupRowsAsc.entries()) {
         const acc = accountMap.get(accId);
         if (!acc) continue;
-        const parent = acc.parent_id ? accountMap.get(acc.parent_id) : null;
+        const descList = [...ascList].reverse();
         groups.push({
             account_id: acc.id,
             account_number: acc.account_number ?? null,
             account_name: acc.name,
             account_type: acc.account_type,
-            parent_path: parent ? parent.name : null,
-            balance: balances[acc.id]?.balance ?? '0.00',
-            total_count: rList.length,
-            rows: rList,
+            account_subtype: acc.subtype ?? null,
+            parent_path: buildParentPath(acc, accountMap),
+            balance: accountBalances[acc.id]?.balance ?? '0.00',
+            transaction_count: descList.length,
+            transactions: descList,
             has_more: false,
         });
     }
     groups.sort((a, b) => (a.account_number ?? a.account_name).localeCompare(b.account_number ?? b.account_name));
 
-    const rows = selectedAccountId ? (groupRows.get(selectedAccountId) ?? []) : [];
-    return { rows, groups, accountBalances: balances };
+    const selectedAsc = selectedAccountId ? (groupRowsAsc.get(selectedAccountId) ?? []) : [];
+    const rows = [...selectedAsc].reverse();
+    const openingBalance = selectedAccountId ? formatScale8(openingMinor.get(selectedAccountId) ?? 0n) : null;
+
+    const derivedParties: FilterOption[] = Array.from(derivedPartyMap.entries())
+        .map(([id, label]) => ({ id, label }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+    const derivedDepartments: FilterOption[] = Array.from(derivedDeptMap.entries())
+        .map(([id, label]) => ({ id, label }))
+        .sort((a, b) => a.label.localeCompare(b.label));
+
+    return { rows, openingBalance, groups, accountBalances, derivedParties, derivedDepartments };
 }
 
 function LedgerWorkspace(props: LedgerIndexPageProps) {
@@ -183,9 +364,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const currency = workspace?.functional_currency ?? 'PHP';
     const role = workspace?.role;
 
-    const canCreate = props.can_create ?? canDraftJournals(role);
-    const canEdit = props.can_edit ?? canDraftJournals(role);
-    const canManageClose = props.can_manage_close ?? canClosePeriod(role);
+    const canCreate = props.can_draft ?? props.can_create ?? canDraftJournals(role);
+    const canEdit = props.can_draft ?? props.can_edit ?? canDraftJournals(role);
+    const canManageClose = props.can_close_period ?? props.can_manage_close ?? canClosePeriod(role);
     const closedThroughDate = props.closed_through_date ?? workspace?.closed_through ?? null;
 
     const accounts = props.accounts ?? [];
@@ -193,7 +374,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const departments = props.departments ?? [];
     const locations = props.locations ?? [];
 
-    // Initialize state from URL query params (falling back to server date_range or current month)
     const initialUrl = useMemo(() => {
         if (typeof window === 'undefined') return new URLSearchParams();
         return new URLSearchParams(window.location.search);
@@ -236,15 +416,14 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const [allCollapsed, setAllCollapsed] = useState(false);
     const [closeModalOpen, setCloseModalOpen] = useState(false);
     const [isMobile, setIsMobile] = useState(false);
-    const [extraGroupRows, setExtraGroupRows] = useState<Record<string, { rows: LedgerRowData[]; has_more: boolean }>>(
-        {},
-    );
+    const [extraGroupRows, setExtraGroupRows] = useState<
+        Record<string, { transactions: LedgerRowData[]; has_more: boolean }>
+    >({});
     const [loadingMoreAccountId, setLoadingMoreAccountId] = useState<string | null>(null);
 
     const searchInputRef = useRef<HTMLInputElement>(null);
     const isFirstMount = useRef(true);
 
-    // Responsive check for mobile card view
     useEffect(() => {
         if (typeof window === 'undefined') return;
         const mq = window.matchMedia('(max-width: 767px)');
@@ -254,7 +433,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         return () => mq.removeEventListener('change', update);
     }, []);
 
-    // Keyboard shortcuts: `/` focuses search, `n` creates new transaction
     useEffect(() => {
         const onKeyDown = (e: KeyboardEvent) => {
             const tag = (e.target as HTMLElement)?.tagName;
@@ -271,7 +449,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         return () => window.removeEventListener('keydown', onKeyDown);
     }, [canCreate, slug]);
 
-    // Restore URL state on browser back/forward
     useEffect(() => {
         if (typeof window === 'undefined') return;
         const onPopState = () => {
@@ -297,12 +474,10 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         return () => window.removeEventListener('popstate', onPopState);
     }, [defaultRange.from, defaultRange.to, canEdit]);
 
-    // Reset extra loaded group rows when server groups change
     useEffect(() => {
         setExtraGroupRows({});
     }, [props.groups]);
 
-    // Build URL query object and sync via Inertia partial reload
     const buildQueryParams = useCallback(() => {
         const q: Record<string, string> = {};
         if (selectedAccountId) q.account_id = selectedAccountId;
@@ -357,28 +532,34 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         return () => window.clearTimeout(timer);
     }, [slug, buildQueryParams]);
 
-    // Realtime updates
     const { hasPendingUpdate, lastEvent, dismissUpdate, refreshNow } = useWorkspaceRealtime({
         events: ['journal.posted', 'journal.voided', 'journal.amended', 'period.closed', 'period.reopened'],
     });
 
-    // Resolve server-provided Phase 1 props OR fallback from legacy `entries`
     const hasServerLedgerProps =
         props.groups !== undefined || props.rows !== undefined || props.account_balances !== undefined;
 
     const fallbackData = useMemo(() => {
         if (hasServerLedgerProps) return null;
-        return fallbackBuildFromEntries(props.entries ?? [], accounts, selectedAccountId, currency, {
+        return fallbackBuildFromEntries(props.entries ?? [], accounts, parties, selectedAccountId, currency, {
             dateFrom,
             dateTo,
             q: searchQuery,
             types: typeFilter,
             statuses: statusFilter,
+            sources: sourceFilter,
+            matched: matchedFilter,
+            amountMin,
+            amountMax,
+            partyIds: partyFilter,
+            departmentIds: departmentFilter,
+            locationIds: locationFilter,
         });
     }, [
         hasServerLedgerProps,
         props.entries,
         accounts,
+        parties,
         selectedAccountId,
         currency,
         dateFrom,
@@ -386,18 +567,29 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         searchQuery,
         typeFilter,
         statusFilter,
+        sourceFilter,
+        matchedFilter,
+        amountMin,
+        amountMax,
+        partyFilter,
+        departmentFilter,
+        locationFilter,
     ]);
 
     const accountBalances = props.account_balances ?? fallbackData?.accountBalances ?? {};
     const serverRows = props.rows ?? fallbackData?.rows ?? [];
+    const openingBalance = props.opening_balance ?? fallbackData?.openingBalance ?? null;
     const serverGroups = props.groups ?? fallbackData?.groups ?? [];
 
-    // Merge any Load More paginated rows per account group
     const mergedGroups = useMemo<LedgerAccountGroup[]>(() => {
         const base = serverGroups.map((g) => {
             const extra = extraGroupRows[g.account_id];
             if (!extra) return g;
-            return { ...g, rows: [...g.rows, ...extra.rows], has_more: extra.has_more };
+            return {
+                ...g,
+                transactions: [...g.transactions, ...extra.transactions],
+                has_more: extra.has_more,
+            };
         });
         if (checkedAccountIds.size > 0) {
             return base.filter((g) => checkedAccountIds.has(g.account_id));
@@ -408,7 +600,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const countsById = useMemo(() => {
         const out: Record<string, number> = {};
         for (const [id, info] of Object.entries(accountBalances)) {
-            out[id] = info.transaction_count;
+            out[id] = info.count;
         }
         return out;
     }, [accountBalances]);
@@ -416,13 +608,13 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
     const accountTree = useMemo(() => buildAccountTree(accounts, countsById), [accounts, countsById]);
 
     const allAccountsTotalCount = useMemo(
-        () => Object.values(accountBalances).reduce((sum, b) => sum + b.transaction_count, 0),
+        () => Object.values(accountBalances).reduce((sum, b) => sum + b.count, 0),
         [accountBalances],
     );
 
     const totalTransactionCount = useMemo(() => {
         if (selectedAccountId) return serverRows.length;
-        return mergedGroups.reduce((acc, g) => acc + g.total_count, 0);
+        return mergedGroups.reduce((acc, g) => acc + g.transaction_count, 0);
     }, [selectedAccountId, serverRows.length, mergedGroups]);
 
     const selectedAccount = useMemo(
@@ -430,10 +622,19 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         [accounts, selectedAccountId],
     );
 
-    const partyOptions: FilterOption[] = useMemo(() => parties.map((p) => ({ id: p.id, label: p.name })), [parties]);
+    const partyOptions: FilterOption[] = useMemo(
+        () =>
+            parties.length > 0
+                ? parties.map((p) => ({ id: p.id, label: p.name }))
+                : (fallbackData?.derivedParties ?? []),
+        [parties, fallbackData?.derivedParties],
+    );
     const departmentOptions: FilterOption[] = useMemo(
-        () => departments.map((d) => ({ id: d.id, label: d.name })),
-        [departments],
+        () =>
+            departments.length > 0
+                ? departments.map((d) => ({ id: d.id, label: d.name }))
+                : (fallbackData?.derivedDepartments ?? []),
+        [departments, fallbackData?.derivedDepartments],
     );
     const locationOptions: FilterOption[] = useMemo(
         () => locations.map((l) => ({ id: l.id, label: l.name })),
@@ -442,7 +643,11 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
     const filterChips = useMemo<FilterChip[]>(() => {
         const chips: FilterChip[] = [];
-        for (const t of typeFilter) chips.push({ id: `type:${t}`, label: `Type: ${t}`, group: 'type' });
+        for (const t of typeFilter) {
+            const label =
+                t === 'pay_in' ? 'Pay In' : t === 'pay_out' ? 'Pay Out' : t === 'transfer' ? 'Transfer' : 'Journal';
+            chips.push({ id: `type:${t}`, label: `Type: ${label}`, group: 'type' });
+        }
         for (const s of statusFilter) {
             const label = s === 'draft' ? 'Unsettled' : s === 'posted' ? 'Posted' : 'Voided';
             chips.push({ id: `status:${s}`, label: `Status: ${label}`, group: 'status' });
@@ -452,16 +657,16 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         if (amountMin) chips.push({ id: 'amount_min', label: `Min: ${amountMin}`, group: 'amount' });
         if (amountMax) chips.push({ id: 'amount_max', label: `Max: ${amountMax}`, group: 'amount' });
         for (const pid of partyFilter) {
-            const p = parties.find((x) => x.id === pid);
-            chips.push({ id: `party:${pid}`, label: `Party: ${p?.name ?? pid}`, group: 'party' });
+            const p = partyOptions.find((x) => x.id === pid);
+            chips.push({ id: `party:${pid}`, label: `Party: ${p?.label ?? pid}`, group: 'party' });
         }
         for (const did of departmentFilter) {
-            const d = departments.find((x) => x.id === did);
-            chips.push({ id: `dept:${did}`, label: `Dept: ${d?.name ?? did}`, group: 'department' });
+            const d = departmentOptions.find((x) => x.id === did);
+            chips.push({ id: `dept:${did}`, label: `Dept: ${d?.label ?? did}`, group: 'department' });
         }
         for (const lid of locationFilter) {
-            const l = locations.find((x) => x.id === lid);
-            chips.push({ id: `loc:${lid}`, label: `Loc: ${l?.name ?? lid}`, group: 'location' });
+            const l = locationOptions.find((x) => x.id === lid);
+            chips.push({ id: `loc:${lid}`, label: `Loc: ${l?.label ?? lid}`, group: 'location' });
         }
         if (checkedAccountIds.size > 0) {
             chips.push({
@@ -482,9 +687,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         departmentFilter,
         locationFilter,
         checkedAccountIds,
-        parties,
-        departments,
-        locations,
+        partyOptions,
+        departmentOptions,
+        locationOptions,
     ]);
 
     const hasActiveFilters = filterChips.length > 0 || searchQuery.trim().length > 0;
@@ -544,12 +749,15 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     { headers: { Accept: 'application/json' } },
                 );
                 if (!res.ok) return;
-                const data = (await res.json()) as { rows: LedgerRowData[]; has_more: boolean };
+                const data = (await res.json()) as { transactions: LedgerRowData[]; has_more: boolean };
                 setExtraGroupRows((prev) => {
-                    const existing = prev[accountId]?.rows ?? [];
+                    const existing = prev[accountId]?.transactions ?? [];
                     return {
                         ...prev,
-                        [accountId]: { rows: [...existing, ...(data.rows ?? [])], has_more: Boolean(data.has_more) },
+                        [accountId]: {
+                            transactions: [...existing, ...(data.transactions ?? [])],
+                            has_more: Boolean(data.has_more),
+                        },
                     };
                 });
             } finally {
@@ -582,7 +790,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
             <Head title="Ledger" />
 
             <div className="flex h-[calc(100vh-1rem)] flex-col overflow-hidden rounded-lg border border-slate-200 bg-white shadow-xs dark:border-slate-700 dark:bg-slate-900">
-                {/* Green-gradient Ledger Header */}
                 <LedgerHeader
                     mode={pageMode}
                     onModeChange={setPageMode}
@@ -593,7 +800,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     onTogglePanel={handleTogglePanel}
                 />
 
-                {/* Period Navigator (SmartDateFilter + Month/Quarter/Year tabs + Close + Add Transaction) */}
                 <DateRangeNavigator
                     dateFrom={dateFrom}
                     dateTo={dateTo}
@@ -640,7 +846,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
                 {/* 3-Panel Body: COA Sidebar + Ledger Main Panel */}
                 <div className="relative flex min-h-0 flex-1 overflow-hidden">
-                    {/* Desktop COA Sidebar (240px collapsible) */}
                     {panelOpen && (
                         <div className="hidden w-60 shrink-0 md:block">
                             <AccountSidebar
@@ -656,7 +861,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                         </div>
                     )}
 
-                    {/* Mobile COA Drawer */}
                     {mobileDrawerOpen && (
                         <div className="fixed inset-0 z-50 flex md:hidden">
                             <div className="fixed inset-0 bg-slate-900/40" onClick={() => setMobileDrawerOpen(false)} />
@@ -683,14 +887,13 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                         }}
                                         checkedAccountIds={checkedAccountIds}
                                         onToggleCheckAccount={handleToggleCheckAccount}
-                                        totalCount={totalTransactionCount}
+                                        totalCount={allAccountsTotalCount}
                                     />
                                 </div>
                             </div>
                         </div>
                     )}
 
-                    {/* Main Ledger Panel */}
                     <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
                         <LedgerSearchBar
                             transactionCount={totalTransactionCount}
@@ -707,7 +910,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                             onClearAll={handleClearAllFilters}
                         />
 
-                        {/* Scrollable List Area */}
                         <div className="min-h-0 flex-1 overflow-y-auto">
                             {selectedAccountId === null ? (
                                 <AccountGroupedList
@@ -724,6 +926,17 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                             ) : (
                                 <div className="overflow-x-auto">
                                     {!isMobile && <LedgerColumnHeader showBalance />}
+                                    {openingBalance !== null && (
+                                        <div
+                                            data-testid="opening-balance-row"
+                                            className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-4 py-2 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400"
+                                        >
+                                            <span className="font-medium">Opening Balance (before {dateFrom})</span>
+                                            <span className="tabular-figures font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                                {formatMoney(openingBalance, currency)}
+                                            </span>
+                                        </div>
+                                    )}
                                     {serverRows.length === 0 ? (
                                         <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
                                             <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
@@ -740,7 +953,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                                     ) : (
                                         serverRows.map((row) => (
                                             <LedgerRow
-                                                key={row.id}
+                                                key={row.line_id ?? `${selectedAccountId}-${row.id}`}
                                                 row={row}
                                                 currency={currency}
                                                 isSelected={selectedRowId === row.id}
@@ -754,16 +967,13 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                             )}
                         </div>
 
-                        {/* Single-account bottom summary card */}
                         {selectedAccount && (
                             <AccountSummaryCard
                                 accountName={selectedAccount.name}
                                 accountNumber={selectedAccount.account_number}
                                 accountType={selectedAccount.account_type}
                                 balance={accountBalances[selectedAccount.id]?.balance ?? '0.00'}
-                                transactionCount={
-                                    accountBalances[selectedAccount.id]?.transaction_count ?? serverRows.length
-                                }
+                                transactionCount={accountBalances[selectedAccount.id]?.count ?? serverRows.length}
                                 currency={currency}
                             />
                         )}
@@ -771,7 +981,6 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 </div>
             </div>
 
-            {/* Slide-in Filters Drawer */}
             <LedgerFilters
                 isOpen={filtersOpen}
                 onClose={() => setFiltersOpen(false)}
@@ -799,8 +1008,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 onClearAll={handleClearAllFilters}
             />
 
-            {/* Period Close Modal */}
-            {canPostJournals(role) && slug && (
+            {canManageClose && slug && (
                 <ManageCloseModal open={closeModalOpen} onClose={() => setCloseModalOpen(false)} />
             )}
         </>
