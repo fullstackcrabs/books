@@ -61,6 +61,12 @@ pub struct StatementPageImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct StatementPageVersion {
+    pub page_index: i32,
+    pub version: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct StatementDocumentRecord {
     pub id: Uuid,
     pub filename: String,
@@ -1183,13 +1189,18 @@ impl ReconciliationService {
         Ok(())
     }
 
-    pub async fn list_statement_page_indices(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<Vec<i32>> {
+    pub async fn list_statement_pages(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<Vec<StatementPageVersion>> {
         #[derive(db::FromRow)]
-        struct PageRow {
+        struct PageVersionRow {
             page_index: i32,
+            version: String,
         }
-        let rows: Vec<PageRow> = db::query!(
-            "SELECT page_index
+        let rows: Vec<PageVersionRow> = db::query!(
+            "SELECT page_index,
+                    id::text || '-' || (EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint::text AS version
              FROM reconciliation_statement_pages
              WHERE workspace_id = {workspace_id}
                AND reconciliation_id = {reconciliation_id}
@@ -1197,7 +1208,21 @@ impl ReconciliationService {
         )
         .select_as()
         .await?;
-        Ok(rows.into_iter().map(|r| r.page_index).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| StatementPageVersion {
+                page_index: r.page_index,
+                version: r.version,
+            })
+            .collect())
+    }
+
+    pub async fn list_statement_page_indices(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<Vec<i32>> {
+        Ok(Self::list_statement_pages(workspace_id, reconciliation_id)
+            .await?
+            .into_iter()
+            .map(|p| p.page_index)
+            .collect())
     }
 
     pub async fn get_statement_page(
@@ -1227,17 +1252,26 @@ impl ReconciliationService {
         }))
     }
 
-    pub async fn has_statement_document(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<bool> {
-        let count: i64 = db::query!(
-            "SELECT COUNT(*)::bigint
+    pub async fn statement_document_version(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+    ) -> laravel::Result<Option<String>> {
+        let version: Option<String> = db::query!(
+            "SELECT id::text || '-' || (EXTRACT(EPOCH FROM updated_at) * 1000000)::bigint::text
              FROM reconciliation_statement_documents
              WHERE workspace_id = {workspace_id}
-               AND reconciliation_id = {reconciliation_id}"
+               AND reconciliation_id = {reconciliation_id}
+             LIMIT 1"
         )
         .scalar()
-        .await?
-        .unwrap_or(0);
-        Ok(count > 0)
+        .await?;
+        Ok(version)
+    }
+
+    pub async fn has_statement_document(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Result<bool> {
+        Ok(Self::statement_document_version(workspace_id, reconciliation_id)
+            .await?
+            .is_some())
     }
 
     pub async fn get_statement_document(

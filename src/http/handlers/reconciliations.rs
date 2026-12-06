@@ -476,8 +476,8 @@ pub async fn show(
             .await?
         };
 
-        let page_indices = ReconciliationService::list_statement_page_indices(ws_id, id).await?;
-        let has_statement_doc = ReconciliationService::has_statement_document(ws_id, id).await?;
+        let pages = ReconciliationService::list_statement_pages(ws_id, id).await?;
+        let statement_doc_version = ReconciliationService::statement_document_version(ws_id, id).await?;
         let comments = ReconciliationService::list_comments(ws_id, id).await?;
 
         Ok((
@@ -485,24 +485,31 @@ pub async fn show(
             fa,
             normal_balance,
             ledger_rows,
-            page_indices,
-            has_statement_doc,
+            pages,
+            statement_doc_version,
             comments,
         ))
     })
     .await;
 
-    let (detail, fa, normal_balance, ledger_rows, page_indices, has_statement_doc, comments) = map_domain_err(res)?;
+    let (detail, fa, normal_balance, ledger_rows, pages, statement_doc_version, comments) = map_domain_err(res)?;
     let use_foreign = fa.currency_code != ws_currency;
     let ws_slug = &current.workspace.slug;
-    let statement_page_image_urls: Vec<String> = page_indices
+    let statement_page_image_urls: Vec<String> = pages
         .iter()
-        .map(|p| format!("/w/{ws_slug}/reconciliations/{id}/statement-pages/{p}"))
+        .map(|p| {
+            format!(
+                "/w/{ws_slug}/reconciliations/{id}/statement-pages/{}?v={}",
+                p.page_index, p.version
+            )
+        })
         .collect();
     let statement_preview_image_url = statement_page_image_urls.first().cloned();
     let statement_page_count = statement_page_image_urls.len();
-    let statement_document_url = (has_statement_doc || !statement_page_image_urls.is_empty())
-        .then(|| format!("/w/{ws_slug}/reconciliations/{id}/statement-document"));
+    let statement_document_url = statement_doc_version
+        .as_deref()
+        .or_else(|| pages.first().map(|p| p.version.as_str()))
+        .map(|v| format!("/w/{ws_slug}/reconciliations/{id}/statement-document?v={v}"));
     let statement_line_bounding_boxes: Vec<Value> = detail
         .statement_lines
         .iter()
@@ -1024,7 +1031,7 @@ pub async fn upload_statement_document(
     let role = current.role;
 
     let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
-        ReconciliationService::upsert_statement_document(
+        let meta = ReconciliationService::upsert_statement_document(
             ws_id,
             actor_id,
             id,
@@ -1033,22 +1040,34 @@ pub async fn upload_statement_document(
             bytes,
             rendered_pages,
         )
-        .await
+        .await?;
+        let pages = ReconciliationService::list_statement_pages(ws_id, id).await?;
+        let doc_version = ReconciliationService::statement_document_version(ws_id, id).await?;
+        Ok((meta, pages, doc_version))
     })
     .await;
 
-    let meta = map_domain_err(res)?;
+    let (meta, pages, doc_version) = map_domain_err(res)?;
 
     if request.headers().contains_key("x-inertia") {
         let location = format!("/w/{ws_slug}/reconciliations/{id}");
         return Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response());
     }
 
-    let page_urls: Vec<String> = (0..meta.page_count)
-        .map(|p| format!("/w/{ws_slug}/reconciliations/{id}/statement-pages/{p}"))
+    let page_urls: Vec<String> = pages
+        .iter()
+        .map(|p| {
+            format!(
+                "/w/{ws_slug}/reconciliations/{id}/statement-pages/{}?v={}",
+                p.page_index, p.version
+            )
+        })
         .collect();
     let preview_url = page_urls.first().cloned();
-    let doc_url = format!("/w/{ws_slug}/reconciliations/{id}/statement-document");
+    let doc_url = match doc_version {
+        Some(v) => format!("/w/{ws_slug}/reconciliations/{id}/statement-document?v={v}"),
+        None => format!("/w/{ws_slug}/reconciliations/{id}/statement-document"),
+    };
 
     Ok(Json(json!({
         "document": meta,

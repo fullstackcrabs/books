@@ -167,9 +167,43 @@ async fn statement_upload_replace_remove_and_rbac_work(app: Application) {
     assert_eq!(resp.status(), 200, "body: {}", resp.text());
     let body: Value = resp.json();
     assert_eq!(body["statement_page_count"], 1);
-    assert_eq!(
-        body["statement_preview_image_url"],
-        format!("/w/{slug}/reconciliations/{rec_id}/statement-pages/0")
+    let first_preview_url = body["statement_preview_image_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        first_preview_url.starts_with(&format!("/w/{slug}/reconciliations/{rec_id}/statement-pages/0?v=")),
+        "expected versioned preview URL, got: {first_preview_url}"
+    );
+    let first_doc_url = body["statement_document_url"].as_str().unwrap_or_default().to_string();
+    assert!(
+        first_doc_url.starts_with(&format!("/w/{slug}/reconciliations/{rec_id}/statement-document?v=")),
+        "expected versioned document URL, got: {first_doc_url}"
+    );
+
+    // Replacing with another image produces a new cache-busting version URL
+    let replace_resp = app
+        .post(format!("/w/{slug}/reconciliations/{rec_id}/statement-document"))
+        .acting_as(&accountant)
+        .json(json!({
+            "filename": "nov-statement-v2.png",
+            "content_type": "image/png",
+            "data_base64": png_b64,
+        }))
+        .await;
+    assert_eq!(replace_resp.status(), 200, "body: {}", replace_resp.text());
+    let replace_body: Value = replace_resp.json();
+    let second_preview_url = replace_body["statement_preview_image_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        second_preview_url.starts_with(&format!("/w/{slug}/reconciliations/{rec_id}/statement-pages/0?v=")),
+        "expected versioned replacement preview URL, got: {second_preview_url}"
+    );
+    assert_ne!(
+        first_preview_url, second_preview_url,
+        "replacing statement document must bust browser image cache with a new version query param"
     );
 
     // Page 0 serves with strict security headers
