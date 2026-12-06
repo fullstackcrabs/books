@@ -1,6 +1,7 @@
 use laravel::auth::{Auth, Authorizable};
 use laravel::db::{self, Json as DbJson};
 use laravel::http::{Json, Request};
+use laravel::rate_limit::{self, Limit};
 use laravel::str::Uuid;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +33,14 @@ impl AiAdmin {
             user_id: user.id as i64,
             role: current.role,
         })
+    }
+
+    /// Connection tests and verifications call the provider on the workspace's key, so they are
+    /// throttled per user and per workspace even when no monthly cap is set.
+    pub async fn throttle_provider_calls(&self) -> laravel::Result<()> {
+        rate_limit::attempt(&format!("ai-checks:user:{}", self.user_id), Limit::per_minute(10)).await??;
+        rate_limit::attempt(&format!("ai-checks:workspace:{}", self.ws_id), Limit::per_hour(60)).await??;
+        Ok(())
     }
 
     pub async fn run<T, F, Fut>(self, f: F) -> laravel::Result<T>

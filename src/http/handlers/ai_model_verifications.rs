@@ -8,7 +8,7 @@ use laravel::str;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ai::providers::{self, ProviderTarget};
+use crate::ai::providers::{self, ProviderReply, ProviderTarget};
 use crate::ai::{AiError, AiRequest, parse_json as parse_reply, usage};
 use crate::http::handlers::ai_connections::{AiResourceParam, find_connection};
 use crate::http::handlers::ai_models::find_model;
@@ -171,6 +171,7 @@ pub async fn store(
     request: Request,
 ) -> laravel::Result<Json<Value>> {
     let admin = AiAdmin::from_request(&auth, &request).await?;
+    admin.throttle_provider_calls().await?;
     let payload: VerifyPayload = parse_json(&request)?;
     let Some(capability) = AiCapability::parse(&payload.capability) else {
         laravel::abort!(422, "Unknown capability.");
@@ -193,8 +194,24 @@ pub async fn store(
         laravel::abort!(422, "Unknown provider kind.");
     };
 
+    let task = format!("verify_{capability}");
+    let invocation = |error, reply: Option<&ProviderReply>, latency_ms| usage::Invocation {
+        workspace_id: ws_id,
+        user_id: Some(admin.user_id),
+        task: &task,
+        capability: capability.as_str(),
+        connection_id: Some(connection.id),
+        model_id: Some(model.id),
+        error,
+        tokens_in: reply.and_then(|r| r.tokens_in),
+        tokens_out: reply.and_then(|r| r.tokens_out),
+        latency_ms,
+    };
     let outcome: Result<bool, AiError> = match usage::ensure_within_budget(ws_id).await? {
-        Err(error) => Err(error),
+        Err(error) => {
+            usage::record(invocation(Some(&error), None, 0)).await?;
+            Err(error)
+        }
         Ok(()) => {
             let api_key = connection.api_key()?;
             let base_url = connection
@@ -211,37 +228,33 @@ pub async fn store(
             };
             let started = Instant::now();
             let reply = providers::complete(&target, &check.request).await;
-            let task = format!("verify_{capability}");
-            usage::record(usage::Invocation {
-                workspace_id: ws_id,
-                user_id: Some(admin.user_id),
-                task: &task,
-                capability: capability.as_str(),
-                connection_id: Some(connection.id),
-                model_id: Some(model.id),
-                error: reply.as_ref().err(),
-                tokens_in: reply.as_ref().ok().and_then(|r| r.tokens_in),
-                tokens_out: reply.as_ref().ok().and_then(|r| r.tokens_out),
-                latency_ms: i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX),
-            })
-            .await?;
+            let latency = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+            usage::record(invocation(reply.as_ref().err(), reply.as_ref().ok(), latency)).await?;
             reply.map(|reply| (check.passes)(&reply.text))
         }
     };
 
     let passed = matches!(outcome, Ok(true));
-    let ran = !matches!(outcome, Err(AiError::Budget));
+    // Only a check the model answered, or plainly could not handle, changes its badge; budget
+    // refusals and transient provider failures leave the earlier result standing.
+    let settled = matches!(outcome, Ok(_) | Err(AiError::SchemaInvalid | AiError::Unsupported));
+    let checked_base_url = connection.base_url.clone();
     let name = capability.as_str().to_string();
     let mut payload = admin
         .run(async move || {
-            if ran {
+            if settled {
                 db::query!(
                     "UPDATE ai_models
                      SET verified_capabilities = CASE WHEN {passed}
                              THEN (verified_capabilities - {name}::text) || jsonb_build_array({name}::text)
                              ELSE verified_capabilities - {name}::text END,
                          updated_at = now()
-                     WHERE workspace_id = {ws_id} AND id = {id}"
+                     WHERE workspace_id = {ws_id} AND id = {id}
+                       AND EXISTS (
+                           SELECT 1 FROM ai_connections c
+                           WHERE c.id = ai_models.connection_id
+                             AND c.base_url IS NOT DISTINCT FROM {checked_base_url}::text
+                       )"
                 )
                 .update()
                 .await?;

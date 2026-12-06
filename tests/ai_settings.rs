@@ -282,9 +282,23 @@ async fn budget_refusal_keeps_badges_and_disabled_models_leave_chains(app: Appli
         .json(json!({ "capability": "vision" }))
         .await
         .assert_status(200);
+    let _http = client::fake()
+        .with("api.openai.com/v1/chat/completions", client::failed_connection())
+        .prevent_stray_requests();
+    let resp = app
+        .post(&verify)
+        .acting_as(&owner)
+        .json(json!({ "capability": "vision" }))
+        .await;
+    resp.assert_status(200);
+    assert_eq!(resp.json()["verification"]["error"], "unreachable");
+    let models = resp.json()["models"].as_array().unwrap().clone();
+    let badges = models.iter().find(|m| m["id"] == primary.as_str()).unwrap();
+    assert_eq!(badges["verified_capabilities"], json!(["vision"]));
+
     app.patch("/w/ai-chain/ai")
         .acting_as(&owner)
-        .json(json!({ "monthly_request_cap": 1 }))
+        .json(json!({ "monthly_request_cap": 2 }))
         .await
         .assert_status(200);
     let resp = app
@@ -297,6 +311,14 @@ async fn budget_refusal_keeps_badges_and_disabled_models_leave_chains(app: Appli
     let models = resp.json()["models"].as_array().unwrap().clone();
     let badges = models.iter().find(|m| m["id"] == primary.as_str()).unwrap();
     assert_eq!(badges["verified_capabilities"], json!(["vision"]));
+    let rejected: i64 = with_admin_context(async move || {
+        db::query!("SELECT COUNT(*)::bigint FROM ai_invocations WHERE status = 'rejected' AND task = 'verify_vision'")
+            .select_one_as()
+            .await
+            .map(Option::unwrap_or_default)
+    })
+    .await?;
+    assert_eq!(rejected, 1);
 
     app.put("/w/ai-chain/ai/defaults/vision")
         .acting_as(&owner)
@@ -315,6 +337,25 @@ async fn budget_refusal_keeps_badges_and_disabled_models_leave_chains(app: Appli
         .json(json!({ "model_ids": [fallback] }))
         .await
         .assert_status(200);
+    Ok(())
+}
+
+#[laravel::test]
+async fn connection_tests_are_throttled_per_user(app: Application) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@ai-throttle.test").await?;
+    create_workspace(&app, &owner, "ai-throttle").await;
+    let connection_id = add_openai(&app, &owner, "ai-throttle").await;
+    let _http = client::fake()
+        .with(
+            "api.openai.com/v1/models",
+            json!({ "data": [{ "id": "gpt-4.1-mini" }] }),
+        )
+        .prevent_stray_requests();
+    let url = format!("/w/ai-throttle/ai/connections/{connection_id}/test");
+    for _ in 0..10 {
+        app.post(&url).acting_as(&owner).await.assert_status(200);
+    }
+    app.post(&url).acting_as(&owner).await.assert_status(429);
     Ok(())
 }
 
