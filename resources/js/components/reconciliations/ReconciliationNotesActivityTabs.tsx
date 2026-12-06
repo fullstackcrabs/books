@@ -17,7 +17,15 @@ interface NotesTabProps {
     onDeleteComment?: (commentId: string) => Promise<void>;
 }
 
-const noteDraftCache = new Map<string, { body: string; lineId: string }>();
+const noteDraftCache = new Map<string, { userId: string; body: string; lineId: string }>();
+
+function purgeOtherUsersDrafts(activeUserId: string) {
+    for (const [key, entry] of noteDraftCache.entries()) {
+        if (entry.userId !== activeUserId) {
+            noteDraftCache.delete(key);
+        }
+    }
+}
 
 export function ReconciliationNotesTab({
     reconciliation,
@@ -32,35 +40,52 @@ export function ReconciliationNotesTab({
     onAddComment,
     onDeleteComment,
 }: NotesTabProps) {
-    const [commentBody, setCommentBodyState] = useState(() => noteDraftCache.get(reconciliation.id)?.body ?? '');
-    const [commentLineId, setCommentLineIdState] = useState(() => noteDraftCache.get(reconciliation.id)?.lineId ?? '');
-
-    const setCommentBody = (next: string) => {
-        setCommentBodyState(next);
-        const prev = noteDraftCache.get(reconciliation.id) ?? { body: '', lineId: '' };
-        noteDraftCache.set(reconciliation.id, { ...prev, body: next });
-    };
-
-    const setCommentLineId = (next: string) => {
-        setCommentLineIdState(next);
-        const prev = noteDraftCache.get(reconciliation.id) ?? { body: '', lineId: '' };
-        noteDraftCache.set(reconciliation.id, { ...prev, lineId: next });
-    };
+    const activeUserKey = currentUserId !== null ? String(currentUserId) : '';
+    const cacheKey = activeUserKey ? `${activeUserKey}:${reconciliation.id}` : '';
 
     const statementLineMap = useMemo(
         () => new Map(reconciliation.statement_lines.map((l) => [l.id, l])),
         [reconciliation.statement_lines],
     );
 
+    const [commentBody, setCommentBodyState] = useState(() => {
+        if (!cacheKey) return '';
+        purgeOtherUsersDrafts(activeUserKey);
+        return noteDraftCache.get(cacheKey)?.body ?? '';
+    });
+    const [commentLineId, setCommentLineIdState] = useState(() => {
+        if (!cacheKey) return '';
+        const cached = noteDraftCache.get(cacheKey)?.lineId ?? '';
+        return cached && statementLineMap.has(cached) ? cached : '';
+    });
+
+    const effectiveLineId = commentLineId && statementLineMap.has(commentLineId) ? commentLineId : '';
+
+    const setCommentBody = (next: string) => {
+        setCommentBodyState(next);
+        if (!cacheKey) return;
+        purgeOtherUsersDrafts(activeUserKey);
+        const prev = noteDraftCache.get(cacheKey) ?? { userId: activeUserKey, body: '', lineId: '' };
+        noteDraftCache.set(cacheKey, { ...prev, userId: activeUserKey, body: next });
+    };
+
+    const setCommentLineId = (next: string) => {
+        setCommentLineIdState(next);
+        if (!cacheKey) return;
+        purgeOtherUsersDrafts(activeUserKey);
+        const prev = noteDraftCache.get(cacheKey) ?? { userId: activeUserKey, body: '', lineId: '' };
+        noteDraftCache.set(cacheKey, { ...prev, userId: activeUserKey, lineId: next });
+    };
+
     const handleSubmitComment = async (e: FormEvent) => {
         e.preventDefault();
         const trimmed = commentBody.trim();
         if (!trimmed || !onAddComment) return;
-        const ok = await onAddComment(trimmed, commentLineId || null);
+        const ok = await onAddComment(trimmed, effectiveLineId || null);
         if (ok) {
             setCommentBodyState('');
             setCommentLineIdState('');
-            noteDraftCache.delete(reconciliation.id);
+            if (cacheKey) noteDraftCache.delete(cacheKey);
         }
     };
 
@@ -146,7 +171,7 @@ export function ReconciliationNotesTab({
                     />
                     {reconciliation.statement_lines.length > 0 && (
                         <select
-                            value={commentLineId}
+                            value={effectiveLineId}
                             onChange={(e) => setCommentLineId(e.target.value)}
                             aria-label="Link note to statement line"
                             className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] text-slate-700 focus:border-[#1E7E5F] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
