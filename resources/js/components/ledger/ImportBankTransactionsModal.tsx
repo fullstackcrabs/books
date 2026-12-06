@@ -730,7 +730,13 @@ export default function ImportBankTransactionsModal({
                                                         setEditableRows((prev) =>
                                                             prev.map((item) =>
                                                                 item.row === r.row
-                                                                    ? { ...item, date: e.target.value }
+                                                                    ? {
+                                                                          ...item,
+                                                                          date: e.target.value,
+                                                                          valid: false,
+                                                                          selected: false,
+                                                                          errors: ['Modified — click Re-validate'],
+                                                                      }
                                                                     : item,
                                                             ),
                                                         )
@@ -746,7 +752,13 @@ export default function ImportBankTransactionsModal({
                                                         setEditableRows((prev) =>
                                                             prev.map((item) =>
                                                                 item.row === r.row
-                                                                    ? { ...item, amount: e.target.value }
+                                                                    ? {
+                                                                          ...item,
+                                                                          amount: e.target.value,
+                                                                          valid: false,
+                                                                          selected: false,
+                                                                          errors: ['Modified — click Re-validate'],
+                                                                      }
                                                                     : item,
                                                             ),
                                                         )
@@ -762,7 +774,13 @@ export default function ImportBankTransactionsModal({
                                                         setEditableRows((prev) =>
                                                             prev.map((item) =>
                                                                 item.row === r.row
-                                                                    ? { ...item, description: e.target.value }
+                                                                    ? {
+                                                                          ...item,
+                                                                          description: e.target.value,
+                                                                          valid: false,
+                                                                          selected: false,
+                                                                          errors: ['Modified — click Re-validate'],
+                                                                      }
                                                                     : item,
                                                             ),
                                                         )

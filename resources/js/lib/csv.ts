@@ -25,7 +25,8 @@ export function parseCsv(rawContent: string): ParsedCsv {
             } else {
                 currentField += ch;
             }
-        } else if (ch === '"') {
+        } else if (ch === '"' && currentField.trim().length === 0) {
+            currentField = '';
             inQuotes = true;
         } else if (ch === ',') {
             currentRow.push(currentField.trim());
@@ -59,7 +60,13 @@ export function parseCsv(rawContent: string): ParsedCsv {
 
     if (records.length === 0) return { headers: [], rows: [] };
 
-    const headers = records[0];
+    const seenCounts = new Map<string, number>();
+    const headers = records[0].map((raw, idx) => {
+        const base = raw.trim() || `Column ${idx + 1}`;
+        const count = (seenCounts.get(base) ?? 0) + 1;
+        seenCounts.set(base, count);
+        return count === 1 ? base : `${base} (${count})`;
+    });
     const rows: Record<string, string>[] = [];
     for (let r = 1; r < records.length; r++) {
         const vals = records[r];
