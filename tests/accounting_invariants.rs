@@ -204,14 +204,22 @@ async fn coa_preset_and_demo_seeder_are_idempotent_and_category_resolver_is_stri
     assert_eq!(rec_json.status(), 200);
     let body = rec_json.json();
     assert_eq!(body["statement_page_count"], 2);
-    assert_eq!(
-        body["statement_preview_image_url"],
-        format!("/w/manila-trading/reconciliations/{rec_id}/statement-pages/0")
+    assert!(
+        body["statement_preview_image_url"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&format!(
+                "/w/manila-trading/reconciliations/{rec_id}/statement-pages/0?v="
+            ))
     );
     assert_eq!(body["statement_page_image_urls"].as_array().map(Vec::len), Some(2));
-    assert_eq!(
-        body["statement_document_url"],
-        format!("/w/manila-trading/reconciliations/{rec_id}/statement-document")
+    assert!(
+        body["statement_document_url"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&format!(
+                "/w/manila-trading/reconciliations/{rec_id}/statement-document?v="
+            ))
     );
     assert_eq!(body["statement_line_bounding_boxes"].as_array().map(Vec::len), Some(5));
 
