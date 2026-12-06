@@ -131,17 +131,21 @@ export function AppSidebar() {
 
     const renderNavContent = () => (
         <div className="flex h-full flex-col bg-white dark:bg-slate-950">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 px-3 py-3 dark:border-slate-800/80">
-                <div className="flex min-w-0 items-center gap-2">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#2a9d8f] to-[#22c55e] text-white shadow-xs">
-                        <BookOpen className="h-4 w-4" />
-                    </div>
-                    {!effectiveCollapsed && (
+            <div
+                className={`flex items-center border-b border-slate-200/80 px-3 py-3 dark:border-slate-800/80 ${
+                    effectiveCollapsed ? 'justify-center' : 'justify-between gap-2'
+                }`}
+            >
+                {!effectiveCollapsed && (
+                    <div className="flex min-w-0 items-center gap-2">
+                        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-[#2a9d8f] to-[#22c55e] text-white shadow-xs">
+                            <BookOpen className="h-4 w-4" />
+                        </div>
                         <span className="truncate text-sm font-bold tracking-tight text-slate-900 dark:text-white">
                             Books
                         </span>
-                    )}
-                </div>
+                    </div>
+                )}
                 {isCompactNav ? (
                     <button
                         type="button"
@@ -155,10 +159,13 @@ export function AppSidebar() {
                     <button
                         type="button"
                         onClick={toggle}
+                        title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                         aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                        className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        className={`flex shrink-0 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200 ${
+                            effectiveCollapsed ? 'h-9 w-9' : 'h-8 w-8'
+                        }`}
                     >
-                        {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+                        {collapsed ? <ChevronRight className="h-5 w-5" /> : <ChevronLeft className="h-4 w-4" />}
                     </button>
                 )}
             </div>
