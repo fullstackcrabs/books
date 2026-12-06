@@ -55,11 +55,11 @@ export function ReconciliationNotesTab({
     });
     const [commentLineId, setCommentLineIdState] = useState(() => {
         if (!cacheKey) return '';
-        const cached = noteDraftCache.get(cacheKey)?.lineId ?? '';
-        return cached && statementLineMap.has(cached) ? cached : '';
+        return noteDraftCache.get(cacheKey)?.lineId ?? '';
     });
 
-    const effectiveLineId = commentLineId && statementLineMap.has(commentLineId) ? commentLineId : '';
+    const hasRemovedLinkedLine = Boolean(commentLineId && !statementLineMap.has(commentLineId));
+    const effectiveLineId = hasRemovedLinkedLine ? '' : commentLineId;
 
     const setCommentBody = (next: string) => {
         setCommentBodyState(next);
@@ -80,7 +80,7 @@ export function ReconciliationNotesTab({
     const handleSubmitComment = async (e: FormEvent) => {
         e.preventDefault();
         const trimmed = commentBody.trim();
-        if (!trimmed || !onAddComment) return;
+        if (!trimmed || !onAddComment || hasRemovedLinkedLine) return;
         const ok = await onAddComment(trimmed, effectiveLineId || null);
         if (ok) {
             setCommentBodyState('');
@@ -169,13 +169,30 @@ export function ReconciliationNotesTab({
                         placeholder="Add a reconciliation note…"
                         className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#1E7E5F] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                     />
+                    {hasRemovedLinkedLine && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
+                            <span>Linked statement line was removed.</span>
+                            <button
+                                type="button"
+                                onClick={() => setCommentLineId('')}
+                                className="cursor-pointer font-semibold underline hover:no-underline"
+                            >
+                                Switch to general note
+                            </button>
+                        </div>
+                    )}
                     {reconciliation.statement_lines.length > 0 && (
                         <select
-                            value={effectiveLineId}
+                            value={hasRemovedLinkedLine ? '__removed__' : effectiveLineId}
                             onChange={(e) => setCommentLineId(e.target.value)}
                             aria-label="Link note to statement line"
                             className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[11px] text-slate-700 focus:border-[#1E7E5F] focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                         >
+                            {hasRemovedLinkedLine && (
+                                <option value="__removed__" disabled>
+                                    Choose another line or switch to general note…
+                                </option>
+                            )}
                             <option value="">General note (no line linked)</option>
                             {reconciliation.statement_lines.map((line) => (
                                 <option key={line.id} value={line.id}>
@@ -186,7 +203,7 @@ export function ReconciliationNotesTab({
                     )}
                     <button
                         type="submit"
-                        disabled={isBusy || !commentBody.trim()}
+                        disabled={isBusy || !commentBody.trim() || hasRemovedLinkedLine}
                         className="inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#1E7E5F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#17654c] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                         <Send className="h-3 w-3" />
