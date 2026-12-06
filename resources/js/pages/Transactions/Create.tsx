@@ -60,7 +60,8 @@ export default function TransactionsCreate({
     initialTab = 'journal',
     initialLines,
 }: TransactionsCreateProps) {
-    const { workspace } = usePage<SharedProps>().props;
+    const page = usePage<SharedProps>();
+    const { workspace } = page.props;
     const { showToast } = useToast();
 
     const slug = workspace?.slug ?? 'default';
@@ -68,10 +69,48 @@ export default function TransactionsCreate({
     const canDraft = canDraftJournals(workspace?.role);
     const canPost = canPostJournals(workspace?.role);
 
-    const [activeTab, setActiveTab] = useState<TransactionType>(initialTab);
-    const [entryDate, setEntryDate] = useState(() => todayInTimezone(workspace?.timezone));
-    const [reference, setReference] = useState('');
-    const [description, setDescription] = useState('');
+    const urlPrefill = useMemo(() => {
+        const qIndex = page.url.indexOf('?');
+        const search =
+            qIndex >= 0
+                ? page.url.slice(qIndex + 1)
+                : typeof window !== 'undefined'
+                  ? window.location.search.replace(/^\?/, '')
+                  : '';
+        if (!search) return null;
+        const params = new URLSearchParams(search);
+        const date = params.get('date')?.trim() ?? '';
+        const descriptionParam = params.get('description')?.trim() ?? '';
+        const referenceParam = params.get('reference')?.trim() ?? '';
+        const amountRaw = params.get('amount')?.trim() ?? '';
+        const accountNameParam = params.get('account_name')?.trim().toLowerCase() ?? '';
+        const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : '';
+        const validAmount = /^-?\d+(?:\.\d{1,8})?$/.test(amountRaw) ? amountRaw : '';
+        const isNegative = validAmount.startsWith('-');
+        const absAmount = validAmount ? validAmount.replace(/^-/, '') : '';
+        const matchedBank = accountNameParam
+            ? (accounts.find(
+                  (a) =>
+                      a.is_active &&
+                      a.account_type === 'asset' &&
+                      (a.name.trim().toLowerCase() === accountNameParam ||
+                          a.name.trim().toLowerCase().includes(accountNameParam)),
+              )?.id ?? '')
+            : '';
+        return {
+            date: validDate,
+            description: descriptionParam,
+            reference: referenceParam,
+            absAmount,
+            tab: validAmount ? ((isNegative ? 'pay_out' : 'pay_in') as TransactionType) : null,
+            bankAccountId: matchedBank,
+        };
+    }, [page.url, accounts]);
+
+    const [activeTab, setActiveTab] = useState<TransactionType>(() => urlPrefill?.tab ?? initialTab);
+    const [entryDate, setEntryDate] = useState(() => urlPrefill?.date || todayInTimezone(workspace?.timezone));
+    const [reference, setReference] = useState(() => urlPrefill?.reference ?? '');
+    const [description, setDescription] = useState(() => urlPrefill?.description ?? '');
     const [currencyCode, setCurrencyCode] = useState(functionalCurrency);
     const [exchangeRate, setExchangeRate] = useState('1');
     const [isSubmitting, setIsSubmitting] = useState(false);
@@ -105,14 +144,14 @@ export default function TransactionsCreate({
     );
 
     // Pay In / Pay Out mode state
-    const [bankAccountId, setBankAccountId] = useState('');
+    const [bankAccountId, setBankAccountId] = useState(() => urlPrefill?.bankAccountId ?? '');
     const [payPartyId, setPayPartyId] = useState('');
     const [paySplits, setPaySplits] = useState<PaySplitLine[]>(() => [
         {
             key: createDraftKey('sp'),
             account_id: '',
-            description: '',
-            amount: '',
+            description: urlPrefill?.description ?? '',
+            amount: urlPrefill?.absAmount ?? '',
             tax_code_id: '',
             dimension_id: '',
         },
