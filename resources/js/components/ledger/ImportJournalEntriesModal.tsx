@@ -106,7 +106,7 @@ function autoDetectJournalMapping(headers: string[]): JournalColumnMapping {
         }
         return '';
     };
-    return {
+    const detected = {
         reference_number: find(['reference #', 'reference_number', 'reference', 'ref #', 'journal #', 'entry #']),
         date: find(['date', 'entry date', 'entry_date', 'posting date']),
         category_name: find(['category name', 'category_name', 'account name', 'account', 'category']),
@@ -119,6 +119,10 @@ function autoDetectJournalMapping(headers: string[]): JournalColumnMapping {
         memo: find(['memo', 'notes', 'header memo']),
         description: find(['description', 'line description', 'particulars']),
     };
+    if (detected.category_name && detected.category_name === detected.category_number) {
+        detected.category_name = '';
+    }
+    return detected;
 }
 
 export default function ImportJournalEntriesModal({
@@ -312,8 +316,8 @@ export default function ImportJournalEntriesModal({
             description="Upload multi-line journal entries grouped by Reference #, verify debit/credit balance, and import."
             size={step === 'preview' || step === 'complete' ? 'xl' : 'lg'}
             footer={
-                <div className="flex w-full items-center justify-between gap-2">
-                    <div>
+                <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-col gap-2 sm:flex-row">
                         {step === 'map' && (
                             <button
                                 type="button"
@@ -335,7 +339,7 @@ export default function ImportJournalEntriesModal({
                             </button>
                         )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                         {step !== 'complete' && (
                             <button
                                 type="button"
@@ -518,14 +522,15 @@ export default function ImportJournalEntriesModal({
                 {step === 'map' && (
                     <div className="space-y-3">
                         <p className="text-xs text-slate-500 dark:text-slate-400">
-                            Rows sharing the same Reference # are grouped into one balanced journal entry.
+                            Rows sharing the same Reference # are grouped into one balanced journal entry. Map either
+                            Category Name or Category Number.
                         </p>
                         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                             {(
                                 [
                                     ['reference_number', 'Reference # *'],
                                     ['date', 'Date *'],
-                                    ['category_name', 'Category Name *'],
+                                    ['category_name', 'Category Name'],
                                     ['category_number', 'Category Number'],
                                     ['debit', 'Debit Amount'],
                                     ['credit', 'Credit Amount'],
@@ -586,6 +591,24 @@ export default function ImportJournalEntriesModal({
                         </div>
 
                         <div className="max-h-80 space-y-2 overflow-auto">
+                            {visibleGroups.length === 0 && (
+                                <div className="flex flex-col items-center justify-center rounded-lg border border-slate-200 px-4 py-10 text-center dark:border-slate-700">
+                                    <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                                        {reviewTab === 'invalid'
+                                            ? 'No invalid journals'
+                                            : reviewTab === 'valid'
+                                              ? 'No valid journals yet'
+                                              : 'No journals to review'}
+                                    </p>
+                                    <p className="mt-1 max-w-xs text-[11px] text-slate-500 dark:text-slate-400">
+                                        {reviewTab === 'invalid'
+                                            ? 'Every grouped journal passed validation.'
+                                            : reviewTab === 'valid'
+                                              ? 'Fix the CSV or mapping, then validate again.'
+                                              : 'Validate the CSV to review its journals.'}
+                                    </p>
+                                </div>
+                            )}
                             {visibleGroups.map((g) => {
                                 const expanded = expandedRefs.has(g.reference_number);
                                 return (

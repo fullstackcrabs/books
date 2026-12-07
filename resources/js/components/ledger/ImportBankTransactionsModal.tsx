@@ -373,8 +373,8 @@ export default function ImportBankTransactionsModal({
             description="Upload a bank statement CSV, map columns, validate rows, and import into the Ledger."
             size={step === 'review' || step === 'complete' ? 'xl' : 'lg'}
             footer={
-                <div className="flex w-full items-center justify-between gap-2">
-                    <div>
+                <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-col gap-2 sm:flex-row">
                         {step === 'map' && (
                             <button
                                 type="button"
@@ -396,7 +396,7 @@ export default function ImportBankTransactionsModal({
                             </button>
                         )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                         {step !== 'complete' && (
                             <button
                                 type="button"
@@ -706,6 +706,26 @@ export default function ImportBankTransactionsModal({
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                                    {visibleReviewRows.length === 0 && (
+                                        <tr>
+                                            <td colSpan={6} className="px-4 py-10 text-center">
+                                                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                                                    {reviewTab === 'invalid'
+                                                        ? 'No invalid rows'
+                                                        : reviewTab === 'valid'
+                                                          ? 'No valid rows yet'
+                                                          : 'No rows to review'}
+                                                </p>
+                                                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                                    {reviewTab === 'invalid'
+                                                        ? 'Every validated row is ready to import.'
+                                                        : reviewTab === 'valid'
+                                                          ? 'Fix or re-check invalid rows before importing.'
+                                                          : 'Validate the CSV to review its rows.'}
+                                                </p>
+                                            </td>
+                                        </tr>
+                                    )}
                                     {visibleReviewRows.map((r) => (
                                         <tr
                                             key={r.row}
