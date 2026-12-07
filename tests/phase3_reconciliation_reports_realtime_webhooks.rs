@@ -82,6 +82,37 @@ async fn setup_workspace(email: &str, slug: &str, preset: CoaPreset) -> laravel:
     Ok((user_id, ws_id))
 }
 
+async fn create_test_user(email: &str) -> laravel::Result<i64> {
+    let pw_hash = hash::make("password123").await?;
+    let email_owned = email.to_string();
+    with_admin_context(async move || {
+        db::query!(
+            "INSERT INTO users (name, email, password, email_verified_at, created_at, updated_at)
+             VALUES ('Webhook Test User', {email_owned}, {pw_hash}, now(), now(), now())
+             RETURNING id"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("failed to create webhook test user"))
+    })
+    .await
+}
+
+async fn add_workspace_member(ws_id: Uuid, user_id: i64, role: WorkspaceRole) -> laravel::Result<()> {
+    let member_id = str::uuid();
+    let role = role.as_str().to_string();
+    with_admin_context(async move || {
+        db::query!(
+            "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+             VALUES ({member_id}, {ws_id}, {user_id}, {role})"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+}
+
 async fn account_id_by_number(ws_id: Uuid, number: &str) -> laravel::Result<Uuid> {
     let number_owned = number.to_string();
     let id: Uuid =
@@ -826,6 +857,252 @@ async fn realtime_reverb_post_commit_broadcasts_and_channel_revocation(_app: App
     // Non-member is denied
     assert!(!can_subscribe_workspace(user_id + 9999, ws_id).await?);
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn webhook_endpoint_patch_soft_delete_and_replay_contract(app: Application) -> laravel::Result<()> {
+    let q = queue::fake();
+    let (owner_id, ws_id) = setup_workspace(
+        "wh-settings@example.com",
+        "wh-settings",
+        CoaPreset::GeneralSmallBusiness,
+    )
+    .await?;
+    let owner = User::find_or_fail(owner_id as u64).await?;
+
+    let accountant_id = create_test_user("wh-accountant@example.com").await?;
+    add_workspace_member(ws_id, accountant_id, WorkspaceRole::Accountant).await?;
+    let accountant = User::find_or_fail(accountant_id as u64).await?;
+    let outsider_id = create_test_user("wh-outsider@example.com").await?;
+    let outsider = User::find_or_fail(outsider_id as u64).await?;
+
+    let create_one = app
+        .post("/w/wh-settings/webhooks")
+        .acting_as(&owner)
+        .json(json!({
+            "url": "https://example.com/books-one",
+            "description": "primary",
+            "events": ["journal.posted"]
+        }))
+        .await;
+    create_one.assert_status(201);
+    let endpoint_one = create_one.json()["endpoint"]["id"].as_str().unwrap().to_string();
+    let endpoint_one_uuid = Uuid::parse_str(&endpoint_one).unwrap();
+
+    let create_two = app
+        .post("/w/wh-settings/webhooks")
+        .acting_as(&owner)
+        .json(json!({
+            "url": "https://example.com/books-two",
+            "description": "other parent",
+            "events": ["journal.voided"]
+        }))
+        .await;
+    create_two.assert_status(201);
+    let endpoint_two = create_two.json()["endpoint"]["id"].as_str().unwrap().to_string();
+
+    let endpoint_one_url = format!("/w/wh-settings/webhooks/{endpoint_one}");
+    let pause = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&owner)
+        .json(json!({ "is_active": false }))
+        .await;
+    pause.assert_status(200);
+    assert_eq!(pause.json()["endpoint"]["is_active"], false);
+
+    let resume = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&owner)
+        .json(json!({ "is_active": true }))
+        .await;
+    resume.assert_status(200);
+    assert_eq!(resume.json()["endpoint"]["is_active"], true);
+
+    for payload in [
+        json!({}),
+        json!({ "is_active": "false" }),
+        json!({ "is_active": false, "url": "https://evil.example.com" }),
+    ] {
+        let invalid = app
+            .patch(endpoint_one_url.clone())
+            .acting_as(&owner)
+            .json(payload)
+            .await;
+        invalid.assert_status(422);
+    }
+
+    let accountant_patch = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&accountant)
+        .json(json!({ "is_active": false }))
+        .await;
+    accountant_patch.assert_status(403);
+    let outsider_patch = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&outsider)
+        .json(json!({ "is_active": false }))
+        .await;
+    outsider_patch.assert_status(403);
+
+    let (other_owner_id, _other_ws_id) = setup_workspace(
+        "wh-other-owner@example.com",
+        "wh-other",
+        CoaPreset::GeneralSmallBusiness,
+    )
+    .await?;
+    let other_owner = User::find_or_fail(other_owner_id as u64).await?;
+    let cross_workspace_patch = app
+        .patch(format!("/w/wh-other/webhooks/{endpoint_one}"))
+        .acting_as(&other_owner)
+        .json(json!({ "is_active": false }))
+        .await;
+    cross_workspace_patch.assert_status(404);
+
+    let enqueued =
+        WebhookService::enqueue_for_event(ws_id, "journal.posted", json!({ "entry_number": "JE-WH-1" })).await?;
+    assert_eq!(enqueued, 1);
+    q.assert_pushed_times::<DeliverWebhookJob>(1);
+
+    let delivery_id = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        let rows = WebhookService::list_deliveries(ws_id, Some(endpoint_one_uuid)).await?;
+        assert_eq!(rows.len(), 1);
+        Ok(rows[0].id)
+    })
+    .await?;
+
+    let wrong_parent = app
+        .post(format!(
+            "/w/wh-settings/webhooks/{endpoint_two}/deliveries/{delivery_id}/replay"
+        ))
+        .acting_as(&owner)
+        .json(json!({}))
+        .await;
+    wrong_parent.assert_status(404);
+    q.assert_pushed_times::<DeliverWebhookJob>(1);
+
+    let valid_replay = app
+        .post(format!(
+            "/w/wh-settings/webhooks/{endpoint_one}/deliveries/{delivery_id}/replay"
+        ))
+        .acting_as(&owner)
+        .json(json!({}))
+        .await;
+    valid_replay.assert_status(200);
+    q.assert_pushed_times::<DeliverWebhookJob>(2);
+
+    let pause_again = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&owner)
+        .json(json!({ "is_active": false }))
+        .await;
+    pause_again.assert_status(200);
+
+    let inactive_replay = app
+        .post(format!(
+            "/w/wh-settings/webhooks/{endpoint_one}/deliveries/{delivery_id}/replay"
+        ))
+        .acting_as(&owner)
+        .json(json!({}))
+        .await;
+    inactive_replay.assert_status(422);
+    assert!(inactive_replay.text().contains("Webhook endpoint is inactive"));
+    q.assert_pushed_times::<DeliverWebhookJob>(2);
+
+    DeliverWebhookJob {
+        workspace_id: ws_id,
+        delivery_id,
+    }
+    .handle()
+    .await?;
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        let rows = WebhookService::list_deliveries(ws_id, Some(endpoint_one_uuid)).await?;
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].last_error.as_deref(), Some("Webhook endpoint is inactive"));
+        Ok(())
+    })
+    .await?;
+
+    let reactivate = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&owner)
+        .json(json!({ "is_active": true }))
+        .await;
+    reactivate.assert_status(200);
+
+    let delete = app.delete(endpoint_one_url.clone()).acting_as(&owner).await;
+    delete.assert_status(200);
+    assert_eq!(delete.json()["endpoint"]["is_active"], false);
+    assert!(delete.json()["endpoint"]["deleted_at"].is_string());
+
+    let list_after_delete = app.get("/w/wh-settings/webhooks").acting_as(&owner).await;
+    list_after_delete.assert_status(200);
+    let list_json = list_after_delete.json();
+    let endpoints = list_json["webhooks"].as_array().unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(endpoints[0]["id"].as_str().unwrap(), endpoint_two);
+
+    let patch_deleted = app
+        .patch(endpoint_one_url.clone())
+        .acting_as(&owner)
+        .json(json!({ "is_active": true }))
+        .await;
+    patch_deleted.assert_status(404);
+    let delete_again = app.delete(endpoint_one_url.clone()).acting_as(&owner).await;
+    delete_again.assert_status(404);
+
+    let enqueued_after_delete =
+        WebhookService::enqueue_for_event(ws_id, "journal.posted", json!({ "entry_number": "JE-WH-2" })).await?;
+    assert_eq!(enqueued_after_delete, 0);
+    q.assert_pushed_times::<DeliverWebhookJob>(2);
+
+    let deleted_replay = app
+        .post(format!(
+            "/w/wh-settings/webhooks/{endpoint_one}/deliveries/{delivery_id}/replay"
+        ))
+        .acting_as(&owner)
+        .json(json!({}))
+        .await;
+    deleted_replay.assert_status(422);
+    assert!(deleted_replay.text().contains("Webhook endpoint is deleted"));
+    q.assert_pushed_times::<DeliverWebhookJob>(2);
+
+    let history = app
+        .get(format!("/w/wh-settings/webhooks/{endpoint_one}/deliveries"))
+        .acting_as(&owner)
+        .await;
+    history.assert_status(200);
+    let history_json = history.json();
+    let history_rows = history_json["deliveries"].as_array().unwrap();
+    assert_eq!(history_rows.len(), 1);
+    assert_eq!(history_rows[0]["id"].as_str().unwrap(), delivery_id.to_string());
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE webhook_deliveries
+             SET status = 'pending', last_error = NULL, updated_at = now()
+             WHERE id = {delivery_id} AND workspace_id = {ws_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    DeliverWebhookJob {
+        workspace_id: ws_id,
+        delivery_id,
+    }
+    .handle()
+    .await?;
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        let rows = WebhookService::list_deliveries(ws_id, Some(endpoint_one_uuid)).await?;
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].last_error.as_deref(), Some("Webhook endpoint is deleted"));
+        Ok(())
+    })
+    .await?;
+
+    q.assert_pushed_times::<DeliverWebhookJob>(2);
     Ok(())
 }
 

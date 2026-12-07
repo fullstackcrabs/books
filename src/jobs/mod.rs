@@ -52,11 +52,16 @@ impl DeliverWebhookJob {
             return Ok(());
         };
 
-        if !endpoint.is_active {
+        if endpoint.deleted_at.is_some() || !endpoint.is_active {
+            let inactive_reason = if endpoint.deleted_at.is_some() {
+                "Webhook endpoint is deleted"
+            } else {
+                "Webhook endpoint is inactive"
+            };
             with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
                 db::query!(
                     "UPDATE webhook_deliveries
-                     SET status = 'failed', last_error = 'Webhook endpoint is inactive', updated_at = now()
+                     SET status = 'failed', last_error = {inactive_reason}, updated_at = now()
                      WHERE id = {delivery_id} AND workspace_id = {ws_id}"
                 )
                 .update()

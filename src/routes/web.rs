@@ -234,6 +234,7 @@ pub fn routes(route: &mut Router) {
             // Outbound webhooks & workspace API tokens (Phase 3)
             route.get("/webhooks", webhooks::index);
             route.post("/webhooks", webhooks::store);
+            route.patch("/webhooks/{id}", webhooks::update);
             route.delete("/webhooks/{id}", webhooks::destroy);
             route.get("/webhooks/{id}/deliveries", webhooks::deliveries);
             route.post("/webhooks/{id}/deliveries/{delivery_id}/replay", webhooks::replay);

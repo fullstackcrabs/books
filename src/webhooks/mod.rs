@@ -140,6 +140,7 @@ pub struct WebhookEndpointView {
     pub secret_set: bool,
     pub secret_last4: String,
     pub is_active: bool,
+    pub deleted_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -161,6 +162,7 @@ struct EndpointWithEventsRow {
     events: Vec<String>,
     secret_last4: String,
     is_active: bool,
+    deleted_at: Option<Timestamp>,
     created_at: Timestamp,
     updated_at: Timestamp,
 }
@@ -176,6 +178,7 @@ impl From<EndpointWithEventsRow> for WebhookEndpointView {
             secret_set: true,
             secret_last4: r.secret_last4,
             is_active: r.is_active,
+            deleted_at: r.deleted_at,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -213,9 +216,9 @@ pub struct WebhookService;
 impl WebhookService {
     pub async fn list_endpoints(workspace_id: Uuid) -> laravel::Result<Vec<WebhookEndpointView>> {
         let rows: Vec<EndpointWithEventsRow> = db::query!(
-            "SELECT id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, created_at, updated_at
+            "SELECT id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, deleted_at, created_at, updated_at
              FROM webhook_endpoints
-             WHERE workspace_id = {workspace_id}
+             WHERE workspace_id = {workspace_id} AND deleted_at IS NULL
              ORDER BY created_at DESC"
         )
         .select_as()
@@ -249,7 +252,7 @@ impl WebhookService {
                  {id}, {workspace_id}, {url}, {description}, {secret_hash}, {signing_secret_encrypted},
                  {secret_last4}, string_to_array({events_csv}, ','), TRUE
              )
-             RETURNING id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, created_at, updated_at"
+             RETURNING id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, deleted_at, created_at, updated_at"
         )
         .insert_returning_as()
         .await?
@@ -261,12 +264,29 @@ impl WebhookService {
         })
     }
 
-    pub async fn deactivate_endpoint(workspace_id: Uuid, endpoint_id: Uuid) -> laravel::Result<WebhookEndpointView> {
+    pub async fn set_endpoint_active(
+        workspace_id: Uuid,
+        endpoint_id: Uuid,
+        is_active: bool,
+    ) -> laravel::Result<WebhookEndpointView> {
         let row: EndpointWithEventsRow = db::query!(
             "UPDATE webhook_endpoints
-             SET is_active = FALSE, updated_at = now()
-             WHERE id = {endpoint_id} AND workspace_id = {workspace_id}
-             RETURNING id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, created_at, updated_at"
+             SET is_active = {is_active}, updated_at = now()
+             WHERE id = {endpoint_id} AND workspace_id = {workspace_id} AND deleted_at IS NULL
+             RETURNING id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, deleted_at, created_at, updated_at"
+        )
+        .update_returning_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("Webhook endpoint not found"))?;
+        Ok(row.into())
+    }
+
+    pub async fn delete_endpoint(workspace_id: Uuid, endpoint_id: Uuid) -> laravel::Result<WebhookEndpointView> {
+        let row: EndpointWithEventsRow = db::query!(
+            "UPDATE webhook_endpoints
+             SET is_active = FALSE, deleted_at = now(), updated_at = now()
+             WHERE id = {endpoint_id} AND workspace_id = {workspace_id} AND deleted_at IS NULL
+             RETURNING id, workspace_id, url, description, to_json(events) AS events, secret_last4, is_active, deleted_at, created_at, updated_at"
         )
         .update_returning_as()
         .await?
@@ -319,7 +339,7 @@ impl WebhookService {
                 let endpoints: Vec<MatchingEndpoint> = db::query!(
                     "SELECT id, to_json(events) AS events
                      FROM webhook_endpoints
-                     WHERE workspace_id = {workspace_id} AND is_active = TRUE"
+                     WHERE workspace_id = {workspace_id} AND is_active = TRUE AND deleted_at IS NULL"
                 )
                 .select_as()
                 .await?;
@@ -365,11 +385,44 @@ impl WebhookService {
         Ok(count)
     }
 
-    pub async fn replay_delivery(workspace_id: Uuid, delivery_id: Uuid) -> laravel::Result<WebhookDelivery> {
+    pub async fn replay_delivery(
+        workspace_id: Uuid,
+        endpoint_id: Uuid,
+        delivery_id: Uuid,
+    ) -> laravel::Result<WebhookDelivery> {
+        #[derive(db::FromRow)]
+        struct EndpointReplayState {
+            is_active: bool,
+            deleted_at: Option<Timestamp>,
+        }
+
+        let state: Option<EndpointReplayState> = db::query!(
+            "SELECT e.is_active, e.deleted_at
+             FROM webhook_deliveries d
+             INNER JOIN webhook_endpoints e ON e.id = d.webhook_endpoint_id
+             WHERE d.id = {delivery_id}
+               AND d.workspace_id = {workspace_id}
+               AND d.webhook_endpoint_id = {endpoint_id}
+               AND e.workspace_id = {workspace_id}
+             FOR UPDATE OF e"
+        )
+        .select_one_as()
+        .await?;
+
+        let Some(state) = state else {
+            return Err(laravel::Error::msg("Webhook delivery not found"));
+        };
+        if state.deleted_at.is_some() {
+            return Err(laravel::Error::msg("Webhook endpoint is deleted"));
+        }
+        if !state.is_active {
+            return Err(laravel::Error::msg("Webhook endpoint is inactive"));
+        }
+
         let updated: WebhookDelivery = db::query!(
             "UPDATE webhook_deliveries
              SET status = 'pending', last_error = NULL, next_retry_at = NULL, updated_at = now()
-             WHERE id = {delivery_id} AND workspace_id = {workspace_id}
+             WHERE id = {delivery_id} AND workspace_id = {workspace_id} AND webhook_endpoint_id = {endpoint_id}
              RETURNING id, workspace_id, webhook_endpoint_id, event_name, status, attempt_count,
                        last_http_status, last_error, next_retry_at, delivered_at, created_at, updated_at"
         )
@@ -393,7 +446,7 @@ impl WebhookService {
     ) -> laravel::Result<WebhookEndpoint> {
         db::query!(
             "SELECT id, workspace_id, url, description, secret_hash, signing_secret_encrypted,
-                    secret_last4, is_active, created_at, updated_at
+                    secret_last4, is_active, deleted_at, created_at, updated_at
              FROM webhook_endpoints
              WHERE id = {endpoint_id} AND workspace_id = {workspace_id}"
         )
