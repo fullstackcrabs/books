@@ -102,3 +102,12 @@ pub struct MemberUpdated {
 pub fn now_iso8601() -> String {
     laravel::time::Timestamp::now().to_string()
 }
+
+#[derive(Debug, Clone, Serialize, Event)]
+#[event(broadcast(name = "statement_extraction.updated", private = "workspaces.{workspace_id}"))]
+pub struct StatementExtractionUpdated {
+    pub workspace_id: Uuid,
+    pub extraction_id: Uuid,
+    pub status: String,
+    pub occurred_at: String,
+}
