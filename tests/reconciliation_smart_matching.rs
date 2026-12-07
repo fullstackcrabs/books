@@ -53,6 +53,17 @@ async fn add_member(workspace_id: Uuid, user_id: i64, role: WorkspaceRole) {
     .expect("add member");
 }
 
+async fn reconciliation_match_count(reconciliation_id: Uuid) -> i64 {
+    with_admin_context(async move || {
+        db::query!("SELECT COUNT(*) FROM reconciliation_matches WHERE reconciliation_id = {reconciliation_id}")
+            .scalar::<i64>()
+            .await
+    })
+    .await
+    .expect("match count")
+    .unwrap_or(0)
+}
+
 fn build_multipart_smart_upload(
     filename: &str,
     content_type: &str,
@@ -433,6 +444,15 @@ async fn match_suggestions_exceptions_and_auto_match_work_end_to_end(app: Applic
         .body(b"not-json".to_vec())
         .await
         .assert_status(415);
+
+    let matches_before_form_probe = reconciliation_match_count(nov_rec_id).await;
+    app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
+        .acting_as(&owner)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(br#"{"min_confidence":"exact"}"#.to_vec())
+        .await
+        .assert_status(415);
+    assert_eq!(reconciliation_match_count(nov_rec_id).await, matches_before_form_probe);
 
     app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
         .acting_as(&viewer)
