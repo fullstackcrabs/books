@@ -41,6 +41,11 @@ function formatCompactPeriod(start: string, end: string): string {
     return `${month.format(startDate)} ${day(startDate)}, ${startDate.getUTCFullYear()} – ${month.format(endDate)} ${day(endDate)}, ${year}`;
 }
 
+function formatExtractionLineConfidence(confidence: number): string {
+    const percent = confidence <= 1 ? confidence * 100 : confidence;
+    return `${Math.round(percent)}%`;
+}
+
 export default function SmartStatementUploadCard({
     slug,
     financialAccounts,
@@ -48,11 +53,13 @@ export default function SmartStatementUploadCard({
 }: SmartStatementUploadCardProps) {
     const { showToast } = useToast();
     const inputRef = useRef<HTMLInputElement | null>(null);
+    const accountSelectRef = useRef<HTMLSelectElement | null>(null);
     const probeSeqRef = useRef(0);
     const probeAbortRef = useRef<AbortController | null>(null);
     const extractionSeqRef = useRef(0);
     const extractionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const extractionAbortRef = useRef<AbortController | null>(null);
+    const manualFallbackRef = useRef(false);
 
     const [isDragging, setIsDragging] = useState(false);
     const [file, setFile] = useState<File | null>(null);
@@ -65,8 +72,13 @@ export default function SmartStatementUploadCard({
     const [extractionPolling, setExtractionPolling] = useState(false);
     const [extractionTimedOut, setExtractionTimedOut] = useState(false);
     const [extractionError, setExtractionError] = useState<string | null>(null);
-    const [manualFallback, setManualFallback] = useState(false);
+    const [manualFallback, setManualFallbackState] = useState(false);
     const [acknowledgeRejected, setAcknowledgeRejected] = useState(false);
+
+    const setManualFallback = (value: boolean) => {
+        manualFallbackRef.current = value;
+        setManualFallbackState(value);
+    };
 
     // Editable fields prefilled from dry-run probe
     const [accountId, setAccountId] = useState('');
@@ -160,7 +172,7 @@ export default function SmartStatementUploadCard({
                 } else {
                     setExtractionPolling(false);
                     extractionAbortRef.current = null;
-                    if (data.status === 'completed' && data.extraction) {
+                    if (data.status === 'completed' && data.extraction && !manualFallbackRef.current) {
                         applyExtractionPrefill(data.extraction, baseProbe);
                     }
                 }
@@ -342,8 +354,10 @@ export default function SmartStatementUploadCard({
 
     const extractionStatus = extractionState?.status ?? null;
     const extractionDetail = extractionState?.extraction ?? null;
+    const extractionFlaggedLineCount = extractionDetail?.lines.filter((line) => line.flags.length > 0).length ?? 0;
     const hasExtraction = Boolean(extractionState?.extraction_id);
-    const useExtractionCommit = extractionStatus === 'completed' && Boolean(extractionState?.extraction_id);
+    const useExtractionCommit =
+        extractionStatus === 'completed' && !manualFallback && Boolean(extractionState?.extraction_id);
     const canUseLegacyCommit =
         !hasExtraction ||
         extractionStatus === 'failed' ||
@@ -381,6 +395,47 @@ export default function SmartStatementUploadCard({
                   : probe?.confidence === 'medium' || probe?.confidence === 'none' || extractionStatus === 'failed'
                     ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
                     : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+
+    const extractionLiveMessage = !probe
+        ? ''
+        : extractionStatus === 'processing'
+          ? manualFallback
+              ? 'Manual entry selected. Extraction is still being checked in the background.'
+              : extractionTimedOut
+                ? 'Statement extraction is taking longer than expected.'
+                : extractionError
+                  ? 'Statement extraction status could not be checked.'
+                  : 'Statement extraction is in progress.'
+          : extractionStatus === 'completed'
+            ? manualFallback
+                ? 'Statement extraction completed. Manual entry remains selected.'
+                : 'Statement extraction completed and is ready for review.'
+            : extractionStatus === 'rejected'
+              ? manualFallback
+                  ? 'Statement extraction was rejected. Manual entry remains selected.'
+                  : 'Statement extraction rejected this file.'
+              : extractionStatus === 'failed'
+                ? 'Statement extraction failed. Manual entry is available.'
+                : !hasExtraction
+                  ? 'Automatic extraction is unavailable. Manual entry is available.'
+                  : '';
+
+    const manualFallbackDetail =
+        extractionStatus === 'processing'
+            ? 'Automatic extraction is still being checked in the background, but it will not be used.'
+            : extractionStatus === 'completed'
+              ? 'Automatic extraction completed, but manual entry remains selected and extracted lines will not be used.'
+              : extractionStatus === 'rejected'
+                ? 'Automatic extraction later rejected this file. Manual entry remains available and selected.'
+                : extractionStatus === 'failed'
+                  ? 'Automatic extraction failed. Enter the statement details manually.'
+                  : 'Automatic extraction is unavailable. Enter the statement details manually.';
+
+    useEffect(() => {
+        if (manualFallback && showReviewForm) {
+            accountSelectRef.current?.focus();
+        }
+    }, [manualFallback, showReviewForm]);
 
     const handleCommit = async () => {
         if (!file || !accountId || !startDate || !endDate) {
@@ -581,6 +636,10 @@ export default function SmartStatementUploadCard({
                         </button>
                     </div>
 
+                    <div role="status" aria-live="polite" className="sr-only" data-smart-upload-live-status>
+                        {extractionLiveMessage}
+                    </div>
+
                     {probe && extractionStatus === 'processing' && !manualFallback && (
                         <div
                             data-smart-upload-extraction-progress
@@ -626,16 +685,44 @@ export default function SmartStatementUploadCard({
                                     )}
                                     <button
                                         type="button"
-                                        onClick={() => {
-                                            stopExtractionPolling();
-                                            setManualFallback(true);
-                                        }}
+                                        onClick={() => setManualFallback(true)}
                                         className="cursor-pointer rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                                     >
-                                        Enter manually instead
+                                        Skip extraction and enter manually
                                     </button>
                                 </div>
                             </div>
+                        </div>
+                    )}
+
+                    {probe && manualFallback && hasExtraction && (
+                        <div
+                            data-smart-upload-manual-entry-selected
+                            className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200"
+                        >
+                            <div className="flex min-w-0 items-start gap-2">
+                                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-slate-500 dark:text-slate-400" />
+                                <div className="min-w-0 space-y-0.5">
+                                    <p className="font-semibold">Manual entry selected — extraction will not be used</p>
+                                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                                        {manualFallbackDetail} The original file will use the standard upload path.
+                                    </p>
+                                </div>
+                            </div>
+                            {extractionStatus === 'completed' && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setManualFallback(false);
+                                        if (extractionState?.extraction) {
+                                            applyExtractionPrefill(extractionState.extraction, probe);
+                                        }
+                                    }}
+                                    className="shrink-0 cursor-pointer rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-emerald-950/50"
+                                >
+                                    Review extraction instead
+                                </button>
+                            )}
                         </div>
                     )}
 
@@ -643,8 +730,6 @@ export default function SmartStatementUploadCard({
                         <section
                             data-smart-upload-extraction-review
                             aria-label="Extracted statement review"
-                            role="status"
-                            aria-live="polite"
                             className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:text-emerald-100"
                         >
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -654,9 +739,18 @@ export default function SmartStatementUploadCard({
                                         Nothing is imported until you confirm below.
                                     </p>
                                 </div>
-                                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
-                                    {extractionDetail.confidence} extraction confidence
-                                </span>
+                                <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+                                    <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
+                                        {extractionDetail.confidence} extraction confidence
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={() => setManualFallback(true)}
+                                        className="cursor-pointer rounded-lg border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200 dark:hover:bg-emerald-950/50"
+                                    >
+                                        Use manual entry instead
+                                    </button>
+                                </div>
                             </div>
                             <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
                                 <div className="min-w-0">
@@ -716,6 +810,88 @@ export default function SmartStatementUploadCard({
                                     </dd>
                                 </div>
                             </dl>
+                            <details
+                                data-smart-upload-extraction-lines
+                                className="mt-2 overflow-hidden rounded-lg border border-emerald-200 bg-white/55 dark:border-emerald-900/60 dark:bg-slate-950/20"
+                            >
+                                <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-emerald-950 marker:text-emerald-700 dark:text-emerald-100 dark:marker:text-emerald-300">
+                                    Review {extractionDetail.lines.length} extracted statement{' '}
+                                    {extractionDetail.lines.length === 1 ? 'line' : 'lines'}
+                                    {extractionFlaggedLineCount > 0 && ` · ${extractionFlaggedLineCount} flagged`}
+                                </summary>
+                                <div className="border-t border-emerald-200/80 dark:border-emerald-900/60">
+                                    <p className="px-3 pt-2 text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
+                                        These rows are imported only if you confirm the extraction below.
+                                    </p>
+                                    {extractionDetail.lines.length === 0 ? (
+                                        <p className="px-3 pb-3 pt-1 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                                            No transaction lines were extracted.
+                                        </p>
+                                    ) : (
+                                        <div
+                                            className="mt-1 max-h-72 overflow-y-auto"
+                                            tabIndex={0}
+                                            aria-label="Extracted statement lines"
+                                        >
+                                            <ul className="divide-y divide-emerald-100 dark:divide-emerald-900/40">
+                                                {extractionDetail.lines.map((line, index) => (
+                                                    <li
+                                                        key={`${line.page}-${line.transaction_date}-${index}`}
+                                                        className="px-3 py-2"
+                                                    >
+                                                        <div className="flex items-start justify-between gap-3">
+                                                            <div className="min-w-0 flex-1">
+                                                                <p className="break-words text-[11px] font-medium text-emerald-950 dark:text-emerald-50">
+                                                                    {line.description}
+                                                                </p>
+                                                                <p className="mt-0.5 break-words text-[10px] text-emerald-900/65 dark:text-emerald-200/65">
+                                                                    {line.transaction_date} · Page {line.page + 1}
+                                                                    {line.reference && (
+                                                                        <>
+                                                                            {' '}
+                                                                            · Ref{' '}
+                                                                            <span className="break-all font-mono">
+                                                                                {line.reference}
+                                                                            </span>
+                                                                        </>
+                                                                    )}
+                                                                </p>
+                                                                {line.flags.length > 0 && (
+                                                                    <div className="mt-1 flex flex-wrap gap-1">
+                                                                        {line.flags.map((flag) => (
+                                                                            <span
+                                                                                key={flag}
+                                                                                className="rounded bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800 dark:bg-amber-950/70 dark:text-amber-200"
+                                                                            >
+                                                                                {flag.replaceAll('_', ' ')}
+                                                                            </span>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                            <div className="max-w-[42%] shrink-0 text-right">
+                                                                <p className="break-all font-mono text-[11px] font-semibold tabular-figures text-emerald-950 dark:text-emerald-50">
+                                                                    {formatEditableDecimal(line.amount)}
+                                                                </p>
+                                                                <p className="mt-0.5 text-[10px] text-emerald-900/65 dark:text-emerald-200/65">
+                                                                    {formatExtractionLineConfidence(line.confidence)}{' '}
+                                                                    confidence
+                                                                </p>
+                                                                {line.running_balance && (
+                                                                    <p className="mt-0.5 break-all font-mono text-[9px] tabular-figures text-emerald-900/55 dark:text-emerald-200/55">
+                                                                        Balance{' '}
+                                                                        {formatEditableDecimal(line.running_balance)}
+                                                                    </p>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                    </li>
+                                                ))}
+                                            </ul>
+                                        </div>
+                                    )}
+                                </div>
+                            </details>
                             {extractionDetail.checks.some((check) => !check.passed) && (
                                 <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                                     <p className="font-semibold">Review these extraction warnings</p>
@@ -739,7 +915,7 @@ export default function SmartStatementUploadCard({
                         </section>
                     )}
 
-                    {probe && extractionStatus === 'rejected' && (
+                    {probe && extractionStatus === 'rejected' && !manualFallback && (
                         <div
                             data-smart-upload-extraction-rejected
                             role="alert"
@@ -778,7 +954,7 @@ export default function SmartStatementUploadCard({
                         </div>
                     )}
 
-                    {probe && extractionStatus === 'failed' && (
+                    {probe && extractionStatus === 'failed' && !manualFallback && (
                         <div
                             data-smart-upload-extraction-failed
                             role="alert"
@@ -839,6 +1015,7 @@ export default function SmartStatementUploadCard({
                                     Account *
                                 </label>
                                 <select
+                                    ref={accountSelectRef}
                                     id="smart-upload-account"
                                     value={accountId}
                                     onChange={(e) => {
@@ -954,7 +1131,9 @@ export default function SmartStatementUploadCard({
                                         onChange={(e) => setAutoMatch(e.target.checked)}
                                         className="rounded border-slate-300 text-[var(--color-app-header-teal)] focus:ring-[var(--color-app-header-teal)]"
                                     />
-                                    Auto-match exact suggestions on upload
+                                    {useExtractionCommit
+                                        ? 'Auto-match exact suggestions after confirming extraction'
+                                        : 'Auto-match exact suggestions on upload'}
                                 </label>
                                 {isCompletedConflict && (
                                     <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
