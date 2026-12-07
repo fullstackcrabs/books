@@ -49,9 +49,8 @@ assert_selection frontend "$base" "$docs" 'ci: full' true false
 assert_selection rust "$base" "$docs" 'ci: rust-tests' true true
 assert_selection frontend "$base" "$docs" 'ci: rust-tests' false false
 
-mkdir src
-echo 'pub fn low_risk() {}' > src/lib.rs
-git add src/lib.rs
+echo 'max_width = 120' > rustfmt.toml
+git add rustfmt.toml
 git commit -qm rust-low-risk
 rust_low=$(git rev-parse HEAD)
 
@@ -67,14 +66,24 @@ rust_high=$(git rev-parse HEAD)
 
 assert_selection rust "$rust_low" "$rust_high" '' true true
 
+mkdir -p src/http src/routes src/ai
+echo '// handler' > src/http/handlers.rs
+echo '// routes' > src/routes/web.rs
+echo '// ai' > src/ai/mod.rs
+git add src/http/handlers.rs src/routes/web.rs src/ai/mod.rs
+git commit -qm production-src
+production_src=$(git rev-parse HEAD)
+
+assert_selection rust "$rust_high" "$production_src" '' true true
+
 mkdir -p resources/js
 echo 'export const ui = true;' > resources/js/app.js
 git add resources/js/app.js
 git commit -qm frontend
 frontend=$(git rev-parse HEAD)
 
-assert_selection rust "$rust_high" "$frontend" '' false false
-assert_selection frontend "$rust_high" "$frontend" '' true false
+assert_selection rust "$production_src" "$frontend" '' false false
+assert_selection frontend "$production_src" "$frontend" '' true false
 
 mkdir -p .agents/skills/impeccable-rust/cli/src
 echo 'fn main() {}' > .agents/skills/impeccable-rust/cli/src/main.rs

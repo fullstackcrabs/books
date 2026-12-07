@@ -60,8 +60,8 @@ CI keeps the existing required check names `Rust` and `Frontend`, but each job f
 | Diff shape | Rust job | Frontend job |
 |---|---|---|
 | Docs, README, plans, or skill Markdown only | Skips Rust checks quickly and reports success | Skips frontend checks quickly and reports success |
-| Rust-only low-risk change | `cargo fmt --check` + Clippy | Skips |
-| Rust high-risk change (`database/`, `tests/`, accounting, models, jobs, webhooks, tenancy, statement extraction) | Format + Clippy + `cargo test` | Skips unless frontend files also changed |
+| Rust-only low-risk build/config/tooling change | `cargo fmt --check` + Clippy | Skips |
+| Rust high-risk change (production `src/`, `database/`, or `tests/`) | Format + Clippy + `cargo test` | Skips unless frontend files also changed |
 | Vendored `/impeccable-rust` CLI change | Root Rust checks plus vendored CLI format + Clippy; vendored CLI tests when full tests are selected | Skips |
 | Frontend-only change | Skips Rust checks | Typecheck + lint/format + build |
 | Mixed backend/frontend change | Rust rules above | Full frontend checks |

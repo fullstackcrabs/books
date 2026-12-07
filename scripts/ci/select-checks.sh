@@ -52,7 +52,7 @@ case "$area" in
         fi
 
         high_risk=false
-        if matches_any '^(database/|tests/|src/accounting/|src/models/|src/jobs/|src/webhooks/|src/statement_reading/|src/tenancy/)'; then
+        if matches_any '^(database/|tests/|src/)'; then
             high_risk=true
         fi
 
