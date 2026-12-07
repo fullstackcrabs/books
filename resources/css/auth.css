@@ -54,6 +54,13 @@
     background: rgba(20, 184, 166, 0.06);
 }
 
+/* Visible keyboard focus uses the accessible action token across auth entry points. */
+.login-page button:focus-visible,
+.login-page a:focus-visible {
+    outline: 2px solid var(--color-app-action-primary);
+    outline-offset: 2px;
+}
+
 .login-card-wrapper {
     position: relative;
     margin: auto;

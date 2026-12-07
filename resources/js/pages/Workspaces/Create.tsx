@@ -18,6 +18,15 @@ function slugifyWorkspace(input: string): string {
         .slice(0, 48);
 }
 
+function slugifyWorkspaceDraft(input: string): string {
+    return input
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/-{2,}/g, '-')
+        .replace(/^-+/, '')
+        .slice(0, 48);
+}
+
 export interface WorkspaceCreateProps {
     defaultCurrency?: string;
     defaultTimezone?: string;
@@ -60,6 +69,11 @@ export default function WorkspaceCreate({
 
     const handleSubmit = (e: FormEvent) => {
         e.preventDefault();
+        form.transform((data) => ({
+            ...data,
+            name: data.name.trim(),
+            slug: slugifyWorkspace(data.slug),
+        }));
         form.post('/workspaces');
     };
 
@@ -70,7 +84,7 @@ export default function WorkspaceCreate({
             {workspace && (
                 <Link
                     href={workspacePath(workspace.slug, '/transactions')}
-                    className="mb-4 inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 transition-colors hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                    className="mb-4 inline-flex items-center gap-1.5 rounded-md text-xs font-medium text-slate-500 transition-colors hover:text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-app-action-primary)] dark:text-slate-400 dark:hover:text-slate-200"
                 >
                     <ArrowLeft className="h-3.5 w-3.5" />
                     Back to {workspace.name}
@@ -107,10 +121,18 @@ export default function WorkspaceCreate({
                             value={form.data.name}
                             onChange={(e) => handleNameChange(e.target.value)}
                             placeholder="Acme Philippines Inc."
+                            aria-invalid={Boolean(form.errors.name)}
+                            aria-describedby={form.errors.name ? 'workspace-name-error' : undefined}
                             className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                         />
                         {form.errors.name && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.name}</p>
+                            <p
+                                id="workspace-name-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {form.errors.name}
+                            </p>
                         )}
                     </div>
 
@@ -132,17 +154,26 @@ export default function WorkspaceCreate({
                                 value={form.data.slug}
                                 onChange={(e) => {
                                     setSlugTouched(true);
-                                    form.setData('slug', slugifyWorkspace(e.target.value));
+                                    form.setData('slug', slugifyWorkspaceDraft(e.target.value));
                                 }}
                                 placeholder="acme-ph"
+                                onBlur={() => form.setData('slug', slugifyWorkspace(form.data.slug))}
+                                aria-invalid={Boolean(form.errors.slug)}
+                                aria-describedby={form.errors.slug ? 'workspace-slug-error' : 'workspace-slug-help'}
                                 className="w-full bg-white px-3 py-2.5 font-mono text-sm text-slate-900 focus:outline-none dark:bg-slate-950 dark:text-slate-100"
                             />
                         </div>
-                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <p id="workspace-slug-help" className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                             URL-scoped tenancy lets you keep multiple workspaces open in separate browser tabs safely.
                         </p>
                         {form.errors.slug && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.slug}</p>
+                            <p
+                                id="workspace-slug-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {form.errors.slug}
+                            </p>
                         )}
                     </div>
 
@@ -163,7 +194,7 @@ export default function WorkspaceCreate({
                                 searchPlaceholder="Search ISO code or currency..."
                             />
                             {form.errors.functional_currency && (
-                                <p className="mt-1 text-xs text-red-600 dark:text-red-400">
+                                <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">
                                     {form.errors.functional_currency}
                                 </p>
                             )}
@@ -185,7 +216,9 @@ export default function WorkspaceCreate({
                                 searchPlaceholder="Search IANA timezone..."
                             />
                             {form.errors.timezone && (
-                                <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.timezone}</p>
+                                <p role="alert" className="mt-1 text-xs text-red-600 dark:text-red-400">
+                                    {form.errors.timezone}
+                                </p>
                             )}
                         </div>
                     </div>
@@ -218,7 +251,7 @@ export default function WorkspaceCreate({
                         {workspace && (
                             <Link
                                 href={workspacePath(workspace.slug, '/transactions')}
-                                className="flex h-10 items-center justify-center rounded-xl border border-slate-200 px-4 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                className="flex h-10 items-center justify-center rounded-xl border border-slate-200 px-4 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-app-action-primary)] dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                             >
                                 Cancel
                             </Link>
@@ -226,7 +259,7 @@ export default function WorkspaceCreate({
                         <button
                             type="submit"
                             disabled={form.processing || !form.data.name.trim() || !form.data.slug.trim()}
-                            className="flex h-10 items-center justify-center rounded-xl bg-gradient-to-r from-[#2a9d8f] to-[#1f8a7c] px-5 text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
+                            className="flex h-10 items-center justify-center rounded-xl bg-gradient-to-r from-[var(--color-app-action-primary)] to-[var(--color-app-action-primary-end)] px-5 text-sm font-semibold text-white shadow-sm transition-opacity hover:opacity-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-app-action-primary)] disabled:cursor-not-allowed disabled:opacity-60"
                         >
                             {form.processing ? 'Creating workspace...' : 'Create Workspace'}
                         </button>
