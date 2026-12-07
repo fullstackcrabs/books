@@ -1,13 +1,18 @@
 mod anthropic;
 mod gemini;
 mod openai;
+mod subq;
+mod systemone;
 
 use laravel::config::app::Environment;
 use laravel::http::client::{self, Backoff, PendingRequest, Response};
 use laravel::prelude::*;
 
+use typesafe_sdk::SystemOneResponse;
+
+use crate::ai::decision::DecisionRequest;
 use crate::ai::errors::AiError;
-use crate::ai::request::AiRequest;
+use crate::ai::request::{AiRequest, AiToolCall};
 use crate::http::outbound::{ParsedOutboundUrl, pin_to_checked_addrs, validate_outbound_url, verify_outbound_target};
 use crate::models::{AiCapability, AiProviderKind};
 
@@ -25,6 +30,14 @@ pub struct ProviderReply {
     pub text: String,
     pub tokens_in: Option<i32>,
     pub tokens_out: Option<i32>,
+    pub tool_calls: Vec<AiToolCall>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderDecisionReply {
+    pub response: SystemOneResponse,
+    pub tokens_in: Option<i32>,
+    pub tokens_out: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +53,20 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
         AiProviderKind::OpenAi | AiProviderKind::OpenAiCompatible => openai::complete(target, request).await,
         AiProviderKind::Anthropic => anthropic::complete(target, request).await,
         AiProviderKind::Gemini => gemini::complete(target, request).await,
-        AiProviderKind::Classifier => Err(AiError::Unsupported),
+        AiProviderKind::SubQ => subq::complete(target, request).await,
+        AiProviderKind::SystemOneCompatible | AiProviderKind::Classifier => Err(AiError::Unsupported),
+    }
+}
+
+pub(crate) fn decision_answers_match(request: &DecisionRequest, response: &SystemOneResponse) -> bool {
+    systemone::answers_match(request, response)
+}
+
+pub async fn decide(target: &ProviderTarget<'_>, request: &DecisionRequest) -> Result<ProviderDecisionReply, AiError> {
+    match target.kind {
+        AiProviderKind::SubQ => subq::decide(target, request).await,
+        AiProviderKind::SystemOneCompatible => systemone::decide(target, request).await,
+        _ => Err(AiError::Unsupported),
     }
 }
 
@@ -49,6 +75,8 @@ pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderMode
         AiProviderKind::OpenAi | AiProviderKind::OpenAiCompatible => openai::list_models(target).await,
         AiProviderKind::Anthropic => anthropic::list_models(target).await,
         AiProviderKind::Gemini => gemini::list_models(target).await,
+        AiProviderKind::SubQ => subq::list_models(target).await,
+        AiProviderKind::SystemOneCompatible => systemone::list_models(target).await,
         AiProviderKind::Classifier => Ok(Vec::new()),
     }
 }

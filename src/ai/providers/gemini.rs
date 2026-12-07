@@ -2,11 +2,12 @@ use serde_json::{Value, json};
 
 use super::{ProviderModel, ProviderReply, ProviderTarget, endpoint, json_body, send, token_count};
 use crate::ai::errors::AiError;
-use crate::ai::request::{AiRequest, Part};
+use crate::ai::request::{AiMessage, AiRequest, Part};
 use crate::models::AiCapability;
 use laravel::http::client;
 
 pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Result<ProviderReply, AiError> {
+    validate(request)?;
     let model = target.model_id.trim_start_matches("models/");
     let response = send(
         target,
@@ -40,18 +41,36 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
         text,
         tokens_in: token_count(&usage["promptTokenCount"]),
         tokens_out,
+        tool_calls: Vec::new(),
     })
 }
 
+fn validate(request: &AiRequest) -> Result<(), AiError> {
+    let unsupported = !request.tools.is_empty()
+        || request.messages.iter().any(|message| match message {
+            AiMessage::Assistant { tool_calls, .. } => !tool_calls.is_empty(),
+            AiMessage::ToolResult { .. } => true,
+            _ => false,
+        });
+    if unsupported { Err(AiError::Unsupported) } else { Ok(()) }
+}
+
 pub(crate) fn generate_body(request: &AiRequest) -> Value {
-    let parts: Vec<Value> = request
-        .parts
+    let contents: Vec<Value> = request
+        .messages
         .iter()
-        .map(|part| match part {
-            Part::Text(text) => json!({ "text": text }),
-            Part::Image { mime, data } => json!({
-                "inline_data": { "mime_type": mime, "data": Part::base64(data) },
+        .filter_map(|message| match message {
+            AiMessage::User(parts) => Some(json!({
+                "role": "user",
+                "parts": parts.iter().map(part_body).collect::<Vec<_>>(),
+            })),
+            AiMessage::Assistant { content, .. } => content.as_deref().map(|text| {
+                json!({
+                    "role": "model",
+                    "parts": [{ "text": text }],
+                })
             }),
+            AiMessage::ToolResult { .. } => None,
         })
         .collect();
     let mut generation_config = json!({
@@ -64,9 +83,24 @@ pub(crate) fn generate_body(request: &AiRequest) -> Value {
     }
     json!({
         "systemInstruction": { "parts": [{ "text": request.system }] },
-        "contents": [{ "role": "user", "parts": parts }],
+        "contents": contents,
         "generationConfig": generation_config,
     })
+}
+
+fn part_body(part: &Part) -> Value {
+    match part {
+        Part::Text(text) => json!({ "text": text }),
+        Part::Image { mime, data }
+        | Part::File {
+            mime: Some(mime), data, ..
+        } => json!({
+            "inline_data": { "mime_type": mime, "data": Part::base64(data) },
+        }),
+        Part::File { data, .. } => json!({
+            "inline_data": { "mime_type": "application/octet-stream", "data": Part::base64(data) },
+        }),
+    }
 }
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
