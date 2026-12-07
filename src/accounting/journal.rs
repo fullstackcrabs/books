@@ -539,6 +539,20 @@ impl JournalService {
         .delete()
         .await?;
 
+        // Deleting an editable draft intentionally retires its replay key. Replay metadata
+        // is not audit history; posted journals cannot reach this path and remain durable.
+        if let Some(ref key) = existing.idempotency_key {
+            let operation = "journal.create";
+            db::query!(
+                "DELETE FROM operation_idempotency
+                 WHERE workspace_id = {workspace_id}
+                   AND operation = {operation}
+                   AND idempotency_key = {key}"
+            )
+            .delete()
+            .await?;
+        }
+
         Self::log_activity(
             workspace_id,
             actor_user_id,

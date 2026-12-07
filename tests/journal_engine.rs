@@ -84,6 +84,147 @@ fn transfer_journal_input(
     })
 }
 
+async fn operation_row_count(ws_id: Uuid, key: &str) -> laravel::Result<i64> {
+    with_admin_context(async move || {
+        let count: Option<i64> = db::query!(
+            "SELECT COUNT(*)::BIGINT
+             FROM operation_idempotency
+             WHERE workspace_id = {ws_id}
+               AND operation = 'journal.create'
+               AND idempotency_key = {key}"
+        )
+        .scalar()
+        .await?;
+        Ok(count.unwrap_or(0))
+    })
+    .await
+}
+
+async fn infinite_operation_row_count(ws_id: Uuid, key: &str) -> laravel::Result<i64> {
+    with_admin_context(async move || {
+        let count: Option<i64> = db::query!(
+            "SELECT COUNT(*)::BIGINT
+             FROM operation_idempotency
+             WHERE workspace_id = {ws_id}
+               AND operation = 'journal.create'
+               AND idempotency_key = {key}
+               AND expires_at = TIMESTAMPTZ 'infinity'"
+        )
+        .scalar()
+        .await?;
+        Ok(count.unwrap_or(0))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn journal_create_idempotency_rows_are_non_expiring(_app: Application) -> laravel::Result<()> {
+    let owner_id = create_test_user("Retention Owner", "retention-owner@journal-engine.test").await?;
+    let ws_id = setup_workspace_with_owner("je-idempotency-retention", "PHP", owner_id).await?;
+    let bank_id = account_by_number(ws_id, "10200").await?;
+    let cash_id = account_by_number(ws_id, "10100").await?;
+    let entry_date = Date::new(2026, 12, 5).expect("valid date");
+    let key = "idem-retention-proof";
+
+    let input = transfer_journal_input(bank_id, cash_id, entry_date, "Retention proof transfer", key)?;
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, input, false).await
+    })
+    .await?;
+
+    assert_eq!(operation_row_count(ws_id, key).await?, 1);
+    assert_eq!(infinite_operation_row_count(ws_id, key).await?, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_a_draft_retires_its_journal_create_replay_key(_app: Application) -> laravel::Result<()> {
+    let owner_id = create_test_user("Draft Idem Owner", "draft-idem-owner@journal-engine.test").await?;
+    let ws_id = setup_workspace_with_owner("je-draft-idempotency-delete", "PHP", owner_id).await?;
+    let bank_id = account_by_number(ws_id, "10200").await?;
+    let cash_id = account_by_number(ws_id, "10100").await?;
+    let entry_date = Date::new(2026, 12, 5).expect("valid date");
+    let key = "idem-draft-delete";
+
+    let input = transfer_journal_input(bank_id, cash_id, entry_date, "Deleted draft transfer", key)?;
+    let first = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, input, false).await
+    })
+    .await?;
+    assert_eq!(first.header.status, "draft");
+    assert_eq!(operation_row_count(ws_id, key).await?, 1);
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::delete_draft(ws_id, owner_id, first.header.id).await
+    })
+    .await?;
+    assert_eq!(operation_row_count(ws_id, key).await?, 0);
+
+    let replay_input = transfer_journal_input(bank_id, cash_id, entry_date, "Deleted draft transfer", key)?;
+    let replayed = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, replay_input, false).await
+    })
+    .await?;
+    assert_ne!(replayed.header.id, first.header.id);
+    assert_eq!(replayed.header.status, "draft");
+    assert_eq!(replayed.lines.len(), 2);
+    assert!(replayed.lines.iter().any(|line| line.account_id == bank_id));
+    assert!(replayed.lines.iter().any(|line| line.account_id == cash_id));
+    let mut replay_debits = Decimal::from(0_i64);
+    let mut replay_credits = Decimal::from(0_i64);
+    for line in &replayed.lines {
+        replay_debits = (&replay_debits + &line.debit).round(8);
+        replay_credits = (&replay_credits + &line.credit).round(8);
+    }
+    assert_eq!(replay_debits, replay_credits);
+    assert_eq!(operation_row_count(ws_id, key).await?, 1);
+
+    let replay_again_input = transfer_journal_input(bank_id, cash_id, entry_date, "Deleted draft transfer", key)?;
+    let replayed_again = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, replay_again_input, false).await
+    })
+    .await?;
+    assert_eq!(replayed_again.header.id, replayed.header.id);
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::delete_draft(ws_id, owner_id, replayed.header.id).await
+    })
+    .await?;
+
+    let changed_input = transfer_journal_input(bank_id, cash_id, entry_date, "Changed after draft deletion", key)?;
+    let changed = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, changed_input, false).await
+    })
+    .await?;
+    assert_eq!(changed.header.status, "draft");
+    assert_eq!(changed.header.description, "Changed after draft deletion");
+
+    let posted_key = "idem-posted-retained";
+    let posted_input = transfer_journal_input(bank_id, cash_id, entry_date, "Posted retained transfer", posted_key)?;
+    let posted = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, posted_input, true).await
+    })
+    .await?;
+    let delete_posted = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::delete_draft(ws_id, owner_id, posted.header.id).await
+    })
+    .await;
+    assert!(delete_posted.is_err());
+    assert_eq!(operation_row_count(ws_id, posted_key).await?, 1);
+    assert_eq!(infinite_operation_row_count(ws_id, posted_key).await?, 1);
+
+    let posted_replay_input =
+        transfer_journal_input(bank_id, cash_id, entry_date, "Posted retained transfer", posted_key)?;
+    let posted_replayed = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, posted_replay_input, true).await
+    })
+    .await?;
+    assert_eq!(posted_replayed.header.id, posted.header.id);
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn journal_idempotency_replay_survives_operation_expiry(_app: Application) -> laravel::Result<()> {
     let owner_id = create_test_user("Durable Owner", "durable-owner@journal-engine.test").await?;
