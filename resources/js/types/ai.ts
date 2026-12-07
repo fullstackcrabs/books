@@ -1,4 +1,4 @@
-export type AiProviderKind = 'openai' | 'openai_compatible' | 'anthropic' | 'gemini';
+export type AiProviderKind = 'openai' | 'openai_compatible' | 'anthropic' | 'gemini' | 'subq' | 'systemone_compatible';
 export type AiCapability = 'text' | 'vision' | 'image_generation' | 'decision' | 'embeddings';
 export type AiConnectionStatus = 'untested' | 'ok' | 'invalid' | 'unreachable';
 
@@ -61,6 +61,8 @@ export const AI_PROVIDER_LABELS: Record<AiProviderKind, string> = {
     openai_compatible: 'OpenAI-compatible',
     anthropic: 'Anthropic',
     gemini: 'Google Gemini',
+    subq: 'SubQ',
+    systemone_compatible: 'System One-compatible',
 };
 
 export const AI_CAPABILITY_META: Record<AiCapability, { label: string; hint: string; verifiable: boolean }> = {

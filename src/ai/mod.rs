@@ -2,6 +2,7 @@
 //! capability, tries them in order, and records one telemetry row per attempt. Callers get typed
 //! suggestions back and must validate them deterministically before showing them.
 
+pub mod decision;
 pub mod errors;
 pub mod providers;
 pub mod request;
@@ -12,13 +13,15 @@ use std::time::Instant;
 use laravel::db::{self, Json};
 use laravel::str::Uuid;
 use serde::de::DeserializeOwned;
+use typesafe_sdk::SystemOneResponse;
 
+pub use decision::DecisionRequest;
 pub use errors::AiError;
-pub use request::{AiRequest, OutputSchema, Part};
+pub use request::{AiMessage, AiRequest, AiTool, AiToolCall, OutputSchema, Part};
 
 use crate::models::{AiCapability, AiProviderKind};
 use crate::tenancy::with_admin_context;
-use providers::{ProviderReply, ProviderTarget};
+use providers::{ProviderDecisionReply, ProviderReply, ProviderTarget};
 
 /// A named use of AI in the app. The name keys task overrides and telemetry.
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +35,12 @@ pub struct AiOutcome<T> {
     pub value: T,
     pub invocation_id: Uuid,
     pub model_label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiCompletion {
+    pub text: String,
+    pub tool_calls: Vec<AiToolCall>,
 }
 
 #[derive(db::FromRow)]
@@ -59,8 +68,12 @@ impl CandidateRow {
         )
     }
 
-    fn usable_for(&self, capability: AiCapability) -> bool {
-        self.enabled && self.revoked_at.is_none() && self.capabilities.0.iter().any(|c| c == capability.as_str())
+    fn usable_for(&self, capabilities: &[AiCapability]) -> bool {
+        self.enabled
+            && self.revoked_at.is_none()
+            && capabilities
+                .iter()
+                .all(|capability| self.capabilities.0.iter().any(|c| c == capability.as_str()))
     }
 }
 
@@ -86,12 +99,29 @@ impl Ai {
         task: AiTask,
         request: &AiRequest,
     ) -> laravel::Result<Result<AiOutcome<T>, AiError>> {
-        self.run(task, request, |text| parse_json(text)).await
+        self.run(task, request, |reply| parse_json(&reply.text)).await
     }
 
     pub async fn text(&self, task: AiTask, request: &AiRequest) -> laravel::Result<Result<AiOutcome<String>, AiError>> {
-        self.run(task, request, |text| {
-            Some(text.trim().to_string()).filter(|t| !t.is_empty())
+        self.run(task, request, |reply| {
+            Some(reply.text.trim().to_string()).filter(|t| !t.is_empty())
+        })
+        .await
+    }
+
+    pub async fn complete(
+        &self,
+        task: AiTask,
+        request: &AiRequest,
+    ) -> laravel::Result<Result<AiOutcome<AiCompletion>, AiError>> {
+        self.run(task, request, |reply| {
+            if reply.text.trim().is_empty() && reply.tool_calls.is_empty() {
+                return None;
+            }
+            Some(AiCompletion {
+                text: reply.text.clone(),
+                tool_calls: reply.tool_calls.clone(),
+            })
         })
         .await
     }
@@ -100,14 +130,14 @@ impl Ai {
         &self,
         task: AiTask,
         request: &AiRequest,
-        parse: impl Fn(&str) -> Option<T>,
+        parse: impl Fn(&ProviderReply) -> Option<T>,
     ) -> laravel::Result<Result<AiOutcome<T>, AiError>> {
-        let capability = if request.has_images() {
+        let capability = if request.requires_vision() {
             AiCapability::Vision
         } else {
             task.capability
         };
-        let candidates = self.chain(task, capability).await?;
+        let candidates = self.chain(task, &[capability]).await?;
         if candidates.is_empty() {
             return Ok(Err(AiError::Unconfigured(capability.as_str())));
         }
@@ -125,7 +155,7 @@ impl Ai {
                 let started = Instant::now();
                 let reply = self.call(candidate, &attempt_request).await?;
                 let elapsed = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
-                let parsed = reply.as_ref().ok().map(|reply| (parse(&reply.text), reply));
+                let parsed = reply.as_ref().ok().map(|reply| (parse(reply), reply));
 
                 match parsed {
                     Some((Some(value), reply)) => {
@@ -167,6 +197,69 @@ impl Ai {
         Ok(Err(last_error))
     }
 
+    /// Runs typed System One questions on a native decision provider. Providers without a
+    /// System One endpoint fall through the chain as unsupported.
+    pub async fn decide(
+        &self,
+        task: AiTask,
+        request: &DecisionRequest,
+    ) -> laravel::Result<Result<AiOutcome<SystemOneResponse>, AiError>> {
+        let mut required = vec![AiCapability::Decision];
+        if request.has_images() {
+            required.push(AiCapability::Vision);
+        }
+        let capability = AiCapability::Decision;
+        let candidates = self.chain(task, &required).await?;
+        if candidates.is_empty() {
+            return Ok(Err(AiError::Unconfigured(capability.as_str())));
+        }
+
+        let mut last_error = AiError::Unconfigured(capability.as_str());
+        for candidate in &candidates {
+            if let Err(error) = usage::ensure_within_budget(self.workspace_id).await? {
+                self.record(task, capability, Some(candidate), Some(&error), None, 0)
+                    .await?;
+                return Ok(Err(error));
+            }
+
+            let started = Instant::now();
+            let reply = self.call_decision(candidate, request).await?;
+            let elapsed = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+            match reply {
+                Ok(reply) => {
+                    if !providers::decision_answers_match(request, &reply.response) {
+                        let error = AiError::SchemaInvalid;
+                        self.record_decision(task, capability, candidate, Some(&error), Some(&reply), elapsed)
+                            .await?;
+                        last_error = error;
+                        continue;
+                    }
+                    let invocation_id = self
+                        .record_decision(task, capability, candidate, None, Some(&reply), elapsed)
+                        .await?;
+                    return Ok(Ok(AiOutcome {
+                        value: reply.response,
+                        invocation_id,
+                        model_label: candidate.label(),
+                    }));
+                }
+                Err(error) => {
+                    self.record(task, capability, Some(candidate), Some(&error), None, elapsed)
+                        .await?;
+                    if error == AiError::Auth {
+                        mark_connection_invalid(self.workspace_id, candidate.connection_id).await?;
+                    }
+                    let falls_back = error.falls_back();
+                    last_error = error;
+                    if !falls_back {
+                        return Ok(Err(last_error));
+                    }
+                }
+            }
+        }
+        Ok(Err(last_error))
+    }
+
     async fn call(
         &self,
         candidate: &CandidateRow,
@@ -193,9 +286,38 @@ impl Ai {
         Ok(providers::complete(&target, request).await)
     }
 
+    async fn call_decision(
+        &self,
+        candidate: &CandidateRow,
+        request: &DecisionRequest,
+    ) -> laravel::Result<Result<ProviderDecisionReply, AiError>> {
+        let Some(kind) = AiProviderKind::parse(&candidate.kind) else {
+            return Ok(Err(AiError::Unsupported));
+        };
+        let base_url = candidate
+            .base_url
+            .as_deref()
+            .or(kind.default_base_url())
+            .unwrap_or_default();
+        let Ok(api_key) = laravel::crypt::decrypt_string(&candidate.api_key_encrypted) else {
+            return Ok(Err(AiError::Auth));
+        };
+        let target = ProviderTarget {
+            kind,
+            base_url,
+            api_key: &api_key,
+            model_id: &candidate.model_id,
+            supports_json_schema: candidate.supports_json_schema,
+        };
+        Ok(providers::decide(&target, request).await)
+    }
+
     /// The task override's models if one exists, else the capability default's, in order, keeping
     /// only enabled models on live connections that declare the capability.
-    async fn chain(&self, task: AiTask, capability: AiCapability) -> laravel::Result<Vec<CandidateRow>> {
+    async fn chain(&self, task: AiTask, capabilities: &[AiCapability]) -> laravel::Result<Vec<CandidateRow>> {
+        let Some(capability) = capabilities.first().copied() else {
+            return Ok(Vec::new());
+        };
         let workspace_id = self.workspace_id;
         let task_name = task.name.to_string();
         let capability_name = capability.as_str().to_string();
@@ -243,7 +365,7 @@ impl Ai {
         for id in model_ids {
             if let Some(index) = rows.iter().position(|row| row.model_row_id == id) {
                 let row = rows.swap_remove(index);
-                if row.usable_for(capability) {
+                if row.usable_for(capabilities) {
                     ordered.push(row);
                 }
             }
@@ -274,6 +396,30 @@ impl Ai {
         })
         .await
     }
+
+    async fn record_decision(
+        &self,
+        task: AiTask,
+        capability: AiCapability,
+        candidate: &CandidateRow,
+        error: Option<&AiError>,
+        reply: Option<&ProviderDecisionReply>,
+        latency_ms: i32,
+    ) -> laravel::Result<Uuid> {
+        usage::record(usage::Invocation {
+            workspace_id: self.workspace_id,
+            user_id: self.user_id,
+            task: task.name,
+            capability: capability.as_str(),
+            connection_id: Some(candidate.connection_id),
+            model_id: Some(candidate.model_row_id),
+            error,
+            tokens_in: reply.and_then(|r| r.tokens_in),
+            tokens_out: reply.and_then(|r| r.tokens_out),
+            latency_ms,
+        })
+        .await
+    }
 }
 
 async fn mark_connection_invalid(workspace_id: Uuid, connection_id: Uuid) -> laravel::Result<()> {
@@ -291,9 +437,9 @@ async fn mark_connection_invalid(workspace_id: Uuid, connection_id: Uuid) -> lar
 
 fn repair_request(request: &AiRequest, invalid_reply: &str) -> AiRequest {
     let excerpt: String = invalid_reply.chars().take(2000).collect();
-    request.clone().text(format!(
+    request.clone().message(AiMessage::User(vec![request::Part::Text(format!(
         "Your previous reply did not match the required JSON Schema:\n{excerpt}\nReply again with only the corrected JSON object."
-    ))
+    ))]))
 }
 
 /// Accepts a bare object or one wrapped in prose or a Markdown fence.

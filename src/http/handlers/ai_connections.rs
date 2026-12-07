@@ -67,7 +67,7 @@ fn clean_base_url(kind: AiProviderKind, raw: Option<&str>) -> laravel::Result<Op
     }
     let url = raw.map(str::trim).unwrap_or_default().trim_end_matches('/');
     if url.is_empty() {
-        laravel::abort!(422, "Base URL is required for an OpenAI-compatible provider.");
+        laravel::abort!(422, "Base URL is required for a compatible provider.");
     }
     if let Err(err) = validate_outbound_url(url, laravel::config().app.env.is_local()) {
         laravel::abort!(422, "Base URL is not allowed: {err}");
@@ -80,7 +80,10 @@ pub async fn store(auth: Auth<User>, request: Request) -> laravel::Result<(Statu
     let payload: StoreConnectionPayload = parse_json(&request)?;
 
     let Some(kind) = AiProviderKind::parse(&payload.kind).filter(|k| *k != AiProviderKind::Classifier) else {
-        laravel::abort!(422, "Choose OpenAI, OpenAI-compatible, Anthropic or Gemini.");
+        laravel::abort!(
+            422,
+            "Choose OpenAI, OpenAI-compatible, Anthropic, Gemini, SubQ or System One-compatible."
+        );
     };
     let label = clean_label(&payload.label)?;
     let base_url = clean_base_url(kind, payload.base_url.as_deref())?;

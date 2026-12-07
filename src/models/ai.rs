@@ -17,15 +17,19 @@ pub enum AiProviderKind {
     OpenAiCompatible,
     Anthropic,
     Gemini,
+    SubQ,
+    SystemOneCompatible,
     Classifier,
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::OpenAi,
         Self::OpenAiCompatible,
         Self::Anthropic,
         Self::Gemini,
+        Self::SubQ,
+        Self::SystemOneCompatible,
         Self::Classifier,
     ];
 
@@ -35,6 +39,8 @@ impl AiProviderKind {
             Self::OpenAiCompatible => "openai_compatible",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::SubQ => "subq",
+            Self::SystemOneCompatible => "systemone_compatible",
             Self::Classifier => "classifier",
         }
     }
@@ -44,7 +50,10 @@ impl AiProviderKind {
     }
 
     pub fn requires_base_url(self) -> bool {
-        matches!(self, Self::OpenAiCompatible | Self::Classifier)
+        matches!(
+            self,
+            Self::OpenAiCompatible | Self::SystemOneCompatible | Self::Classifier
+        )
     }
 
     pub fn default_base_url(self) -> Option<&'static str> {
@@ -52,7 +61,8 @@ impl AiProviderKind {
             Self::OpenAi => Some("https://api.openai.com/v1"),
             Self::Anthropic => Some("https://api.anthropic.com/v1"),
             Self::Gemini => Some("https://generativelanguage.googleapis.com/v1beta"),
-            Self::OpenAiCompatible | Self::Classifier => None,
+            Self::SubQ => Some("https://api.subq.ai/v1"),
+            Self::OpenAiCompatible | Self::SystemOneCompatible | Self::Classifier => None,
         }
     }
 }

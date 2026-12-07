@@ -160,7 +160,9 @@ async fn openai_sends_strict_json_schema_and_images_and_records_usage(app: Appli
         )
         .prevent_stray_requests();
 
-    let request = suggestion_request().image("image/png", vec![0x89, b'P', b'N', b'G']);
+    let request = suggestion_request()
+        .image("image/png", vec![0x89, b'P', b'N', b'G'])
+        .file("receipt.pdf", Some("application/pdf".to_string()), b"%PDF".to_vec());
     let outcome = Ai::for_workspace(ws_id, None)
         .json::<Suggestion>(CATEGORIZE, &request)
         .await?
@@ -176,6 +178,9 @@ async fn openai_sends_strict_json_schema_and_images_and_records_usage(app: Appli
             && body["response_format"]["type"] == "json_schema"
             && body["response_format"]["json_schema"]["strict"] == true
             && body["messages"][1]["content"][1]["image_url"]["url"] == "data:image/png;base64,iVBORw=="
+            && body["messages"][1]["content"][2]["file"]["filename"] == "receipt.pdf"
+            && body["messages"][1]["content"][2]["file"]["file_data"] == "JVBERg=="
+            && body["messages"][1]["content"][2].get("file_data").is_none()
             && body["max_completion_tokens"] == 1024
             && body.get("max_tokens").is_none()
             && body["temperature"] == 0.0
@@ -419,7 +424,7 @@ async fn an_invalid_reply_is_repaired_once_before_falling_back(app: Application)
         .expect("suggestion");
     assert_eq!(outcome.value.category, "Transportation");
     http.assert_sent(|request: &Request| {
-        request.data()["messages"][1]["content"][1]["text"]
+        request.data()["messages"][2]["content"][0]["text"]
             .as_str()
             .is_some_and(|text| text.contains("I think it is transport"))
     });
