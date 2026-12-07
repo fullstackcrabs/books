@@ -64,6 +64,86 @@ async fn account_by_number(ws_id: Uuid, number: &str) -> laravel::Result<Uuid> {
     .await
 }
 
+fn transfer_journal_input(
+    bank_id: Uuid,
+    cash_id: Uuid,
+    entry_date: Date,
+    description: &str,
+    idempotency_key: &str,
+) -> laravel::Result<CreateJournalInput> {
+    Ok(CreateJournalInput {
+        entry_date,
+        transaction_type: TransactionKind::Transfer,
+        description: description.to_string(),
+        reference: None,
+        currency_code: "PHP".into(),
+        exchange_rate: None,
+        party_id: None,
+        idempotency_key: Some(idempotency_key.to_string()),
+        lines: JournalService::build_transfer_lines(bank_id, cash_id, Decimal::from(100_i64), None, None)?,
+    })
+}
+
+#[laravel::test]
+async fn journal_idempotency_replay_survives_operation_expiry(_app: Application) -> laravel::Result<()> {
+    let owner_id = create_test_user("Durable Owner", "durable-owner@journal-engine.test").await?;
+    let ws_id = setup_workspace_with_owner("je-durable-idempotency", "PHP", owner_id).await?;
+    let bank_id = account_by_number(ws_id, "10200").await?;
+    let cash_id = account_by_number(ws_id, "10100").await?;
+    let entry_date = Date::new(2026, 12, 5).expect("valid date");
+    let key = "idem-durable-replay";
+
+    let input = transfer_journal_input(bank_id, cash_id, entry_date, "Durable replay transfer", key)?;
+    let created = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, input, true).await
+    })
+    .await?;
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE operation_idempotency
+             SET expires_at = now() - INTERVAL '1 minute'
+             WHERE workspace_id = {ws_id}
+               AND operation = 'journal.create'
+               AND idempotency_key = {key}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let replay_input = transfer_journal_input(bank_id, cash_id, entry_date, "Durable replay transfer", key)?;
+    let replayed = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, replay_input, true).await
+    })
+    .await?;
+    assert_eq!(replayed.header.id, created.header.id);
+
+    let conflict_input = transfer_journal_input(bank_id, cash_id, entry_date, "Changed durable replay transfer", key)?;
+    let conflict = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, conflict_input, true).await
+    })
+    .await;
+    let conflict_message = conflict.expect_err("conflicting payload must fail").to_string();
+    assert!(conflict_message.contains("Idempotency key conflict"));
+
+    let journal_count: i64 = with_admin_context(async move || {
+        let count: Option<i64> = db::query!(
+            "SELECT COUNT(*)::BIGINT
+             FROM journal_headers
+             WHERE workspace_id = {ws_id} AND idempotency_key = {key}"
+        )
+        .scalar()
+        .await?;
+        Ok(count.unwrap_or(0))
+    })
+    .await?;
+    assert_eq!(journal_count, 1);
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency(
     _app: Application,

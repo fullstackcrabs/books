@@ -1468,13 +1468,15 @@ impl JournalService {
             response_body: Option<Value>,
         }
 
+        // Journal idempotency keys are permanently unique in `journal_headers`, so their
+        // replay metadata must be durable too. Pre-fix rows may carry a 24-hour expiry
+        // timestamp; accepting them here is required for backwards-compatible exact replay.
         let row: Option<IdemRow> = db::query!(
             "SELECT request_hash, response_body
              FROM operation_idempotency
              WHERE workspace_id = {workspace_id}
                AND operation = {operation}
-               AND idempotency_key = {idempotency_key}
-               AND expires_at > now()"
+               AND idempotency_key = {idempotency_key}"
         )
         .select_one_as()
         .await?;
@@ -1511,6 +1513,8 @@ impl JournalService {
     ) -> laravel::Result<()> {
         let id = str::uuid();
         let body = json!({ "journal_id": journal_id.to_string() });
+        // `expires_at` is schema-required, but journal replay rows are permanent because
+        // the journal-side key uniqueness is permanent.
         db::query!(
             "INSERT INTO operation_idempotency (
                  id, workspace_id, operation, idempotency_key, request_hash,
@@ -1518,7 +1522,7 @@ impl JournalService {
              )
              VALUES (
                  {id}, {workspace_id}, {operation}, {idempotency_key}, {request_hash},
-                 201, {body}, now() + INTERVAL '24 hours'
+                 201, {body}, TIMESTAMPTZ 'infinity'
              )
              ON CONFLICT (workspace_id, operation, idempotency_key) DO NOTHING"
         )
