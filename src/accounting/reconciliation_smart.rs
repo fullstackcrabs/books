@@ -803,6 +803,7 @@ pub fn detect_statement_metadata(
     filename: &str,
     content_type: &str,
     bytes: &[u8],
+    document_text: Option<&str>,
     accounts: &[FinancialAccount],
 ) -> StatementDetectionResult {
     if is_raster_image_mime(content_type) {
@@ -824,7 +825,9 @@ pub fn detect_statement_metadata(
         };
     }
 
-    let content_text = extract_document_text(content_type, bytes);
+    let content_text = document_text
+        .map(str::to_string)
+        .unwrap_or_else(|| extract_document_text(content_type, bytes));
     if !has_readable_human_text(content_type, &content_text) {
         return StatementDetectionResult {
             is_statement: true,

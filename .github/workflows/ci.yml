@@ -71,6 +71,14 @@ jobs:
               with:
                   cache-on-failure: true
 
+            - name: Install Poppler
+              if: steps.select.outputs.run == 'true' && steps.select.outputs.tests == 'true'
+              run: |
+                  sudo apt-get update
+                  sudo apt-get install -y poppler-utils
+                  pdfinfo -v 2>&1 | head -1
+                  pdftotext -h 2>&1 | grep -- '-tsv'
+
             - name: Check formatting
               if: steps.select.outputs.run == 'true'
               run: cargo fmt --check
