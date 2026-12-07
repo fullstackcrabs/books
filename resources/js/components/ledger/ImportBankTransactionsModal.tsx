@@ -2,7 +2,7 @@ import { AlertCircle, CheckCircle2, Download, FileSpreadsheet, Loader2, RefreshC
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Combobox } from '@/components/ui/Combobox';
 import { Modal } from '@/components/ui/Modal';
-import { getCsrfHeaders } from '@/lib/csrf';
+import { getJsonHeaders } from '@/lib/csrf';
 import { parseCsv, triggerBlobDownload } from '@/lib/csv';
 import type { AccountItem } from '@/types/books';
 import { workspacePath } from '@/types/books';
@@ -233,7 +233,7 @@ export default function ImportBankTransactionsModal({
                 };
                 const res = await fetch(workspacePath(slug, '/transactions/import/bank/validate'), {
                     method: 'POST',
-                    headers: getCsrfHeaders(),
+                    headers: getJsonHeaders(),
                     body: JSON.stringify(payload),
                 });
                 if (!res.ok) {
@@ -242,6 +242,9 @@ export default function ImportBankTransactionsModal({
                     return;
                 }
                 const data = (await res.json()) as BankValidateResponse;
+                if (!Array.isArray(data.rows)) {
+                    throw new Error('Unexpected validation response from the server.');
+                }
                 const byRow = new Map(data.rows.map((r) => [r.row, r]));
                 const merged = rowsToValidate.map((r) => {
                     const v = byRow.get(r.row);
@@ -313,7 +316,7 @@ export default function ImportBankTransactionsModal({
             };
             const res = await fetch(workspacePath(slug, '/transactions/import/bank/commit'), {
                 method: 'POST',
-                headers: getCsrfHeaders(),
+                headers: getJsonHeaders(),
                 body: JSON.stringify(payload),
             });
             if (!res.ok) {
@@ -322,6 +325,9 @@ export default function ImportBankTransactionsModal({
                 return;
             }
             const data = (await res.json()) as BankCommitResponse;
+            if (typeof data.imported !== 'number' || !Array.isArray(data.results)) {
+                throw new Error('Unexpected import response from the server.');
+            }
             setCommitResult(data);
             setStep('complete');
         } catch (err) {

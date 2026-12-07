@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { Modal } from '@/components/ui/Modal';
-import { getCsrfHeaders } from '@/lib/csrf';
+import { getJsonHeaders } from '@/lib/csrf';
 import { parseCsv, triggerBlobDownload } from '@/lib/csv';
 import { formatMoney } from '@/lib/money';
 import { workspacePath } from '@/types/books';
@@ -89,7 +89,7 @@ const DATE_FORMATS = [
 
 const SAMPLE_JOURNAL_CSV = [
     'Reference #,Date,Category Number,Category Name,Party,Department,Location,Debit,Credit,Memo,Description',
-    'JE-IMP-001,2026-12-12,50100,Operating Expenses,Meralco & PLDT Enterprise,Operations,Makati HQ,3500.00,,December utility accrual,Office electricity accrual',
+    'JE-IMP-001,2026-12-12,60100,Operating Expenses,Meralco & PLDT Enterprise,Operations,Makati HQ,3500.00,,December utility accrual,Office electricity accrual',
     'JE-IMP-001,2026-12-12,20100,Accounts Payable,Meralco & PLDT Enterprise,Operations,Makati HQ,,3500.00,December utility accrual,Accrued payable',
 ].join('\n');
 
@@ -226,7 +226,7 @@ export default function ImportJournalEntriesModal({
         try {
             const res = await fetch(workspacePath(slug, '/transactions/import/journals/validate'), {
                 method: 'POST',
-                headers: getCsrfHeaders(),
+                headers: getJsonHeaders(),
                 body: JSON.stringify({
                     date_format: dateFormat,
                     rows: buildMappedRows(),
@@ -238,7 +238,10 @@ export default function ImportJournalEntriesModal({
                 return;
             }
             const data = (await res.json()) as JournalValidateResponse;
-            setGroups(data.groups ?? []);
+            if (!Array.isArray(data.groups)) {
+                throw new Error('Unexpected validation response from the server.');
+            }
+            setGroups(data.groups);
             setExpandedRefs(new Set((data.groups ?? []).slice(0, 3).map((g) => g.reference_number)));
             setStep('preview');
         } catch (err) {
@@ -261,7 +264,7 @@ export default function ImportJournalEntriesModal({
             const validRows = buildMappedRows().filter((r) => validGroupRefs.has(r.reference_number));
             const res = await fetch(workspacePath(slug, '/transactions/import/journals/commit'), {
                 method: 'POST',
-                headers: getCsrfHeaders(),
+                headers: getJsonHeaders(),
                 body: JSON.stringify({
                     date_format: dateFormat,
                     post: canPost && postImmediately,
@@ -274,6 +277,9 @@ export default function ImportJournalEntriesModal({
                 return;
             }
             const data = (await res.json()) as JournalCommitResponse;
+            if (typeof data.imported !== 'number' || !Array.isArray(data.results)) {
+                throw new Error('Unexpected import response from the server.');
+            }
             setCommitResult(data);
             setStep('complete');
         } catch (err) {

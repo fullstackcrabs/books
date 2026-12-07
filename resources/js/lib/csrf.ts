@@ -6,3 +6,11 @@ export function getCsrfHeaders(): Record<string, string> {
     if (match?.[1]) return { 'X-XSRF-TOKEN': decodeURIComponent(match[1]) };
     return {};
 }
+
+export function getJsonHeaders(): Record<string, string> {
+    return {
+        ...getCsrfHeaders(),
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+    };
+}
