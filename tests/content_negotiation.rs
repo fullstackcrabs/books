@@ -406,20 +406,29 @@ async fn multipart_form_control_and_authentication_precedence_are_preserved(app:
 
     let unauthenticated = app
         .post("/workspaces")
+        .header("content-type", "application/json")
         .body(json_body(br#"{"name":"Unauthenticated CT Co"}"#))
         .await;
-    assert!(
-        unauthenticated.status() == 302 || unauthenticated.status() == 401,
-        "unauthenticated request must keep auth precedence, got {}",
-        unauthenticated.status()
-    );
+    unauthenticated.assert_status(401);
+    assert_json_content_type(&unauthenticated);
 
     let outsider_response = app
         .patch("/w/multipart-negotiation-co/settings")
         .acting_as(&outsider)
+        .header("content-type", "application/json")
         .body(json_body(br#"{"timezone":"Asia/Singapore"}"#))
         .await;
-    assert_eq!(outsider_response.status(), 403);
+    outsider_response.assert_status(403);
+    assert_json_content_type(&outsider_response);
+
+    let missing_workspace = app
+        .patch("/w/no-such-negotiation-workspace/settings")
+        .acting_as(&owner)
+        .header("content-type", "application/json")
+        .body(json_body(br#"{"timezone":"Asia/Singapore"}"#))
+        .await;
+    missing_workspace.assert_status(404);
+    assert_json_content_type(&missing_workspace);
 
     let browser_form_validation = app.post("/workspaces").acting_as(&owner).form([("name", "")]).await;
     assert!(

@@ -7,14 +7,15 @@ use crate::http::handlers::{
     ai_settings, auth, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference, reports,
     statement_extractions, transactions, webhooks, welcome, workspaces,
 };
-use crate::http::middleware::{negotiate_json_actions, resolve_workspace};
+use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
 
     route
+        .middleware(normalize_machine_action_json)
         .middleware(RedirectIfAuthenticated)
-        .middleware(negotiate_json_actions)
+        .middleware(enforce_json_content_contract)
         .group(|route| {
             route.get("/login", auth::show_login);
             route
@@ -31,34 +32,43 @@ pub fn routes(route: &mut Router) {
                 .post("/register", auth::register)
                 .middleware(Throttle::per_minute(10).bucket("auth-register"));
         });
-    route.post("/logout", auth::logout).middleware(negotiate_json_actions);
+    route
+        .post("/logout", auth::logout)
+        .middleware(normalize_machine_action_json)
+        .middleware(enforce_json_content_contract);
 
-    route.prefix("/auth").middleware(negotiate_json_actions).group(|route| {
-        route
-            .post("/register", auth::register)
-            .middleware(Throttle::per_minute(10).bucket("auth-register"));
-        route
-            .post("/login", auth::login)
-            .middleware(Throttle::per_minute(10).bucket("auth-login"));
-        route.post("/logout", auth::logout);
-        route
-            .post("/otp/request", auth::request_otp)
-            .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
-        route
-            .post("/otp/verify", auth::verify_otp)
-            .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
-        route.get("/me", auth::me).middleware(Authenticate);
-    });
+    route
+        .prefix("/auth")
+        .middleware(normalize_machine_action_json)
+        .middleware(enforce_json_content_contract)
+        .group(|route| {
+            route
+                .post("/register", auth::register)
+                .middleware(Throttle::per_minute(10).bucket("auth-register"));
+            route
+                .post("/login", auth::login)
+                .middleware(Throttle::per_minute(10).bucket("auth-login"));
+            route.post("/logout", auth::logout);
+            route
+                .post("/otp/request", auth::request_otp)
+                .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
+            route
+                .post("/otp/verify", auth::verify_otp)
+                .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
+            route.get("/me", auth::me).middleware(Authenticate);
+        });
 
     route.get("/invitations/{token}", invitations::show);
     route
         .post("/invitations/{token}/accept", invitations::accept)
+        .middleware(normalize_machine_action_json)
         .middleware(Authenticate)
-        .middleware(negotiate_json_actions);
+        .middleware(enforce_json_content_contract);
 
     route
+        .middleware(normalize_machine_action_json)
         .middleware(Authenticate)
-        .middleware(negotiate_json_actions)
+        .middleware(enforce_json_content_contract)
         .group(|route| {
             route.get("/home", auth::home);
             route.get("/workspaces", workspaces::index);
@@ -68,9 +78,10 @@ pub fn routes(route: &mut Router) {
 
     route
         .prefix("/w/{slug}")
+        .middleware(normalize_machine_action_json)
         .middleware(Authenticate)
         .middleware(resolve_workspace)
-        .middleware(negotiate_json_actions)
+        .middleware(enforce_json_content_contract)
         .group(|route| {
             route.get("/", workspaces::show);
             route.get("/settings", workspaces::settings);

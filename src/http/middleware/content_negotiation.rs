@@ -45,14 +45,27 @@ fn incomplete_inertia() -> Response {
     ))
 }
 
-/// Keeps dual-use web actions browser-compatible while giving machine clients consistent JSON.
-///
-/// Machine mutating requests negotiate JSON regardless of `Accept`; genuine Inertia XHR visits and
-/// non-XHR form/multipart browser submissions keep redirects. Incomplete Inertia action headers are
-/// rejected so they cannot opt into browser redirects. Bodies with missing or unsupported content
-/// types are rejected before validation or handler side effects.
+/// Gives machine mutating requests endpoint-appropriate JSON errors, including errors raised by
+/// outer authentication and workspace-resolution middleware.
 #[middleware]
-pub async fn negotiate_json_actions(mut request: Request, next: Next) -> Response {
+pub async fn normalize_machine_action_json(mut request: Request, next: Next) -> Response {
+    if machine_action_request(&request) {
+        request
+            .headers_mut()
+            .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
+    }
+
+    next.run(request).await
+}
+
+/// Enforces body and Inertia protocol contracts after coarse authentication/authorization.
+///
+/// Genuine Inertia XHR visits and non-XHR form/multipart browser submissions keep redirects.
+/// Incomplete Inertia action headers are rejected so they cannot opt into browser redirects.
+/// Bodies with missing or unsupported content types are rejected before validation or handler
+/// side effects.
+#[middleware]
+pub async fn enforce_json_content_contract(request: Request, next: Next) -> Response {
     if incomplete_inertia_action(&request) {
         return incomplete_inertia();
     }
@@ -63,12 +76,6 @@ pub async fn negotiate_json_actions(mut request: Request, next: Next) -> Respons
         }
     } else if contract::declares_body(&request) {
         return unsupported_media_type();
-    }
-
-    if machine_action_request(&request) {
-        request
-            .headers_mut()
-            .insert(header::ACCEPT, HeaderValue::from_static("application/json"));
     }
 
     let response = next.run(request).await;
