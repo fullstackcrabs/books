@@ -15,3 +15,8 @@
 # Local environment
 .env
 /.cargo/config.local.toml
+
+# Nested Rust tool workspaces
+**/target/
+.agents/skills/impeccable-rust/bin/
+.agents/skills/impeccable-rust/.crates*

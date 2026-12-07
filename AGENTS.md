@@ -34,6 +34,20 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 - Write expressive, direct, idiomatic Rust. Favor clear domain names, short cohesive functions, and shallow structure over layers of indirection (no speculative repositories or abstract wrappers). Use comments sparingly—only for a non-obvious *why*, never to narrate what the code does.
 - Keep tests straightforward and focused on app behavior. Write HTTP feature tests (`app.get`, `app.post`, etc.) with subsystem fakes (`queue::fake`, `mail::fake`, etc.), and test jobs, listeners, and scheduled logic directly in their own test files. Verify changes with real tests rather than throwaway scripts, and do not test framework behavior itself.
 
+## Verification Standards
+
+Follow `docs/plans/verification-and-ci-plan.md` for risk-driven verification and granular CI.
+
+- Backend Rust work uses `impeccable-rust` through `.agents/skills/impeccable-rust/impeccable-rust`: run the full relevant test suite locally before opening a PR, fill in the PR's verification-impact section, and use formal or property-based checks only when the risk map justifies them.
+- Frontend UI/UX work uses `impeccable` through `.agents/skills/impeccable/scripts/impeccable`: verify rendered output in a browser and include screenshot plus screen-recording evidence for every user-visible change.
+- Rust CI must always run formatting and Clippy when Rust-affecting files change. Full `cargo test` is selective in CI because local Linux verification is authoritative; use the `ci: rust-tests` or `ci: full` label when a PR needs the full suite in CI.
+
+Any change to observable semantics names the verification boundary it affects.
+
+- Concurrency, interleaving, scheduling, retry, cancellation, recovery, ownership handoff, or liveness updates the system model, or the change states why that model is unaffected.
+- Executable Rust behavior updates the Rust verification layer. A theorem-owned kernel updates its proof. Workflow or DSL semantics update conformance or differential tests.
+- Do not clone one state machine across Rust, TLA+, Lean, and a DSL for symmetry. Passing independent suites does not establish equivalence.
+
 ## Skills
 
 Load the relevant skill under `.agents/skills/` when working on these areas:
@@ -46,3 +60,5 @@ Load the relevant skill under `.agents/skills/` when working on these areas:
 - `testing-laravel-rust-apps` — Writing feature tests, database/factory/seeder setup, faking subsystems, and testing jobs and scheduled code directly.
 - `inertia-frontend` — Building Inertia v3 + React + TypeScript pages, forms, shared props, and Vite Plus assets.
 - `upgrading-laravel-rust` — Upgrading `laravel-rust` to the latest release and applying applicable changes from the bundled `docs/upgrade.md`.
+- `impeccable-rust` — Risk-driven backend Rust verification, property/formal-check selection, verification-impact evidence, and anti-drift rules.
+- `impeccable` — Frontend UI/UX critique, accessibility/responsive audits, hardening, polish, and browser-verified visual quality.

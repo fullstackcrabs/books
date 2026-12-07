@@ -1,3 +1,4 @@
+use laravel::config::app::Environment;
 use laravel::db;
 use laravel::inertia::{self, Props, props};
 use laravel::prelude::*;
@@ -23,6 +24,10 @@ struct SharedWorkspaceRow {
 }
 
 impl inertia::Middleware for HandleInertiaRequests {
+    fn version(&self) -> Option<String> {
+        matches!(laravel::config().app.env, Environment::Testing).then(String::new)
+    }
+
     async fn share(&self, request: &Request) -> laravel::Result<Props> {
         let user: Option<User> = request.user().await?;
         let auth_prop = json!({

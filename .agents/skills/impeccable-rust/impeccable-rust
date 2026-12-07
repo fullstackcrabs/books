@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+skill_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+binary="$skill_dir/bin/impeccable"
+
+if [[ ! -x "$binary" ]]; then
+    cargo install --locked --offline --path "$skill_dir/cli" --root "$skill_dir"
+fi
+
+exec "$binary" "$@"

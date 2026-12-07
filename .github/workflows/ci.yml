@@ -4,6 +4,7 @@ on:
     push:
         branches: [main, master, 0.x]
     pull_request:
+        types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
 
 permissions:
     contents: read
@@ -18,7 +19,7 @@ jobs:
         runs-on: ubuntu-latest
         services:
             postgres:
-                image: postgres:18-alpine
+                image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
                 env:
                     POSTGRES_PASSWORD: password
                     POSTGRES_DB: laravel
@@ -36,44 +37,117 @@ jobs:
             CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
             DATABASE_URL: postgres://postgres:password@127.0.0.1:5432/laravel
         steps:
-            - uses: actions/checkout@v7
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
 
-            - uses: dtolnay/rust-toolchain@stable
+            - name: Test CI selector
+              run: scripts/ci/test-select-checks.sh
+
+            - name: Select Rust checks
+              id: select
+              env:
+                  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+                  PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+                  EVENT_NAME: ${{ github.event_name }}
+                  REF_NAME: ${{ github.ref_name }}
+              run: scripts/ci/select-checks.sh rust "$BASE_SHA" "$HEAD_SHA" "$PR_LABELS" "$EVENT_NAME" "$REF_NAME"
+
+            - name: Rust checks skipped
+              if: steps.select.outputs.run != 'true'
+              env:
+                  SKIP_REASON: ${{ steps.select.outputs.reason }}
+              run: 'echo "Skipping Rust checks: $SKIP_REASON"'
+
+            - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+              if: steps.select.outputs.run == 'true'
               with:
                   components: rustfmt, clippy
 
-            - name: Check formatting
-              run: cargo fmt --check
-
-            - uses: Swatinem/rust-cache@v2
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+              if: steps.select.outputs.run == 'true'
               with:
                   cache-on-failure: true
 
+            - name: Check formatting
+              if: steps.select.outputs.run == 'true'
+              run: cargo fmt --check
+
             - name: Lint
+              if: steps.select.outputs.run == 'true'
               run: cargo clippy --all-targets -- -D warnings
 
+            - name: Validate impeccable-rust wrapper
+              if: steps.select.outputs.cli == 'true'
+              run: |
+                  bash -n .agents/skills/impeccable-rust/impeccable-rust
+                  .agents/skills/impeccable-rust/impeccable-rust --version
+
+            - name: Check vendored impeccable-rust formatting
+              if: steps.select.outputs.cli == 'true'
+              run: cargo fmt --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --check
+
+            - name: Lint vendored impeccable-rust
+              if: steps.select.outputs.cli == 'true'
+              run: cargo clippy --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --all-targets --locked -- -D warnings
+
+            - name: Test vendored impeccable-rust
+              if: steps.select.outputs.cli == 'true' && steps.select.outputs.tests == 'true'
+              run: cargo test --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --locked
+
+            - name: Full tests skipped
+              if: steps.select.outputs.run == 'true' && steps.select.outputs.tests != 'true'
+              run: 'echo "Skipping cargo test; agents must run it locally. Add label ''ci: rust-tests'' or ''ci: full'' to require it in CI."'
+
             - name: Test
+              if: steps.select.outputs.tests == 'true'
               run: cargo test
 
     frontend:
         name: Frontend
         runs-on: ubuntu-latest
         steps:
-            - uses: actions/checkout@v7
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
 
-            - uses: actions/setup-node@v7
+            - name: Select Frontend checks
+              id: select
+              env:
+                  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+                  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+                  PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+                  EVENT_NAME: ${{ github.event_name }}
+                  REF_NAME: ${{ github.ref_name }}
+              run: scripts/ci/select-checks.sh frontend "$BASE_SHA" "$HEAD_SHA" "$PR_LABELS" "$EVENT_NAME" "$REF_NAME"
+
+            - name: Frontend checks skipped
+              if: steps.select.outputs.run != 'true'
+              env:
+                  SKIP_REASON: ${{ steps.select.outputs.reason }}
+              run: 'echo "Skipping Frontend checks: $SKIP_REASON"'
+
+            - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+              if: steps.select.outputs.run == 'true'
               with:
                   node-version: 24
                   cache: npm
 
             - name: Install dependencies
+              if: steps.select.outputs.run == 'true'
               run: npm ci
 
             - name: Typecheck
+              if: steps.select.outputs.run == 'true'
               run: npm run types:check
 
             - name: Lint and format
+              if: steps.select.outputs.run == 'true'
               run: npm run check
 
             - name: Build assets
+              if: steps.select.outputs.run == 'true'
               run: npm run build
