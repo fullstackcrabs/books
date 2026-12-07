@@ -85,4 +85,12 @@ vendored_cli=$(git rev-parse HEAD)
 assert_selection rust "$frontend" "$vendored_cli" '' true false true
 assert_selection frontend "$frontend" "$vendored_cli" '' false false
 
+echo '#!/usr/bin/env bash' > .agents/skills/impeccable-rust/impeccable-rust
+git add .agents/skills/impeccable-rust/impeccable-rust
+git commit -qm vendored-cli-wrapper
+vendored_wrapper=$(git rev-parse HEAD)
+
+assert_selection rust "$vendored_cli" "$vendored_wrapper" '' true false true
+assert_selection frontend "$vendored_cli" "$vendored_wrapper" '' false false
+
 echo 'select-checks scenarios passed'

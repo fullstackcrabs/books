@@ -38,8 +38,8 @@ This is a full-stack Laravel for Rust application with an Inertia + React + Type
 
 Follow `docs/plans/verification-and-ci-plan.md` for risk-driven verification and granular CI.
 
-- Backend Rust work uses `impeccable-rust`: run the full relevant test suite locally before opening a PR, fill in the PR's verification-impact section, and use formal or property-based checks only when the risk map justifies them.
-- Frontend UI/UX work uses `impeccable`: verify rendered output in a browser and include screenshot plus screen-recording evidence for every user-visible change.
+- Backend Rust work uses `impeccable-rust` through `.agents/skills/impeccable-rust/impeccable-rust`: run the full relevant test suite locally before opening a PR, fill in the PR's verification-impact section, and use formal or property-based checks only when the risk map justifies them.
+- Frontend UI/UX work uses `impeccable` through `.agents/skills/impeccable/scripts/impeccable`: verify rendered output in a browser and include screenshot plus screen-recording evidence for every user-visible change.
 - Rust CI must always run formatting and Clippy when Rust-affecting files change. Full `cargo test` is selective in CI because local Linux verification is authoritative; use the `ci: rust-tests` or `ci: full` label when a PR needs the full suite in CI.
 
 Any change to observable semantics names the verification boundary it affects.

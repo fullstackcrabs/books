@@ -34,10 +34,10 @@ reason="no relevant files changed"
 case "$area" in
     rust)
         rust_impacted=false
-        if matches_any '^(Cargo\.(toml|lock)|build\.rs|rustfmt\.toml|rust-toolchain(\.toml)?|\.cargo/|src/|database/|tests/|\.agents/skills/impeccable-rust/cli/|\.github/workflows/ci\.yml|scripts/ci/)'; then
+        if matches_any '^(Cargo\.(toml|lock)|build\.rs|rustfmt\.toml|rust-toolchain(\.toml)?|\.cargo/|src/|database/|tests/|\.agents/skills/impeccable-rust/(cli/|impeccable-rust)|\.github/workflows/ci\.yml|scripts/ci/)'; then
             rust_impacted=true
         fi
-        if matches_any '^\.agents/skills/impeccable-rust/cli/'; then
+        if matches_any '^\.agents/skills/impeccable-rust/(cli/|impeccable-rust)'; then
             cli=true
         fi
         if [[ "$rust_impacted" == true ]] || has_label "ci: full" || has_label "ci: rust-tests"; then

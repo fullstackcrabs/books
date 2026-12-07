@@ -79,6 +79,12 @@ jobs:
               if: steps.select.outputs.run == 'true'
               run: cargo clippy --all-targets -- -D warnings
 
+            - name: Validate impeccable-rust wrapper
+              if: steps.select.outputs.cli == 'true'
+              run: |
+                  bash -n .agents/skills/impeccable-rust/impeccable-rust
+                  .agents/skills/impeccable-rust/impeccable-rust --version
+
             - name: Check vendored impeccable-rust formatting
               if: steps.select.outputs.cli == 'true'
               run: cargo fmt --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --check

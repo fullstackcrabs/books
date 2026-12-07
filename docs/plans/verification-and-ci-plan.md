@@ -15,18 +15,22 @@ This plan makes Books verification risk-driven without making every pull request
 
 | Lane | Skill | Required use |
 |---|---|---|
-| backend-agent | `/impeccable-rust` (`.agents/skills/impeccable-rust`) | Use for backend Rust implementation, verification architecture, high-risk invariants, and PR evidence reports. Run `impeccable doctor` before choosing advanced checks. |
-| frontend-agent | `/impeccable` (`.agents/skills/impeccable`) | Use for UI/UX critique, accessibility/responsive audits, hardening, and polish. Verify rendered output in a browser at the shipped sizes. |
+| backend-agent | `/impeccable-rust` (`.agents/skills/impeccable-rust`) | Use for backend Rust implementation, verification architecture, high-risk invariants, and PR evidence reports. Run `.agents/skills/impeccable-rust/impeccable-rust doctor` before choosing advanced checks. |
+| frontend-agent | `/impeccable` (`.agents/skills/impeccable`) | Use for UI/UX critique, accessibility/responsive audits, hardening, and polish through `.agents/skills/impeccable/scripts/impeccable`. Verify rendered output in a browser at the shipped sizes. |
 | reviewer-agent | both, audit/read-only | Audit whether claims are backed by checks and visual evidence. Do not implement. After the user-approved three clean review rounds and green checks, reviewer-agent may merge. |
 | orchestrator | both, coordination only | Assign verification expectations, resolve lane conflicts, and implement shared tooling only when implementation lanes are occupied. |
 
-The names are deliberately distinct: `/impeccable-rust` is the Rust verification skill; `/impeccable` is the frontend design skill.
-
-If the Rust verification CLI is missing, bootstrap it offline from the vendored copy:
+The skill names are deliberately distinct: `/impeccable-rust` is the Rust verification skill; `/impeccable` is the frontend design skill. Their executable names are not distinct, so Books never resolves either one from `PATH`. Use exact repo-local invocations only:
 
 ```sh
-cargo install --locked --offline --path .agents/skills/impeccable-rust/cli --root "$HOME/.local"
-impeccable doctor
+.agents/skills/impeccable-rust/impeccable-rust doctor
+.agents/skills/impeccable/scripts/impeccable --version
+```
+
+The `/impeccable-rust` wrapper builds the vendored CLI inside `.agents/skills/impeccable-rust/bin` on first use. If a manual rebuild is needed, run:
+
+```sh
+cargo install --locked --offline --path .agents/skills/impeccable-rust/cli --root .agents/skills/impeccable-rust
 ```
 
 ## Books risk-to-verifier map
@@ -69,6 +73,10 @@ CI keeps the existing required check names `Rust` and `Frontend`, but each job f
 - `ci: full` — reserved as the broad force-verification label; currently forces the Rust test suite and should be used for risky cross-cutting PRs.
 
 Labels are additive safety controls, not a substitute for local verification evidence.
+
+### Vendored verification-tool updates
+
+Updating either vendored skill is an exceptional dependency/provenance change, not a normal app diff. `.agents/skills/impeccable-rust/cli` and the `impeccable-rust` wrapper are classified automatically because the standalone Rust crate has meaningful fmt, Clippy, test, and smoke validation. The generated `/impeccable` distribution is intentionally outside the automatic path lanes because its upstream test harness is not vendored; any update to `.agents/skills/impeccable` must use `ci: full` and reviewer must manually verify upstream version, license, `NOTICE.md`, launcher provenance, checksum pinning, and a smoke invocation before merge.
 
 ## Pull-request evidence contract
 
