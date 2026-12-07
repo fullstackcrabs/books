@@ -557,3 +557,302 @@ async fn owner_id(ws_id: Uuid) -> laravel::Result<i64> {
     .await?;
     Ok(row.expect("workspace owner").user_id)
 }
+
+async fn create_financial_account(ws_id: Uuid, owner: i64) -> laravel::Result<Uuid> {
+    use app::accounting::{CreateFinancialAccountInput, FinancialAccountService};
+    use app::models::WorkspaceRole;
+    use app::tenancy::with_workspace_context;
+
+    with_workspace_context(ws_id, Some(owner), WorkspaceRole::Owner, async move |_ctx| {
+        let bank_acct_id: Uuid =
+            db::query!("SELECT id FROM accounts WHERE workspace_id = {ws_id} AND account_number = '10200' LIMIT 1")
+                .scalar()
+                .await?
+                .expect("10200 bank account");
+        let fa = FinancialAccountService::create(
+            ws_id,
+            "PHP",
+            CreateFinancialAccountInput {
+                account_id: bank_acct_id,
+                name: "BPI Corporate Checking".to_string(),
+                institution_name: Some("Bank of the Philippine Islands".to_string()),
+                account_mask: Some("****4821".to_string()),
+                account_kind: "bank".to_string(),
+                currency_code: Some("PHP".to_string()),
+            },
+        )
+        .await?;
+        Ok(fa.id)
+    })
+    .await
+}
+
+#[derive(db::FromRow)]
+struct ContractLineRow {
+    bbox: Option<Value>,
+    page: Option<i32>,
+    confidence: Option<Decimal>,
+    extraction_id: Option<Uuid>,
+}
+
+#[laravel::test]
+async fn smart_upload_exposes_extraction_poll_and_idempotent_commit(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-contract").await?;
+    let owner = owner_id(ws_id).await?;
+    let owner_user = User::find_or_fail(owner as u64).await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let _queue = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+    let fa_id = create_financial_account(ws_id, owner).await?;
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    let probe = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "filename": "bpi-november.png",
+            "content_type": "image/png",
+            "data_base64": png_b64,
+            "commit": false,
+        }))
+        .await;
+    assert_eq!(probe.status(), 200, "body: {}", probe.text());
+    let probe_body: Value = probe.json();
+    let extraction_id: Uuid = probe_body["extraction_id"]
+        .as_str()
+        .expect("extraction_id")
+        .parse()
+        .unwrap();
+    assert_eq!(probe_body["extraction"]["status"], "processing");
+    assert_eq!(probe_body["extraction"]["pages"][0]["index"], 0);
+
+    let poll = app
+        .get(format!(
+            "/w/statement-contract/reconciliations/extractions/{extraction_id}"
+        ))
+        .acting_as(&owner_user)
+        .await;
+    assert_eq!(poll.status(), 200, "body: {}", poll.text());
+    let poll_body: Value = poll.json();
+    assert_eq!(poll_body["extraction_id"], extraction_id.to_string());
+    assert_eq!(poll_body["status"], "processing");
+    assert_eq!(poll_body["extraction"]["status"], "processing");
+
+    let early_commit = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": extraction_id,
+            "commit": true,
+            "auto_match": false,
+        }))
+        .await;
+    assert_eq!(early_commit.status(), 409, "body: {}", early_commit.text());
+
+    let completed = read(
+        &[page(0, november_page())],
+        &[AccountCandidate {
+            id: fa_id,
+            name: "BPI Corporate Checking".into(),
+            account_mask: Some("****4821".into()),
+            currency_code: "PHP".into(),
+            is_active: true,
+        }],
+    );
+    assert_eq!(completed.status, ExtractionStatus::Completed);
+    let stored_result = db::Json(completed);
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET status = 'completed', result = {stored_result}, updated_at = now()
+             WHERE workspace_id = {ws_id} AND id = {extraction_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let commit = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": extraction_id,
+            "commit": true,
+            "auto_match": false,
+        }))
+        .await;
+    assert_eq!(commit.status(), 200, "body: {}", commit.text());
+    let commit_body: Value = commit.json();
+    assert_eq!(commit_body["created"], true);
+    assert_eq!(commit_body["extraction_id"], extraction_id.to_string());
+    assert_eq!(commit_body["extraction"]["lines"].as_array().unwrap().len(), 2);
+    let rec_id: Uuid = commit_body["reconciliation_id"].as_str().unwrap().parse().unwrap();
+
+    let line_count: i64 = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_lines WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing count"))
+    })
+    .await?;
+    assert_eq!(line_count, 2);
+    let stored_line: ContractLineRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT bbox, page, confidence, extraction_id FROM statement_lines
+             WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}
+             ORDER BY transaction_date LIMIT 1"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing statement line"))
+    })
+    .await?;
+    assert_eq!(stored_line.bbox, Some(json!([300, 40, 330, 960])));
+    assert_eq!(stored_line.page, Some(0));
+    assert_eq!(stored_line.extraction_id, Some(extraction_id));
+    assert!(stored_line.confidence.is_some());
+
+    let page_count: i64 = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint FROM reconciliation_statement_pages
+             WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing page count"))
+    })
+    .await?;
+    assert_eq!(page_count, 1);
+
+    let repeat = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": extraction_id,
+            "commit": true,
+            "auto_match": false,
+        }))
+        .await;
+    assert_eq!(repeat.status(), 200, "body: {}", repeat.text());
+    let repeat_body: Value = repeat.json();
+    assert_eq!(repeat_body["reconciliation_id"], rec_id.to_string());
+    assert_eq!(repeat_body["created"], false);
+    let repeat_count: i64 = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_lines WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing count"))
+    })
+    .await?;
+    assert_eq!(repeat_count, 2, "repeat extraction commit must not duplicate lines");
+
+    let final_poll = app
+        .get(format!(
+            "/w/statement-contract/reconciliations/extractions/{extraction_id}"
+        ))
+        .acting_as(&owner_user)
+        .await;
+    assert_eq!(final_poll.status(), 200);
+    let final_body: Value = final_poll.json();
+    assert_eq!(final_body["status"], "completed");
+    assert_eq!(final_body["reconciliation_id"], rec_id.to_string());
+    assert_eq!(final_body["extraction"]["status"], "completed");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_contract_enforces_input_and_authentication_boundaries(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-contract-auth").await?;
+    let owner = owner_id(ws_id).await?;
+    let owner_user = User::find_or_fail(owner as u64).await?;
+    let missing_id = str::uuid();
+
+    let both = app
+        .post("/w/statement-contract-auth/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": missing_id,
+            "filename": "s.png",
+            "content_type": "image/png",
+            "data_base64": "iVBORw0KGgo=",
+            "commit": true,
+        }))
+        .await;
+    assert_eq!(both.status(), 422);
+
+    let missing = app
+        .post("/w/statement-contract-auth/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": missing_id,
+            "commit": true,
+        }))
+        .await;
+    assert_eq!(missing.status(), 404);
+
+    let unauthenticated = app
+        .get(format!(
+            "/w/statement-contract-auth/reconciliations/extractions/{missing_id}"
+        ))
+        .await;
+    assert!(unauthenticated.status() == 302 || unauthenticated.status() == 401);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn expired_statement_extractions_are_purged(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-purge").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _queue = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+
+    let id = StatementReading::start(
+        ws_id,
+        owner,
+        "purge.png",
+        "image/png",
+        vec![normalize_image(&png(400, 400))?],
+    )
+    .await?
+    .expect("vision is configured");
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws_id} AND id = {id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    StatementReading::purge_expired().await?;
+    assert!(StatementReading::find(ws_id, id).await?.is_none());
+    let page_count: i64 = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_extraction_pages
+             WHERE workspace_id = {ws_id} AND extraction_id = {id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing page count"))
+    })
+    .await?;
+    assert_eq!(page_count, 0);
+
+    Ok(())
+}

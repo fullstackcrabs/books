@@ -13,12 +13,15 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::accounting::{
-    CreateFinancialAccountInput, CreateReconciliationInput, FinancialAccountService, LedgerCandidate,
-    ReconciliationService, ReconfigureReconciliationInput, StatementLineInput, UpdateFinancialAccountInput,
-    compute_exceptions, compute_match_suggestions, date_in_timezone, detect_statement_metadata, parse_strict_decimal,
+    CreateFinancialAccountInput, CreateReconciliationInput, ExtractedStatementLineInput, FinancialAccountService,
+    LedgerCandidate, ReconciliationService, ReconfigureReconciliationInput, StatementLineInput,
+    UpdateFinancialAccountInput, compute_exceptions, compute_match_suggestions, date_in_timezone,
+    detect_statement_metadata, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::models::{User, WorkspacePolicy, WorkspaceRole};
+use crate::statement_reading::extraction::StatementExtraction;
+use crate::statement_reading::{StatementReading, normalize_image};
 use crate::tenancy::with_workspace_context;
 
 const MAX_STATEMENT_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
@@ -160,7 +163,7 @@ fn parse_json<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Res
     }
 }
 
-fn map_domain_err<T>(res: laravel::Result<T>) -> laravel::Result<T> {
+pub(crate) fn map_domain_err<T>(res: laravel::Result<T>) -> laravel::Result<T> {
     match res {
         Ok(v) => Ok(v),
         Err(err) => {
@@ -1464,6 +1467,8 @@ pub struct SmartUploadForm {
     statement_ending_balance: Option<String>,
     #[serde(default)]
     auto_match: Option<bool>,
+    #[serde(default)]
+    extraction_id: Option<String>,
 }
 
 async fn load_ledger_candidates_for_reconciliation(
@@ -1648,6 +1653,352 @@ pub async fn auto_match(
     .into_response())
 }
 
+#[derive(db::FromRow)]
+struct StoredExtractionRow {
+    filename: String,
+    content_type: String,
+    file_data: Option<Vec<u8>>,
+    status: String,
+    result: Option<db::Json<StatementExtraction>>,
+    reconciliation_id: Option<Uuid>,
+}
+
+#[derive(db::FromRow)]
+struct StoredExtractionPageRow {
+    png: Option<Vec<u8>>,
+}
+
+struct ExtractionCommitOutcome {
+    reconciliation_id: Uuid,
+    created: bool,
+    auto_result: crate::accounting::AutoMatchResult,
+    extraction: Option<StatementExtraction>,
+}
+
+struct ExtractionCommitInput {
+    ws_id: Uuid,
+    ws_slug: String,
+    ws_currency: String,
+    actor_id: i64,
+    role: WorkspaceRole,
+    extraction_id: Uuid,
+    override_fa_raw: Option<String>,
+    override_start_raw: Option<String>,
+    override_end_raw: Option<String>,
+    override_ending_raw: Option<String>,
+    auto_match_enabled: bool,
+    is_inertia: bool,
+}
+
+enum ExtractionCommitRejection {
+    NotFound,
+    Processing,
+    Rejected(String),
+    Failed(String),
+    Invalid(String),
+}
+
+async fn commit_extraction_upload(input: ExtractionCommitInput) -> laravel::Result<Response> {
+    let ExtractionCommitInput {
+        ws_id,
+        ws_slug,
+        ws_currency,
+        actor_id,
+        role,
+        extraction_id,
+        override_fa_raw,
+        override_start_raw,
+        override_end_raw,
+        override_ending_raw,
+        auto_match_enabled,
+        is_inertia,
+    } = input;
+    let override_fa_id: Option<Uuid> = match override_fa_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(id) => Some(id),
+            Err(_) => laravel::abort!(422, "Invalid financial_account_id '{raw}'"),
+        },
+        None => None,
+    };
+    let override_start: Option<Date> = match override_start_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_date(raw, "statement_start_date")?),
+        None => None,
+    };
+    let override_end: Option<Date> = match override_end_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_date(raw, "statement_end_date")?),
+        None => None,
+    };
+    let override_ending_balance: Option<Decimal> =
+        match override_ending_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(map_domain_err(parse_strict_decimal(raw))?),
+            None => None,
+        };
+
+    let commit_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        let stored: Option<StoredExtractionRow> = db::query!(
+            "SELECT filename, content_type, file_data, status, result, reconciliation_id
+             FROM statement_extractions
+             WHERE workspace_id = {ws_id} AND id = {extraction_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+        let Some(stored) = stored else {
+            return Ok(Err(ExtractionCommitRejection::NotFound));
+        };
+        let StoredExtractionRow {
+            filename,
+            content_type,
+            file_data,
+            status,
+            result,
+            reconciliation_id: committed_reconciliation_id,
+        } = stored;
+        let stored_extraction = result.map(|db::Json(extraction)| extraction);
+
+        if let Some(rec_id) = committed_reconciliation_id {
+            let matched_count: i64 = db::query!(
+                "SELECT COUNT(*)::bigint FROM reconciliation_matches
+                 WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            return Ok(Ok(ExtractionCommitOutcome {
+                reconciliation_id: rec_id,
+                created: false,
+                auto_result: crate::accounting::AutoMatchResult {
+                    matched_count: matched_count as usize,
+                    skipped_count: 0,
+                    matches: Vec::new(),
+                },
+                extraction: stored_extraction,
+            }));
+        }
+
+        match status.as_str() {
+            "processing" => return Ok(Err(ExtractionCommitRejection::Processing)),
+            "rejected" => {
+                let reason = stored_extraction
+                    .as_ref()
+                    .and_then(|extraction| extraction.reasons.first())
+                    .cloned()
+                    .unwrap_or_else(|| "The uploaded file is not a bank statement".to_string());
+                return Ok(Err(ExtractionCommitRejection::Rejected(reason)));
+            }
+            "failed" => {
+                let reason = stored_extraction
+                    .as_ref()
+                    .and_then(|extraction| extraction.reasons.first())
+                    .cloned()
+                    .unwrap_or_else(|| "The statement couldn't be read".to_string());
+                return Ok(Err(ExtractionCommitRejection::Failed(reason)));
+            }
+            "completed" => {}
+            other => {
+                return Ok(Err(ExtractionCommitRejection::Invalid(format!(
+                    "Statement extraction has unsupported status '{other}'"
+                ))));
+            }
+        }
+
+        let Some(extraction) = stored_extraction else {
+            return Ok(Err(ExtractionCommitRejection::Invalid(
+                "Statement extraction result is missing".to_string(),
+            )));
+        };
+        let Some(file_data) = file_data else {
+            return Ok(Err(ExtractionCommitRejection::Invalid(
+                "The original statement file is no longer available for this extraction".to_string(),
+            )));
+        };
+
+        let fa_id = override_fa_id
+            .or(extraction.account.financial_account_id)
+            .ok_or_else(|| {
+                laravel::Error::msg("Could not detect financial account from statement; select an account to continue")
+            })?;
+        let start_date = override_start.or(extraction.period.start).ok_or_else(|| {
+            laravel::Error::msg("Could not detect statement start date from statement; provide statement_start_date")
+        })?;
+        let end_date = override_end.or(extraction.period.end).ok_or_else(|| {
+            laravel::Error::msg("Could not detect statement end date from statement; provide statement_end_date")
+        })?;
+
+        let locked_fa: Option<Uuid> = db::query!(
+            "SELECT id FROM financial_accounts
+             WHERE id = {fa_id} AND workspace_id = {ws_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?;
+        if locked_fa.is_none() {
+            return Err(laravel::Error::msg("Financial account not found"));
+        }
+
+        let existing =
+            ReconciliationService::find_reconciliation_for_period(ws_id, fa_id, start_date, end_date).await?;
+        let (rec_id, created) = if let Some(rec) = existing {
+            if rec.status != "in_progress" {
+                return Err(laravel::Error::msg(
+                    "A finalized reconciliation already exists for this account and statement period",
+                ));
+            }
+            (rec.id, false)
+        } else {
+            let extracted_opening = extraction
+                .balances
+                .opening
+                .as_deref()
+                .and_then(|raw| parse_strict_decimal(raw).ok());
+            let extracted_ending = extraction
+                .balances
+                .closing
+                .as_deref()
+                .and_then(|raw| parse_strict_decimal(raw).ok());
+            let ending_balance = override_ending_balance.or(extracted_ending).ok_or_else(|| {
+                laravel::Error::msg(
+                    "Could not detect statement ending balance; provide statement_ending_balance to create a new reconciliation",
+                )
+            })?;
+            let rec = ReconciliationService::create(
+                ws_id,
+                CreateReconciliationInput {
+                    financial_account_id: fa_id,
+                    statement_start_date: start_date,
+                    statement_end_date: end_date,
+                    beginning_balance: extracted_opening,
+                    statement_ending_balance: ending_balance,
+                },
+            )
+            .await?;
+            (rec.id, true)
+        };
+
+        let existing_line_count: i64 = db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_lines
+             WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if existing_line_count > 0 {
+            return Ok(Err(ExtractionCommitRejection::Invalid(
+                "This reconciliation already has statement lines; remove them before committing an extraction".to_string(),
+            )));
+        }
+
+        let page_rows: Vec<StoredExtractionPageRow> = db::query!(
+            "SELECT png FROM statement_extraction_pages
+             WHERE workspace_id = {ws_id} AND extraction_id = {extraction_id}
+             ORDER BY page_index ASC"
+        )
+        .select_as()
+        .await?;
+        let rendered_pages: Vec<(String, Vec<u8>)> = page_rows
+            .into_iter()
+            .filter_map(|row| row.png.map(|png| ("image/png".to_string(), png)))
+            .collect();
+        if rendered_pages.is_empty() {
+            return Ok(Err(ExtractionCommitRejection::Invalid(
+                "Statement extraction pages are missing".to_string(),
+            )));
+        }
+
+        ReconciliationService::upsert_statement_document(
+            ws_id,
+            actor_id,
+            rec_id,
+            filename,
+            content_type,
+            file_data,
+            rendered_pages,
+        )
+        .await?;
+
+        let mut line_inputs = Vec::with_capacity(extraction.lines.len());
+        for (index, line) in extraction.lines.iter().enumerate() {
+            let amount = parse_strict_decimal(&line.amount)?;
+            let confidence = format!("{:.3}", line.confidence)
+                .parse::<Decimal>()
+                .unwrap_or_else(|_| Decimal::from(0));
+            line_inputs.push(ExtractedStatementLineInput {
+                transaction_date: line.transaction_date,
+                description: line.description.clone(),
+                reference: line.reference.clone(),
+                amount,
+                external_id: Some(format!("extraction:{extraction_id}:line:{index}")),
+                bbox: line.bbox,
+                page: Some(line.page),
+                confidence,
+            });
+        }
+        if !line_inputs.is_empty() {
+            ReconciliationService::add_extracted_statement_lines(ws_id, rec_id, extraction_id, line_inputs).await?;
+        }
+
+        db::query!(
+            "UPDATE statement_extractions
+             SET reconciliation_id = {rec_id}, updated_at = now()
+             WHERE workspace_id = {ws_id} AND id = {extraction_id}"
+        )
+        .update()
+        .await?;
+
+        let auto_result = if auto_match_enabled {
+            let candidates = load_ledger_candidates_for_reconciliation(ws_id, &ws_currency, rec_id).await?;
+            ReconciliationService::auto_match(ws_id, actor_id, rec_id, None, "exact", &candidates).await?
+        } else {
+            crate::accounting::AutoMatchResult {
+                matched_count: 0,
+                skipped_count: 0,
+                matches: Vec::new(),
+            }
+        };
+
+        Ok(Ok(ExtractionCommitOutcome {
+            reconciliation_id: rec_id,
+            created,
+            auto_result,
+            extraction: Some(extraction),
+        }))
+    })
+    .await;
+
+    let commit_res = map_domain_err(commit_res)?;
+    let outcome = match commit_res {
+        Ok(outcome) => outcome,
+        Err(ExtractionCommitRejection::NotFound) => laravel::abort!(404, "Statement extraction not found"),
+        Err(ExtractionCommitRejection::Processing) => {
+            laravel::abort!(409, "Statement is still being read")
+        }
+        Err(ExtractionCommitRejection::Rejected(reason) | ExtractionCommitRejection::Failed(reason)) => {
+            laravel::abort!(422, "{reason}")
+        }
+        Err(ExtractionCommitRejection::Invalid(reason)) => laravel::abort!(422, "{reason}"),
+    };
+
+    let rec_id = outcome.reconciliation_id;
+    let redirect_url = format!("/w/{ws_slug}/reconciliations/{rec_id}");
+    if is_inertia {
+        return Ok(laravel::http::Redirect::to(&redirect_url)
+            .with_status(StatusCode::SEE_OTHER)
+            .into_response());
+    }
+
+    Ok(Json(json!({
+        "reconciliation_id": rec_id,
+        "created": outcome.created,
+        "redirect_url": redirect_url,
+        "matched_count": outcome.auto_result.matched_count,
+        "skipped_count": outcome.auto_result.skipped_count,
+        "matches": outcome.auto_result.matches,
+        "extraction_id": extraction_id,
+        "extraction": outcome.extraction,
+    }))
+    .into_response())
+}
+
 pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>) -> laravel::Result<Response> {
     let Some(user) = auth.user().await? else {
         laravel::abort!(401, "Authentication required");
@@ -1659,6 +2010,42 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     let is_inertia = request.headers().contains_key("x-inertia");
     let commit = data.commit.unwrap_or(false);
     let auto_match_enabled = data.auto_match.unwrap_or(true);
+
+    let extraction_id = match data
+        .extraction_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => match Uuid::parse_str(raw) {
+            Ok(id) => Some(id),
+            Err(_) => laravel::abort!(422, "Invalid extraction_id '{raw}'"),
+        },
+        None => None,
+    };
+    if let Some(extraction_id) = extraction_id {
+        if data.file.is_some() || data.data_base64.is_some() {
+            laravel::abort!(422, "Provide either extraction_id or a statement file, not both");
+        }
+        if !commit {
+            laravel::abort!(422, "extraction_id is only valid when commit is true");
+        }
+        return commit_extraction_upload(ExtractionCommitInput {
+            ws_id: current.workspace.id,
+            ws_slug: current.workspace.slug.clone(),
+            ws_currency: current.workspace.functional_currency.clone(),
+            actor_id: user.id as i64,
+            role: current.role,
+            extraction_id,
+            override_fa_raw: data.financial_account_id,
+            override_start_raw: data.statement_start_date,
+            override_end_raw: data.statement_end_date,
+            override_ending_raw: data.statement_ending_balance,
+            auto_match_enabled,
+            is_inertia,
+        })
+        .await;
+    }
 
     let (raw_filename, declared_mime, bytes): (String, Option<String>, Vec<u8>) = if let Some(file) = data.file {
         if file.size() as usize > MAX_STATEMENT_UPLOAD_BYTES {
@@ -1760,9 +2147,11 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     };
 
     if !commit {
+        let detection_bytes = bytes.clone();
+        let detection_filename = safe_filename.clone();
         let probe_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
             let accounts = FinancialAccountService::list(ws_id).await?;
-            let detection = detect_statement_metadata(&safe_filename, content_type, &bytes, &accounts);
+            let detection = detect_statement_metadata(&detection_filename, content_type, &detection_bytes, &accounts);
             if !detection.is_statement {
                 return Err(laravel::Error::msg(detection.rejection_reason.unwrap_or_else(|| {
                     "Uploaded file does not appear to be a bank statement".to_string()
@@ -1783,7 +2172,29 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
         .await;
 
         let (detection, existing) = map_domain_err(probe_res)?;
+        let mut extraction_id = None;
+        let mut extraction = Value::Null;
+        if matches!(content_type, "image/png" | "image/jpeg")
+            && let Ok(page) = normalize_image(&bytes)
+        {
+            extraction_id = StatementReading::start_with_file(
+                ws_id,
+                actor_id,
+                &safe_filename,
+                content_type,
+                vec![page],
+                Some(bytes.clone()),
+            )
+            .await?;
+            if let Some(id) = extraction_id
+                && let Some((_, stored)) = StatementReading::find(ws_id, id).await?
+            {
+                extraction = json!(stored);
+            }
+        }
         return Ok(Json(json!({
+            "extraction_id": extraction_id,
+            "extraction": extraction,
             "detected_financial_account_id": detection.detected_financial_account_id,
             "detected_financial_account_name": detection.detected_financial_account_name,
             "detected_year": detection.detected_year,

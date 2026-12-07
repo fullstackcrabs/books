@@ -5,7 +5,7 @@ use laravel::prelude::*;
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
     ai_settings, auth, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference, reports,
-    transactions, webhooks, welcome, workspaces,
+    statement_extractions, transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::resolve_workspace;
 
@@ -156,6 +156,7 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/reconciliations/smart-upload", reconciliations::smart_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(22));
+            route.get("/reconciliations/extractions/{id}", statement_extractions::show);
             route.get("/reconciliations/{id}", reconciliations::show);
             route.patch("/reconciliations/{id}", reconciliations::update);
             route.post("/reconciliations/{id}/auto-match", reconciliations::auto_match);

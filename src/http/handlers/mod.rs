@@ -14,6 +14,7 @@ pub mod periods;
 pub mod reconciliations;
 pub mod reference;
 pub mod reports;
+pub mod statement_extractions;
 pub mod transactions;
 pub mod webhooks;
 pub mod welcome;

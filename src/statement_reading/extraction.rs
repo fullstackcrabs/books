@@ -227,6 +227,28 @@ pub struct Check {
 }
 
 impl StatementExtraction {
+    pub fn processing(pages: Vec<ExtractionPage>) -> Self {
+        Self {
+            status: ExtractionStatus::Processing,
+            source: ExtractionSource::Vision,
+            model: None,
+            prompt_version: PROMPT_VERSION.to_string(),
+            confidence: Confidence::None,
+            classification: Classification {
+                is_statement: false,
+                document_type: None,
+                score: 0.0,
+            },
+            account: AccountInfo::default(),
+            period: Period::default(),
+            balances: Balances::default(),
+            pages,
+            lines: Vec::new(),
+            checks: Vec::new(),
+            reasons: Vec::new(),
+        }
+    }
+
     pub fn failed(reason: impl Into<String>) -> Self {
         Self {
             status: ExtractionStatus::Failed,
