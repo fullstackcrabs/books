@@ -895,10 +895,9 @@ export default function SmartStatementUploadCard({
                             {extractionDetail.checks.some((check) => !check.passed) && (
                                 <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                                     <p className="font-semibold">Review these extraction warnings</p>
-                                    <ul className="mt-0.5 list-disc pl-4 text-[11px]">
+                                    <ul className="mt-0.5 max-h-32 list-disc overflow-y-auto pl-4 pr-1 text-[11px]">
                                         {extractionDetail.checks
                                             .filter((check) => !check.passed)
-                                            .slice(0, 3)
                                             .map((check) => (
                                                 <li key={check.name}>
                                                     {check.detail ?? check.name.replaceAll('_', ' ')}
@@ -908,9 +907,13 @@ export default function SmartStatementUploadCard({
                                 </div>
                             )}
                             {extractionDetail.reasons.length > 0 && (
-                                <p className="mt-1.5 text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
-                                    {extractionDetail.reasons.slice(0, 2).join(' ')}
-                                </p>
+                                <div className="mt-1.5 max-h-20 overflow-y-auto pr-1 text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
+                                    <ul className="list-disc space-y-0.5 pl-4">
+                                        {extractionDetail.reasons.map((reason, index) => (
+                                            <li key={`${reason}-${index}`}>{reason}</li>
+                                        ))}
+                                    </ul>
+                                </div>
                             )}
                         </section>
                     )}
