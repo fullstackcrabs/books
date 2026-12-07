@@ -32,10 +32,11 @@ impeccable doctor
 
 | Failure class in Books | Primary owner now | When to escalate |
 |---|---|---|
-| Exact decimal money, journal balancing, ledger/reconciliation invariants | Focused unit/integration tests plus property tests for parsers and arithmetic boundaries | Kani only for a small mathematical kernel with a named bounded property. |
+| Exact decimal money, journal balancing, ledger/reconciliation invariants | Existing focused unit/integration tests; add property tests for parsers and arithmetic boundaries | Kani only for a small mathematical kernel with a named bounded property. |
 | CSV, image, PDF, upload, AI payload parsing | Fixture tests, adversarial fixtures, and property/fuzz tests where input structure is recursive or attacker-controlled | Add cargo-fuzz/Bolero when a parser is complex enough to own that failure. |
 | Queue jobs, webhook retries, statement extraction jobs, cancellation/recovery | Feature tests for observable behavior; trace/fixture tests for state transitions | TLA+ only when multi-actor interleaving, liveness, or recovery architecture changes. |
-| Statement extraction deterministic checks and confidence scoring | Unit/integration tests with checked fixtures and golden/differential cases | Property tests for invariants such as confidence monotonicity, page ordering, no duplicate line IDs, and bounding-box ranges. |
+| In-process shared-state concurrency | No custom lock/atomic/unsafe concurrency owner currently | Loom if Books introduces a small concurrent implementation. |
+| Statement extraction deterministic checks and confidence scoring | Existing unit/integration tests with checked fixtures and golden/differential cases | Add property tests for invariants such as confidence monotonicity, page ordering, no duplicate line IDs, and bounding-box ranges. |
 | Memory/provenance safety | Rust type system and normal tests; no production `unsafe` currently | Miri/sanitizers if production `unsafe` or FFI is introduced. |
 | Dependency/security drift | `cargo deny`/`cargo audit` locally when dependencies change | Add CI enforcement if dependency churn becomes frequent. |
 | GitHub workflow compromise | Careful review plus zizmor when workflow semantics change | Add zizmor to CI if the workflow grows beyond the current small surface. |
