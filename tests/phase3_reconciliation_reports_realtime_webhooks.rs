@@ -945,6 +945,20 @@ async fn webhook_endpoint_patch_soft_delete_and_replay_contract(app: Application
         .await;
     outsider_patch.assert_status(403);
 
+    let (other_owner_id, _other_ws_id) = setup_workspace(
+        "wh-other-owner@example.com",
+        "wh-other",
+        CoaPreset::GeneralSmallBusiness,
+    )
+    .await?;
+    let other_owner = User::find_or_fail(other_owner_id as u64).await?;
+    let cross_workspace_patch = app
+        .patch(format!("/w/wh-other/webhooks/{endpoint_one}"))
+        .acting_as(&other_owner)
+        .json(json!({ "is_active": false }))
+        .await;
+    cross_workspace_patch.assert_status(404);
+
     let enqueued =
         WebhookService::enqueue_for_event(ws_id, "journal.posted", json!({ "entry_number": "JE-WH-1" })).await?;
     assert_eq!(enqueued, 1);
