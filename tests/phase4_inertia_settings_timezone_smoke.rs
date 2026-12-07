@@ -298,7 +298,8 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .json(json!({
             "name": "Smoke Accountant",
             "email": "smoke@example.com",
-            "password": "SmokePassword!2026"
+            "password": "SmokePassword!2026",
+            "password_confirmation": "SmokePassword!2026"
         }))
         .await;
     reg_resp.assert_status(201);

@@ -4,6 +4,58 @@ use app::mail::{EmailOtpMailable, WorkspaceInvitationMailable};
 use laravel::db;
 use laravel::mail;
 
+async fn user_count(email: String) -> laravel::Result<i64> {
+    let count: Option<i64> = db::query!("SELECT COUNT(*)::BIGINT FROM users WHERE email = {email}")
+        .scalar()
+        .await?;
+    Ok(count.unwrap_or(0))
+}
+
+#[laravel::test]
+async fn registration_requires_matching_password_confirmation(app: Application) -> laravel::Result<()> {
+    for (index, path) in ["/auth/register", "/register"].into_iter().enumerate() {
+        let email = format!("confirm-{index}@example.com");
+
+        let mismatched = app
+            .post(path)
+            .json(json!({
+                "name": "Confirmation Mismatch",
+                "email": email.clone(),
+                "password": "secret-password-123",
+                "password_confirmation": "different-password-123"
+            }))
+            .await;
+        mismatched.assert_status(422);
+        assert!(mismatched.json()["errors"]["password"].is_array());
+
+        let missing = app
+            .post(path)
+            .json(json!({
+                "name": "Confirmation Missing",
+                "email": email.clone(),
+                "password": "secret-password-123"
+            }))
+            .await;
+        missing.assert_status(422);
+        assert!(missing.json()["errors"]["password"].is_array());
+        assert_eq!(user_count(email.clone()).await?, 0);
+
+        let matching = app
+            .post(path)
+            .json(json!({
+                "name": "Confirmation Match",
+                "email": email.clone(),
+                "password": "secret-password-123",
+                "password_confirmation": "secret-password-123"
+            }))
+            .await;
+        matching.assert_status(201);
+        assert_eq!(user_count(email).await?, 1);
+    }
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn email_password_register_login_logout_flow(app: Application) -> laravel::Result<()> {
     let reg = app
@@ -11,7 +63,8 @@ async fn email_password_register_login_logout_flow(app: Application) -> laravel:
         .json(json!({
             "name": "Alice Bookkeeper",
             "email": "Alice@Example.com",
-            "password": "secret-password-123"
+            "password": "secret-password-123",
+            "password_confirmation": "secret-password-123"
         }))
         .await;
     reg.assert_status(201);
@@ -130,7 +183,8 @@ async fn multi_workspace_creation_url_scoping_and_invitations_flow(app: Applicat
         .json(json!({
             "name": "Workspace Owner",
             "email": "founder@books.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     owner_session.assert_status(201);
@@ -197,7 +251,8 @@ async fn multi_workspace_creation_url_scoping_and_invitations_flow(app: Applicat
         .json(json!({
             "name": "CPA Accountant",
             "email": "cpa@books.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     invitee_session.assert_status(201);
@@ -247,7 +302,8 @@ async fn guest_only_pages_redirect_signed_in_users_to_their_workspace(app: Appli
         .json(json!({
             "name": "Signed In",
             "email": "signed-in@books.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     session.assert_status(201);

@@ -34,7 +34,7 @@ pub struct RegisterInput {
     #[transform(lowercase)]
     #[validate(required, email, unique(User::email))]
     pub email: String,
-    #[validate(required, min_length(8))]
+    #[validate(required, min_length(8), confirmed)]
     pub password: Password,
     #[serde(default)]
     pub redirect: Option<String>,
