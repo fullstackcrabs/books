@@ -43,6 +43,12 @@ struct CreateEndpointPayload {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateEndpointPayload {
+    is_active: bool,
+}
+
+#[derive(Deserialize)]
 struct CreateApiTokenPayload {
     name: String,
     #[serde(default)]
@@ -123,6 +129,33 @@ pub async fn store(auth: Auth<User>, request: Request) -> laravel::Result<(Statu
     Ok((StatusCode::CREATED, Json(json!(created))))
 }
 
+pub async fn update(
+    auth: Auth<User>,
+    Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
+    request: Request,
+) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_webhooks, &current.workspace)
+        .await?;
+    let payload: UpdateEndpointPayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+    let is_active = payload.is_active;
+
+    let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        WebhookService::set_endpoint_active(ws_id, id, is_active).await
+    })
+    .await;
+
+    let updated = map_domain_err(res)?;
+    Ok(Json(json!({ "endpoint": updated })))
+}
+
 pub async fn destroy(
     auth: Auth<User>,
     Params(WorkspaceIdParam { id, .. }): Params<WorkspaceIdParam>,
@@ -140,7 +173,7 @@ pub async fn destroy(
     let role = current.role;
 
     let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        WebhookService::deactivate_endpoint(ws_id, id).await
+        WebhookService::delete_endpoint(ws_id, id).await
     })
     .await;
 
@@ -174,7 +207,7 @@ pub async fn deliveries(
 
 pub async fn replay(
     auth: Auth<User>,
-    Params(WorkspaceDeliveryParam { delivery_id, .. }): Params<WorkspaceDeliveryParam>,
+    Params(WorkspaceDeliveryParam { id, delivery_id, .. }): Params<WorkspaceDeliveryParam>,
     request: Request,
 ) -> laravel::Result<Json<Value>> {
     let Some(user) = auth.user().await? else {
@@ -189,7 +222,7 @@ pub async fn replay(
     let role = current.role;
 
     let res = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
-        WebhookService::replay_delivery(ws_id, delivery_id).await
+        WebhookService::replay_delivery(ws_id, id, delivery_id).await
     })
     .await;
 
