@@ -231,8 +231,16 @@ async fn multi_workspace_creation_url_scoping_and_invitations_flow(app: Applicat
 
 #[laravel::test]
 async fn guest_only_pages_redirect_signed_in_users_to_their_workspace(app: Application) -> laravel::Result<()> {
-    app.get("/login").header("X-Inertia", "true").await.assert_ok();
-    app.get("/register").header("X-Inertia", "true").await.assert_ok();
+    app.get("/login")
+        .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .await
+        .assert_ok();
+    app.get("/register")
+        .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .await
+        .assert_ok();
 
     let session = app
         .post("/auth/register")
@@ -264,6 +272,7 @@ async fn guest_only_pages_redirect_signed_in_users_to_their_workspace(app: Appli
     app.post("/login/otp")
         .with_cookies_from(&session)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .json(json!({ "email": "signed-in@books.test" }))
         .await
         .assert_redirect_to("/home");

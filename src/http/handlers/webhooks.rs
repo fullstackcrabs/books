@@ -60,11 +60,7 @@ struct InboundWebhookEnvelope {
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Result<T> {
-    let raw: Value = request.json()?;
-    match serde_json::from_value(raw) {
-        Ok(v) => Ok(v),
-        Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
-    }
+    crate::http::json::parse_json(request)
 }
 
 fn map_domain_err<T>(res: laravel::Result<T>) -> laravel::Result<T> {
@@ -272,6 +268,8 @@ pub async fn tokens_revoke(
 /// Verifies HMAC-SHA256 (`X-Books-Signature`) + 5-minute replay window against the
 /// provider's configured secret (`BOOKS_INBOUND_WEBHOOK_SECRET`), deduplicates by
 /// `(provider, event_id)`, enqueues `ProcessInboundWebhookJob`, and returns `202 Accepted`.
+/// The content type is intentionally unrestricted because the signature authenticates the exact
+/// raw body bytes; JSON syntax errors are 400 while valid JSON with an invalid envelope is 422.
 pub async fn inbound(
     Params(InboundProviderParam { provider }): Params<InboundProviderParam>,
     headers: laravel::http::HeaderMap,
@@ -294,6 +292,7 @@ pub async fn inbound(
 
     let envelope: InboundWebhookEnvelope = match serde_json::from_str(&raw_body) {
         Ok(e) => e,
+        Err(e) if e.is_syntax() || e.is_eof() => laravel::abort!(400, "Malformed inbound webhook JSON: {e}"),
         Err(e) => laravel::abort!(422, "Invalid inbound webhook envelope: {e}"),
     };
 
