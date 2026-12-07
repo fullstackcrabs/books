@@ -354,6 +354,7 @@ async fn patch_reconfigure_enforces_dates_closed_periods_finalized_and_rbac(app:
         .patch(format!("/w/{slug}/reconciliations/{rec_id}"))
         .acting_as(&owner)
         .header("x-inertia", "true")
+        .header("x-requested-with", "XMLHttpRequest")
         .json(json!({ "statement_ending_balance": "1000.00" }))
         .await;
     assert_eq!(resp.status(), 303);

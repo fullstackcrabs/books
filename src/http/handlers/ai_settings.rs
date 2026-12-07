@@ -53,11 +53,7 @@ impl AiAdmin {
 }
 
 pub fn parse_json<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Result<T> {
-    let raw: Value = request.json()?;
-    match serde_json::from_value(raw) {
-        Ok(v) => Ok(v),
-        Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
-    }
+    crate::http::json::parse_json(request)
 }
 
 #[derive(db::FromRow)]

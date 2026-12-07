@@ -251,6 +251,7 @@ async fn accounts_presets_preview_conflict_renumber_plan_hash_and_apply(app: App
         .post("/w/preset-co/accounts/presets/apply")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .json(json!({
             "preset_id": "general_small_business",
             "options": { "on_conflict": "skip" }
@@ -419,6 +420,7 @@ async fn accounts_import_is_atomic_and_matches_single_account_validation(app: Ap
         .post("/w/import-co/accounts/import")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .json(json!({
             "rows": [
                 {

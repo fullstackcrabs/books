@@ -432,7 +432,7 @@ async fn match_suggestions_exceptions_and_auto_match_work_end_to_end(app: Applic
         .header("content-type", "text/plain")
         .body(b"not-json".to_vec())
         .await
-        .assert_status(422);
+        .assert_status(415);
 
     app.post(format!("/w/{slug}/reconciliations/{nov_rec_id}/auto-match"))
         .acting_as(&viewer)

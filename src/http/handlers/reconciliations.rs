@@ -157,11 +157,7 @@ fn parse_date(raw: &str, field: &str) -> laravel::Result<Date> {
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Result<T> {
-    let raw: Value = request.json()?;
-    match serde_json::from_value(raw) {
-        Ok(v) => Ok(v),
-        Err(e) => laravel::abort!(422, "Invalid request payload: {e}"),
-    }
+    crate::http::json::parse_json(request)
 }
 
 pub(crate) fn map_domain_err<T>(res: laravel::Result<T>) -> laravel::Result<T> {

@@ -7,30 +7,33 @@ use crate::http::handlers::{
     ai_settings, auth, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference, reports,
     statement_extractions, transactions, webhooks, welcome, workspaces,
 };
-use crate::http::middleware::resolve_workspace;
+use crate::http::middleware::{negotiate_json_actions, resolve_workspace};
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
 
-    route.middleware(RedirectIfAuthenticated).group(|route| {
-        route.get("/login", auth::show_login);
-        route
-            .post("/login", auth::login)
-            .middleware(Throttle::per_minute(10).bucket("auth-login"));
-        route
-            .post("/login/otp", auth::request_otp)
-            .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
-        route
-            .post("/login/otp/verify", auth::verify_otp)
-            .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
-        route.get("/register", auth::show_register);
-        route
-            .post("/register", auth::register)
-            .middleware(Throttle::per_minute(10).bucket("auth-register"));
-    });
-    route.post("/logout", auth::logout);
+    route
+        .middleware(RedirectIfAuthenticated)
+        .middleware(negotiate_json_actions)
+        .group(|route| {
+            route.get("/login", auth::show_login);
+            route
+                .post("/login", auth::login)
+                .middleware(Throttle::per_minute(10).bucket("auth-login"));
+            route
+                .post("/login/otp", auth::request_otp)
+                .middleware(Throttle::per_minute(5).bucket("auth-otp-request"));
+            route
+                .post("/login/otp/verify", auth::verify_otp)
+                .middleware(Throttle::per_minute(10).bucket("auth-otp-verify"));
+            route.get("/register", auth::show_register);
+            route
+                .post("/register", auth::register)
+                .middleware(Throttle::per_minute(10).bucket("auth-register"));
+        });
+    route.post("/logout", auth::logout).middleware(negotiate_json_actions);
 
-    route.prefix("/auth").group(|route| {
+    route.prefix("/auth").middleware(negotiate_json_actions).group(|route| {
         route
             .post("/register", auth::register)
             .middleware(Throttle::per_minute(10).bucket("auth-register"));
@@ -50,19 +53,24 @@ pub fn routes(route: &mut Router) {
     route.get("/invitations/{token}", invitations::show);
     route
         .post("/invitations/{token}/accept", invitations::accept)
-        .middleware(Authenticate);
+        .middleware(Authenticate)
+        .middleware(negotiate_json_actions);
 
-    route.middleware(Authenticate).group(|route| {
-        route.get("/home", auth::home);
-        route.get("/workspaces", workspaces::index);
-        route.get("/workspaces/create", workspaces::create);
-        route.post("/workspaces", workspaces::store);
-    });
+    route
+        .middleware(Authenticate)
+        .middleware(negotiate_json_actions)
+        .group(|route| {
+            route.get("/home", auth::home);
+            route.get("/workspaces", workspaces::index);
+            route.get("/workspaces/create", workspaces::create);
+            route.post("/workspaces", workspaces::store);
+        });
 
     route
         .prefix("/w/{slug}")
         .middleware(Authenticate)
         .middleware(resolve_workspace)
+        .middleware(negotiate_json_actions)
         .group(|route| {
             route.get("/", workspaces::show);
             route.get("/settings", workspaces::settings);

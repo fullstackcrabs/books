@@ -822,6 +822,7 @@ pub async fn update(
         laravel::abort!(401, "Authentication required");
     };
     let current = current_workspace(&request)?;
+    crate::http::json::require_json_content_type(&request)?;
     let raw: Value = request.json()?;
     let input: UpdateTransactionPayload = match serde_json::from_value(raw) {
         Ok(parsed) => parsed,

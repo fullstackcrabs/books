@@ -276,11 +276,19 @@ async fn batch_transactions_enforce_period_lock_and_balance_atomically(app: Appl
 #[laravel::test]
 async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Application) -> laravel::Result<()> {
     // 1. Guest Inertia pages: /login and /register
-    let login_page = app.get("/login").header("X-Inertia", "true").await;
+    let login_page = app
+        .get("/login")
+        .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .await;
     login_page.assert_status(200);
     assert_eq!(login_page.json()["component"], "Auth/Login");
 
-    let register_page = app.get("/register").header("X-Inertia", "true").await;
+    let register_page = app
+        .get("/register")
+        .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .await;
     register_page.assert_status(200);
     assert_eq!(register_page.json()["component"], "Auth/Register");
 
@@ -308,6 +316,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/workspaces/create")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     ws_create_page.assert_status(200);
     let ws_create_json = ws_create_page.json();
@@ -333,6 +342,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/settings?tab=members")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     settings_page.assert_status(200);
     let settings_json = settings_page.json();
@@ -349,6 +359,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/accounts")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     accounts_page.assert_status(200);
     let accounts_json = accounts_page.json();
@@ -371,7 +382,12 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         "/w/smoke-co/transactions/create?tab=pay_in",
         "/w/smoke-co/transactions/new",
     ] {
-        let create_tx_page = app.get(path).acting_as(&user).header("X-Inertia", "true").await;
+        let create_tx_page = app
+            .get(path)
+            .acting_as(&user)
+            .header("X-Inertia", "true")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .await;
         create_tx_page.assert_status(200);
         assert_eq!(create_tx_page.json()["component"], "Transactions/Create");
         assert!(create_tx_page.json()["props"]["accounts"].is_array());
@@ -404,6 +420,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/transactions")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     tx_index_page.assert_status(200);
     let tx_index_json = tx_index_page.json();
@@ -415,6 +432,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get(format!("/w/smoke-co/transactions/{tx_id}"))
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     tx_show_page.assert_status(200);
     let tx_show_json = tx_show_page.json();
@@ -427,6 +445,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     dash_page.assert_status(200);
     assert_eq!(dash_page.json()["component"], "Dashboard/Index");
@@ -436,6 +455,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/financials?from=2026-03-01&to=2026-03-31&tab=trial-balance")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     fin_page.assert_status(200);
     let fin_json = fin_page.json();
@@ -453,6 +473,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/reports/tax-summary?from=2026-03-01&to=2026-03-31")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     tax_page.assert_status(200);
     assert_eq!(tax_page.json()["component"], "Tax/Summary");
@@ -461,6 +482,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
         .get("/w/smoke-co/reference")
         .acting_as(&user)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     ref_page.assert_status(200);
     assert_eq!(ref_page.json()["component"], "Reference/Index");
@@ -469,6 +491,7 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
     let inv_inertia = app
         .get("/invitations/nonexistent-token")
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     inv_inertia.assert_status(200);
     assert_eq!(inv_inertia.json()["component"], "Invitations/Show");
@@ -535,6 +558,7 @@ async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Applic
         .get("/w/m7-books/settings?tab=tokens")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     owner_settings.assert_status(200);
     let os_json = owner_settings.json();
@@ -552,6 +576,7 @@ async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Applic
         .get("/w/m7-books/settings?tab=tokens")
         .acting_as(&viewer)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     viewer_settings.assert_status(200);
     let vs_json = viewer_settings.json();
@@ -574,6 +599,7 @@ async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Applic
         .patch("/w/m7-books/settings")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .json(json!({
             "name": "M7 Books Renamed",
             "timezone": "Asia/Manila",
@@ -657,6 +683,7 @@ async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: App
     let otp_inertia = app
         .post("/login/otp")
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .json(json!({ "email": "fx-owner@example.com" }))
         .await;
     otp_inertia.assert_status(200);
@@ -728,6 +755,7 @@ async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: App
         .get("/w/fx-co/transactions")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     idx_page.assert_status(200);
     assert_eq!(idx_page.json()["props"]["entries"][0]["currency_code"], "USD");
@@ -742,7 +770,12 @@ async fn foreign_currency_inertia_roundtrip_otp_and_realtime_revocation(app: App
     );
 
     // Dashboard Recent Transactions returns functional-currency amount (PHP) and foreign_amount (USD) separately
-    let dash_page = app.get("/w/fx-co").acting_as(&owner).header("X-Inertia", "true").await;
+    let dash_page = app
+        .get("/w/fx-co")
+        .acting_as(&owner)
+        .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
+        .await;
     dash_page.assert_status(200);
     let recent = &dash_page.json()["props"]["summary"]["recent_transactions"][0];
     assert_eq!(recent["amount"], "5600.00000000");

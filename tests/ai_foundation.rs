@@ -272,6 +272,7 @@ async fn workspace_pages_share_ai_capabilities_all_false_by_default(app: Applica
         .get("/w/ai-prop/accounts")
         .acting_as(&owner)
         .header("X-Inertia", "true")
+        .header("X-Requested-With", "XMLHttpRequest")
         .await;
     page.assert_status(200);
     assert_eq!(
