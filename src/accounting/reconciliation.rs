@@ -54,6 +54,18 @@ pub struct StatementLineInput {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtractedStatementLineInput {
+    pub transaction_date: Date,
+    pub description: String,
+    pub reference: Option<String>,
+    pub amount: Decimal,
+    pub external_id: Option<String>,
+    pub bbox: Option<[i32; 4]>,
+    pub page: Option<i32>,
+    pub confidence: Decimal,
+}
+
+#[derive(Debug, Clone)]
 pub struct StatementPageImage {
     pub page_index: i32,
     pub content_type: String,
@@ -569,6 +581,89 @@ impl ReconciliationService {
                  VALUES (
                      {id}, {workspace_id}, {reconciliation_id}, {tx_date}, {description},
                      {reference}, {amount}, {external_id}, FALSE, {bbox}, {page}
+                 )
+                 RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
+                           reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at"
+            )
+            .insert_returning_as()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Failed to insert statement line"))?;
+
+            inserted.push(row);
+        }
+
+        ReconciliationUpdated {
+            workspace_id,
+            reconciliation_id: rec.id,
+            financial_account_id: rec.financial_account_id,
+            action: "statement_lines_added".into(),
+            occurred_at: now_iso8601(),
+        }
+        .dispatch()
+        .await?;
+
+        Ok(inserted)
+    }
+
+    pub async fn add_extracted_statement_lines(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        extraction_id: Uuid,
+        lines: Vec<ExtractedStatementLineInput>,
+    ) -> laravel::Result<Vec<StatementLine>> {
+        if lines.is_empty() {
+            return Err(laravel::Error::msg("At least one statement line is required"));
+        }
+
+        let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
+        if rec.status != "in_progress" {
+            return Err(laravel::Error::msg(
+                "Statement lines can only be added to an in-progress reconciliation",
+            ));
+        }
+
+        let mut inserted = Vec::with_capacity(lines.len());
+        for line in lines {
+            PeriodCloseService::assert_date_open(workspace_id, line.transaction_date).await?;
+            let description = line.description.trim().to_string();
+            if description.is_empty() {
+                return Err(laravel::Error::msg("Statement line description cannot be empty"));
+            }
+            if line.amount == Decimal::from(0) {
+                return Err(laravel::Error::msg("Statement line amount cannot be zero"));
+            }
+            if line.transaction_date < rec.statement_start_date || line.transaction_date > rec.statement_end_date {
+                return Err(laravel::Error::msg(
+                    "Extracted statement line date is outside the reconciliation statement period",
+                ));
+            }
+            if line.confidence < Decimal::from(0) || line.confidence > Decimal::from(1) {
+                return Err(laravel::Error::msg(
+                    "Extracted statement line confidence must be between 0 and 1",
+                ));
+            }
+            if let Some(page) = line.page
+                && page < 0
+            {
+                return Err(laravel::Error::msg("Statement line page must be >= 0"));
+            }
+
+            let id = str::uuid();
+            let tx_date = line.transaction_date;
+            let reference = line.reference;
+            let amount = line.amount;
+            let external_id = line.external_id;
+            let bbox = line.bbox.map(|b| json!(b));
+            let page = line.page;
+            let confidence = line.confidence;
+            let row: StatementLine = db::query!(
+                "INSERT INTO statement_lines (
+                     id, workspace_id, reconciliation_id, transaction_date, description,
+                     reference, amount, external_id, is_ignored, bbox, page, confidence, extraction_id
+                 )
+                 VALUES (
+                     {id}, {workspace_id}, {reconciliation_id}, {tx_date}, {description},
+                     {reference}, {amount}, {external_id}, FALSE, {bbox}, {page}, {confidence}, {extraction_id}
                  )
                  RETURNING id, workspace_id, reconciliation_id, transaction_date, description,
                            reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at"

@@ -16,14 +16,15 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use self::extraction::{
-    AccountCandidate, ExtractionStatus, PROMPT_VERSION, PageInput, PageReading, StatementExtraction, assemble,
+    AccountCandidate, ExtractionPage, ExtractionStatus, PROMPT_VERSION, PageInput, PageReading, StatementExtraction,
+    assemble,
 };
 use crate::accounting::reconciliation::FinancialAccountService;
 use crate::ai::{Ai, AiError, AiRequest, AiTask};
 use crate::events::{StatementExtractionUpdated, now_iso8601};
 use crate::jobs::ExtractStatementJob;
 use crate::models::{AiCapabilities, AiCapability, WorkspaceRole};
-use crate::tenancy::with_workspace_context;
+use crate::tenancy::{with_admin_context, with_workspace_context};
 
 pub const STATEMENT_EXTRACTION: AiTask = AiTask {
     name: "statement_extraction",
@@ -188,14 +189,30 @@ impl StatementReading {
         content_type: &str,
         pages: Vec<NormalizedImage>,
     ) -> laravel::Result<Option<Uuid>> {
+        Self::start_with_file(workspace_id, user_id, filename, content_type, pages, None).await
+    }
+
+    /// Same as [`Self::start`], while retaining the original document for a later commit.
+    pub async fn start_with_file(
+        workspace_id: Uuid,
+        user_id: i64,
+        filename: &str,
+        content_type: &str,
+        pages: Vec<NormalizedImage>,
+        file_data: Option<Vec<u8>>,
+    ) -> laravel::Result<Option<Uuid>> {
         if pages.is_empty() || !AiCapabilities::for_workspace(workspace_id).await?.vision {
             return Ok(None);
         }
-        let mut hasher = Sha256::new();
-        for page in &pages {
-            hasher.update(&page.png);
-        }
-        let file_sha256 = hex::encode(hasher.finalize());
+        let file_sha256 = if let Some(bytes) = file_data.as_ref() {
+            hex::encode(Sha256::digest(bytes))
+        } else {
+            let mut hasher = Sha256::new();
+            for page in &pages {
+                hasher.update(&page.png);
+            }
+            hex::encode(hasher.finalize())
+        };
 
         let existing = file_sha256.clone();
         let reused: Option<IdRow> =
@@ -211,7 +228,20 @@ impl StatementReading {
             })
             .await?;
         if let Some(row) = reused {
-            return Ok(Some(row.id));
+            let reused_id = row.id;
+            if let Some(bytes) = file_data {
+                with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+                    db::query!(
+                        "UPDATE statement_extractions
+                         SET file_data = {bytes}, updated_at = now()
+                         WHERE workspace_id = {workspace_id} AND id = {reused_id} AND file_data IS NULL"
+                    )
+                    .update()
+                    .await
+                })
+                .await?;
+            }
+            return Ok(Some(reused_id));
         }
 
         let id = str::uuid();
@@ -219,11 +249,23 @@ impl StatementReading {
         let content_type = content_type.to_string();
         let page_count = pages.len() as i32;
         let prompt_version = PROMPT_VERSION;
+        let initial_result = Json(StatementExtraction::processing(
+            pages
+                .iter()
+                .enumerate()
+                .map(|(index, page)| ExtractionPage {
+                    index: index as i32,
+                    width: page.width as i32,
+                    height: page.height as i32,
+                    read: false,
+                })
+                .collect(),
+        ));
         with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
                 "INSERT INTO statement_extractions
-                     (id, workspace_id, uploaded_by, file_sha256, filename, content_type, page_count, prompt_version)
-                 VALUES ({id}, {workspace_id}, {user_id}, {file_sha256}, {filename}, {content_type}, {page_count}, {prompt_version})"
+                     (id, workspace_id, uploaded_by, file_sha256, filename, content_type, file_data, page_count, prompt_version, result)
+                 VALUES ({id}, {workspace_id}, {user_id}, {file_sha256}, {filename}, {content_type}, {file_data}, {page_count}, {prompt_version}, {initial_result})"
             )
             .insert()
             .await?;
@@ -330,6 +372,35 @@ impl StatementReading {
         result.model = model;
         Self::finish(workspace_id, extraction_id, &result, None).await?;
         Ok(result)
+    }
+
+    /// Removes expired transient artifacts. Uncommitted extractions are deleted;
+    /// committed rows remain for line provenance, while their heavyweight original
+    /// and normalized page bytes are removed because commit copied them to the reconciliation.
+    pub async fn purge_expired() -> laravel::Result<()> {
+        with_admin_context(|| async {
+            db::query!(
+                "DELETE FROM statement_extraction_pages
+                 WHERE (workspace_id, extraction_id) IN (
+                     SELECT workspace_id, id FROM statement_extractions
+                     WHERE expires_at <= now() AND reconciliation_id IS NOT NULL
+                 )"
+            )
+            .delete()
+            .await?;
+            db::query!(
+                "UPDATE statement_extractions
+                 SET file_data = NULL, updated_at = now()
+                 WHERE expires_at <= now() AND reconciliation_id IS NOT NULL AND file_data IS NOT NULL"
+            )
+            .update()
+            .await?;
+            db::query!("DELETE FROM statement_extractions WHERE expires_at <= now() AND reconciliation_id IS NULL")
+                .delete()
+                .await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Marks an extraction the job gave up on as failed, so the upload falls

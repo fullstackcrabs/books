@@ -445,7 +445,99 @@ export interface AutoMatchResult {
     }>;
 }
 
+export type StatementExtractionStatus = 'processing' | 'completed' | 'rejected' | 'failed';
+
+export type StatementExtractionSource = 'vision' | 'text_layer' | 'csv' | 'seeded';
+
+export type StatementExtractionDocumentType =
+    | 'bank_statement'
+    | 'credit_card_statement'
+    | 'screenshot'
+    | 'table_or_chart'
+    | 'invoice'
+    | 'receipt'
+    | 'other';
+
+export interface StatementExtractionClassification {
+    is_statement: boolean;
+    document_type: StatementExtractionDocumentType | null;
+    score: number;
+}
+
+export interface StatementExtractionAccount {
+    institution_name: string | null;
+    account_name: string | null;
+    account_mask_last4: string | null;
+    currency_code: string | null;
+    financial_account_id: string | null;
+    financial_account_name: string | null;
+}
+
+export interface StatementExtractionPeriod {
+    start: string | null;
+    end: string | null;
+    derived_from_lines: boolean;
+}
+
+export interface StatementExtractionBalances {
+    opening: string | null;
+    closing: string | null;
+    total_credits: string | null;
+    total_debits: string | null;
+}
+
+export interface StatementExtractionPage {
+    index: number;
+    width: number;
+    height: number;
+    read: boolean;
+}
+
+export interface StatementExtractedLine {
+    page: number;
+    bbox: [number, number, number, number] | null;
+    transaction_date: string;
+    description: string;
+    reference: string | null;
+    amount: string;
+    running_balance: string | null;
+    confidence: number;
+    flags: string[];
+}
+
+export interface StatementExtractionCheck {
+    name: string;
+    passed: boolean;
+    severity: 'error' | 'warning';
+    detail: string | null;
+}
+
+export interface StatementExtraction {
+    status: StatementExtractionStatus;
+    source: StatementExtractionSource;
+    model: string | null;
+    prompt_version: string;
+    confidence: 'none' | 'low' | 'medium' | 'high';
+    classification: StatementExtractionClassification;
+    account: StatementExtractionAccount;
+    period: StatementExtractionPeriod;
+    balances: StatementExtractionBalances;
+    pages: StatementExtractionPage[];
+    lines: StatementExtractedLine[];
+    checks: StatementExtractionCheck[];
+    reasons: string[];
+}
+
+export interface StatementExtractionResponse {
+    extraction_id: string;
+    status: StatementExtractionStatus;
+    reconciliation_id: string | null;
+    extraction: StatementExtraction | null;
+}
+
 export interface SmartUploadProbeResult {
+    extraction_id: string | null;
+    extraction: StatementExtraction | null;
     detected_financial_account_id: string | null;
     detected_financial_account_name: string | null;
     detected_year: number | null;
@@ -463,6 +555,8 @@ export interface SmartUploadCommitResult extends AutoMatchResult {
     reconciliation_id: string;
     created: boolean;
     redirect_url: string;
+    extraction_id?: string;
+    extraction?: StatementExtraction | null;
 }
 
 export interface ReconciliationCommentItem {
