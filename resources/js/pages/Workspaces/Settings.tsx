@@ -133,9 +133,11 @@ export default function WorkspaceSettings({
     const [webhookSubmitting, setWebhookSubmitting] = useState(false);
     const [webhookBusyId, setWebhookBusyId] = useState<string | null>(null);
     const [webhookFormError, setWebhookFormError] = useState<string | null>(null);
-    const [newlyCreatedWebhookSecret, setNewlyCreatedWebhookSecret] = useState<{ url: string; secret: string } | null>(
-        null,
-    );
+    const [newlyCreatedWebhookSecret, setNewlyCreatedWebhookSecret] = useState<{
+        id: string;
+        url: string;
+        secret: string;
+    } | null>(null);
     const [copiedId, setCopiedId] = useState<string | null>(null);
 
     // Workspace API Tokens (owner/admin only, scoped to tax:read for buwiz-forms)
@@ -367,7 +369,11 @@ export default function WorkspaceSettings({
             if (!data.endpoint) throw new Error('Webhook endpoint was not returned by the server');
             setWebhookList((prev) => [data.endpoint as WebhookEndpointItem, ...prev]);
             if (data.signing_secret) {
-                setNewlyCreatedWebhookSecret({ url: data.endpoint.url, secret: data.signing_secret });
+                setNewlyCreatedWebhookSecret({
+                    id: data.endpoint.id,
+                    url: data.endpoint.url,
+                    secret: data.signing_secret,
+                });
             }
             setWebhookUrl('');
             setWebhookEvents(['journal.posted', 'reconciliation.finalized']);
@@ -432,6 +438,7 @@ export default function WorkspaceSettings({
                 return next;
             });
             if (expandedWebhookId === deleting.id) setExpandedWebhookId(null);
+            setNewlyCreatedWebhookSecret((prev) => (prev?.id === deleting.id ? null : prev));
             setWebhookToDelete(null);
             showToast('Webhook removed; delivery history is preserved', { icon: 'info' });
         } catch (error) {
