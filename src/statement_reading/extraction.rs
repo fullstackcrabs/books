@@ -964,12 +964,13 @@ fn flag(line: &mut ExtractedLine, name: &str) {
 pub fn valid_bbox(raw: &[i32]) -> Option<[i32; 4]> {
     let [ymin, xmin, ymax, xmax] = <[i32; 4]>::try_from(raw).ok()?;
     let in_range = |v: i32| (0..=BOX_SCALE).contains(&v);
+    if !raw.iter().all(|&v| in_range(v)) || ymin >= ymax || xmin >= xmax {
+        return None;
+    }
     let height = ymax - ymin;
-    (raw.iter().all(|&v| in_range(v))
-        && ymin < ymax
-        && xmin < xmax
-        && (MIN_BOX_HEIGHT..=MAX_BOX_HEIGHT).contains(&height))
-    .then_some([ymin, xmin, ymax, xmax])
+    (MIN_BOX_HEIGHT..=MAX_BOX_HEIGHT)
+        .contains(&height)
+        .then_some([ymin, xmin, ymax, xmax])
 }
 
 /// Accepts the money formats statements print: separators, a leading currency
