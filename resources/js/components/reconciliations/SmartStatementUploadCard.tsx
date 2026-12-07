@@ -25,6 +25,28 @@ const EXTRACTION_POLL_INTERVAL_MS = 1500;
 const EXTRACTION_POLL_TIMEOUT_MS = 90_000;
 const EMPTY_RECONS: ReconciliationSummary[] = [];
 
+type SmartUploadErrorKind = 'not-statement' | 'pdf-runtime' | 'generic';
+
+function classifyProbeError(message: string): SmartUploadErrorKind {
+    const lower = message.toLowerCase();
+    if (lower.includes('does not appear to be a bank statement')) return 'not-statement';
+    if (lower.startsWith('pdf runtime unavailable:') || lower.startsWith('pdf runtime unsupported:')) {
+        return 'pdf-runtime';
+    }
+    return 'generic';
+}
+
+function uploadErrorTitle(kind: SmartUploadErrorKind): string {
+    switch (kind) {
+        case 'not-statement':
+            return "This doesn't look like a bank statement";
+        case 'pdf-runtime':
+            return 'PDF extraction is unavailable right now';
+        case 'generic':
+            return "This file couldn't be processed";
+    }
+}
+
 function formatCompactPeriod(start: string, end: string): string {
     const startDate = new Date(`${start}T00:00:00Z`);
     const endDate = new Date(`${end}T00:00:00Z`);
@@ -67,7 +89,8 @@ export default function SmartStatementUploadCard({
     const [committing, setCommitting] = useState(false);
     const [probe, setProbe] = useState<SmartUploadProbeResult | null>(null);
     const [error, setError] = useState<string | null>(null);
-    const [isNotStatementError, setIsNotStatementError] = useState(false);
+    const [probeErrorKind, setProbeErrorKind] = useState<SmartUploadErrorKind | null>(null);
+    const [pdfRuntimeManualMessage, setPdfRuntimeManualMessage] = useState<string | null>(null);
     const [extractionState, setExtractionState] = useState<StatementExtractionResponse | null>(null);
     const [extractionPolling, setExtractionPolling] = useState(false);
     const [extractionTimedOut, setExtractionTimedOut] = useState(false);
@@ -197,7 +220,8 @@ export default function SmartStatementUploadCard({
         setFile(null);
         setProbe(null);
         setError(null);
-        setIsNotStatementError(false);
+        setProbeErrorKind(null);
+        setPdfRuntimeManualMessage(null);
         setAccountId('');
         setStartDate('');
         setEndDate('');
@@ -207,7 +231,8 @@ export default function SmartStatementUploadCard({
 
     const runProbe = async (pickedFile: File) => {
         if (pickedFile.size > MAX_UPLOAD_BYTES) {
-            setIsNotStatementError(false);
+            setProbeErrorKind(null);
+            setPdfRuntimeManualMessage(null);
             setError('Statement file exceeds the 15 MB limit.');
             return;
         }
@@ -221,7 +246,8 @@ export default function SmartStatementUploadCard({
         setProbe(null);
         clearExtractionState();
         setError(null);
-        setIsNotStatementError(false);
+        setProbeErrorKind(null);
+        setPdfRuntimeManualMessage(null);
         setAccountId('');
         setStartDate('');
         setEndDate('');
@@ -248,7 +274,7 @@ export default function SmartStatementUploadCard({
                 const payload = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
                 if (seq !== probeSeqRef.current) return;
                 if (res.status === 422) {
-                    setIsNotStatementError(true);
+                    setProbeErrorKind(classifyProbeError(payload?.error || payload?.message || ''));
                     setError(payload?.error || payload?.message || null);
                     return;
                 }
@@ -290,7 +316,8 @@ export default function SmartStatementUploadCard({
             if (seq !== probeSeqRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
                 return;
             }
-            setIsNotStatementError(false);
+            setProbeErrorKind(null);
+            setPdfRuntimeManualMessage(null);
             setError(err instanceof Error ? err.message : 'Could not inspect statement file.');
         } finally {
             if (seq === probeSeqRef.current) {
@@ -542,6 +569,34 @@ export default function SmartStatementUploadCard({
         }
     };
 
+    const startPdfRuntimeManualFallback = () => {
+        clearExtractionState();
+        setProbe({
+            extraction_id: null,
+            extraction: null,
+            detected_financial_account_id: null,
+            detected_financial_account_name: null,
+            detected_year: null,
+            detected_month: null,
+            statement_start_date: null,
+            statement_end_date: null,
+            statement_ending_balance: null,
+            existing_reconciliation_id: null,
+            existing_reconciliation_status: null,
+            confidence: 'none',
+            reasons: [],
+        });
+        setProbeErrorKind(null);
+        setPdfRuntimeManualMessage(error);
+        setError(null);
+        setManualFallback(true);
+        setAccountId('');
+        setStartDate('');
+        setEndDate('');
+        setEndingBalance('');
+        setConfirmReplaceStatement(false);
+    };
+
     const commitDisabled =
         committing ||
         probing ||
@@ -590,8 +645,8 @@ export default function SmartStatementUploadCard({
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400">
                                 Supports PDF, PNG, JPEG, WebP, or SVG (up to 15 MB). Matches account, period, and
-                                balance where possible; PNG/JPEG statements can also be read automatically when vision
-                                extraction is available.
+                                balance where possible; readable PDF, PNG, and JPEG statements can also be extracted
+                                automatically when vision extraction is available. WebP and SVG remain manual entry.
                             </p>
                         </div>
                     </div>
@@ -895,19 +950,31 @@ export default function SmartStatementUploadCard({
                             {extractionDetail.checks.some((check) => !check.passed) && (
                                 <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                                     <p className="font-semibold">Review these extraction warnings</p>
-                                    <ul className="mt-0.5 max-h-32 list-disc overflow-y-auto pl-4 pr-1 text-[11px]">
-                                        {extractionDetail.checks
-                                            .filter((check) => !check.passed)
-                                            .map((check) => (
-                                                <li key={check.name}>
-                                                    {check.detail ?? check.name.replaceAll('_', ' ')}
-                                                </li>
-                                            ))}
-                                    </ul>
+                                    <div
+                                        className="mt-0.5 max-h-32 overflow-y-auto pr-1"
+                                        tabIndex={0}
+                                        role="region"
+                                        aria-label="Extraction warnings"
+                                    >
+                                        <ul className="list-disc pl-4 text-[11px]">
+                                            {extractionDetail.checks
+                                                .filter((check) => !check.passed)
+                                                .map((check) => (
+                                                    <li key={check.name}>
+                                                        {check.detail ?? check.name.replaceAll('_', ' ')}
+                                                    </li>
+                                                ))}
+                                        </ul>
+                                    </div>
                                 </div>
                             )}
                             {extractionDetail.reasons.length > 0 && (
-                                <div className="mt-1.5 max-h-20 overflow-y-auto pr-1 text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
+                                <div
+                                    className="mt-1.5 max-h-20 overflow-y-auto pr-1 text-[11px] text-emerald-900/70 dark:text-emerald-200/70"
+                                    tabIndex={0}
+                                    role="region"
+                                    aria-label="Extraction reasons"
+                                >
                                     <ul className="list-disc space-y-0.5 pl-4">
                                         {extractionDetail.reasons.map((reason, index) => (
                                             <li key={`${reason}-${index}`}>{reason}</li>
@@ -987,8 +1054,9 @@ export default function SmartStatementUploadCard({
                                 <p className="font-medium">Automatic page extraction is unavailable for this file</p>
                                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                                     {file.type === 'application/pdf'
-                                        ? 'PDF page extraction is not available yet; use the detected fields or enter them manually.'
-                                        : 'Vision extraction currently applies only to readable PNG/JPEG statements when configured. Enter or confirm the fields manually.'}
+                                        ? (pdfRuntimeManualMessage ??
+                                          'Automatic PDF extraction is unavailable for this file or workspace; use the detected fields or enter them manually.')
+                                        : 'Automatic extraction currently applies to readable PDF, PNG, and JPEG statements when vision extraction is configured. Enter or confirm the fields manually.'}
                                 </p>
                             </div>
                         </div>
@@ -1181,9 +1249,12 @@ export default function SmartStatementUploadCard({
                 </div>
             )}
 
-            {isNotStatementError && (
+            {probeErrorKind && (
                 <div
-                    data-smart-upload-not-statement
+                    data-smart-upload-error-kind={probeErrorKind}
+                    {...(probeErrorKind === 'not-statement'
+                        ? { 'data-smart-upload-not-statement': true }
+                        : { 'data-smart-upload-file-error': true })}
                     role="alert"
                     className="mt-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
                 >
@@ -1191,23 +1262,34 @@ export default function SmartStatementUploadCard({
                         <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
                         <div className="min-w-0 space-y-0.5">
                             <p className="font-semibold text-rose-900 dark:text-rose-100">
-                                This doesn&apos;t look like a bank statement
+                                {uploadErrorTitle(probeErrorKind)}
                             </p>
                             {error && <p className="text-[11px] text-rose-700/90 dark:text-rose-300/90">{error}</p>}
                         </div>
                     </div>
-                    <button
-                        type="button"
-                        onClick={() => inputRef.current?.click()}
-                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 shadow-2xs hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60"
-                    >
-                        <Upload className="h-3.5 w-3.5" />
-                        Choose another file
-                    </button>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {probeErrorKind === 'pdf-runtime' && (
+                            <button
+                                type="button"
+                                onClick={startPdfRuntimeManualFallback}
+                                className="inline-flex cursor-pointer items-center rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 shadow-2xs hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60"
+                            >
+                                Enter manually without extraction
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => inputRef.current?.click()}
+                            className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 shadow-2xs hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60"
+                        >
+                            <Upload className="h-3.5 w-3.5" />
+                            Choose another file
+                        </button>
+                    </div>
                 </div>
             )}
 
-            {error && !isNotStatementError && (
+            {error && !probeErrorKind && (
                 <div
                     role="alert"
                     className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
