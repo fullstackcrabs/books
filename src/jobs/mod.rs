@@ -256,8 +256,8 @@ pub struct ExtractStatementJob {
     pub extraction_id: Uuid,
 }
 
-// Pages are read one after another at up to 90 seconds each, and a retry
-// resumes from the first unread page.
+// Pages are read one after another. A provider call is capped at four minutes
+// including its internal retries, and a job retry resumes from the first unread page.
 #[job(queue = "ai", tries = 3, backoff = 30.seconds(), timeout = 15.minutes())]
 impl ExtractStatementJob {
     pub async fn handle(self) -> laravel::Result<()> {
