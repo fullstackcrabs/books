@@ -22,7 +22,7 @@ interface SmartStatementUploadCardProps {
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
 const EXTRACTION_POLL_INTERVAL_MS = 1500;
-const EXTRACTION_POLL_TIMEOUT_MS = 90_000;
+const EXTRACTION_POLL_TIMEOUT_MS = 300_000;
 const EMPTY_RECONS: ReconciliationSummary[] = [];
 
 type SmartUploadErrorKind = 'not-statement' | 'pdf-runtime' | 'generic';
