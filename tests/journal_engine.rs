@@ -665,7 +665,8 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         .json(json!({
             "name": "Owner HTTP",
             "email": "owner-http@phase2.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     reg_owner.assert_status(201);
@@ -689,7 +690,8 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         .json(json!({
             "name": "Bookkeeper HTTP",
             "email": "bookkeeper-http@phase2.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     bk_reg.assert_status(201);
@@ -700,7 +702,8 @@ async fn coa_hierarchy_category_mapping_guards_and_http_rbac(app: Application) -
         .json(json!({
             "name": "Accountant HTTP",
             "email": "accountant-http@phase2.test",
-            "password": "password123"
+            "password": "password123",
+            "password_confirmation": "password123"
         }))
         .await;
     acct_reg.assert_status(201);
