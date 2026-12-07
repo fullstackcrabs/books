@@ -138,10 +138,115 @@ fn decimal_text(integer: u64, fraction: u32, negative: bool) -> String {
     format!("{}{}.{:08}", if negative { "-" } else { "" }, integer, fraction)
 }
 
+const SCALE8: i128 = 100_000_000;
+
+fn decimal_from_scale8(scaled: i128) -> Decimal {
+    let negative = scaled < 0;
+    let magnitude = scaled.unsigned_abs();
+    let integer = magnitude / SCALE8 as u128;
+    let fraction = magnitude % SCALE8 as u128;
+    format!("{}{integer}.{fraction:08}", if negative { "-" } else { "" })
+        .parse()
+        .unwrap()
+}
+
+fn scaled_decimal_text(text: &str) -> i128 {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (integer, fraction) = unsigned.split_once('.').unwrap();
+    assert_eq!(fraction.len(), 8);
+    let scaled = integer.parse::<i128>().unwrap() * SCALE8 + fraction.parse::<i128>().unwrap();
+    if negative { -scaled } else { scaled }
+}
+
+fn independent_half_even_scale8(text: &str) -> Decimal {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (integer, fraction) = unsigned.split_once('.').unwrap();
+    assert!(fraction.len() >= 8);
+    let mut scaled = integer.parse::<i128>().unwrap() * SCALE8 + fraction[..8].parse::<i128>().unwrap();
+
+    if fraction.len() > 8 {
+        let mut dropped = fraction[8..].bytes();
+        let ninth = dropped.next().unwrap() - b'0';
+        let rest_nonzero = dropped.any(|digit| digit != b'0');
+        if ninth > 5 || (ninth == 5 && (rest_nonzero || scaled % 2 != 0)) {
+            scaled += 1;
+        }
+    }
+
+    decimal_from_scale8(if negative { -scaled } else { scaled })
+}
+
+fn half_even_scaled_product_to_scale8(amount_scaled: i128, rate_scaled: i128) -> i128 {
+    let negative = (amount_scaled < 0) ^ (rate_scaled < 0);
+    let product = amount_scaled.unsigned_abs() * rate_scaled.unsigned_abs();
+    let divisor = SCALE8 as u128;
+    let quotient = product / divisor;
+    let remainder = product % divisor;
+    let half = divisor / 2;
+    let rounded = if remainder > half || (remainder == half && quotient % 2 == 1) {
+        quotient + 1
+    } else {
+        quotient
+    } as i128;
+
+    if negative { -rounded } else { rounded }
+}
+
+fn scale8_text(scaled: u64) -> String {
+    format!("{}.{:08}", scaled / 100_000_000, scaled % 100_000_000)
+}
+
 #[test]
 fn valid_bbox_rejects_extreme_coordinates_without_overflow() {
     assert_eq!(valid_bbox(&[i32::MIN, 0, i32::MAX, 1]), None);
     assert_eq!(valid_bbox(&[i32::MIN, i32::MIN, i32::MAX, i32::MAX]), None);
+}
+
+#[test]
+fn strict_money_decimal_uses_half_even_at_ninth_digit_boundary() {
+    // `Decimal::round` is explicitly half-even; these cases pin that contract independently of the implementation.
+    for (raw, expected) in [
+        ("1.000000004", "1.00000000"),
+        ("1.000000005", "1.00000000"),
+        ("1.000000015", "1.00000002"),
+        ("1.0000000051", "1.00000001"),
+        ("1.000000006", "1.00000001"),
+        ("-1.000000005", "-1.00000000"),
+        ("-1.000000015", "-1.00000002"),
+        ("0.999999995", "1.00000000"),
+        ("1.23456789", "1.23456789"),
+    ] {
+        assert_eq!(parse_strict_decimal(raw).unwrap(), expected.parse::<Decimal>().unwrap());
+    }
+}
+
+#[test]
+fn money_conversion_uses_half_even_at_scale_eight_and_rejects_negative_rates() {
+    for (amount, rate, expected) in [
+        ("0.00000001", "0.50000000", "0.00000000"),
+        ("0.00000001", "1.50000000", "0.00000002"),
+        ("0.00000002", "1.50000000", "0.00000003"),
+        ("0.00000003", "1.50000000", "0.00000004"),
+        ("-0.00000001", "1.50000000", "-0.00000002"),
+        ("0.99999999", "1.00000001", "1.00000000"),
+    ] {
+        let money = Money::parse(amount, "PHP").unwrap();
+        let rate: Decimal = rate.parse().unwrap();
+        assert_eq!(
+            money.convert(&rate, "USD").unwrap().amount(),
+            &expected.parse::<Decimal>().unwrap()
+        );
+    }
+
+    let money = Money::parse("1.00000000", "PHP").unwrap();
+    assert!(money.convert(&Decimal::from(0_i64), "USD").is_err());
+    assert!(money.convert(&Decimal::from(-1_i64), "USD").is_err());
 }
 
 proptest! {
@@ -223,10 +328,10 @@ proptest! {
     #[test]
     fn extraction_quality_degradations_never_increase_confidence_or_passing_checks(
         mask in 0u8..7,
-        added_bit in 0u8..3,
+        unset_choice in 0usize..3,
     ) {
-        let bit = 1_u8 << added_bit;
-        prop_assume!(mask & bit == 0);
+        let unset_bits: Vec<u8> = (0u8..3).filter(|bit| mask & (1_u8 << bit) == 0).collect();
+        let bit = 1_u8 << unset_bits[unset_choice % unset_bits.len()];
         let before = extraction_for_mask(mask);
         let after = extraction_for_mask(mask | bit);
 
@@ -281,11 +386,10 @@ proptest! {
     ) {
         let extra: String = extra_digits.iter().map(|digit| char::from(b'0' + digit)).collect();
         let raw = format!("{}{extra}", decimal_text(integer, fraction, negative));
-        let direct: Decimal = raw.parse().unwrap();
         let parsed = parse_strict_decimal(&raw).unwrap();
 
         prop_assert!(parsed.fractional_digit_count() <= 8);
-        prop_assert_eq!(parsed, direct.round(8));
+        prop_assert_eq!(parsed, independent_half_even_scale8(&raw));
         let exponent_form = format!("{raw}e0");
         prop_assert!(parse_strict_decimal(&exponent_form).is_err());
     }
@@ -351,15 +455,18 @@ proptest! {
         integer in 0u64..1_000_000,
         fraction in 0u32..100_000_000,
         negative in any::<bool>(),
-        rate_integer in 1u64..10_000,
-        rate_fraction in 0u32..100_000_000,
+        rate_scaled in 1u64..1_000_000_000_000,
     ) {
-        let money = Money::parse(&decimal_text(integer, fraction, negative), "PHP").unwrap();
-        let rate: Decimal = decimal_text(rate_integer, rate_fraction, false).parse().unwrap();
+        let amount_text = decimal_text(integer, fraction, negative);
+        let money = Money::parse(&amount_text, "PHP").unwrap();
+        let rate: Decimal = scale8_text(rate_scaled).parse().unwrap();
 
         let converted = money.convert(&rate, "usd").unwrap();
+        let expected_scaled = half_even_scaled_product_to_scale8(scaled_decimal_text(&amount_text), rate_scaled as i128);
         prop_assert_eq!(converted.currency(), "USD");
         prop_assert!(converted.amount().fractional_digit_count() <= 8);
+        prop_assert_eq!(converted.amount().clone(), decimal_from_scale8(expected_scaled));
         prop_assert!(money.convert(&Decimal::from(0_i64), "USD").is_err());
+        prop_assert!(money.convert(&(-&rate), "USD").is_err());
     }
 }
