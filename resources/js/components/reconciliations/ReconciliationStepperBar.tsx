@@ -12,10 +12,10 @@ interface ReconciliationStepperBarProps {
     isCompleted: boolean;
 }
 
-const STEPS: Array<{ id: ReconciliationStep; title: string; subtitle: string }> = [
-    { id: 1, title: 'Statement', subtitle: 'Confirm account & balances' },
-    { id: 2, title: 'Match entries', subtitle: 'Link statement to journal' },
-    { id: 3, title: 'Review & finalize', subtitle: 'Check the result & finish' },
+const STEPS: Array<{ id: ReconciliationStep; title: string; shortTitle: string; subtitle: string }> = [
+    { id: 1, title: 'Statement', shortTitle: 'Statement', subtitle: 'Confirm account & balances' },
+    { id: 2, title: 'Match entries', shortTitle: 'Match', subtitle: 'Link statement to journal' },
+    { id: 3, title: 'Review & finalize', shortTitle: 'Review', subtitle: 'Check the result & finish' },
 ];
 
 export default function ReconciliationStepperBar({
@@ -72,7 +72,8 @@ export default function ReconciliationStepperBar({
                                                 : 'text-slate-500 group-hover:text-slate-700 dark:text-slate-400 dark:group-hover:text-slate-200'
                                         }`}
                                     >
-                                        {item.title}
+                                        <span className="sm:hidden">{item.shortTitle}</span>
+                                        <span className="hidden sm:inline">{item.title}</span>
                                     </span>
                                     <span className="hidden truncate text-[11px] text-slate-400 lg:block dark:text-slate-500">
                                         {item.subtitle}
@@ -91,8 +92,8 @@ export default function ReconciliationStepperBar({
             </ol>
 
             {/* Right-side match count + progress bar only */}
-            <div className="flex shrink-0 items-center gap-3 border-l border-slate-200 pl-3 sm:pl-4 dark:border-slate-800">
-                <div className="min-w-[96px]">
+            <div className="flex w-full shrink-0 items-center gap-3 border-t border-slate-200 pt-3 sm:w-auto sm:border-t-0 sm:border-l sm:pt-0 sm:pl-4 dark:border-slate-800">
+                <div className="min-w-[96px] flex-1 sm:flex-none">
                     <div
                         data-recon-step-match-count
                         className="tabular-figures flex items-baseline justify-end gap-1 text-xs whitespace-nowrap"

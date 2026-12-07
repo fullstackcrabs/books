@@ -232,21 +232,21 @@ export default function ReconciliationReviewStep({
                                             key={line.id}
                                             className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
                                         >
-                                            <div className="flex min-w-0 flex-1 items-baseline gap-3">
+                                            <div className="flex min-w-0 flex-1 basis-full items-baseline gap-3 sm:basis-auto">
                                                 <span className="shrink-0 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                                                     {line.transaction_date}
                                                 </span>
                                                 <div className="min-w-0">
-                                                    <p className="truncate text-xs font-semibold text-slate-900 dark:text-white">
+                                                    <p className="text-xs font-semibold text-slate-900 sm:truncate dark:text-white">
                                                         {line.description}
                                                     </p>
-                                                    <p className="truncate font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                                                    <p className="font-mono text-[10px] text-slate-400 sm:truncate dark:text-slate-500">
                                                         {line.reference ? `${line.reference} · ` : ''}
                                                         {page !== undefined ? `Page ${page + 1}` : 'Statement line'}
                                                     </p>
                                                 </div>
                                             </div>
-                                            <div className="flex shrink-0 items-center gap-3">
+                                            <div className="flex w-full shrink-0 items-center justify-end gap-3 sm:w-auto">
                                                 <span
                                                     className={`tabular-figures font-mono text-xs font-semibold ${
                                                         line.amount.startsWith('-')
