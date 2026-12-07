@@ -29,7 +29,7 @@ import { RealtimeBanner } from '@/components/shared/RealtimeBanner';
 import { useSidebar } from '@/components/SidebarContext';
 import { useWorkspaceRealtime } from '@/hooks/useWorkspaceRealtime';
 import { AppLayout } from '@/layouts/AppLayout';
-import { getCsrfHeaders } from '@/lib/csrf';
+import { getJsonHeaders } from '@/lib/csrf';
 import { parseContentDispositionFilename, triggerBlobDownload } from '@/lib/csv';
 import { formatMoney } from '@/lib/money';
 import type {
@@ -856,7 +856,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
 
                 const res = await fetch(workspacePath(slug, '/transactions/batch'), {
                     method: 'PATCH',
-                    headers: getCsrfHeaders(),
+                    headers: getJsonHeaders(),
                     body: JSON.stringify(body),
                 });
                 if (!res.ok) {
@@ -870,6 +870,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     skipped_ids?: string[];
                     errors?: Array<{ id: string; message: string }>;
                 };
+                if (typeof data.updated_count !== 'number') {
+                    throw new Error('Unexpected batch update response from the server.');
+                }
                 totalUpdated += data.updated_count ?? 0;
                 if (data.errors && data.errors.length > 0) {
                     for (const e of data.errors) errors.push(e.message);
@@ -926,7 +929,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 }
                 const res = await fetch(workspacePath(slug, '/transactions/batch'), {
                     method: 'PATCH',
-                    headers: getCsrfHeaders(),
+                    headers: getJsonHeaders(),
                     body: JSON.stringify(body),
                 });
                 if (!res.ok) {
@@ -942,6 +945,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     skipped_ids?: string[];
                     errors?: Array<{ id: string; message: string }>;
                 };
+                if (typeof data.updated_count !== 'number') {
+                    throw new Error('Unexpected batch update response from the server.');
+                }
                 const errMsgs = (data.errors ?? []).map((e) => e.message);
                 if (data.updated_count > 0 && errMsgs.length > 0) {
                     setActionBanner({
@@ -985,7 +991,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
         try {
             const res = await fetch(workspacePath(slug, '/transactions/batch'), {
                 method: 'DELETE',
-                headers: getCsrfHeaders(),
+                headers: getJsonHeaders(),
                 body: JSON.stringify({ ids: visibleIds }),
             });
             if (!res.ok) {
@@ -1001,6 +1007,9 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                 skipped_ids?: string[];
                 errors?: Array<{ id: string; message: string }>;
             };
+            if (typeof data.deleted_count !== 'number') {
+                throw new Error('Unexpected batch delete response from the server.');
+            }
             const errMsgs = (data.errors ?? []).map((e) => e.message);
             if (data.deleted_count > 0 && errMsgs.length > 0) {
                 setActionBanner({
@@ -1044,7 +1053,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
             try {
                 const res = await fetch(workspacePath(slug, '/transactions/match/preview'), {
                     method: 'POST',
-                    headers: getCsrfHeaders(),
+                    headers: getJsonHeaders(),
                     body: JSON.stringify({
                         canonical_transaction_id: canonicalId,
                         duplicate_transaction_id: duplicateId,
@@ -1054,7 +1063,11 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     const errBody = (await res.json().catch(() => null)) as { message?: string; error?: string } | null;
                     throw new Error(errBody?.message || errBody?.error || `Preview failed (${res.status})`);
                 }
-                return (await res.json()) as MatchPreviewResult;
+                const data = (await res.json()) as MatchPreviewResult;
+                if (typeof data.can_merge !== 'boolean' || !data.canonical || !data.duplicate) {
+                    throw new Error('Unexpected match preview response from the server.');
+                }
+                return data;
             } finally {
                 setIsPreviewingMatch(false);
             }
@@ -1074,7 +1087,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                         : `match-${Date.now()}-${Math.random().toString(36).slice(2)}`;
                 const res = await fetch(workspacePath(slug, '/transactions/match'), {
                     method: 'POST',
-                    headers: getCsrfHeaders(),
+                    headers: getJsonHeaders(),
                     body: JSON.stringify({
                         canonical_transaction_id: canonicalId,
                         duplicate_transaction_id: duplicateId,
@@ -1089,6 +1102,10 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                         message: errBody?.message || errBody?.error || `Match merge failed (${res.status}).`,
                     });
                     return;
+                }
+                const data = (await res.json().catch(() => null)) as { merged?: boolean } | null;
+                if (data?.merged !== true) {
+                    throw new Error('Unexpected match merge response from the server.');
                 }
                 setMatchPair(null);
                 setCheckedRowIds(new Set());
@@ -1292,7 +1309,7 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
             try {
                 const res = await fetch(workspacePath(slug, '/transactions/financial-package'), {
                     method: 'POST',
-                    headers: getCsrfHeaders(),
+                    headers: { ...getJsonHeaders(), Accept: 'application/zip, application/json' },
                     body: JSON.stringify({
                         date_from: dateFrom,
                         date_to: dateTo,
@@ -1308,7 +1325,12 @@ function LedgerWorkspace(props: LedgerIndexPageProps) {
                     });
                     return;
                 }
+                const contentType = res.headers.get('Content-Type') ?? '';
                 const blob = await res.blob();
+                const magic = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+                if (!contentType.includes('application/zip') || magic[0] !== 0x50 || magic[1] !== 0x4b) {
+                    throw new Error('Unexpected financial package response from the server.');
+                }
                 const filename = parseContentDispositionFilename(
                     res.headers.get('Content-Disposition'),
                     `financial-package-${dateFrom}-to-${dateTo}.zip`,
