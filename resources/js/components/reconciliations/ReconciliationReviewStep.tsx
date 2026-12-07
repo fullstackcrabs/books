@@ -237,10 +237,10 @@ export default function ReconciliationReviewStep({
                                                     {line.transaction_date}
                                                 </span>
                                                 <div className="min-w-0">
-                                                    <p className="text-xs font-semibold text-slate-900 sm:truncate dark:text-white">
+                                                    <p className="text-xs font-semibold break-words text-slate-900 sm:truncate dark:text-white">
                                                         {line.description}
                                                     </p>
-                                                    <p className="font-mono text-[10px] text-slate-400 sm:truncate dark:text-slate-500">
+                                                    <p className="font-mono text-[10px] break-all text-slate-400 sm:truncate dark:text-slate-500">
                                                         {line.reference ? `${line.reference} · ` : ''}
                                                         {page !== undefined ? `Page ${page + 1}` : 'Statement line'}
                                                     </p>

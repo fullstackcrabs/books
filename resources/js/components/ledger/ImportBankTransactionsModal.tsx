@@ -373,8 +373,8 @@ export default function ImportBankTransactionsModal({
             description="Upload a bank statement CSV, map columns, validate rows, and import into the Ledger."
             size={step === 'review' || step === 'complete' ? 'xl' : 'lg'}
             footer={
-                <div className="flex w-full flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-col gap-2 sm:flex-row">
                         {step === 'map' && (
                             <button
                                 type="button"
@@ -396,7 +396,7 @@ export default function ImportBankTransactionsModal({
                             </button>
                         )}
                     </div>
-                    <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                         {step !== 'complete' && (
                             <button
                                 type="button"

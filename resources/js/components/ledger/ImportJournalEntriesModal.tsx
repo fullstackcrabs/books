@@ -316,8 +316,8 @@ export default function ImportJournalEntriesModal({
             description="Upload multi-line journal entries grouped by Reference #, verify debit/credit balance, and import."
             size={step === 'preview' || step === 'complete' ? 'xl' : 'lg'}
             footer={
-                <div className="flex w-full flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="flex flex-col-reverse gap-2 sm:flex-row">
+                <div className="flex w-full flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="flex flex-col gap-2 sm:flex-row">
                         {step === 'map' && (
                             <button
                                 type="button"
@@ -339,7 +339,7 @@ export default function ImportJournalEntriesModal({
                             </button>
                         )}
                     </div>
-                    <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                         {step !== 'complete' && (
                             <button
                                 type="button"
