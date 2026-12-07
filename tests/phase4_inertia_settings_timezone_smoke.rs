@@ -517,6 +517,70 @@ async fn end_to_end_inertia_smoke_register_workspace_post_and_reports(app: Appli
 }
 
 #[laravel::test]
+async fn api_token_scopes_are_canonical_and_plaintext_is_create_only(app: Application) -> laravel::Result<()> {
+    let owner = make_user("Token Owner", "token-owner@example.com").await?;
+    let ws_resp = app
+        .post("/workspaces")
+        .acting_as(&owner)
+        .json(json!({
+            "name": "Token Scope Books",
+            "slug": "token-scope-books",
+            "functional_currency": "PHP",
+            "timezone": "Asia/Manila"
+        }))
+        .await;
+    ws_resp.assert_status(201);
+
+    for payload in [
+        json!({ "name": "missing-scopes" }),
+        json!({ "name": "empty-scopes", "scopes": [] }),
+        json!({ "name": "explicit-tax-read", "scopes": ["tax:read"] }),
+    ] {
+        let created = app
+            .post("/w/token-scope-books/api-tokens")
+            .acting_as(&owner)
+            .json(payload)
+            .await;
+        created.assert_status(201);
+        let body = created.json();
+        assert_eq!(body["token"]["scopes"], json!(["tax:read"]));
+        assert!(
+            body["plaintext_token"]
+                .as_str()
+                .is_some_and(|token| token.starts_with("bks"))
+        );
+        assert!(body["token"].get("plaintext_token").is_none());
+        assert!(body["token"].get("token_hash").is_none());
+    }
+
+    for (name, scopes, expected) in [
+        ("unknown-scope", json!(["tax:write"]), "tax:write"),
+        ("wildcard-scope", json!(["*"]), "*"),
+        ("mixed-invalid-scope", json!(["tax:read", "ledger:read"]), "ledger:read"),
+    ] {
+        let rejected = app
+            .post("/w/token-scope-books/api-tokens")
+            .acting_as(&owner)
+            .json(json!({ "name": name, "scopes": scopes }))
+            .await;
+        rejected.assert_status(422);
+        let body = rejected.json();
+        assert!(body["errors"]["scopes"].is_array());
+        assert!(body["message"].as_str().unwrap().contains(expected));
+    }
+
+    let list = app.get("/w/token-scope-books/api-tokens").acting_as(&owner).await;
+    list.assert_status(200);
+    let tokens = list.json()["api_tokens"].as_array().unwrap().clone();
+    assert_eq!(tokens.len(), 3);
+    assert!(tokens.iter().all(|token| token["scopes"] == json!(["tax:read"])));
+    assert!(tokens.iter().all(|token| token.get("plaintext_token").is_none()));
+    assert!(tokens.iter().all(|token| token.get("token_hash").is_none()));
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Application) -> laravel::Result<()> {
     let owner = make_user("M7 Owner", "m7-owner@example.com").await?;
     let viewer = make_user("M7 Viewer", "m7-viewer@example.com").await?;

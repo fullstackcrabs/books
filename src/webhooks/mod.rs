@@ -524,6 +524,33 @@ pub struct CreatedWorkspaceApiToken {
 
 pub struct WorkspaceApiTokenService;
 
+// Adding a scope here is a security contract change: pair it with a consuming endpoint and tests.
+pub const TAX_READ_API_TOKEN_SCOPE: &str = "tax:read";
+pub const CANONICAL_API_TOKEN_SCOPES: &[&str] = &[TAX_READ_API_TOKEN_SCOPE];
+
+pub(crate) fn canonicalize_api_token_scopes(scopes: Vec<String>) -> Result<Vec<String>, String> {
+    if scopes.is_empty() {
+        return Ok(vec![TAX_READ_API_TOKEN_SCOPE.to_string()]);
+    }
+
+    for scope in &scopes {
+        if scope == "*" {
+            return Err(format!(
+                "Wildcard API token scope `*` is not supported; supported scopes: {}",
+                CANONICAL_API_TOKEN_SCOPES.join(", ")
+            ));
+        }
+        if !CANONICAL_API_TOKEN_SCOPES.contains(&scope.as_str()) {
+            return Err(format!(
+                "Unsupported API token scope `{scope}`; supported scopes: {}",
+                CANONICAL_API_TOKEN_SCOPES.join(", ")
+            ));
+        }
+    }
+
+    Ok(scopes)
+}
+
 impl WorkspaceApiTokenService {
     pub async fn create(
         workspace_id: Uuid,
@@ -535,11 +562,7 @@ impl WorkspaceApiTokenService {
         if name.is_empty() {
             return Err(laravel::Error::msg("API token name cannot be empty"));
         }
-        let scopes = if scopes.is_empty() {
-            vec!["tax:read".to_string()]
-        } else {
-            scopes
-        };
+        let scopes = canonicalize_api_token_scopes(scopes).map_err(laravel::Error::msg)?;
 
         let plaintext_token = generate_secret("bks");
         let token_hash = sha256_hex(&plaintext_token);
