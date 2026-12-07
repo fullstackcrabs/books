@@ -204,11 +204,15 @@ impl StatementReading {
         if pages.is_empty() || !AiCapabilities::for_workspace(workspace_id).await?.vision {
             return Ok(None);
         }
-        let mut hasher = Sha256::new();
-        for page in &pages {
-            hasher.update(&page.png);
-        }
-        let file_sha256 = hex::encode(hasher.finalize());
+        let file_sha256 = if let Some(bytes) = file_data.as_ref() {
+            hex::encode(Sha256::digest(bytes))
+        } else {
+            let mut hasher = Sha256::new();
+            for page in &pages {
+                hasher.update(&page.png);
+            }
+            hex::encode(hasher.finalize())
+        };
 
         let existing = file_sha256.clone();
         let reused: Option<IdRow> =
@@ -370,12 +374,28 @@ impl StatementReading {
         Ok(result)
     }
 
-    /// Removes expired transient uploads, including their original files and
-    /// normalized page images. Committed statements remain available through
-    /// the reconciliation document copies.
+    /// Removes expired transient artifacts. Uncommitted extractions are deleted;
+    /// committed rows remain for line provenance, while their heavyweight original
+    /// and normalized page bytes are removed because commit copied them to the reconciliation.
     pub async fn purge_expired() -> laravel::Result<()> {
         with_admin_context(|| async {
-            db::query!("DELETE FROM statement_extractions WHERE expires_at <= now()")
+            db::query!(
+                "DELETE FROM statement_extraction_pages
+                 WHERE (workspace_id, extraction_id) IN (
+                     SELECT workspace_id, id FROM statement_extractions
+                     WHERE expires_at <= now() AND reconciliation_id IS NOT NULL
+                 )"
+            )
+            .delete()
+            .await?;
+            db::query!(
+                "UPDATE statement_extractions
+                 SET file_data = NULL, updated_at = now()
+                 WHERE expires_at <= now() AND reconciliation_id IS NOT NULL AND file_data IS NOT NULL"
+            )
+            .update()
+            .await?;
+            db::query!("DELETE FROM statement_extractions WHERE expires_at <= now() AND reconciliation_id IS NULL")
                 .delete()
                 .await?;
             Ok(())

@@ -1875,6 +1875,17 @@ async fn commit_extraction_upload(input: ExtractionCommitInput) -> laravel::Resu
             (rec.id, true)
         };
 
+        let locked_rec: Option<Uuid> = db::query!(
+            "SELECT id FROM reconciliations
+             WHERE id = {rec_id} AND workspace_id = {ws_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?;
+        if locked_rec.is_none() {
+            return Err(laravel::Error::msg("Reconciliation not found"));
+        }
+
         let existing_line_count: i64 = db::query!(
             "SELECT COUNT(*)::bigint FROM statement_lines
              WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
