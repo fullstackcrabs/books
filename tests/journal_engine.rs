@@ -226,6 +226,91 @@ async fn deleting_a_draft_retires_its_journal_create_replay_key(_app: Applicatio
 }
 
 #[laravel::test]
+async fn orphaned_legacy_replay_rows_self_heal_into_fresh_draft(_app: Application) -> laravel::Result<()> {
+    let owner_id = create_test_user("Orphan Idem Owner", "orphan-idem-owner@journal-engine.test").await?;
+    let ws_id = setup_workspace_with_owner("je-orphaned-idempotency", "PHP", owner_id).await?;
+    let bank_id = account_by_number(ws_id, "10200").await?;
+    let cash_id = account_by_number(ws_id, "10100").await?;
+    let entry_date = Date::new(2026, 12, 5).expect("valid date");
+    let key = "idem-orphaned-legacy-draft";
+
+    let input = transfer_journal_input(bank_id, cash_id, entry_date, "Orphaned legacy draft", key)?;
+    let original = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, input, false).await
+    })
+    .await?;
+    assert_eq!(original.header.status, "draft");
+    assert_eq!(operation_row_count(ws_id, key).await?, 1);
+    let original_id = original.header.id;
+
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM journal_headers
+             WHERE workspace_id = {ws_id} AND id = {original_id}"
+        )
+        .delete()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    assert_eq!(operation_row_count(ws_id, key).await?, 1);
+
+    let replay_input = transfer_journal_input(bank_id, cash_id, entry_date, "Orphaned legacy draft", key)?;
+    let recreated = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, replay_input, false).await
+    })
+    .await?;
+    assert_ne!(recreated.header.id, original.header.id);
+    assert_eq!(recreated.header.status, "draft");
+    assert_eq!(recreated.lines.len(), 2);
+    assert!(recreated.lines.iter().any(|line| line.account_id == bank_id));
+    assert!(recreated.lines.iter().any(|line| line.account_id == cash_id));
+    let mut recreated_debits = Decimal::from(0_i64);
+    let mut recreated_credits = Decimal::from(0_i64);
+    for line in &recreated.lines {
+        recreated_debits = (&recreated_debits + &line.debit).round(8);
+        recreated_credits = (&recreated_credits + &line.credit).round(8);
+    }
+    assert_eq!(recreated_debits, recreated_credits);
+
+    let (metadata_count, recreated_metadata_count): (i64, i64) = with_admin_context(async move || {
+        let count: Option<i64> = db::query!(
+            "SELECT COUNT(*)::BIGINT
+             FROM operation_idempotency
+             WHERE workspace_id = {ws_id}
+               AND operation = 'journal.create'
+               AND idempotency_key = {key}"
+        )
+        .scalar()
+        .await?;
+        let recreated_id = recreated.header.id.to_string();
+        let matching_count: Option<i64> = db::query!(
+            "SELECT COUNT(*)::BIGINT
+             FROM operation_idempotency
+             WHERE workspace_id = {ws_id}
+               AND operation = 'journal.create'
+               AND idempotency_key = {key}
+               AND response_body->>'journal_id' = {recreated_id}"
+        )
+        .scalar()
+        .await?;
+        Ok((count.unwrap_or(0), matching_count.unwrap_or(0)))
+    })
+    .await?;
+    assert_eq!(metadata_count, 1);
+    assert_eq!(recreated_metadata_count, 1);
+
+    let second_replay_input = transfer_journal_input(bank_id, cash_id, entry_date, "Orphaned legacy draft", key)?;
+    let second_replay = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, second_replay_input, false).await
+    })
+    .await?;
+    assert_eq!(second_replay.header.id, recreated.header.id);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn journal_idempotency_replay_survives_operation_expiry(_app: Application) -> laravel::Result<()> {
     let owner_id = create_test_user("Durable Owner", "durable-owner@journal-engine.test").await?;
     let ws_id = setup_workspace_with_owner("je-durable-idempotency", "PHP", owner_id).await?;

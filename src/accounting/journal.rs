@@ -1515,6 +1515,31 @@ impl JournalService {
         let journal_id = Uuid::parse_str(journal_id_str)
             .map_err(|e| laravel::Error::msg(format!("Invalid journal_id in idempotency record: {e}")))?;
 
+        let journal_exists: bool = db::query!(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM journal_headers
+                 WHERE workspace_id = {workspace_id} AND id = {journal_id}
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+
+        if !journal_exists {
+            // Pre-upgrade keyed drafts could be hard-deleted while replay metadata remained.
+            // Retire only that orphaned row so exact recreation can proceed coherently.
+            db::query!(
+                "DELETE FROM operation_idempotency
+                 WHERE workspace_id = {workspace_id}
+                   AND operation = {operation}
+                   AND idempotency_key = {idempotency_key}"
+            )
+            .delete()
+            .await?;
+            return Ok(None);
+        }
+
         Ok(Some(Self::get_journal(workspace_id, journal_id).await?))
     }
 
