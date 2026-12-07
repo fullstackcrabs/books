@@ -96,13 +96,8 @@ fn is_date(word: &str) -> bool {
 
 /// True when the nightly toolchain has the rustup component `name`.
 pub fn nightly_has(name: &str) -> bool {
-    proc::stdout_if_ok(proc::command("rustup").args([
-        "+nightly",
-        "component",
-        "list",
-        "--installed",
-    ]))
-    .is_some_and(|list| list.lines().any(|line| line.starts_with(name)))
+    proc::stdout_if_ok(proc::command("rustup").args(["+nightly", "component", "list", "--installed"]))
+        .is_some_and(|list| list.lines().any(|line| line.starts_with(name)))
 }
 
 /// True when nightly rustc accepts `-Zsanitizer=<kind>` for `triple`.
@@ -194,10 +189,7 @@ impl Tool {
 
 /// The program a command line starts: its file name without a directory or `.exe`.
 fn program_name(arg: &str) -> &str {
-    let name = Path::new(arg)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(arg);
+    let name = Path::new(arg).file_name().and_then(|name| name.to_str()).unwrap_or(arg);
     name.strip_suffix(".exe").unwrap_or(name)
 }
 
@@ -244,9 +236,7 @@ fn find_pinned(name: &str) -> Option<Found> {
 
 fn pinned_state(pin: Pin) -> HostState {
     match find_pinned(pin.name) {
-        None if pin.name == "kani-verifier" => {
-            HostState::Missing("impeccable setup host --with-kani".to_owned())
-        }
+        None if pin.name == "kani-verifier" => HostState::Missing("impeccable setup host --with-kani".to_owned()),
         None => HostState::Missing("impeccable setup host".to_owned()),
         Some(Found::Version(found)) if found < pin.version => HostState::Older {
             found,
@@ -277,16 +267,10 @@ mod tests {
 
     #[test]
     fn cargo_subcommands_map_to_their_pins() {
-        assert_eq!(
-            tool(&["cargo", "kani", "--harness", "h"]),
-            Some("kani-verifier")
-        );
+        assert_eq!(tool(&["cargo", "kani", "--harness", "h"]), Some("kani-verifier"));
         assert_eq!(tool(&["cargo", "nextest", "run"]), Some("cargo-nextest"));
         assert_eq!(tool(&["cargo", "+nightly", "miri", "test"]), Some("miri"));
-        assert_eq!(
-            tool(&["cargo", "+nightly", "careful", "test"]),
-            Some("cargo-careful")
-        );
+        assert_eq!(tool(&["cargo", "+nightly", "careful", "test"]), Some("cargo-careful"));
         assert_eq!(
             tool(&["/usr/local/cargo/bin/cargo", "deny", "check"]),
             Some("cargo-deny")

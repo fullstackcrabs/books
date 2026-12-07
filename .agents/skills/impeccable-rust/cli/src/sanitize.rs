@@ -15,10 +15,7 @@ const KINDS: [&str; 4] = ["address", "thread", "memory", "leak"];
 
 pub fn run(args: &[String]) -> Outcome<ExitCode> {
     let Some((kind, test_args)) = args.split_first() else {
-        bail!(
-            "usage: impeccable sanitize <{}> [cargo test args]",
-            KINDS.join("|")
-        );
+        bail!("usage: impeccable sanitize <{}> [cargo test args]", KINDS.join("|"));
     };
     let kind = kind.as_str();
     if !KINDS.contains(&kind) {
@@ -44,11 +41,7 @@ pub fn run(args: &[String]) -> Outcome<ExitCode> {
         say(&format!(
             "the {kind} sanitizer is not supported on {triple}; running it in the toolbox"
         ));
-        let mut inside = vec![
-            "impeccable".to_owned(),
-            "sanitize".to_owned(),
-            kind.to_owned(),
-        ];
+        let mut inside = vec!["impeccable".to_owned(), "sanitize".to_owned(), kind.to_owned()];
         inside.extend_from_slice(test_args);
         return docker::run(&inside);
     }
@@ -76,10 +69,7 @@ pub fn run(args: &[String]) -> Outcome<ExitCode> {
         .env("RUSTFLAGS", &rustflags)
         .env("RUSTDOCFLAGS", appended("RUSTDOCFLAGS", &flags))
         // A sanitized build must not share artifacts with a normal one.
-        .env(
-            "CARGO_TARGET_DIR",
-            target_dir().join(format!("sanitize-{kind}")),
-        );
+        .env("CARGO_TARGET_DIR", target_dir().join(format!("sanitize-{kind}")));
     // macOS turns leak detection off by default and Linux has it on. Windows has no
     // leak detection, and AddressSanitizer refuses to start when asked for it there.
     if kind == "address" && !cfg!(windows) && proc::env_nonempty("ASAN_OPTIONS").is_none() {
@@ -107,12 +97,7 @@ fn target_dir() -> PathBuf {
     if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    proc::stdout_if_ok(proc::command("cargo").args([
-        "metadata",
-        "--format-version",
-        "1",
-        "--no-deps",
-    ]))
-    .and_then(|metadata| manifest::json_string_field(&metadata, "target_directory"))
-    .map_or_else(|| PathBuf::from("target"), PathBuf::from)
+    proc::stdout_if_ok(proc::command("cargo").args(["metadata", "--format-version", "1", "--no-deps"]))
+        .and_then(|metadata| manifest::json_string_field(&metadata, "target_directory"))
+        .map_or_else(|| PathBuf::from("target"), PathBuf::from)
 }

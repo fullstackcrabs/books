@@ -81,10 +81,7 @@ mod tests {
     #[test]
     fn verbatim_prefixes_are_removed() {
         assert_eq!(strip_verbatim(r"\\?\C:\work\crate"), r"C:\work\crate");
-        assert_eq!(
-            strip_verbatim(r"\\?\UNC\server\share\crate"),
-            r"\\server\share\crate"
-        );
+        assert_eq!(strip_verbatim(r"\\?\UNC\server\share\crate"), r"\\server\share\crate");
         assert_eq!(strip_verbatim("/home/me/crate"), "/home/me/crate");
     }
 

@@ -8,8 +8,7 @@ use crate::host::{self, Os};
 use crate::pins;
 use crate::proc;
 
-const USAGE: &str =
-    "usage: impeccable setup toolbox [--rebuild] | impeccable setup host [--with-kani] [--dry-run]";
+const USAGE: &str = "usage: impeccable setup toolbox [--rebuild] | impeccable setup host [--with-kani] [--dry-run]";
 
 pub fn run(args: &[String]) -> Outcome<ExitCode> {
     let Some((target, options)) = args.split_first() else {
@@ -107,10 +106,7 @@ fn setup_host(options: &[String]) -> Outcome<()> {
             continue;
         }
         if let Some(reason) = host::unsupported_reason(pin.name, os) {
-            say(&format!(
-                "skipping {}: {reason}, so it runs in the toolbox",
-                pin.name
-            ));
+            say(&format!("skipping {}: {reason}, so it runs in the toolbox", pin.name));
             continue;
         }
         specs.push(format!("{}@{}", pin.name, pin.version));
@@ -129,24 +125,14 @@ fn setup_host(options: &[String]) -> Outcome<()> {
 
     if with_kani {
         if let Some(reason) = host::unsupported_reason("kani-verifier", os) {
-            say(&format!(
-                "skipping kani-verifier: {reason}, so it runs in the toolbox"
-            ));
+            say(&format!("skipping kani-verifier: {reason}, so it runs in the toolbox"));
             return Ok(());
         }
-        let pin = pins::find("kani-verifier")
-            .ok_or_else(|| Failure::new("tools.txt does not pin kani-verifier"))?;
+        let pin = pins::find("kani-verifier").ok_or_else(|| Failure::new("tools.txt does not pin kani-verifier"))?;
         let version = pin.version.to_string();
         step(
             mode,
-            &[
-                "cargo",
-                "install",
-                "--locked",
-                "kani-verifier",
-                "--version",
-                &version,
-            ],
+            &["cargo", "install", "--locked", "kani-verifier", "--version", &version],
         )?;
         step(mode, &["cargo", "kani", "setup"])?;
     }

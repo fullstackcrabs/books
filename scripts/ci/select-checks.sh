@@ -28,20 +28,26 @@ has_label() {
 
 run=false
 tests=false
+cli=false
 reason="no relevant files changed"
 
 case "$area" in
     rust)
         rust_impacted=false
-        if matches_any '^(Cargo\.(toml|lock)|build\.rs|rustfmt\.toml|rust-toolchain(\.toml)?|\.cargo/|src/|database/|tests/|\.github/workflows/ci\.yml|scripts/ci/)'; then
+        if matches_any '^(Cargo\.(toml|lock)|build\.rs|rustfmt\.toml|rust-toolchain(\.toml)?|\.cargo/|src/|database/|tests/|\.agents/skills/impeccable-rust/cli/|\.github/workflows/ci\.yml|scripts/ci/)'; then
             rust_impacted=true
         fi
-        if [[ "$rust_impacted" == true ]] || has_label "ci: full"; then
+        if matches_any '^\.agents/skills/impeccable-rust/cli/'; then
+            cli=true
+        fi
+        if [[ "$rust_impacted" == true ]] || has_label "ci: full" || has_label "ci: rust-tests"; then
             run=true
             if [[ "$rust_impacted" == true ]]; then
                 reason="rust-affecting files changed"
-            else
+            elif has_label "ci: full"; then
                 reason="ci: full label requested verification"
+            else
+                reason="ci: rust-tests label requested verification"
             fi
         fi
 
@@ -79,6 +85,7 @@ esac
 {
     echo "run=$run"
     echo "tests=$tests"
+    echo "cli=$cli"
     echo "reason=$reason"
 } >> "${GITHUB_OUTPUT:-/dev/stdout}"
 

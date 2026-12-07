@@ -62,10 +62,7 @@ fn arguments() -> Outcome<Vec<String>> {
         .skip(1)
         .map(|arg| {
             arg.into_string().map_err(|arg| {
-                failure::Failure::new(format!(
-                    "argument is not valid Unicode: {}",
-                    arg.to_string_lossy()
-                ))
+                failure::Failure::new(format!("argument is not valid Unicode: {}", arg.to_string_lossy()))
             })
         })
         .collect()

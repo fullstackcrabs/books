@@ -57,16 +57,8 @@ pub fn run() -> Outcome<ExitCode> {
     let inside = docker::in_toolbox();
     let routing = Routing {
         // Inside the toolbox the container is the host, and there is no Docker to fall back to.
-        backend: if inside {
-            Backend::Host
-        } else {
-            Backend::from_env()?
-        },
-        daemon: if inside {
-            Daemon::NotInstalled
-        } else {
-            docker::daemon()
-        },
+        backend: if inside { Backend::Host } else { Backend::from_env()? },
+        daemon: if inside { Daemon::NotInstalled } else { docker::daemon() },
         here: if inside { "here" } else { "host" },
     };
 
@@ -97,12 +89,7 @@ pub fn run() -> Outcome<ExitCode> {
         ),
     ] {
         let state = tool.state();
-        row(
-            name,
-            &host_text(&state),
-            toolbox,
-            routing.runs(&tool, &state),
-        );
+        row(name, &host_text(&state), toolbox, routing.runs(&tool, &state));
     }
     sanitizer_rows(&routing);
 
@@ -132,18 +119,10 @@ fn rust_rows(routing: &Routing) -> Option<String> {
     let pinned_nightly = pins::dockerfile_arg("NIGHTLY").unwrap_or("pinned");
     if !host::nightly_installed() {
         row("rust nightly", "missing", pinned_nightly, "");
-        return Some(
-            "Install nightly with: rustup toolchain install nightly --component miri,rust-src"
-                .to_owned(),
-        );
+        return Some("Install nightly with: rustup toolchain install nightly --component miri,rust-src".to_owned());
     }
     let date = host::nightly_date().unwrap_or_else(|| "installed".to_owned());
-    row(
-        "rust nightly",
-        &format!("nightly {date}"),
-        pinned_nightly,
-        "",
-    );
+    row("rust nightly", &format!("nightly {date}"), pinned_nightly, "");
     let mut missing = Vec::new();
     for component in ["miri", "rust-src"] {
         let installed = host::nightly_has(component);
@@ -193,9 +172,7 @@ fn docker_line(inside: bool, daemon: Daemon) -> String {
     match daemon {
         Daemon::NotInstalled => "not installed".to_owned(),
         Daemon::NotRunning => "installed, not running".to_owned(),
-        Daemon::NotLinux => {
-            "running Windows containers; the toolbox needs Linux containers".to_owned()
-        }
+        Daemon::NotLinux => "running Windows containers; the toolbox needs Linux containers".to_owned(),
         Daemon::Ready => {
             let image = docker::image();
             if docker::image_built(&image) {
@@ -221,30 +198,15 @@ mod tests {
 
     #[test]
     fn a_host_capable_check_runs_on_the_host_unless_the_toolbox_is_forced() {
-        assert_eq!(
-            routing(Backend::Auto, Daemon::NotInstalled).runs_if(true),
-            "host"
-        );
+        assert_eq!(routing(Backend::Auto, Daemon::NotInstalled).runs_if(true), "host");
         assert_eq!(routing(Backend::Host, Daemon::Ready).runs_if(true), "host");
-        assert_eq!(
-            routing(Backend::Toolbox, Daemon::Ready).runs_if(true),
-            "toolbox"
-        );
+        assert_eq!(routing(Backend::Toolbox, Daemon::Ready).runs_if(true), "toolbox");
     }
 
     #[test]
     fn a_check_the_host_cannot_run_needs_docker() {
-        assert_eq!(
-            routing(Backend::Auto, Daemon::Ready).runs_if(false),
-            "toolbox"
-        );
-        assert_eq!(
-            routing(Backend::Auto, Daemon::NotRunning).runs_if(false),
-            "nowhere"
-        );
-        assert_eq!(
-            routing(Backend::Host, Daemon::Ready).runs_if(false),
-            "nowhere"
-        );
+        assert_eq!(routing(Backend::Auto, Daemon::Ready).runs_if(false), "toolbox");
+        assert_eq!(routing(Backend::Auto, Daemon::NotRunning).runs_if(false), "nowhere");
+        assert_eq!(routing(Backend::Host, Daemon::Ready).runs_if(false), "nowhere");
     }
 }

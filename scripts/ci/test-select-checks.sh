@@ -28,14 +28,16 @@ assert_selection() {
     local labels=$4
     local expected_run=$5
     local expected_tests=$6
+    local expected_cli=${7:-false}
 
-    local out actual_run actual_tests
+    local out actual_run actual_tests actual_cli
     out=$(env -u GITHUB_OUTPUT "$selector" "$area" "$from" "$to" "$labels" pull_request test-branch 2>/dev/null)
     actual_run=$(printf '%s\n' "$out" | sed -n 's/^run=//p')
     actual_tests=$(printf '%s\n' "$out" | sed -n 's/^tests=//p')
+    actual_cli=$(printf '%s\n' "$out" | sed -n 's/^cli=//p')
 
-    if [[ "$actual_run" != "$expected_run" || "$actual_tests" != "$expected_tests" ]]; then
-        echo "selection mismatch for $area labels='$labels': expected run=$expected_run tests=$expected_tests, got run=$actual_run tests=$actual_tests" >&2
+    if [[ "$actual_run" != "$expected_run" || "$actual_tests" != "$expected_tests" || "$actual_cli" != "$expected_cli" ]]; then
+        echo "selection mismatch for $area labels='$labels': expected run=$expected_run tests=$expected_tests cli=$expected_cli, got run=$actual_run tests=$actual_tests cli=$actual_cli" >&2
         return 1
     fi
 }
@@ -44,6 +46,8 @@ assert_selection rust "$base" "$docs" '' false false
 assert_selection frontend "$base" "$docs" '' false false
 assert_selection rust "$base" "$docs" 'ci: full' true true
 assert_selection frontend "$base" "$docs" 'ci: full' true false
+assert_selection rust "$base" "$docs" 'ci: rust-tests' true true
+assert_selection frontend "$base" "$docs" 'ci: rust-tests' false false
 
 mkdir src
 echo 'pub fn low_risk() {}' > src/lib.rs
@@ -71,5 +75,14 @@ frontend=$(git rev-parse HEAD)
 
 assert_selection rust "$rust_high" "$frontend" '' false false
 assert_selection frontend "$rust_high" "$frontend" '' true false
+
+mkdir -p .agents/skills/impeccable-rust/cli/src
+echo 'fn main() {}' > .agents/skills/impeccable-rust/cli/src/main.rs
+git add .agents/skills/impeccable-rust/cli/src/main.rs
+git commit -qm vendored-cli
+vendored_cli=$(git rev-parse HEAD)
+
+assert_selection rust "$frontend" "$vendored_cli" '' true false true
+assert_selection frontend "$frontend" "$vendored_cli" '' false false
 
 echo 'select-checks scenarios passed'

@@ -19,12 +19,8 @@ pub struct BenchLock {
 /// Takes the lock, waiting while another benchmark holds it.
 pub fn acquire() -> Outcome<BenchLock> {
     let path = lock_path();
-    let failed = |error: std::io::Error| {
-        Failure::new(format!(
-            "cannot take the benchmark lock {}: {error}",
-            path.display()
-        ))
-    };
+    let failed =
+        |error: std::io::Error| Failure::new(format!("cannot take the benchmark lock {}: {error}", path.display()));
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

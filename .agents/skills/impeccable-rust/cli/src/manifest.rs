@@ -42,10 +42,7 @@ fn table_header(line: &str) -> Option<&str> {
     let name = line
         .strip_prefix("[[")
         .and_then(|rest| rest.strip_suffix("]]"))
-        .or_else(|| {
-            line.strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix(']'))
-        })?
+        .or_else(|| line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')))?
         .trim();
     // A line of a multi-line array, such as `["-C", "opt-level=3"]`, is not a header.
     let is_key = !name.is_empty() && !name.contains([',', '=', '[', ']']);
@@ -167,17 +164,10 @@ serde = \"1\"
         assert_eq!(profile_settings(dotted), ["profile.release.lto = true"]);
 
         let parent = "[profile]\nrelease = { debug = true }\n[lib]\nbench = false\n";
-        assert_eq!(
-            profile_settings(parent),
-            ["[profile]", "release = { debug = true }"]
-        );
+        assert_eq!(profile_settings(parent), ["[profile]", "release = { debug = true }"]);
 
         let none = "[package]\nname = \"profile\"\nprofiles = 1\n";
-        assert!(
-            profile_settings(none).is_empty(),
-            "{:?}",
-            profile_settings(none)
-        );
+        assert!(profile_settings(none).is_empty(), "{:?}", profile_settings(none));
     }
 
     #[test]
@@ -253,18 +243,13 @@ diff --git a/src/b.rs b/src/b.rs
 
     #[test]
     fn json_strings_are_unescaped() {
-        let json =
-            r#"{"packages":[],"target_directory":"C:\\work\\my \"crate\"\\target","version":1}"#;
+        let json = r#"{"packages":[],"target_directory":"C:\\work\\my \"crate\"\\target","version":1}"#;
         assert_eq!(
             json_string_field(json, "target_directory").as_deref(),
             Some(r#"C:\work\my "crate"\target"#)
         );
         assert_eq!(
-            json_string_field(
-                r#"{"target_directory":"/tmp/caf\u00e9"}"#,
-                "target_directory"
-            )
-            .as_deref(),
+            json_string_field(r#"{"target_directory":"/tmp/caf\u00e9"}"#, "target_directory").as_deref(),
             Some("/tmp/café")
         );
         assert_eq!(json_string_field(json, "missing"), None);

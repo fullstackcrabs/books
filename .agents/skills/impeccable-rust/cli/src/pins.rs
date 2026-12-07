@@ -13,9 +13,7 @@ impl Version {
     pub fn find_in(text: &str) -> Option<Self> {
         let bytes = text.as_bytes();
         (0..bytes.len())
-            .filter(|&at| {
-                bytes[at].is_ascii_digit() && (at == 0 || !bytes[at - 1].is_ascii_digit())
-            })
+            .filter(|&at| bytes[at].is_ascii_digit() && (at == 0 || !bytes[at - 1].is_ascii_digit()))
             .find_map(|at| Self::parse_prefix(&text[at..]))
     }
 
@@ -90,10 +88,7 @@ mod tests {
     #[test]
     fn finds_the_first_version_in_tool_output() {
         let found = |text| Version::find_in(text).map(|version| version.to_string());
-        assert_eq!(
-            found("cargo-nextest 0.9.146 (abc 2026-01-01)"),
-            Some("0.9.146".into())
-        );
+        assert_eq!(found("cargo-nextest 0.9.146 (abc 2026-01-01)"), Some("0.9.146".into()));
         assert_eq!(found("valgrind-3.25.1"), Some("3.25.1".into()));
         assert_eq!(found("rustc 1.99 then 1.99.1"), Some("1.99.1".into()));
         assert_eq!(found("no version here 12"), None);

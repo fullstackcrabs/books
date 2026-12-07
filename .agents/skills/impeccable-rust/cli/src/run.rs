@@ -225,10 +225,7 @@ mod tests {
                 "{state:?}"
             );
         }
-        assert_eq!(
-            placed(Backend::Auto, None, Daemon::Ready),
-            Some(Place::Toolbox)
-        );
+        assert_eq!(placed(Backend::Auto, None, Daemon::Ready), Some(Place::Toolbox));
     }
 
     #[test]
@@ -238,14 +235,8 @@ mod tests {
             Some(Place::Host),
             "an older host tool beats no tool"
         );
-        assert_eq!(
-            placed(Backend::Auto, Some(&missing()), Daemon::NotRunning),
-            None
-        );
-        assert_eq!(
-            placed(Backend::Auto, Some(&unsupported()), Daemon::NotInstalled),
-            None
-        );
+        assert_eq!(placed(Backend::Auto, Some(&missing()), Daemon::NotRunning), None);
+        assert_eq!(placed(Backend::Auto, Some(&unsupported()), Daemon::NotInstalled), None);
         assert_eq!(placed(Backend::Auto, None, Daemon::NotInstalled), None);
     }
 
@@ -271,45 +262,30 @@ mod tests {
             placed(Backend::Toolbox, Some(&ready()), Daemon::Ready),
             Some(Place::Toolbox)
         );
-        assert_eq!(
-            placed(Backend::Toolbox, None, Daemon::Ready),
-            Some(Place::Toolbox)
-        );
-        assert_eq!(
-            placed(Backend::Toolbox, Some(&ready()), Daemon::NotRunning),
-            None
-        );
+        assert_eq!(placed(Backend::Toolbox, None, Daemon::Ready), Some(Place::Toolbox));
+        assert_eq!(placed(Backend::Toolbox, Some(&ready()), Daemon::NotRunning), None);
     }
 
     #[test]
     fn a_tool_that_runs_nowhere_says_how_to_fix_it() {
-        let message = place(Backend::Auto, Some(("cargo-kani", &missing())), || {
-            Daemon::NotRunning
-        })
-        .expect_err("a missing tool with no Docker runs nowhere");
+        let message = place(Backend::Auto, Some(("cargo-kani", &missing())), || Daemon::NotRunning)
+            .expect_err("a missing tool with no Docker runs nowhere");
         assert!(message.contains("cargo-kani"), "{message}");
         assert!(message.contains("impeccable setup host"), "{message}");
 
-        let message = place(Backend::Host, Some(("valgrind", &unsupported())), || {
-            Daemon::Ready
-        })
-        .expect_err("an unsupported tool cannot run on the host");
+        let message = place(Backend::Host, Some(("valgrind", &unsupported())), || Daemon::Ready)
+            .expect_err("an unsupported tool cannot run on the host");
         assert!(message.contains("report this check as a gap"), "{message}");
     }
 
     #[test]
     fn flags_come_before_the_command() {
-        let args =
-            |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
+        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|arg| (*arg).to_owned()).collect() };
 
         let input = args(&["--host", "cargo", "test", "--toolbox"]);
         let (backend, command) = parse(&input, Backend::Auto).expect("valid flags");
         assert_eq!(backend, Backend::Host);
-        assert_eq!(
-            command,
-            Some(&input[1..]),
-            "flags after the command belong to it"
-        );
+        assert_eq!(command, Some(&input[1..]), "flags after the command belong to it");
 
         let input = args(&["--toolbox"]);
         let (backend, command) = parse(&input, Backend::Auto).expect("valid flags");

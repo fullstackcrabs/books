@@ -79,6 +79,18 @@ jobs:
               if: steps.select.outputs.run == 'true'
               run: cargo clippy --all-targets -- -D warnings
 
+            - name: Check vendored impeccable-rust formatting
+              if: steps.select.outputs.cli == 'true'
+              run: cargo fmt --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --check
+
+            - name: Lint vendored impeccable-rust
+              if: steps.select.outputs.cli == 'true'
+              run: cargo clippy --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --all-targets --locked -- -D warnings
+
+            - name: Test vendored impeccable-rust
+              if: steps.select.outputs.cli == 'true' && steps.select.outputs.tests == 'true'
+              run: cargo test --manifest-path .agents/skills/impeccable-rust/cli/Cargo.toml --locked
+
             - name: Full tests skipped
               if: steps.select.outputs.run == 'true' && steps.select.outputs.tests != 'true'
               run: 'echo "Skipping cargo test; agents must run it locally. Add label ''ci: rust-tests'' or ''ci: full'' to require it in CI."'

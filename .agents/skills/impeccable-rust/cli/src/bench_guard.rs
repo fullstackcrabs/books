@@ -14,7 +14,8 @@ use crate::proc;
 use crate::project;
 
 const CHECKS: [&str; 4] = ["benches", "build", "flags", "release"];
-const USAGE: &str = "usage: impeccable bench-guard <baseline> [--allow <check>=<reason>]... [--benches <pathspec>]... [-- command...]";
+const USAGE: &str =
+    "usage: impeccable bench-guard <baseline> [--allow <check>=<reason>]... [--benches <pathspec>]... [-- command...]";
 /// Files a report line names before it says "and N more".
 const LISTED_MAX: usize = 6;
 
@@ -104,11 +105,7 @@ impl Report<'_> {
 
     fn fail(&mut self, check: &str, detail: &str) {
         match self.waivers.iter().find(|waiver| waiver.check == check) {
-            Some(waiver) => row(
-                "WAIVED",
-                check,
-                &format!("{detail}; reason: {}", waiver.reason),
-            ),
+            Some(waiver) => row("WAIVED", check, &format!("{detail}; reason: {}", waiver.reason)),
             None => {
                 row("FAIL", check, detail);
                 self.failed += 1;
@@ -128,12 +125,7 @@ impl Report<'_> {
 
 /// At most [`LISTED_MAX`] items on one line, then a count of the rest.
 fn listed(items: &[String]) -> String {
-    let shown = items
-        .iter()
-        .take(LISTED_MAX)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let shown = items.iter().take(LISTED_MAX).cloned().collect::<Vec<_>>().join(" ");
     match items.len().checked_sub(LISTED_MAX) {
         Some(more) if more > 0 => format!("{shown} and {more} more"),
         _ => shown,
@@ -237,8 +229,7 @@ pub fn run(args: &[String]) -> Outcome<ExitCode> {
     ]);
     if let Some(manifest_path) = in_repo("Cargo.toml")
         && let Ok(now) = fs::read_to_string(repo.top.join(&manifest_path))
-        && manifest::profile_settings(&repo.at_baseline(&manifest_path))
-            != manifest::profile_settings(&now)
+        && manifest::profile_settings(&repo.at_baseline(&manifest_path)) != manifest::profile_settings(&now)
     {
         build.push(format!("{manifest_path} [profile]"));
     }
@@ -265,21 +256,12 @@ pub fn run(args: &[String]) -> Outcome<ExitCode> {
                 "release",
                 "not a cargo command; confirm it builds with optimizations",
             ),
-            Built::Unoptimized {
-                subcommand,
-                profile,
-            } => report.fail(
+            Built::Unoptimized { subcommand, profile } => report.fail(
                 "release",
                 &format!("cargo {subcommand} builds the {profile} profile; add --release"),
             ),
-            Built::Optimized {
-                subcommand,
-                profile,
-            } => {
-                report.pass(
-                    "release",
-                    &format!("cargo {subcommand} builds the {profile} profile"),
-                );
+            Built::Optimized { subcommand, profile } => {
+                report.pass("release", &format!("cargo {subcommand} builds the {profile} profile"));
             }
         }
     }
@@ -305,10 +287,7 @@ pub fn run(args: &[String]) -> Outcome<ExitCode> {
             row(
                 "NOTE",
                 "deps",
-                &format!(
-                    "crates added or changed, for the dependency checks: {}",
-                    listed(&new)
-                ),
+                &format!("crates added or changed, for the dependency checks: {}", listed(&new)),
             );
         }
     }
@@ -390,13 +369,11 @@ fn is_flag_variable(name: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
     };
-    matches!(
-        name,
-        "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS"
-    ) || name
-        .strip_prefix("CARGO_TARGET_")
-        .and_then(|rest| rest.strip_suffix("_RUSTFLAGS"))
-        .is_some_and(is_upper)
+    matches!(name, "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS")
+        || name
+            .strip_prefix("CARGO_TARGET_")
+            .and_then(|rest| rest.strip_suffix("_RUSTFLAGS"))
+            .is_some_and(is_upper)
         || name.strip_prefix("CARGO_PROFILE_").is_some_and(is_upper)
 }
 
@@ -477,10 +454,7 @@ mod tests {
 
     #[test]
     fn cargo_bench_is_optimized_by_default() {
-        assert_eq!(
-            profile_of(&["cargo", "bench"]),
-            Some((true, "bench".into()))
-        );
+        assert_eq!(profile_of(&["cargo", "bench"]), Some((true, "bench".into())));
         assert_eq!(
             profile_of(&["cargo", "+nightly", "bench", "--bench", "x"]),
             Some((true, "bench".into()))
@@ -534,10 +508,7 @@ mod tests {
             profile_of(&["/usr/local/cargo/bin/cargo", "bench"]),
             Some((true, "bench".into()))
         );
-        assert_eq!(
-            profile_of(&["./target/release/perf", "--iters", "10"]),
-            None
-        );
+        assert_eq!(profile_of(&["./target/release/perf", "--iters", "10"]), None);
     }
 
     #[test]

@@ -18,9 +18,7 @@ pub fn env_nonempty(name: &str) -> Option<String> {
 /// The full path of `name` on `PATH`, as a shell would resolve it.
 pub fn which(name: &str) -> Option<PathBuf> {
     if Path::new(name).components().count() > 1 {
-        return candidates(Path::new(name))
-            .into_iter()
-            .find(|path| is_executable(path));
+        return candidates(Path::new(name)).into_iter().find(|path| is_executable(path));
     }
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -77,21 +75,13 @@ pub fn command(program: &str) -> Command {
 
 /// What the command printed to stdout, whatever its exit status. `None` if it did not start.
 pub fn stdout_of(command: &mut Command) -> Option<String> {
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = command.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// What the command printed to stdout, only when it exited successfully.
 pub fn stdout_if_ok(command: &mut Command) -> Option<String> {
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = command.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     output
         .status
         .success()

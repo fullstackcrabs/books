@@ -58,13 +58,14 @@ CI keeps the existing required check names `Rust` and `Frontend`, but each job f
 | Docs, README, plans, or skill Markdown only | Skips Rust checks quickly and reports success | Skips frontend checks quickly and reports success |
 | Rust-only low-risk change | `cargo fmt --check` + Clippy | Skips |
 | Rust high-risk change (`database/`, `tests/`, accounting, models, jobs, webhooks, tenancy, statement extraction) | Format + Clippy + `cargo test` | Skips unless frontend files also changed |
+| Vendored `/impeccable-rust` CLI change | Root Rust checks plus vendored CLI format + Clippy; vendored CLI tests when full tests are selected | Skips |
 | Frontend-only change | Skips Rust checks | Typecheck + lint/format + build |
 | Mixed backend/frontend change | Rust rules above | Full frontend checks |
 | Push to `main` | Full Rust test suite when Rust-affected | Full frontend checks when frontend-affected |
 
 ### Labels
 
-- `ci: rust-tests` — force `cargo test` for a PR even when the diff is classified low-risk.
+- `ci: rust-tests` — force the Rust job and `cargo test` for a PR even when the diff is classified low-risk or unclassified.
 - `ci: full` — reserved as the broad force-verification label; currently forces the Rust test suite and should be used for risky cross-cutting PRs.
 
 Labels are additive safety controls, not a substitute for local verification evidence.

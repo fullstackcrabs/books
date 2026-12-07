@@ -74,8 +74,7 @@ pub fn daemon() -> Daemon {
     if !proc::have("docker") {
         Daemon::NotInstalled
     } else {
-        let os =
-            proc::stdout_if_ok(proc::command("docker").args(["info", "--format", "{{.OSType}}"]));
+        let os = proc::stdout_if_ok(proc::command("docker").args(["info", "--format", "{{.OSType}}"]));
         match os.as_deref().map(str::trim) {
             Some("linux") => Daemon::Ready,
             Some(_) => Daemon::NotLinux,
@@ -178,9 +177,7 @@ fn build(image: &str) -> Outcome<()> {
         Some(name) => {
             command.args(["--secret", &format!("id=github_token,env={name}")]);
         }
-        None => say(
-            "tip: export GH_TOKEN or GITHUB_TOKEN so tool downloads avoid GitHub's anonymous rate limit",
-        ),
+        None => say("tip: export GH_TOKEN or GITHUB_TOKEN so tool downloads avoid GitHub's anonymous rate limit"),
     }
     command
         .args(["-t", image, "-t", &format!("{IMAGE_REPO}:latest"), "-f"])
@@ -205,9 +202,9 @@ fn build(image: &str) -> Outcome<()> {
 
 /// Removes toolbox images built from older versions of the skill.
 fn remove_superseded(current: &str) {
-    let Some(tags) = proc::stdout_if_ok(
-        proc::command("docker").args(["image", "ls", IMAGE_REPO, "--format", "{{.Tag}}"]),
-    ) else {
+    let Some(tags) =
+        proc::stdout_if_ok(proc::command("docker").args(["image", "ls", IMAGE_REPO, "--format", "{{.Tag}}"]))
+    else {
         return;
     };
     for tag in tags.lines().map(str::trim) {
@@ -311,10 +308,7 @@ mod tests {
         let second = cache_volumes(Path::new("/work/beta"), false);
         assert_eq!(first.len(), CACHES.len());
         for volume in &first {
-            assert!(
-                !second.contains(volume),
-                "{volume} would be writable from two projects"
-            );
+            assert!(!second.contains(volume), "{volume} would be writable from two projects");
         }
     }
 
@@ -346,25 +340,12 @@ mod tests {
     #[test]
     fn the_build_context_holds_a_cli_that_builds_on_its_own() {
         let context = BuildContext::create().expect("the temp directory is writable");
-        for file in [
-            "toolbox/Dockerfile",
-            "toolbox/entrypoint",
-            "toolbox/tools.txt",
-        ] {
-            assert!(
-                context.dir.join(file).is_file(),
-                "{file} is in the build context"
-            );
+        for file in ["toolbox/Dockerfile", "toolbox/entrypoint", "toolbox/tools.txt"] {
+            assert!(context.dir.join(file).is_file(), "{file} is in the build context");
         }
         let builds = proc::succeeds(
             proc::command("cargo")
-                .args([
-                    "check",
-                    "--offline",
-                    "--locked",
-                    "--quiet",
-                    "--manifest-path",
-                ])
+                .args(["check", "--offline", "--locked", "--quiet", "--manifest-path"])
                 .arg(context.dir.join("Cargo.toml")),
         );
         assert!(
