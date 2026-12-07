@@ -201,14 +201,19 @@ export interface CoaPresetPreview {
 
 export interface WebhookEndpointItem {
     id: string;
+    workspace_id?: string;
     url: string;
     description?: string | null;
     events: string[];
     is_active: boolean;
+    secret_set?: boolean;
+    secret_last4?: string;
     secret_preview?: string | null;
+    deleted_at?: string | null;
     last_delivered_at?: string | null;
     last_status_code?: number | null;
     created_at: string;
+    updated_at?: string;
 }
 
 export interface WebhookDeliveryItem {

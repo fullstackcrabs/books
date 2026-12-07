@@ -7,8 +7,6 @@ import {
     ChevronDown,
     ChevronUp,
     Copy,
-    Eye,
-    EyeOff,
     FolderGit2,
     History,
     KeyRound,
@@ -84,6 +82,29 @@ const EMPTY_WEBHOOKS: WebhookEndpointItem[] = [];
 const EMPTY_API_TOKENS: WorkspaceApiTokenItem[] = [];
 const EMPTY_DELIVERIES_MAP: Record<string, WebhookDeliveryItem[]> = {};
 
+type ApiErrorPayload = {
+    message?: string;
+    error?: string;
+};
+
+async function readMachineJson<T extends object>(res: Response, fallback: string): Promise<T> {
+    const payload = (await res.json().catch(() => null)) as (T & ApiErrorPayload) | null;
+    if (!res.ok) {
+        throw new Error(payload?.message ?? payload?.error ?? `${fallback} (HTTP ${res.status})`);
+    }
+    return (payload ?? {}) as T;
+}
+
+function requestErrorMessage(error: unknown, fallback: string): string {
+    return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function webhookSecretPreview(hook: WebhookEndpointItem): string | null {
+    if (hook.secret_preview) return hook.secret_preview;
+    if (hook.secret_last4) return `••••${hook.secret_last4}`;
+    return hook.secret_set ? 'set' : null;
+}
+
 export default function WorkspaceSettings({
     initialTab = 'general',
     hasPostedJournals = false,
@@ -106,7 +127,17 @@ export default function WorkspaceSettings({
     const [inviteToRevoke, setInviteToRevoke] = useState<WorkspaceInvitation | null>(null);
     const [webhookModalOpen, setWebhookModalOpen] = useState(false);
     const [webhookToDelete, setWebhookToDelete] = useState<WebhookEndpointItem | null>(null);
-    const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+    const [webhookList, setWebhookList] = useState<WebhookEndpointItem[]>(webhooks);
+    const [webhookUrl, setWebhookUrl] = useState('');
+    const [webhookEvents, setWebhookEvents] = useState<string[]>(['journal.posted', 'reconciliation.finalized']);
+    const [webhookSubmitting, setWebhookSubmitting] = useState(false);
+    const [webhookBusyId, setWebhookBusyId] = useState<string | null>(null);
+    const [webhookFormError, setWebhookFormError] = useState<string | null>(null);
+    const [newlyCreatedWebhookSecret, setNewlyCreatedWebhookSecret] = useState<{
+        id: string;
+        url: string;
+        secret: string;
+    } | null>(null);
     const [copiedId, setCopiedId] = useState<string | null>(null);
 
     // Workspace API Tokens (owner/admin only, scoped to tax:read for buwiz-forms)
@@ -128,6 +159,10 @@ export default function WorkspaceSettings({
     useEffect(() => {
         setTokenList(apiTokens);
     }, [apiTokens]);
+
+    useEffect(() => {
+        setWebhookList(webhooks);
+    }, [webhooks]);
 
     useEffect(() => {
         if (activeTab !== 'tokens' || !canManage || !slug || apiTokens.length > 0) return;
@@ -176,12 +211,6 @@ export default function WorkspaceSettings({
         setMappingDrafts(next);
     }, [categoryMappings]);
     const [savingMappings, setSavingMappings] = useState(false);
-
-    const webhookForm = useForm({
-        url: '',
-        events: ['journal.posted', 'reconciliation.finalized'] as string[],
-        active: true,
-    });
 
     const currencyOptions = useMemo(
         () =>
@@ -315,40 +344,108 @@ export default function WorkspaceSettings({
         );
     };
 
-    const handleCreateWebhook = (e: FormEvent) => {
+    const handleCreateWebhook = async (e: FormEvent) => {
         e.preventDefault();
-        if (!slug) return;
-        webhookForm.post(workspacePath(slug, '/settings/webhooks'), {
-            preserveScroll: true,
-            onSuccess: () => {
-                webhookForm.reset();
-                setWebhookModalOpen(false);
-                showToast('Webhook endpoint created', { icon: 'success' });
-            },
-        });
+        if (!slug || !canManage || webhookSubmitting) return;
+        const url = webhookUrl.trim();
+        if (!url || webhookEvents.length === 0) return;
+        setWebhookSubmitting(true);
+        setWebhookFormError(null);
+        try {
+            const res = await fetch(workspacePath(slug, '/webhooks'), {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify({ url, events: webhookEvents }),
+            });
+            const data = await readMachineJson<{ endpoint?: WebhookEndpointItem; signing_secret?: string }>(
+                res,
+                'Could not create webhook endpoint',
+            );
+            if (!data.endpoint) throw new Error('Webhook endpoint was not returned by the server');
+            setWebhookList((prev) => [data.endpoint as WebhookEndpointItem, ...prev]);
+            if (data.signing_secret) {
+                setNewlyCreatedWebhookSecret({
+                    id: data.endpoint.id,
+                    url: data.endpoint.url,
+                    secret: data.signing_secret,
+                });
+            }
+            setWebhookUrl('');
+            setWebhookEvents(['journal.posted', 'reconciliation.finalized']);
+            setWebhookModalOpen(false);
+            showToast('Webhook endpoint created — copy the signing secret now', { icon: 'success' });
+        } catch (error) {
+            const message = requestErrorMessage(error, 'Could not create webhook endpoint');
+            setWebhookFormError(message);
+            showToast(message, { icon: 'error' });
+        } finally {
+            setWebhookSubmitting(false);
+        }
     };
 
-    const handleToggleWebhook = (hook: WebhookEndpointItem) => {
-        if (!slug) return;
-        router.patch(
-            workspacePath(slug, `/settings/webhooks/${hook.id}`),
-            { is_active: !hook.is_active },
-            {
-                preserveScroll: true,
-                onSuccess: () => showToast(hook.is_active ? 'Webhook paused' : 'Webhook activated', { icon: 'info' }),
-            },
-        );
+    const handleToggleWebhook = async (hook: WebhookEndpointItem) => {
+        if (!slug || !canManage || webhookBusyId) return;
+        setWebhookBusyId(hook.id);
+        try {
+            const res = await fetch(workspacePath(slug, `/webhooks/${hook.id}`), {
+                method: 'PATCH',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+                body: JSON.stringify({ is_active: !hook.is_active }),
+            });
+            const data = await readMachineJson<{ endpoint?: WebhookEndpointItem }>(
+                res,
+                'Could not update webhook endpoint',
+            );
+            const updated = data.endpoint ?? { ...hook, is_active: !hook.is_active };
+            setWebhookList((prev) => prev.map((item) => (item.id === hook.id ? updated : item)));
+            showToast(updated.is_active ? 'Webhook resumed' : 'Webhook paused', { icon: 'info' });
+        } catch (error) {
+            showToast(requestErrorMessage(error, 'Could not update webhook endpoint'), { icon: 'error' });
+        } finally {
+            setWebhookBusyId(null);
+        }
     };
 
-    const handleDeleteWebhook = () => {
-        if (!slug || !webhookToDelete) return;
-        router.delete(workspacePath(slug, `/settings/webhooks/${webhookToDelete.id}`), {
-            preserveScroll: true,
-            onSuccess: () => {
-                setWebhookToDelete(null);
-                showToast('Webhook deleted', { icon: 'info' });
-            },
-        });
+    const handleDeleteWebhook = async () => {
+        if (!slug || !canManage || !webhookToDelete || webhookBusyId) return;
+        const deleting = webhookToDelete;
+        setWebhookBusyId(deleting.id);
+        try {
+            const res = await fetch(workspacePath(slug, `/webhooks/${deleting.id}`), {
+                method: 'DELETE',
+                credentials: 'same-origin',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    ...getCsrfHeaders(),
+                },
+            });
+            await readMachineJson<{ endpoint?: WebhookEndpointItem }>(res, 'Could not delete webhook endpoint');
+            setWebhookList((prev) => prev.filter((item) => item.id !== deleting.id));
+            setDeliveriesByHook((prev) => {
+                const next = { ...prev };
+                delete next[deleting.id];
+                return next;
+            });
+            if (expandedWebhookId === deleting.id) setExpandedWebhookId(null);
+            setNewlyCreatedWebhookSecret((prev) => (prev?.id === deleting.id ? null : prev));
+            setWebhookToDelete(null);
+            showToast('Webhook removed; delivery history is preserved', { icon: 'info' });
+        } catch (error) {
+            showToast(requestErrorMessage(error, 'Could not delete webhook endpoint'), { icon: 'error' });
+        } finally {
+            setWebhookBusyId(null);
+        }
     };
 
     const loadWebhookDeliveries = async (hookId: string) => {
@@ -359,14 +456,16 @@ export default function WorkspaceSettings({
                 credentials: 'same-origin',
                 headers: { Accept: 'application/json' },
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = (await res.json()) as { deliveries?: WebhookDeliveryItem[] };
+            const data = await readMachineJson<{ deliveries?: WebhookDeliveryItem[] }>(
+                res,
+                'Could not load webhook deliveries',
+            );
             setDeliveriesByHook((prev) => ({
                 ...prev,
                 [hookId]: data.deliveries ?? [],
             }));
-        } catch {
-            showToast('Could not load webhook deliveries', { icon: 'error' });
+        } catch (error) {
+            showToast(requestErrorMessage(error, 'Could not load webhook deliveries'), { icon: 'error' });
         } finally {
             setLoadingDeliveriesId(null);
         }
@@ -394,12 +493,16 @@ export default function WorkspaceSettings({
                 method: 'POST',
                 credentials: 'same-origin',
                 headers: {
+                    'Content-Type': 'application/json',
                     Accept: 'application/json',
                     ...getCsrfHeaders(),
                 },
+                body: '{}',
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const data = (await res.json()) as { delivery?: WebhookDeliveryItem };
+            const data = await readMachineJson<{ delivery?: WebhookDeliveryItem }>(
+                res,
+                'Could not replay webhook delivery',
+            );
             if (data.delivery) {
                 const updated = data.delivery;
                 setDeliveriesByHook((prev) => ({
@@ -410,8 +513,8 @@ export default function WorkspaceSettings({
                 await loadWebhookDeliveries(hookId);
             }
             showToast('Webhook delivery queued for replay', { icon: 'success' });
-        } catch {
-            showToast('Could not replay webhook delivery', { icon: 'error' });
+        } catch (error) {
+            showToast(requestErrorMessage(error, 'Could not replay webhook delivery'), { icon: 'error' });
         } finally {
             setReplayingDeliveryId(null);
         }
@@ -487,7 +590,7 @@ export default function WorkspaceSettings({
         { id: 'general', label: 'General', icon: Settings },
         { id: 'members', label: 'Members & Invites', icon: Users, count: members.length },
         { id: 'mappings', label: 'Category Mappings', icon: FolderGit2, count: categoryMappings.length },
-        { id: 'webhooks', label: 'Webhooks', icon: Webhook, count: webhooks.length },
+        { id: 'webhooks', label: 'Webhooks', icon: Webhook, count: webhookList.length },
         ...(canManage ? [{ id: 'tokens' as const, label: 'API Tokens', icon: KeyRound, count: activeTokenCount }] : []),
         ...(canManage ? [{ id: 'ai' as const, label: 'AI', icon: Sparkles }] : []),
     ];
@@ -944,7 +1047,10 @@ export default function WorkspaceSettings({
                             {canManage && (
                                 <button
                                     type="button"
-                                    onClick={() => setWebhookModalOpen(true)}
+                                    onClick={() => {
+                                        setWebhookFormError(null);
+                                        setWebhookModalOpen(true);
+                                    }}
                                     className="flex h-9 items-center gap-2 rounded-xl bg-[#2a9d8f] px-3.5 text-xs font-semibold text-white transition-colors hover:bg-[#23867a]"
                                 >
                                     <Plus className="h-4 w-4" />
@@ -953,14 +1059,63 @@ export default function WorkspaceSettings({
                             )}
                         </div>
 
-                        {webhooks.length === 0 ? (
+                        {newlyCreatedWebhookSecret && (
+                            <div
+                                role="status"
+                                className="mx-6 mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 dark:border-amber-700/70 dark:bg-amber-950/40"
+                            >
+                                <div className="flex flex-wrap items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                        <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                                            Copy your new webhook signing secret now
+                                        </p>
+                                        <p className="mt-0.5 text-xs break-words text-amber-800 dark:text-amber-300/90">
+                                            For <span className="font-mono">{newlyCreatedWebhookSecret.url}</span>. It
+                                            is shown once and cannot be revealed later.
+                                        </p>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setNewlyCreatedWebhookSecret(null)}
+                                        className="ml-auto text-xs font-semibold text-amber-800 underline hover:text-amber-950 dark:text-amber-300"
+                                    >
+                                        Dismiss
+                                    </button>
+                                </div>
+                                <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                                    <code className="min-w-0 flex-1 rounded-lg border border-amber-200 bg-white px-3 py-2 font-mono text-xs break-all text-slate-900 dark:border-amber-800/60 dark:bg-slate-950 dark:text-slate-100">
+                                        {newlyCreatedWebhookSecret.secret}
+                                    </code>
+                                    <button
+                                        type="button"
+                                        onClick={() =>
+                                            void handleCopyText(
+                                                'new-webhook-secret',
+                                                newlyCreatedWebhookSecret.secret,
+                                                'Webhook signing secret',
+                                            )
+                                        }
+                                        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-amber-700 px-3 text-xs font-semibold text-white hover:bg-amber-800 dark:bg-amber-600 dark:hover:bg-amber-500"
+                                    >
+                                        {copiedId === 'new-webhook-secret' ? (
+                                            <Check className="h-3.5 w-3.5" />
+                                        ) : (
+                                            <Copy className="h-3.5 w-3.5" />
+                                        )}
+                                        {copiedId === 'new-webhook-secret' ? 'Copied' : 'Copy secret'}
+                                    </button>
+                                </div>
+                            </div>
+                        )}
+
+                        {webhookList.length === 0 ? (
                             <div className="px-6 py-10 text-center text-xs text-slate-400">
                                 No webhook endpoints configured for this workspace.
                             </div>
                         ) : (
                             <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                                {webhooks.map((hook) => {
-                                    const revealed = Boolean(revealedSecrets[hook.id]);
+                                {webhookList.map((hook) => {
+                                    const secretPreview = webhookSecretPreview(hook);
                                     return (
                                         <div key={hook.id} className="space-y-2.5 px-6 py-4">
                                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -986,7 +1141,7 @@ export default function WorkspaceSettings({
                                                     </span>
                                                 </div>
                                                 {canManage && (
-                                                    <div className="flex items-center gap-2">
+                                                    <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
                                                         <button
                                                             type="button"
                                                             onClick={() => handleToggleDeliveries(hook.id)}
@@ -1002,16 +1157,22 @@ export default function WorkspaceSettings({
                                                         </button>
                                                         <button
                                                             type="button"
-                                                            onClick={() => handleToggleWebhook(hook)}
-                                                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                            onClick={() => void handleToggleWebhook(hook)}
+                                                            disabled={webhookBusyId !== null}
+                                                            className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                                                         >
-                                                            {hook.is_active ? 'Pause' : 'Resume'}
+                                                            {webhookBusyId === hook.id
+                                                                ? 'Updating…'
+                                                                : hook.is_active
+                                                                  ? 'Pause'
+                                                                  : 'Resume'}
                                                         </button>
                                                         <button
                                                             type="button"
                                                             onClick={() => setWebhookToDelete(hook)}
-                                                            aria-label="Delete webhook"
-                                                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                                                            disabled={webhookBusyId !== null}
+                                                            aria-label={`Delete webhook ${hook.url}`}
+                                                            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-red-950/40"
                                                         >
                                                             <Trash2 className="h-3.5 w-3.5" />
                                                         </button>
@@ -1030,37 +1191,22 @@ export default function WorkspaceSettings({
                                                 ))}
                                             </div>
 
-                                            {hook.secret_preview && (
-                                                <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                                            {secretPreview && (
+                                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                                                     <KeyRound className="h-3.5 w-3.5" />
-                                                    <span className="font-mono">
-                                                        {revealed ? hook.secret_preview : 'whsec_••••••••••••••••'}
+                                                    <span>
+                                                        Signing secret{' '}
+                                                        <span className="font-mono">{secretPreview}</span>
                                                     </span>
-                                                    <button
-                                                        type="button"
-                                                        aria-label={
-                                                            revealed ? 'Hide signing secret' : 'Reveal signing secret'
-                                                        }
-                                                        onClick={() =>
-                                                            setRevealedSecrets((prev) => ({
-                                                                ...prev,
-                                                                [hook.id]: !prev[hook.id],
-                                                            }))
-                                                        }
-                                                        className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                                                    >
-                                                        {revealed ? (
-                                                            <EyeOff className="h-3.5 w-3.5" />
-                                                        ) : (
-                                                            <Eye className="h-3.5 w-3.5" />
-                                                        )}
-                                                    </button>
+                                                    <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                                        shown only at creation
+                                                    </span>
                                                 </div>
                                             )}
 
                                             {canManage && expandedWebhookId === hook.id && (
                                                 <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-950/50">
-                                                    <div className="flex items-center justify-between border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
+                                                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
                                                         <span className="text-[11px] font-semibold tracking-wide text-slate-600 uppercase dark:text-slate-400">
                                                             Recent Deliveries (last 100)
                                                         </span>
@@ -1128,7 +1274,7 @@ export default function WorkspaceSettings({
                                                                                 </span>
                                                                             </div>
                                                                             {d.last_error && (
-                                                                                <p className="truncate font-mono text-[11px] text-red-600 dark:text-red-400">
+                                                                                <p className="font-mono text-[11px] break-words text-red-600 dark:text-red-400">
                                                                                     {d.last_error}
                                                                                 </p>
                                                                             )}
@@ -1381,36 +1527,38 @@ export default function WorkspaceSettings({
 
             <Modal
                 open={webhookModalOpen}
-                onClose={() => setWebhookModalOpen(false)}
+                onClose={() => {
+                    setWebhookFormError(null);
+                    setWebhookModalOpen(false);
+                }}
                 title="Add Webhook Endpoint"
-                description="Books signs every delivery with HMAC-SHA256."
+                description="Books signs every delivery with HMAC-SHA256. The signing secret is shown once after creation."
                 size="md"
                 mobile="sheet"
                 footer={
                     <>
                         <button
                             type="button"
-                            onClick={() => setWebhookModalOpen(false)}
+                            onClick={() => {
+                                setWebhookFormError(null);
+                                setWebhookModalOpen(false);
+                            }}
                             className="h-10 rounded-lg border border-slate-200 px-4 text-sm font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
                             Cancel
                         </button>
                         <button
                             type="button"
-                            disabled={
-                                webhookForm.processing ||
-                                !webhookForm.data.url.trim() ||
-                                webhookForm.data.events.length === 0
-                            }
-                            onClick={handleCreateWebhook}
+                            disabled={webhookSubmitting || !webhookUrl.trim() || webhookEvents.length === 0}
+                            onClick={(e) => void handleCreateWebhook(e)}
                             className="h-10 rounded-lg bg-[#2a9d8f] px-4 text-sm font-semibold text-white hover:bg-[#23867a] disabled:opacity-60"
                         >
-                            {webhookForm.processing ? 'Creating...' : 'Create Webhook'}
+                            {webhookSubmitting ? 'Creating…' : 'Create Webhook'}
                         </button>
                     </>
                 }
             >
-                <form onSubmit={handleCreateWebhook} className="space-y-4">
+                <form onSubmit={(e) => void handleCreateWebhook(e)} className="space-y-4">
                     <div>
                         <label
                             htmlFor="webhook-url"
@@ -1423,13 +1571,20 @@ export default function WorkspaceSettings({
                             type="url"
                             required
                             data-autofocus
-                            value={webhookForm.data.url}
-                            onChange={(e) => webhookForm.setData('url', e.target.value)}
+                            value={webhookUrl}
+                            onChange={(e) => {
+                                setWebhookUrl(e.target.value);
+                                setWebhookFormError(null);
+                            }}
+                            aria-invalid={Boolean(webhookFormError)}
+                            aria-describedby={webhookFormError ? 'webhook-create-error' : undefined}
                             placeholder="https://api.example.com/webhooks/books"
                             className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                         />
-                        {webhookForm.errors.url && (
-                            <p className="mt-1 text-xs text-red-600">{webhookForm.errors.url}</p>
+                        {webhookFormError && (
+                            <p id="webhook-create-error" role="alert" className="mt-1 text-xs text-red-600">
+                                {webhookFormError}
+                            </p>
                         )}
                     </div>
 
@@ -1439,8 +1594,11 @@ export default function WorkspaceSettings({
                         </label>
                         <MultiCheckboxCombobox
                             options={webhookEventOptions}
-                            values={webhookForm.data.events}
-                            onChange={(vals) => webhookForm.setData('events', vals)}
+                            values={webhookEvents}
+                            onChange={(vals) => {
+                                setWebhookEvents(vals);
+                                setWebhookFormError(null);
+                            }}
                             placeholder="Select events..."
                         />
                     </div>
@@ -1483,16 +1641,19 @@ export default function WorkspaceSettings({
             <ConfirmModal
                 open={Boolean(webhookToDelete)}
                 title="Delete webhook endpoint?"
-                subtitle="Deliveries to this URL will stop immediately"
+                subtitle="Future deliveries will stop, but history remains auditable"
                 message={
                     webhookToDelete ? (
                         <p>
-                            Delete webhook <code className="font-mono text-xs">{webhookToDelete.url}</code>?
+                            Delete webhook <code className="font-mono text-xs break-all">{webhookToDelete.url}</code>?
+                            The endpoint will be paused and hidden from this list. Existing delivery history is
+                            preserved for audit.
                         </p>
                     ) : null
                 }
                 confirmLabel="Delete Webhook"
-                onConfirm={handleDeleteWebhook}
+                isLoading={Boolean(webhookToDelete && webhookBusyId === webhookToDelete.id)}
+                onConfirm={() => void handleDeleteWebhook()}
                 onCancel={() => setWebhookToDelete(null)}
             />
 
