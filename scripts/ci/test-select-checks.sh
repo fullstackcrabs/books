@@ -30,7 +30,7 @@ assert_selection() {
     local expected_tests=$6
 
     local out actual_run actual_tests
-    out=$("$selector" "$area" "$from" "$to" "$labels" pull_request test-branch 2>/dev/null)
+    out=$(env -u GITHUB_OUTPUT "$selector" "$area" "$from" "$to" "$labels" pull_request test-branch 2>/dev/null)
     actual_run=$(printf '%s\n' "$out" | sed -n 's/^run=//p')
     actual_tests=$(printf '%s\n' "$out" | sed -n 's/^tests=//p')
 
