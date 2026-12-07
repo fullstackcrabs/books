@@ -19,9 +19,9 @@ use crate::accounting::{
     detect_statement_metadata, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
-use crate::models::{User, WorkspacePolicy, WorkspaceRole};
+use crate::models::{AiCapabilities, User, WorkspacePolicy, WorkspaceRole};
 use crate::statement_reading::extraction::StatementExtraction;
-use crate::statement_reading::pdf::{prepare_pdf, read_text_layer};
+use crate::statement_reading::pdf::{prepare_pdf, read_text_layer_for_manual_metadata};
 use crate::statement_reading::{StatementReading, normalize_image};
 use crate::tenancy::with_workspace_context;
 
@@ -2159,12 +2159,24 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     };
 
     if !commit {
-        let prepared_pdf = if content_type == "application/pdf" {
+        let pdf_vision_available =
+            content_type == "application/pdf" && AiCapabilities::for_workspace(ws_id).await?.vision;
+        let prepared_pdf = if pdf_vision_available {
             Some(map_domain_err(prepare_pdf(&bytes).await)?)
         } else {
             None
         };
-        let pdf_text = prepared_pdf.as_ref().map(|prepared| prepared.text.plain_text());
+        let pdf_text = if let Some(prepared) = prepared_pdf.as_ref() {
+            Some(prepared.text.plain_text())
+        } else if content_type == "application/pdf" {
+            // An unavailable enhancement must not fall back to misleading raw PDF syntax.
+            match map_domain_err(read_text_layer_for_manual_metadata(&bytes).await)? {
+                Some(text) => Some(text.plain_text()),
+                None => Some(String::new()),
+            }
+        } else {
+            None
+        };
         let detection_bytes = bytes.clone();
         let detection_filename = safe_filename.clone();
         let probe_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
@@ -2238,7 +2250,10 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     }
 
     let pdf_text = if content_type == "application/pdf" {
-        Some(map_domain_err(read_text_layer(&bytes).await)?.plain_text())
+        match map_domain_err(read_text_layer_for_manual_metadata(&bytes).await)? {
+            Some(text) => Some(text.plain_text()),
+            None => Some(String::new()),
+        }
     } else {
         None
     };

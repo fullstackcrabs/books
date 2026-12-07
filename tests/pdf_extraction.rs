@@ -130,6 +130,16 @@ async fn owner(ws_id: Uuid) -> laravel::Result<i64> {
     Ok(row.expect("workspace owner").user_id)
 }
 
+async fn financial_account_id(ws_id: Uuid) -> laravel::Result<Uuid> {
+    with_admin_context(async move || {
+        db::query!("SELECT id FROM financial_accounts WHERE workspace_id = {ws_id} ORDER BY created_at LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing financial account"))
+    })
+    .await
+}
+
 async fn create_financial_account(ws_id: Uuid) -> laravel::Result<()> {
     use app::accounting::{CreateFinancialAccountInput, FinancialAccountService};
     use app::models::WorkspaceRole;
@@ -170,6 +180,26 @@ async fn probe(app: &Application, slug: &str, user: &User, filename: &str, pdf: 
             "commit": false,
         }))
         .await
+}
+
+fn rerun_once_without_poppler(test_name: &str) -> bool {
+    if std::env::var_os("BOOKS_TEST_MISSING_POPPLER").is_some() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(test_name)
+        .env("BOOKS_TEST_MISSING_POPPLER", "1")
+        .env("PATH", "/definitely-missing-poppler")
+        .output()
+        .expect("spawn missing-Poppler child test");
+    assert!(
+        output.status.success(),
+        "missing-Poppler child failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
 }
 
 #[laravel::test]
@@ -286,6 +316,73 @@ async fn pdf_extraction_is_unavailable_without_a_vision_model(app: Application) 
     let body: Value = response.json();
     assert_eq!(body["extraction_id"], Value::Null);
     assert_eq!(body["extraction"], Value::Null);
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_poppler_preserves_manual_pdf_upload_and_commit(app: Application) -> laravel::Result<()> {
+    if rerun_once_without_poppler("missing_poppler_preserves_manual_pdf_upload_and_commit") {
+        return Ok(());
+    }
+    let _pdf_permit = PDF_TEST_LOCK.lock().await;
+    let slug = "pdf-no-poppler";
+    let ws_id = workspace(&app, slug).await?;
+    create_financial_account(ws_id).await?;
+    let financial_account_id = financial_account_id(ws_id).await?;
+    let owner_id = owner(ws_id).await?;
+    let owner_user = User::find_or_fail(owner_id as u64).await?;
+    let _queue = queue::fake();
+    let pdf = digital_pdf();
+
+    let probe_response = probe(&app, slug, &owner_user, "bpi-november.pdf", &pdf).await;
+    assert_eq!(probe_response.status(), 200, "body: {}", probe_response.text());
+    let probe_body: Value = probe_response.json();
+    assert_eq!(probe_body["extraction_id"], Value::Null);
+    assert_eq!(probe_body["extraction"], Value::Null);
+    assert_eq!(probe_body["confidence"], "none");
+
+    let commit = app
+        .post(format!("/w/{slug}/reconciliations/smart-upload"))
+        .acting_as(&owner_user)
+        .json(json!({
+            "filename": "bpi-november.pdf",
+            "content_type": "application/pdf",
+            "data_base64": general_purpose::STANDARD.encode(&pdf),
+            "commit": true,
+            "auto_match": false,
+            "financial_account_id": financial_account_id,
+            "statement_start_date": "2026-11-01",
+            "statement_end_date": "2026-11-30",
+            "statement_ending_balance": "2234.00",
+        }))
+        .await;
+    assert_eq!(commit.status(), 200, "body: {}", commit.text());
+    assert_eq!(commit.json()["created"], true);
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_poppler_fails_vision_pdf_upload_explicitly(app: Application) -> laravel::Result<()> {
+    if rerun_once_without_poppler("missing_poppler_fails_vision_pdf_upload_explicitly") {
+        return Ok(());
+    }
+    let _pdf_permit = PDF_TEST_LOCK.lock().await;
+    let slug = "pdf-vision-no-poppler";
+    let ws_id = workspace(&app, slug).await?;
+    configure_vision(ws_id).await?;
+    create_financial_account(ws_id).await?;
+    let owner_id = owner(ws_id).await?;
+    let owner_user = User::find_or_fail(owner_id as u64).await?;
+    let _queue = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+
+    let response = probe(&app, slug, &owner_user, "bpi-november.pdf", &digital_pdf()).await;
+    assert_eq!(response.status(), 422, "body: {}", response.text());
+    assert!(
+        response.text().contains("PDF runtime unavailable"),
+        "body: {}",
+        response.text()
+    );
     Ok(())
 }
 

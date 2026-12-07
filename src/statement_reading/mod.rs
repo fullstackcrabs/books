@@ -386,7 +386,7 @@ impl StatementReading {
 
         let text_lines = if extraction.content_type == "application/pdf" {
             match extraction.file_data.as_deref() {
-                Some(bytes) => read_text_layer(bytes).await.map(pdf_text_evidence).unwrap_or_default(),
+                Some(bytes) => pdf_text_evidence(read_text_layer(bytes).await?),
                 None => Vec::new(),
             }
         } else {

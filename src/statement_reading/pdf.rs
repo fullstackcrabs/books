@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
@@ -20,6 +21,9 @@ const MAX_PAGE_OUTPUT_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_TOTAL_OUTPUT_BYTES: u64 = 60 * 1024 * 1024;
 const MAX_PROCESS_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PROCESS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PROCESS_OUTPUT_BYTES: usize = 64 * 1024;
+const RUNTIME_UNAVAILABLE_PREFIX: &str = "PDF runtime unavailable:";
+const RUNTIME_UNSUPPORTED_PREFIX: &str = "PDF runtime unsupported:";
 const PDFINFO_TIMEOUT: Duration = Duration::from_secs(10);
 const PDFTEXT_TIMEOUT: Duration = Duration::from_secs(20);
 const PDFPPM_TIMEOUT: Duration = Duration::from_secs(45);
@@ -134,6 +138,124 @@ pub async fn read_text_layer(bytes: &[u8]) -> laravel::Result<PdfText> {
     extract_text_layer(&input, &info).await
 }
 
+/// Reads optional metadata for the legacy manual path. Runtime availability
+/// problems degrade to no PDF text, while malformed input/output still fails.
+pub async fn read_text_layer_for_manual_metadata(bytes: &[u8]) -> laravel::Result<Option<PdfText>> {
+    match read_text_layer(bytes).await {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if is_runtime_availability_error(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn is_runtime_availability_error(error: &laravel::Error) -> bool {
+    let message = error.to_string();
+    message.starts_with(RUNTIME_UNAVAILABLE_PREFIX) || message.starts_with(RUNTIME_UNSUPPORTED_PREFIX)
+}
+
+fn runtime_unavailable(message: impl std::fmt::Display) -> laravel::Error {
+    laravel::Error::msg(format!("{RUNTIME_UNAVAILABLE_PREFIX} {message}"))
+}
+
+fn runtime_unsupported(message: impl std::fmt::Display) -> laravel::Error {
+    laravel::Error::msg(format!("{RUNTIME_UNSUPPORTED_PREFIX} {message}"))
+}
+
+async fn validate_poppler_runtime() -> laravel::Result<()> {
+    validate_poppler_runtime_with("pdfinfo", "pdftotext", "pdftoppm").await
+}
+
+async fn validate_poppler_runtime_with(pdfinfo: &str, pdftotext: &str, pdftoppm: &str) -> laravel::Result<()> {
+    let info_help = utility_output(pdfinfo, &["-h"], "pdfinfo help").await?;
+    let text_help = utility_output(pdftotext, &["-h"], "pdftotext help").await?;
+    let ppm_help = utility_output(pdftoppm, &["-h"], "pdftoppm help").await?;
+    let info_usage = combined_output(&info_help);
+    let text_usage = combined_output(&text_help);
+    let ppm_usage = combined_output(&ppm_help);
+
+    if !text_help.status.success() || !usage_has_flag(&text_usage, "-tsv") {
+        return Err(runtime_unsupported(
+            "pdftotext does not support -tsv; install Poppler 22.05 or newer (24.02.0 is the verified runtime)",
+        ));
+    }
+    if !info_help.status.success() || !usage_has_flag(&info_usage, "-f") || !usage_has_flag(&info_usage, "-l") {
+        return Err(runtime_unsupported(
+            "pdfinfo does not support the required -f and -l page-range flags",
+        ));
+    }
+    if !ppm_help.status.success() || !usage_has_flag(&ppm_usage, "-cropbox") || !usage_has_flag(&ppm_usage, "-scale-to")
+    {
+        return Err(runtime_unsupported(
+            "pdftoppm does not support the required -cropbox and -scale-to flags",
+        ));
+    }
+
+    let versions = [
+        (pdfinfo, parse_poppler_version(&info_usage)),
+        (pdftotext, parse_poppler_version(&text_usage)),
+        (pdftoppm, parse_poppler_version(&ppm_usage)),
+    ];
+    let mut parsed_versions = Vec::new();
+    for (program, version) in versions {
+        let Some(version) = version else {
+            return Err(runtime_unsupported(format!(
+                "{program} did not report a parseable Poppler version"
+            )));
+        };
+        parsed_versions.push((program, version));
+    }
+    let text_version = parsed_versions[1].1;
+    if text_version < (22, 5, 0) {
+        return Err(runtime_unsupported(format!(
+            "pdftotext is Poppler {}.{}.{}, but -tsv requires 22.05.0 or newer",
+            text_version.0, text_version.1, text_version.2
+        )));
+    }
+    let first_version = parsed_versions[0].1;
+    if parsed_versions.iter().any(|(_, version)| *version != first_version) {
+        return Err(runtime_unsupported(
+            "pdfinfo, pdftotext, and pdftoppm report mismatched Poppler versions",
+        ));
+    }
+    Ok(())
+}
+
+async fn utility_output(program: &str, args: &[&str], label: &str) -> laravel::Result<ProcessOutput> {
+    let mut command = limited_command(program);
+    for arg in args {
+        command.arg(arg);
+    }
+    run_command(command, Duration::from_secs(5), label).await
+}
+
+fn combined_output(output: &ProcessOutput) -> String {
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn usage_has_flag(output: &str, flag: &str) -> bool {
+    output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .any(|token| token == flag)
+}
+
+fn parse_poppler_version(output: &str) -> Option<(u32, u32, u32)> {
+    output.lines().find_map(|line| {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let index = tokens.iter().position(|token| *token == "version")?;
+        let mut parts = tokens.get(index + 1)?.split('.');
+        Some((
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        ))
+    })
+}
+
 async fn start_pdf(bytes: &[u8]) -> laravel::Result<(PdfTempDir, PathBuf, PdfInfo, SemaphorePermit<'static>)> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(laravel::Error::msg("PDF files must be 15 MB or smaller"));
@@ -146,6 +268,7 @@ async fn start_pdf(bytes: &[u8]) -> laravel::Result<(PdfTempDir, PathBuf, PdfInf
             ));
         }
     };
+    validate_poppler_runtime().await?;
     let temp = PdfTempDir::new()?;
     let input = temp.path("input.pdf");
     tokio::fs::write(&input, bytes).await?;
@@ -162,6 +285,11 @@ async fn inspect_pdf(input: &Path) -> laravel::Result<PdfInfo> {
         .arg((MAX_PDF_PAGES + 1).to_string())
         .arg(input);
     let output = run_command(command, PDFINFO_TIMEOUT, "PDF inspection").await?;
+    if output.stdout_truncated || output.stderr_truncated {
+        return Err(laravel::Error::msg(
+            "PDF inspection output exceeds the diagnostic limit",
+        ));
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
     if !output.status.success() {
@@ -179,8 +307,12 @@ async fn inspect_pdf(input: &Path) -> laravel::Result<PdfInfo> {
 }
 
 async fn extract_text_layer(input: &Path, info: &PdfInfo) -> laravel::Result<PdfText> {
+    extract_text_layer_with(input, info, "pdftotext").await
+}
+
+async fn extract_text_layer_with(input: &Path, info: &PdfInfo, pdftotext: &str) -> laravel::Result<PdfText> {
     let output_path = input.with_file_name("text.tsv");
-    let mut command = limited_command("pdftotext");
+    let mut command = limited_command(pdftotext);
     command
         .arg("-tsv")
         .arg("-cropbox")
@@ -190,12 +322,25 @@ async fn extract_text_layer(input: &Path, info: &PdfInfo) -> laravel::Result<Pdf
         .arg(&output_path);
     let output = run_command(command, PDFTEXT_TIMEOUT, "PDF text extraction").await?;
     if !output.status.success() {
-        return Ok(PdfText {
-            pages: empty_text_pages(info),
-            has_text_layer: false,
-        });
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("password") || stderr.contains("encrypted") {
+            return Err(laravel::Error::msg(
+                "The PDF is password-protected; remove the password and upload it again",
+            ));
+        }
+        let truncated = if output.stdout_truncated || output.stderr_truncated {
+            "; diagnostics truncated"
+        } else {
+            ""
+        };
+        return Err(laravel::Error::msg(format!(
+            "The PDF text layer could not be extracted (pdftotext exited with {}{truncated})",
+            output.status
+        )));
     }
-    let metadata = tokio::fs::metadata(&output_path).await?;
+    let metadata = tokio::fs::metadata(&output_path)
+        .await
+        .map_err(|_| laravel::Error::msg("The PDF text extraction did not produce output"))?;
     if metadata.len() > MAX_TSV_BYTES as u64 {
         return Err(laravel::Error::msg(
             "The PDF text layer exceeds the extraction output limit",
@@ -231,7 +376,14 @@ async fn rasterize_pages(input: &Path, temp: &PdfTempDir, page_count: usize) -> 
                 "The PDF is password-protected; remove the password and upload it again",
             ));
         }
-        return Err(laravel::Error::msg("The PDF pages could not be rasterized"));
+        let truncated = if output.stdout_truncated || output.stderr_truncated {
+            "; diagnostics truncated"
+        } else {
+            ""
+        };
+        return Err(laravel::Error::msg(format!(
+            "The PDF pages could not be rasterized{truncated}"
+        )));
     }
 
     let mut rendered = Vec::new();
@@ -501,12 +653,17 @@ fn parse_tsv(tsv: &str, info: &PdfInfo) -> laravel::Result<Vec<PdfTextPage>> {
 
 fn limited_command(program: &str) -> Command {
     let mut command = Command::new(program);
+    // Poppler parses attacker-controlled input and must not inherit application secrets.
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
+        .env_clear()
         .env("LC_ALL", "C");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
     #[cfg(unix)]
     unsafe {
         command.pre_exec(apply_process_limits);
@@ -539,15 +696,94 @@ fn apply_process_limits() -> io::Result<()> {
     Ok(())
 }
 
-async fn run_command(mut command: Command, timeout: Duration, label: &str) -> laravel::Result<std::process::Output> {
-    match tokio::time::timeout(timeout, command.output()).await {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-            Err(laravel::Error::msg(format!("{label} is unavailable on this server")))
+#[derive(Debug)]
+struct ProcessOutput {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+async fn read_bounded<R>(mut reader: R) -> io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok((output, truncated));
         }
-        Ok(Err(error)) => Err(laravel::Error::msg(format!("{label} could not start: {error}"))),
-        Err(_) => Err(laravel::Error::msg(format!("{label} timed out"))),
+        let capacity = MAX_PROCESS_OUTPUT_BYTES.saturating_sub(output.len());
+        let kept = read.min(capacity);
+        output.extend_from_slice(&chunk[..kept]);
+        truncated |= kept < read;
     }
+}
+
+async fn finish_bounded_output(
+    task: tokio::task::JoinHandle<io::Result<(Vec<u8>, bool)>>,
+    label: &str,
+    stream: &str,
+) -> laravel::Result<(Vec<u8>, bool)> {
+    match tokio::time::timeout(Duration::from_secs(2), task).await {
+        Ok(Ok(Ok(output))) => Ok(output),
+        Ok(Ok(Err(error))) => Err(laravel::Error::msg(format!(
+            "{label} {stream} could not be read: {error}"
+        ))),
+        Ok(Err(error)) => Err(laravel::Error::msg(format!("{label} {stream} reader failed: {error}"))),
+        Err(_) => Err(laravel::Error::msg(format!("{label} {stream} reader did not finish"))),
+    }
+}
+
+async fn run_command(mut command: Command, timeout: Duration, label: &str) -> laravel::Result<ProcessOutput> {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(runtime_unavailable(format!("{label} is unavailable on this server")));
+        }
+        Err(error) => {
+            return Err(runtime_unavailable(format!("{label} could not start: {error}")));
+        }
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| laravel::Error::msg(format!("{label} stdout was not captured")))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| laravel::Error::msg(format!("{label} stderr was not captured")))?;
+    let stdout_task = tokio::spawn(read_bounded(stdout));
+    let stderr_task = tokio::spawn(read_bounded(stderr));
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            return Err(laravel::Error::msg(format!(
+                "{label} exit status could not be read: {error}"
+            )));
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(runtime_unavailable(format!("{label} timed out")));
+        }
+    };
+    let (stdout, stdout_truncated) = finish_bounded_output(stdout_task, label, "stdout").await?;
+    let (stderr, stderr_truncated) = finish_bounded_output(stderr_task, label, "stderr").await?;
+    Ok(ProcessOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
 }
 
 pub fn normalized_bbox(bbox_points: [f64; 4], width_points: f64, height_points: f64) -> Option<[i32; 4]> {
@@ -734,6 +970,127 @@ mod tests {
                 .await
                 .expect_err("the long-running process must time out");
             assert!(error.to_string().contains("timed out"));
+        });
+    }
+
+    fn write_executable(temp: &PdfTempDir, name: &str, script: &str) -> String {
+        let path = temp.path(name);
+        std::fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn old_poppler_without_tsv_is_explicitly_unsupported() {
+        let temp = PdfTempDir::new().unwrap();
+        let pdfinfo = write_executable(
+            &temp,
+            "pdfinfo",
+            "#!/bin/sh\nif [ \"$1\" = -v ]; then echo 'pdfinfo version 24.02.0'; fi\nexit 0\n",
+        );
+        let pdftotext = write_executable(
+            &temp,
+            "pdftotext",
+            "#!/bin/sh\ncase \"$1\" in\n-h) printf '  -cropbox\\n' ;;\n-v) echo 'pdftotext version 22.02.0' ;;\nesac\nexit 0\n",
+        );
+        let pdftoppm = write_executable(
+            &temp,
+            "pdftoppm",
+            "#!/bin/sh\ncase \"$1\" in\n-h) printf '  -cropbox\\n  -scale-to <int>\\n' ;;\n-v) echo 'pdftoppm version 24.02.0' ;;\nesac\nexit 0\n",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let error = validate_poppler_runtime_with(&pdfinfo, &pdftotext, &pdftoppm)
+                .await
+                .expect_err("Poppler without -tsv must be rejected");
+            assert!(error.to_string().starts_with("PDF runtime unsupported:"), "{error}");
+            assert!(error.to_string().contains("-tsv"));
+        });
+    }
+
+    #[test]
+    fn pdftotext_subprocess_failure_is_not_silent_no_text() {
+        let temp = PdfTempDir::new().unwrap();
+        let pdftotext = write_executable(&temp, "pdftotext", "#!/bin/sh\necho broken >&2\nexit 3\n");
+        let input = temp.path("input.pdf");
+        std::fs::write(&input, b"%PDF-1.4\n").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let error = extract_text_layer_with(&input, &one_page_info(), &pdftotext)
+                .await
+                .expect_err("a failed pdftotext subprocess must not become empty evidence");
+            assert!(error.to_string().contains("could not be extracted"), "{error}");
+        });
+    }
+
+    #[test]
+    fn successful_header_only_tsv_is_legitimate_no_text() {
+        let temp = PdfTempDir::new().unwrap();
+        let pdftotext = write_executable(
+            &temp,
+            "pdftotext",
+            "#!/bin/sh\nfor last; do :; done\nprintf 'level\\tpage_num\\tpar_num\\tblock_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n' > \"$last\"\nexit 0\n",
+        );
+        let input = temp.path("input.pdf");
+        std::fs::write(&input, b"%PDF-1.4\n").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let text = extract_text_layer_with(&input, &one_page_info(), &pdftotext)
+                .await
+                .expect("a successful empty text layer is legitimate");
+            assert!(!text.has_text_layer);
+            assert!(text.pages[0].lines.is_empty());
+        });
+    }
+
+    #[test]
+    fn subprocess_environment_is_scrubbed() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let output = run_command(limited_command("/usr/bin/env"), Duration::from_secs(2), "env fixture")
+                .await
+                .expect("env fixture should run");
+            assert!(output.status.success());
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout
+                    .lines()
+                    .all(|line| line.starts_with("LC_ALL=") || line.starts_with("PATH=")),
+                "unexpected child environment: {stdout}"
+            );
+        });
+    }
+
+    #[test]
+    fn subprocess_output_is_bounded() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut command = limited_command("sh");
+            command
+                .arg("-c")
+                .arg("i=0; while [ $i -lt 1000 ]; do printf '0123456789012345678901234567890123456789012345678901234567890123456789\\n'; i=$((i + 1)); done");
+            let output = run_command(command, Duration::from_secs(5), "output fixture")
+                .await
+                .expect("bounded output fixture should run");
+            assert!(output.status.success());
+            assert_eq!(output.stdout.len(), MAX_PROCESS_OUTPUT_BYTES);
+            assert!(output.stdout_truncated);
         });
     }
 }

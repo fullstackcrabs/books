@@ -379,7 +379,7 @@ pub fn assemble_with_text_lines(
             severity: Severity::Warning,
             detail: Some(if missing == 0 {
                 format!(
-                    "The document text layer corroborates every extracted amount; {} boxes use deterministic text geometry.",
+                    "The document text layer uniquely corroborates every extracted amount; {} boxes use deterministic text geometry.",
                     text_evidence.snapped_boxes
                 )
             } else {
@@ -482,13 +482,6 @@ fn snap_text_layer_boxes(lines: &mut [ExtractedLine], text_lines: &[TextLineEvid
             .iter()
             .filter(|evidence| evidence.page == line.page && valid_bbox(&evidence.bbox).is_some())
             .collect();
-        if candidates
-            .iter()
-            .any(|evidence| amount_is_present(&line.amount, &evidence.text))
-        {
-            stats.lines_with_amount += 1;
-        }
-
         let mut scored: Vec<(f64, &TextLineEvidence)> = candidates
             .iter()
             .map(|evidence| (snap_score(line, evidence), *evidence))
@@ -504,6 +497,9 @@ fn snap_text_layer_boxes(lines: &mut [ExtractedLine], text_lines: &[TextLineEvid
             .any(|(score, evidence)| (*score - best_score).abs() <= 0.25 && evidence.bbox != best.bbox);
         if tied {
             continue;
+        }
+        if amount_is_present(&line.amount, &best.text) {
+            stats.lines_with_amount += 1;
         }
         line.bbox = Some(best.bbox);
         line.flags.retain(|flag| flag != "bbox_invalid");
