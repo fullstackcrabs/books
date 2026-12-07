@@ -1,13 +1,15 @@
 import { router } from '@inertiajs/react';
 import { AlertCircle, ArrowRight, CheckCircle2, FileUp, Loader2, Upload, X } from 'lucide-react';
-import { type ChangeEvent, type DragEvent, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useToast } from '@/components/ui/Toast';
-import { getCsrfHeaders } from '@/lib/csrf';
+import { getCsrfHeaders, getJsonHeaders } from '@/lib/csrf';
 import {
     type FinancialAccountOption,
     type ReconciliationSummary,
     type SmartUploadCommitResult,
     type SmartUploadProbeResult,
+    type StatementExtraction,
+    type StatementExtractionResponse,
     workspacePath,
 } from '@/types/books';
 import { EDITABLE_DECIMAL_RE, formatEditableDecimal } from './helpers';
@@ -19,7 +21,25 @@ interface SmartStatementUploadCardProps {
 }
 
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
+const EXTRACTION_POLL_INTERVAL_MS = 1500;
+const EXTRACTION_POLL_TIMEOUT_MS = 90_000;
 const EMPTY_RECONS: ReconciliationSummary[] = [];
+
+function formatCompactPeriod(start: string, end: string): string {
+    const startDate = new Date(`${start}T00:00:00Z`);
+    const endDate = new Date(`${end}T00:00:00Z`);
+    if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) return `${start} – ${end}`;
+    const month = new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' });
+    const day = (date: Date) => date.getUTCDate();
+    const year = endDate.getUTCFullYear();
+    if (startDate.getUTCFullYear() === endDate.getUTCFullYear() && startDate.getUTCMonth() === endDate.getUTCMonth()) {
+        return `${month.format(startDate)} ${day(startDate)}–${day(endDate)}, ${year}`;
+    }
+    if (startDate.getUTCFullYear() === endDate.getUTCFullYear()) {
+        return `${month.format(startDate)} ${day(startDate)} – ${month.format(endDate)} ${day(endDate)}, ${year}`;
+    }
+    return `${month.format(startDate)} ${day(startDate)}, ${startDate.getUTCFullYear()} – ${month.format(endDate)} ${day(endDate)}, ${year}`;
+}
 
 export default function SmartStatementUploadCard({
     slug,
@@ -30,6 +50,9 @@ export default function SmartStatementUploadCard({
     const inputRef = useRef<HTMLInputElement | null>(null);
     const probeSeqRef = useRef(0);
     const probeAbortRef = useRef<AbortController | null>(null);
+    const extractionSeqRef = useRef(0);
+    const extractionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const extractionAbortRef = useRef<AbortController | null>(null);
 
     const [isDragging, setIsDragging] = useState(false);
     const [file, setFile] = useState<File | null>(null);
@@ -38,6 +61,12 @@ export default function SmartStatementUploadCard({
     const [probe, setProbe] = useState<SmartUploadProbeResult | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [isNotStatementError, setIsNotStatementError] = useState(false);
+    const [extractionState, setExtractionState] = useState<StatementExtractionResponse | null>(null);
+    const [extractionPolling, setExtractionPolling] = useState(false);
+    const [extractionTimedOut, setExtractionTimedOut] = useState(false);
+    const [extractionError, setExtractionError] = useState<string | null>(null);
+    const [manualFallback, setManualFallback] = useState(false);
+    const [acknowledgeRejected, setAcknowledgeRejected] = useState(false);
 
     // Editable fields prefilled from dry-run probe
     const [accountId, setAccountId] = useState('');
@@ -47,11 +76,112 @@ export default function SmartStatementUploadCard({
     const [autoMatch, setAutoMatch] = useState(true);
     const [confirmReplaceStatement, setConfirmReplaceStatement] = useState(false);
 
+    useEffect(() => {
+        return () => {
+            probeSeqRef.current += 1;
+            probeAbortRef.current?.abort();
+            extractionSeqRef.current += 1;
+            if (extractionTimerRef.current) clearTimeout(extractionTimerRef.current);
+            extractionAbortRef.current?.abort();
+        };
+    }, []);
+
+    const cancelExtractionPolling = () => {
+        extractionSeqRef.current += 1;
+        if (extractionTimerRef.current) {
+            clearTimeout(extractionTimerRef.current);
+            extractionTimerRef.current = null;
+        }
+        extractionAbortRef.current?.abort();
+        extractionAbortRef.current = null;
+    };
+
+    const stopExtractionPolling = () => {
+        cancelExtractionPolling();
+        setExtractionPolling(false);
+    };
+
+    const clearExtractionState = () => {
+        stopExtractionPolling();
+        setExtractionState(null);
+        setExtractionTimedOut(false);
+        setExtractionError(null);
+        setManualFallback(false);
+        setAcknowledgeRejected(false);
+    };
+
+    const applyExtractionPrefill = (extraction: StatementExtraction, baseProbe: SmartUploadProbeResult) => {
+        setAccountId(
+            extraction.account.financial_account_id ??
+                baseProbe.detected_financial_account_id ??
+                (financialAccounts.length === 1 ? financialAccounts[0].id : ''),
+        );
+        setStartDate(extraction.period.start ?? baseProbe.statement_start_date ?? '');
+        setEndDate(extraction.period.end ?? baseProbe.statement_end_date ?? '');
+        setEndingBalance(
+            formatEditableDecimal(extraction.balances.closing ?? baseProbe.statement_ending_balance ?? ''),
+        );
+    };
+
+    const startExtractionPolling = (extractionId: string, baseProbe: SmartUploadProbeResult) => {
+        cancelExtractionPolling();
+        extractionSeqRef.current += 1;
+        const seq = extractionSeqRef.current;
+        const controller = new AbortController();
+        extractionAbortRef.current = controller;
+        const startedAt = Date.now();
+        setExtractionPolling(true);
+        setExtractionTimedOut(false);
+        setExtractionError(null);
+
+        const tick = async () => {
+            if (seq !== extractionSeqRef.current) return;
+            if (Date.now() - startedAt >= EXTRACTION_POLL_TIMEOUT_MS) {
+                setExtractionPolling(false);
+                setExtractionTimedOut(true);
+                return;
+            }
+            try {
+                const res = await fetch(workspacePath(slug, `/reconciliations/extractions/${extractionId}`), {
+                    credentials: 'same-origin',
+                    signal: controller.signal,
+                    headers: { Accept: 'application/json' },
+                });
+                if (seq !== extractionSeqRef.current) return;
+                if (!res.ok) {
+                    const payload = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
+                    throw new Error(payload?.error || payload?.message || `HTTP ${res.status}`);
+                }
+                const data = (await res.json()) as StatementExtractionResponse;
+                if (seq !== extractionSeqRef.current) return;
+                setExtractionState(data);
+                if (data.status === 'processing') {
+                    extractionTimerRef.current = setTimeout(() => void tick(), EXTRACTION_POLL_INTERVAL_MS);
+                } else {
+                    setExtractionPolling(false);
+                    extractionAbortRef.current = null;
+                    if (data.status === 'completed' && data.extraction) {
+                        applyExtractionPrefill(data.extraction, baseProbe);
+                    }
+                }
+            } catch (err) {
+                if (seq !== extractionSeqRef.current || (err instanceof DOMException && err.name === 'AbortError')) {
+                    return;
+                }
+                setExtractionPolling(false);
+                setExtractionError(err instanceof Error ? err.message : 'Could not read statement extraction status.');
+            }
+        };
+
+        void tick();
+    };
+
     const reset = () => {
         probeSeqRef.current += 1;
         probeAbortRef.current?.abort();
         probeAbortRef.current = null;
         setProbing(false);
+        clearExtractionState();
         setFile(null);
         setProbe(null);
         setError(null);
@@ -77,6 +207,7 @@ export default function SmartStatementUploadCard({
 
         setFile(pickedFile);
         setProbe(null);
+        clearExtractionState();
         setError(null);
         setIsNotStatementError(false);
         setAccountId('');
@@ -114,7 +245,20 @@ export default function SmartStatementUploadCard({
             const data = (await res.json()) as SmartUploadProbeResult;
             if (seq !== probeSeqRef.current) return;
             setProbe(data);
-            if (data.confidence === 'none') {
+            if (data.extraction_id) {
+                const initialExtraction: StatementExtractionResponse = {
+                    extraction_id: data.extraction_id,
+                    status: data.extraction?.status ?? 'processing',
+                    reconciliation_id: null,
+                    extraction: data.extraction,
+                };
+                setExtractionState(initialExtraction);
+                if (initialExtraction.status === 'processing') {
+                    startExtractionPolling(data.extraction_id, data);
+                } else if (initialExtraction.status === 'completed' && data.extraction) {
+                    applyExtractionPrefill(data.extraction, data);
+                }
+            } else if (data.confidence === 'none') {
                 setAccountId('');
                 setStartDate('');
                 setEndDate('');
@@ -196,6 +340,48 @@ export default function SmartStatementUploadCard({
     const trimmedBalance = endingBalance.trim();
     const needsEndingBalance = !isAttachingExisting && !isCompletedConflict && !otherOpenReconForAccount;
 
+    const extractionStatus = extractionState?.status ?? null;
+    const extractionDetail = extractionState?.extraction ?? null;
+    const hasExtraction = Boolean(extractionState?.extraction_id);
+    const useExtractionCommit = extractionStatus === 'completed' && Boolean(extractionState?.extraction_id);
+    const canUseLegacyCommit =
+        !hasExtraction ||
+        extractionStatus === 'failed' ||
+        manualFallback ||
+        (extractionStatus === 'rejected' && acknowledgeRejected);
+    const extractionBlockingCommit = hasExtraction && !useExtractionCommit && !canUseLegacyCommit;
+    const showReviewForm = Boolean(probe && (useExtractionCommit || canUseLegacyCommit));
+    const probeChipLabel =
+        manualFallback || extractionStatus === 'failed' || (extractionStatus === 'rejected' && acknowledgeRejected)
+            ? 'Manual entry'
+            : extractionStatus === 'processing'
+              ? extractionTimedOut
+                  ? 'Reading paused'
+                  : extractionError
+                    ? 'Status unknown'
+                    : 'Reading statement'
+              : extractionStatus === 'completed'
+                ? 'Extraction ready'
+                : extractionStatus === 'rejected'
+                  ? 'Rejected'
+                  : probe?.confidence === 'none'
+                    ? 'Manual entry'
+                    : probe
+                      ? `${probe.confidence} confidence`
+                      : '';
+    const probeChipClass =
+        extractionStatus === 'completed'
+            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+            : extractionStatus === 'processing'
+              ? 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300'
+              : extractionStatus === 'rejected'
+                ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
+                : probe?.confidence === 'high'
+                  ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : probe?.confidence === 'medium' || probe?.confidence === 'none' || extractionStatus === 'failed'
+                    ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+
     const handleCommit = async () => {
         if (!file || !accountId || !startDate || !endDate) {
             setError('Select an account and statement date range before uploading.');
@@ -229,29 +415,55 @@ export default function SmartStatementUploadCard({
                 return;
             }
         }
+        if (extractionBlockingCommit) {
+            setError(
+                extractionStatus === 'rejected'
+                    ? 'Acknowledge the extraction rejection before entering this statement manually.'
+                    : 'Wait for statement reading to finish, retry its status, or choose manual entry.',
+            );
+            return;
+        }
         setError(null);
         setCommitting(true);
         try {
-            const form = new FormData();
-            form.append('file', file);
-            form.append('commit', 'true');
-            form.append('financial_account_id', accountId);
-            form.append('statement_start_date', startDate);
-            form.append('statement_end_date', endDate);
-            if (!isAttachingExisting && trimmedBalance) {
-                form.append('statement_ending_balance', trimmedBalance);
-            }
-            form.append('auto_match', autoMatch ? 'true' : 'false');
+            let res: Response;
+            if (useExtractionCommit && extractionState?.extraction_id) {
+                res = await fetch(workspacePath(slug, '/reconciliations/smart-upload'), {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: getJsonHeaders(),
+                    body: JSON.stringify({
+                        commit: true,
+                        extraction_id: extractionState.extraction_id,
+                        financial_account_id: accountId,
+                        statement_start_date: startDate,
+                        statement_end_date: endDate,
+                        ...(!isAttachingExisting && trimmedBalance ? { statement_ending_balance: trimmedBalance } : {}),
+                        auto_match: autoMatch,
+                    }),
+                });
+            } else {
+                const form = new FormData();
+                form.append('file', file);
+                form.append('commit', 'true');
+                form.append('financial_account_id', accountId);
+                form.append('statement_start_date', startDate);
+                form.append('statement_end_date', endDate);
+                if (!isAttachingExisting && trimmedBalance) {
+                    form.append('statement_ending_balance', trimmedBalance);
+                }
+                form.append('auto_match', autoMatch ? 'true' : 'false');
 
-            const res = await fetch(workspacePath(slug, '/reconciliations/smart-upload'), {
-                method: 'POST',
-                credentials: 'same-origin',
-                headers: {
-                    Accept: 'application/json',
-                    ...getCsrfHeaders(),
-                },
-                body: form,
-            });
+                res = await fetch(workspacePath(slug, '/reconciliations/smart-upload'), {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: {
+                        Accept: 'application/json',
+                        ...getCsrfHeaders(),
+                    },
+                    body: form,
+                });
+            }
             if (!res.ok) {
                 const payload = (await res.json().catch(() => null)) as { error?: string; message?: string } | null;
                 throw new Error(payload?.error || payload?.message || `HTTP ${res.status}`);
@@ -278,6 +490,7 @@ export default function SmartStatementUploadCard({
     const commitDisabled =
         committing ||
         probing ||
+        extractionBlockingCommit ||
         isCompletedConflict ||
         Boolean(otherOpenReconForAccount) ||
         (willReplaceExistingDocument && !confirmReplaceStatement) ||
@@ -321,8 +534,9 @@ export default function SmartStatementUploadCard({
                                 Drop a bank statement to auto-detect account &amp; month
                             </p>
                             <p className="text-xs text-slate-500 dark:text-slate-400">
-                                Supports PDF, PNG, JPEG, WebP, or SVG (up to 15 MB). Matches account mask, period, and
-                                ending balance deterministically.
+                                Supports PDF, PNG, JPEG, WebP, or SVG (up to 15 MB). Matches account, period, and
+                                balance where possible; PNG/JPEG statements can also be read automatically when vision
+                                extraction is available.
                             </p>
                         </div>
                     </div>
@@ -351,15 +565,9 @@ export default function SmartStatementUploadCard({
                             )}
                             {probe && !probing && (
                                 <span
-                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                        probe.confidence === 'high'
-                                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                                            : probe.confidence === 'medium' || probe.confidence === 'none'
-                                              ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-300'
-                                              : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                                    }`}
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${probeChipClass}`}
                                 >
-                                    {probe.confidence === 'none' ? 'Manual entry' : `${probe.confidence} confidence`}
+                                    {probeChipLabel}
                                 </span>
                             )}
                         </div>
@@ -373,22 +581,236 @@ export default function SmartStatementUploadCard({
                         </button>
                     </div>
 
-                    {probe && probe.confidence === 'none' && (
+                    {probe && extractionStatus === 'processing' && !manualFallback && (
                         <div
-                            data-smart-upload-unreadable-notice
-                            className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200"
+                            data-smart-upload-extraction-progress
+                            className="rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2.5 text-xs text-teal-950 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-100"
                         >
-                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                            <div className="space-y-0.5">
-                                <p className="font-medium">
-                                    We couldn&apos;t read this file automatically. Pick the account, month, and ending
-                                    balance below.
-                                </p>
-                                {probe.reasons.length > 0 && (
-                                    <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
-                                        {probe.reasons.join(' ')}
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="flex min-w-0 items-start gap-2">
+                                    {extractionTimedOut || extractionError || !extractionPolling ? (
+                                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                                    ) : (
+                                        <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[var(--color-app-header-teal)]" />
+                                    )}
+                                    <div className="min-w-0 space-y-0.5" role="status" aria-live="polite">
+                                        <p className="font-semibold">
+                                            {extractionTimedOut
+                                                ? 'Statement reading is taking longer than expected'
+                                                : extractionError
+                                                  ? 'Could not check the statement reading status'
+                                                  : 'Reading statement pages…'}
+                                        </p>
+                                        <p className="text-[11px] text-teal-900/75 dark:text-teal-200/75">
+                                            {extractionError
+                                                ? extractionError
+                                                : extractionTimedOut
+                                                  ? 'Check the status again, or stop waiting and enter the statement details manually.'
+                                                  : `Keep this page open. The extracted account, period, balance, and ${extractionDetail?.pages.length ?? 0} page${(extractionDetail?.pages.length ?? 0) === 1 ? '' : 's'} will be prefilled for your review.`}
+                                        </p>
+                                    </div>
+                                </div>
+                                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                    {(extractionTimedOut || extractionError) && (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                if (extractionState?.extraction_id) {
+                                                    startExtractionPolling(extractionState.extraction_id, probe);
+                                                }
+                                            }}
+                                            className="cursor-pointer rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-50 dark:border-teal-800 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/50"
+                                        >
+                                            Check status again
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            stopExtractionPolling();
+                                            setManualFallback(true);
+                                        }}
+                                        className="cursor-pointer rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                    >
+                                        Enter manually instead
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
+                    {probe && useExtractionCommit && extractionDetail && (
+                        <section
+                            data-smart-upload-extraction-review
+                            aria-label="Extracted statement review"
+                            role="status"
+                            aria-live="polite"
+                            className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:text-emerald-100"
+                        >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <p className="font-semibold">Statement read — review before confirming</p>
+                                    <p className="text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
+                                        Nothing is imported until you confirm below.
                                     </p>
-                                )}
+                                </div>
+                                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
+                                    {extractionDetail.confidence} extraction confidence
+                                </span>
+                            </div>
+                            <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2 lg:grid-cols-3">
+                                <div className="min-w-0">
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Account
+                                    </dt>
+                                    <dd className="break-words font-medium">
+                                        {extractionDetail.account.financial_account_name ??
+                                            extractionDetail.account.account_name ??
+                                            'Not matched'}
+                                    </dd>
+                                </div>
+                                <div className="min-w-0">
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Institution
+                                    </dt>
+                                    <dd className="break-words font-medium">
+                                        {extractionDetail.account.institution_name ?? 'Not detected'}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Period
+                                    </dt>
+                                    <dd className="font-medium whitespace-nowrap">
+                                        {extractionDetail.period.start && extractionDetail.period.end
+                                            ? formatCompactPeriod(
+                                                  extractionDetail.period.start,
+                                                  extractionDetail.period.end,
+                                              )
+                                            : 'Not detected'}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Ending balance
+                                    </dt>
+                                    <dd className="font-mono font-medium tabular-figures">
+                                        {extractionDetail.balances.closing
+                                            ? formatEditableDecimal(extractionDetail.balances.closing)
+                                            : 'Not detected'}
+                                    </dd>
+                                </div>
+                                <div>
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Lines
+                                    </dt>
+                                    <dd className="font-medium">{extractionDetail.lines.length}</dd>
+                                </div>
+                                <div>
+                                    <dt className="text-[10px] font-semibold uppercase tracking-wide text-emerald-800/70 dark:text-emerald-300/70">
+                                        Pages read
+                                    </dt>
+                                    <dd className="font-medium">
+                                        {extractionDetail.pages.filter((page) => page.read).length}/
+                                        {extractionDetail.pages.length}
+                                    </dd>
+                                </div>
+                            </dl>
+                            {extractionDetail.checks.some((check) => !check.passed) && (
+                                <div className="mt-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-1.5 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                                    <p className="font-semibold">Review these extraction warnings</p>
+                                    <ul className="mt-0.5 list-disc pl-4 text-[11px]">
+                                        {extractionDetail.checks
+                                            .filter((check) => !check.passed)
+                                            .slice(0, 3)
+                                            .map((check) => (
+                                                <li key={check.name}>
+                                                    {check.detail ?? check.name.replaceAll('_', ' ')}
+                                                </li>
+                                            ))}
+                                    </ul>
+                                </div>
+                            )}
+                            {extractionDetail.reasons.length > 0 && (
+                                <p className="mt-1.5 text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
+                                    {extractionDetail.reasons.slice(0, 2).join(' ')}
+                                </p>
+                            )}
+                        </section>
+                    )}
+
+                    {probe && extractionStatus === 'rejected' && (
+                        <div
+                            data-smart-upload-extraction-rejected
+                            role="alert"
+                            className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
+                        >
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="flex min-w-0 items-start gap-2">
+                                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                                    <div className="min-w-0 space-y-1">
+                                        <p className="font-semibold">Automatic extraction rejected this file</p>
+                                        <p className="text-[11px] text-rose-800/80 dark:text-rose-300/80">
+                                            {(extractionDetail?.reasons ?? probe.reasons).slice(0, 2).join(' ') ||
+                                                'The file could not be verified as a bank statement.'}
+                                        </p>
+                                        <label className="inline-flex cursor-pointer items-start gap-1.5 font-medium">
+                                            <input
+                                                type="checkbox"
+                                                checked={acknowledgeRejected}
+                                                onChange={(e) => setAcknowledgeRejected(e.target.checked)}
+                                                className="mt-0.5 rounded border-rose-300 text-rose-600 focus:ring-rose-500"
+                                            />
+                                            I understand extraction rejected this file and want to enter it manually
+                                            anyway.
+                                        </label>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => inputRef.current?.click()}
+                                    className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-slate-900 dark:text-rose-200 dark:hover:bg-rose-950/60"
+                                >
+                                    <Upload className="h-3.5 w-3.5" />
+                                    Choose another file
+                                </button>
+                            </div>
+                        </div>
+                    )}
+
+                    {probe && extractionStatus === 'failed' && (
+                        <div
+                            data-smart-upload-extraction-failed
+                            role="alert"
+                            className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200"
+                        >
+                            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                            <div className="space-y-0.5">
+                                <p className="font-semibold">Automatic statement reading failed</p>
+                                <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80">
+                                    {(extractionDetail?.reasons ?? []).slice(0, 2).join(' ') ||
+                                        'Enter the account, period, and ending balance manually below.'}
+                                </p>
+                            </div>
+                        </div>
+                    )}
+
+                    {probe && !hasExtraction && (
+                        <div
+                            data-smart-upload-extraction-unavailable
+                            data-smart-upload-unreadable-notice
+                            role="status"
+                            aria-live="polite"
+                            className="flex items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300"
+                        >
+                            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500 dark:text-slate-400" />
+                            <div className="space-y-0.5">
+                                <p className="font-medium">Automatic page extraction is unavailable for this file</p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                    {file.type === 'application/pdf'
+                                        ? 'PDF page extraction is not available yet; use the detected fields or enter them manually.'
+                                        : 'Vision extraction currently applies only to readable PNG/JPEG statements when configured. Enter or confirm the fields manually.'}
+                                </p>
                             </div>
                         </div>
                     )}
@@ -407,13 +829,17 @@ export default function SmartStatementUploadCard({
                         </div>
                     )}
 
-                    {probe && (
+                    {showReviewForm && (
                         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                             <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                <label
+                                    htmlFor="smart-upload-account"
+                                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
                                     Account *
                                 </label>
                                 <select
+                                    id="smart-upload-account"
                                     value={accountId}
                                     onChange={(e) => {
                                         setAccountId(e.target.value);
@@ -431,10 +857,14 @@ export default function SmartStatementUploadCard({
                                 </select>
                             </div>
                             <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                <label
+                                    htmlFor="smart-upload-start-date"
+                                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
                                     Start date *
                                 </label>
                                 <input
+                                    id="smart-upload-start-date"
                                     type="date"
                                     value={startDate}
                                     onChange={(e) => {
@@ -445,10 +875,14 @@ export default function SmartStatementUploadCard({
                                 />
                             </div>
                             <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                <label
+                                    htmlFor="smart-upload-end-date"
+                                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
                                     End date *
                                 </label>
                                 <input
+                                    id="smart-upload-end-date"
                                     type="date"
                                     value={endDate}
                                     onChange={(e) => {
@@ -459,10 +893,14 @@ export default function SmartStatementUploadCard({
                                 />
                             </div>
                             <div>
-                                <label className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                <label
+                                    htmlFor="smart-upload-ending-balance"
+                                    className="mb-1 block text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                                >
                                     {isAttachingExisting ? 'Ending balance (existing session)' : 'Ending balance *'}
                                 </label>
                                 <input
+                                    id="smart-upload-ending-balance"
                                     type="text"
                                     inputMode="decimal"
                                     disabled={isAttachingExisting}
@@ -479,7 +917,7 @@ export default function SmartStatementUploadCard({
                         </div>
                     )}
 
-                    {probe && willReplaceExistingDocument && overlappingRecon && (
+                    {showReviewForm && willReplaceExistingDocument && overlappingRecon && (
                         <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                             <p className="font-medium">
                                 The open reconciliation ({overlappingRecon.statement_start_date} –{' '}
@@ -497,7 +935,7 @@ export default function SmartStatementUploadCard({
                         </div>
                     )}
 
-                    {probe && otherOpenReconForAccount && (
+                    {showReviewForm && otherOpenReconForAccount && (
                         <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
                             This account already has an in-progress reconciliation (
                             {otherOpenReconForAccount.statement_start_date} –{' '}
@@ -506,7 +944,7 @@ export default function SmartStatementUploadCard({
                         </div>
                     )}
 
-                    {probe && (
+                    {showReviewForm && (
                         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                             <div className="flex flex-wrap items-center gap-3">
                                 <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
@@ -543,11 +981,15 @@ export default function SmartStatementUploadCard({
                                     </>
                                 ) : (
                                     <>
-                                        {willReplaceExistingDocument
-                                            ? 'Replace statement & auto-match'
-                                            : autoMatch
-                                              ? 'Upload & auto-match'
-                                              : 'Upload statement'}
+                                        {useExtractionCommit
+                                            ? autoMatch
+                                                ? 'Confirm extraction & auto-match'
+                                                : 'Confirm extraction'
+                                            : willReplaceExistingDocument
+                                              ? 'Replace statement & auto-match'
+                                              : autoMatch
+                                                ? 'Upload & auto-match'
+                                                : 'Upload statement'}
                                         <ArrowRight className="h-3.5 w-3.5" />
                                     </>
                                 )}
@@ -560,6 +1002,7 @@ export default function SmartStatementUploadCard({
             {isNotStatementError && (
                 <div
                     data-smart-upload-not-statement
+                    role="alert"
                     className="mt-2.5 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
                 >
                     <div className="flex min-w-0 items-start gap-2">
@@ -583,7 +1026,10 @@ export default function SmartStatementUploadCard({
             )}
 
             {error && !isNotStatementError && (
-                <div className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
+                <div
+                    role="alert"
+                    className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                >
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     {error}
                 </div>
