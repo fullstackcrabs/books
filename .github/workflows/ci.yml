@@ -42,6 +42,9 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
+            - name: Test CI selector
+              run: scripts/ci/test-select-checks.sh
+
             - name: Select Rust checks
               id: select
               env:

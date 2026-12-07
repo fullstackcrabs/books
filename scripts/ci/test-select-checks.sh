@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+selector="$repo_root/scripts/ci/select-checks.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cd "$tmp"
+git init -q
+git config user.email ci-select@example.com
+git config user.name 'CI Select Test'
+
+echo base > README.md
+git add README.md
+git commit -qm base
+base=$(git rev-parse HEAD)
+
+echo docs > docs.md
+git add docs.md
+git commit -qm docs
+docs=$(git rev-parse HEAD)
+
+assert_selection() {
+    local area=$1
+    local from=$2
+    local to=$3
+    local labels=$4
+    local expected_run=$5
+    local expected_tests=$6
+
+    local out actual_run actual_tests
+    out=$("$selector" "$area" "$from" "$to" "$labels" pull_request test-branch 2>/dev/null)
+    actual_run=$(printf '%s\n' "$out" | sed -n 's/^run=//p')
+    actual_tests=$(printf '%s\n' "$out" | sed -n 's/^tests=//p')
+
+    if [[ "$actual_run" != "$expected_run" || "$actual_tests" != "$expected_tests" ]]; then
+        echo "selection mismatch for $area labels='$labels': expected run=$expected_run tests=$expected_tests, got run=$actual_run tests=$actual_tests" >&2
+        return 1
+    fi
+}
+
+assert_selection rust "$base" "$docs" '' false false
+assert_selection frontend "$base" "$docs" '' false false
+assert_selection rust "$base" "$docs" 'ci: full' true true
+assert_selection frontend "$base" "$docs" 'ci: full' true false
+
+mkdir src
+echo 'pub fn low_risk() {}' > src/lib.rs
+git add src/lib.rs
+git commit -qm rust-low-risk
+rust_low=$(git rev-parse HEAD)
+
+assert_selection rust "$docs" "$rust_low" '' true false
+assert_selection frontend "$docs" "$rust_low" '' false false
+assert_selection rust "$docs" "$rust_low" 'ci: rust-tests' true true
+
+mkdir tests
+echo '# test-only fixture' > tests/invariants.rs
+git add tests/invariants.rs
+git commit -qm rust-high-risk
+rust_high=$(git rev-parse HEAD)
+
+assert_selection rust "$rust_low" "$rust_high" '' true true
+
+mkdir -p resources/js
+echo 'export const ui = true;' > resources/js/app.js
+git add resources/js/app.js
+git commit -qm frontend
+frontend=$(git rev-parse HEAD)
+
+assert_selection rust "$rust_high" "$frontend" '' false false
+assert_selection frontend "$rust_high" "$frontend" '' true false
+
+echo 'select-checks scenarios passed'
