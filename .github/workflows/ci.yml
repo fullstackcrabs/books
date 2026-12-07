@@ -71,6 +71,10 @@ jobs:
               with:
                   cache-on-failure: true
 
+            - name: Install checksum-pinned Poppler
+              if: steps.select.outputs.run == 'true' && steps.select.outputs.tests == 'true'
+              run: scripts/ci/install-poppler.sh
+
             - name: Check formatting
               if: steps.select.outputs.run == 'true'
               run: cargo fmt --check

@@ -19,8 +19,9 @@ use crate::accounting::{
     detect_statement_metadata, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
-use crate::models::{User, WorkspacePolicy, WorkspaceRole};
+use crate::models::{AiCapabilities, User, WorkspacePolicy, WorkspaceRole};
 use crate::statement_reading::extraction::StatementExtraction;
+use crate::statement_reading::pdf::{prepare_pdf, read_text_layer_for_manual_metadata};
 use crate::statement_reading::{StatementReading, normalize_image};
 use crate::tenancy::with_workspace_context;
 
@@ -2158,11 +2159,35 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     };
 
     if !commit {
+        let pdf_vision_available =
+            content_type == "application/pdf" && AiCapabilities::for_workspace(ws_id).await?.vision;
+        let prepared_pdf = if pdf_vision_available {
+            Some(map_domain_err(prepare_pdf(&bytes).await)?)
+        } else {
+            None
+        };
+        let pdf_text = if let Some(prepared) = prepared_pdf.as_ref() {
+            Some(prepared.text.plain_text())
+        } else if content_type == "application/pdf" {
+            // An unavailable enhancement must not fall back to misleading raw PDF syntax.
+            match map_domain_err(read_text_layer_for_manual_metadata(&bytes).await)? {
+                Some(text) => Some(text.plain_text()),
+                None => Some(String::new()),
+            }
+        } else {
+            None
+        };
         let detection_bytes = bytes.clone();
         let detection_filename = safe_filename.clone();
         let probe_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
             let accounts = FinancialAccountService::list(ws_id).await?;
-            let detection = detect_statement_metadata(&detection_filename, content_type, &detection_bytes, &accounts);
+            let detection = detect_statement_metadata(
+                &detection_filename,
+                content_type,
+                &detection_bytes,
+                pdf_text.as_deref(),
+                &accounts,
+            );
             if !detection.is_statement {
                 return Err(laravel::Error::msg(detection.rejection_reason.unwrap_or_else(|| {
                     "Uploaded file does not appear to be a bank statement".to_string()
@@ -2185,15 +2210,18 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
         let (detection, existing) = map_domain_err(probe_res)?;
         let mut extraction_id = None;
         let mut extraction = Value::Null;
-        if matches!(content_type, "image/png" | "image/jpeg")
-            && let Ok(page) = normalize_image(&bytes)
-        {
+        let prepared_pages = match content_type {
+            "image/png" | "image/jpeg" => normalize_image(&bytes).ok().map(|page| vec![page]),
+            "application/pdf" => prepared_pdf.map(|prepared| prepared.pages),
+            _ => None,
+        };
+        if let Some(pages) = prepared_pages {
             extraction_id = StatementReading::start_with_file(
                 ws_id,
                 actor_id,
                 &safe_filename,
                 content_type,
-                vec![page],
+                pages,
                 Some(bytes.clone()),
             )
             .await?;
@@ -2221,9 +2249,17 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
         .into_response());
     }
 
+    let pdf_text = if content_type == "application/pdf" {
+        match map_domain_err(read_text_layer_for_manual_metadata(&bytes).await)? {
+            Some(text) => Some(text.plain_text()),
+            None => Some(String::new()),
+        }
+    } else {
+        None
+    };
     let commit_res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
         let accounts = FinancialAccountService::list(ws_id).await?;
-        let detection = detect_statement_metadata(&safe_filename, content_type, &bytes, &accounts);
+        let detection = detect_statement_metadata(&safe_filename, content_type, &bytes, pdf_text.as_deref(), &accounts);
         if !detection.is_statement {
             return Err(laravel::Error::msg(
                 detection

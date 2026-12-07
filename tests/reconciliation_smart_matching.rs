@@ -14,6 +14,11 @@ use laravel::testing::MakesHttpRequests;
 use laravel::time::civil::Date;
 use serde_json::{Value, json};
 
+#[path = "support/pdf_fixtures.rs"]
+mod pdf_fixtures;
+
+use pdf_fixtures::{PdfPageSpec, build_pdf, scanned_pdf};
+
 fn d(s: &str) -> Decimal {
     s.parse::<Decimal>().expect("valid decimal")
 }
@@ -760,11 +765,11 @@ async fn smart_upload_detects_account_month_balance_and_commits_safely(app: Appl
     png_commit.assert_status(200);
 
     // 9a-image-pdf. Image-only PDF (no readable human text) returns 200 with confidence="none" and null detections
-    let image_only_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Page /Filter /FlateDecode /Length 4 >>\nstream\n\x00\x01\x02\x03\nendstream\nendobj\n%%EOF\n";
+    let image_only_pdf = scanned_pdf();
     let (ct_ipdf, body_ipdf) = build_multipart_smart_upload(
         "Screenshot 2026-12-06.pdf",
         "application/pdf",
-        image_only_pdf,
+        &image_only_pdf,
         &[("commit", "false")],
     );
     let ipdf_probe = app
@@ -820,12 +825,15 @@ async fn smart_upload_detects_account_month_balance_and_commits_safely(app: Appl
         .assert_status(422);
 
     // 9c. Non-statement PDF (even with a date in filename & body) is rejected with 422
-    let benchmark_pdf =
-        b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\n(Benchmark results 2026-12-06: 3,377 req/s)\n%%EOF\n";
+    let benchmark_pdf = build_pdf(vec![PdfPageSpec::text(
+        612,
+        792,
+        &["Benchmark results 2026-12-06: 3,377 req/s"],
+    )]);
     let (ct_bpdf, body_bpdf) = build_multipart_smart_upload(
         "Screenshot 2026-12-06.pdf",
         "application/pdf",
-        benchmark_pdf,
+        &benchmark_pdf,
         &[("commit", "false")],
     );
     app.post(format!("/w/{slug}/reconciliations/smart-upload"))
@@ -837,9 +845,18 @@ async fn smart_upload_detects_account_month_balance_and_commits_safely(app: Appl
         .assert_status(422);
 
     // 9d. Valid text-based bank statement PDF still succeeds with high confidence
-    let valid_pdf = b"%PDF-1.4\n1 0 obj\n(Statement of Account - BPI Corporate Checking ****8821)\n(Statement Period: November 2026)\n(Opening Balance: 686,900.00)\n(Ending Balance: 954,520.00)\n%%EOF\n";
+    let valid_pdf = build_pdf(vec![PdfPageSpec::text(
+        612,
+        792,
+        &[
+            "Statement of Account - BPI Corporate Checking ****8821",
+            "Statement Period: November 2026",
+            "Opening Balance: 686,900.00",
+            "Ending Balance: 954,520.00",
+        ],
+    )]);
     let (ct_vpdf, body_vpdf) =
-        build_multipart_smart_upload("statement.pdf", "application/pdf", valid_pdf, &[("commit", "false")]);
+        build_multipart_smart_upload("statement.pdf", "application/pdf", &valid_pdf, &[("commit", "false")]);
     let vpdf_probe = app
         .post(format!("/w/{slug}/reconciliations/smart-upload"))
         .acting_as(&owner)

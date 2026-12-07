@@ -2,8 +2,8 @@ use app::accounting::{CreateReconciliationInput, ReconciliationService};
 use app::jobs::ExtractStatementJob;
 use app::models::{User, WorkspaceRole, encrypt_api_key, mask_api_key};
 use app::statement_reading::extraction::{
-    AccountCandidate, Confidence, ExtractionStatus, PageInput, PageReading, StatementExtraction, assemble, parse_money,
-    valid_bbox,
+    AccountCandidate, Confidence, ExtractionStatus, PageInput, PageReading, StatementExtraction, TextLineEvidence,
+    assemble, assemble_with_text_lines, parse_money, valid_bbox,
 };
 use app::statement_reading::{StatementReading, normalize_image};
 use app::tenancy::{with_admin_context, with_workspace_context};
@@ -169,6 +169,31 @@ fn a_card_statement_balances_as_the_amount_owed() {
 
     assert!(result.checks.iter().all(|check| check.passed), "{:?}", result.checks);
     assert_eq!(result.confidence, Confidence::High);
+}
+
+#[test]
+fn ambiguous_text_layer_rows_do_not_snap_or_change_line_values() {
+    let mut reading = november_page();
+    reading["lines"][0]["bbox"] = json!(null);
+    let evidence = [
+        TextLineEvidence {
+            page: 0,
+            bbox: [300, 40, 330, 500],
+            text: "2026-11-03 Client deposit 5,000.00".to_string(),
+        },
+        TextLineEvidence {
+            page: 0,
+            bbox: [340, 40, 370, 500],
+            text: "2026-11-03 Client deposit 5,000.00".to_string(),
+        },
+    ];
+    let result = assemble_with_text_lines(&[page(0, reading)], &[bpi_account()], |_| None, &evidence);
+
+    assert_eq!(result.lines[0].bbox, None);
+    assert!(result.lines[0].flags.contains(&"bbox_invalid".to_string()));
+    assert_eq!(result.lines[0].transaction_date.to_string(), "2026-11-03");
+    assert_eq!(result.lines[0].description, "Client deposit");
+    assert_eq!(result.lines[0].amount, "5000.00");
 }
 
 #[test]

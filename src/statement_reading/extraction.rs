@@ -158,6 +158,17 @@ pub struct StatementExtraction {
     pub reasons: Vec<String>,
 }
 
+/// A deterministic text row recovered from the document text layer, already
+/// converted to the same normalized `[ymin, xmin, ymax, xmax]` page scale as
+/// vision boxes. It is evidence for box snapping, never a source of truth for
+/// transaction values.
+#[derive(Debug, Clone)]
+pub struct TextLineEvidence {
+    pub page: i32,
+    pub bbox: [i32; 4],
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Classification {
     pub is_statement: bool,
@@ -288,6 +299,17 @@ pub fn assemble(
     accounts: &[AccountCandidate],
     previous_closing: impl Fn(Uuid) -> Option<Decimal>,
 ) -> StatementExtraction {
+    assemble_with_text_lines(pages, accounts, previous_closing, &[])
+}
+
+/// Same as [`assemble`], with deterministic text-layer rows available for
+/// evidence checks and bounding-box snapping.
+pub fn assemble_with_text_lines(
+    pages: &[PageInput],
+    accounts: &[AccountCandidate],
+    previous_closing: impl Fn(Uuid) -> Option<Decimal>,
+    text_lines: &[TextLineEvidence],
+) -> StatementExtraction {
     let mut extraction = StatementExtraction::failed("No page could be read.");
     extraction.reasons.clear();
     extraction.pages = pages
@@ -344,8 +366,29 @@ pub fn assemble(
     }
 
     match_account(&mut extraction.account, accounts);
+    let mut lines = lines;
+    let text_evidence = snap_text_layer_boxes(&mut lines, text_lines);
+    let has_text_layer = !text_lines.is_empty();
     extraction.lines = lines;
     run_checks(&mut extraction, pages, unreadable, &previous_closing);
+    if has_text_layer {
+        let missing = extraction.lines.len().saturating_sub(text_evidence.lines_with_amount);
+        extraction.checks.push(Check {
+            name: "text_layer_evidence".to_string(),
+            passed: missing == 0,
+            severity: Severity::Warning,
+            detail: Some(if missing == 0 {
+                format!(
+                    "The document text layer uniquely corroborates every extracted amount; {} boxes use deterministic text geometry.",
+                    text_evidence.snapped_boxes
+                )
+            } else {
+                format!(
+                    "The document text layer is missing amount evidence for {missing} extracted line(s); vision values remain authoritative."
+                )
+            }),
+        });
+    }
     extraction.confidence = score_confidence(&extraction);
     extraction.status = ExtractionStatus::Completed;
     explain(&mut extraction);
@@ -424,6 +467,133 @@ fn collect_lines(pages: &[PageInput]) -> Lines {
         }
     }
     Lines { lines, unreadable }
+}
+
+#[derive(Debug, Default)]
+struct TextEvidenceStats {
+    lines_with_amount: usize,
+    snapped_boxes: usize,
+}
+
+fn snap_text_layer_boxes(lines: &mut [ExtractedLine], text_lines: &[TextLineEvidence]) -> TextEvidenceStats {
+    let mut stats = TextEvidenceStats::default();
+    for line in lines {
+        let candidates: Vec<&TextLineEvidence> = text_lines
+            .iter()
+            .filter(|evidence| evidence.page == line.page && valid_bbox(&evidence.bbox).is_some())
+            .collect();
+        let mut scored: Vec<(f64, &TextLineEvidence)> = candidates
+            .iter()
+            .map(|evidence| (snap_score(line, evidence), *evidence))
+            .filter(|(score, _)| *score >= 6.0)
+            .collect();
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let Some((best_score, best)) = scored.first().copied() else {
+            continue;
+        };
+        let tied = scored
+            .iter()
+            .skip(1)
+            .any(|(score, evidence)| (*score - best_score).abs() <= 0.25 && evidence.bbox != best.bbox);
+        if tied {
+            continue;
+        }
+        if amount_is_present(&line.amount, &best.text) {
+            stats.lines_with_amount += 1;
+        }
+        line.bbox = Some(best.bbox);
+        line.flags.retain(|flag| flag != "bbox_invalid");
+        stats.snapped_boxes += 1;
+    }
+    stats
+}
+
+fn snap_score(line: &ExtractedLine, evidence: &TextLineEvidence) -> f64 {
+    let has_amount = amount_is_present(&line.amount, &evidence.text);
+    let description_overlap = overlap(&line.description, &evidence.text);
+    let has_date = date_is_present(line.transaction_date, &evidence.text);
+    let visual = line
+        .bbox
+        .filter(|bbox| valid_bbox(bbox).is_some())
+        .map(|bbox| visual_affinity(bbox, evidence.bbox))
+        .unwrap_or(0.0);
+
+    if !has_amount && !(description_overlap >= 0.60 && has_date) {
+        return 0.0;
+    }
+    let amount_score = if has_amount { 5.0 } else { 0.0 };
+    amount_score + description_overlap * 3.0 + if has_date { 1.5 } else { 0.0 } + visual
+}
+
+fn amount_is_present(amount: &str, text: &str) -> bool {
+    let Some(expected) = parse_money(amount).map(|decimal| decimal.abs()) else {
+        return false;
+    };
+    text.split_whitespace().any(|token| {
+        parse_money(token)
+            .map(|actual| actual.abs() == expected)
+            .unwrap_or(false)
+    })
+}
+
+fn overlap(description: &str, text: &str) -> f64 {
+    let wanted = meaningful_tokens(description);
+    if wanted.is_empty() {
+        return 0.0;
+    }
+    let present = meaningful_tokens(text);
+    let found = wanted.intersection(&present).count() as f64;
+    found / wanted.len() as f64
+}
+
+fn meaningful_tokens(text: &str) -> HashSet<String> {
+    text.split(|character: char| !character.is_ascii_alphanumeric())
+        .filter_map(|token| {
+            let token = token.trim().to_ascii_lowercase();
+            (token.len() >= 3 && !token.chars().all(|character| character.is_ascii_digit())).then_some(token)
+        })
+        .collect()
+}
+
+fn date_is_present(date: Date, text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let year = i64::from(date.year());
+    let month = i64::from(date.month());
+    let day = i64::from(date.day());
+    let month_name = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ][usize::try_from(month.saturating_sub(1)).unwrap_or(0)];
+    [
+        format!("{year:04}-{month:02}-{day:02}"),
+        format!("{month}/{day}/{year}"),
+        format!("{month:02}/{day:02}/{year}"),
+        format!("{day} {month_name} {year}"),
+        format!("{month_name} {day}, {year}"),
+        format!("{month_name} {day} {year}"),
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn visual_affinity(vision: [i32; 4], evidence: [i32; 4]) -> f64 {
+    let vision_center = f64::from(vision[0] + vision[2]) / 2.0;
+    let evidence_center = f64::from(evidence[0] + evidence[2]) / 2.0;
+    let vertical_distance = (vision_center - evidence_center).abs();
+    let vertical = if vertical_distance <= 5.0 {
+        2.0
+    } else if vertical_distance <= 12.0 {
+        1.0
+    } else {
+        0.0
+    };
+    let horizontal_overlap = (vision[3].min(evidence[3]) - vision[1].max(evidence[1])).max(0) as f64;
+    let horizontal_width = (vision[3] - vision[1]).max(1) as f64;
+    vertical
+        + if horizontal_overlap / horizontal_width >= 0.2 {
+            0.5
+        } else {
+            0.0
+        }
 }
 
 fn rejection_reason(first: &PageReading, extraction: &StatementExtraction, lines: &[ExtractedLine]) -> Option<String> {

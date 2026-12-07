@@ -2,6 +2,7 @@
 //! validated [`StatementExtraction`]. Upload wiring lives in the smart-upload handler.
 
 pub mod extraction;
+pub mod pdf;
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -17,8 +18,9 @@ use sha2::{Digest, Sha256};
 
 use self::extraction::{
     AccountCandidate, ExtractionPage, ExtractionStatus, PROMPT_VERSION, PageInput, PageReading, StatementExtraction,
-    assemble,
+    TextLineEvidence, assemble_with_text_lines,
 };
+use self::pdf::{PdfText, normalized_bbox, read_text_layer};
 use crate::accounting::reconciliation::FinancialAccountService;
 use crate::ai::{Ai, AiError, AiRequest, AiTask};
 use crate::events::{StatementExtractionUpdated, now_iso8601};
@@ -148,6 +150,24 @@ fn page_request(page: &NormalizedImage, index: i32, page_count: i32) -> AiReques
         .timeout(PAGE_TIMEOUT)
 }
 
+fn pdf_text_evidence(text: PdfText) -> Vec<TextLineEvidence> {
+    text.pages
+        .into_iter()
+        .flat_map(|page| {
+            let index = page.index;
+            let width = page.width_points;
+            let height = page.height_points;
+            page.lines.into_iter().filter_map(move |line| {
+                normalized_bbox(line.bbox_points, width, height).map(|bbox| TextLineEvidence {
+                    page: index,
+                    bbox,
+                    text: line.text,
+                })
+            })
+        })
+        .collect()
+}
+
 #[derive(db::FromRow)]
 struct PageRow {
     page_index: i32,
@@ -163,6 +183,8 @@ struct ExtractionRow {
     status: String,
     page_count: i32,
     uploaded_by: Option<i64>,
+    content_type: String,
+    file_data: Option<Vec<u8>>,
     result: Option<Json<StatementExtraction>>,
 }
 
@@ -362,13 +384,22 @@ impl StatementReading {
             })
             .collect();
 
+        let text_lines = if extraction.content_type == "application/pdf" {
+            match extraction.file_data.as_deref() {
+                Some(bytes) => pdf_text_evidence(read_text_layer(bytes).await?),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
         let accounts = with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             FinancialAccountService::list(workspace_id).await
         })
         .await?;
         let closings = Self::previous_closings(workspace_id).await?;
         let accounts: Vec<AccountCandidate> = accounts.iter().map(AccountCandidate::from).collect();
-        let mut result = assemble(&inputs, &accounts, |id| closings.get(&id).cloned());
+        let mut result = assemble_with_text_lines(&inputs, &accounts, |id| closings.get(&id).cloned(), &text_lines);
         result.model = model;
         Self::finish(workspace_id, extraction_id, &result, None).await?;
         Ok(result)
@@ -437,7 +468,7 @@ impl StatementReading {
     async fn load(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<Option<ExtractionRow>> {
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
-                "SELECT status, page_count, uploaded_by, result
+                "SELECT status, page_count, uploaded_by, content_type, file_data, result
                  FROM statement_extractions
                  WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
             )
