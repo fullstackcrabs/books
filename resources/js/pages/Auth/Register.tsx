@@ -7,6 +7,7 @@ import { useTheme } from '@/components/ThemeContext';
 export default function Register() {
     const { mode, cycle } = useTheme();
     const [showPassword, setShowPassword] = useState(false);
+    const [confirmationError, setConfirmationError] = useState<string | null>(null);
 
     const form = useForm({
         name: '',
@@ -17,10 +18,17 @@ export default function Register() {
 
     const handleSubmit = (e: FormEvent) => {
         e.preventDefault();
+        if (form.data.password !== form.data.password_confirmation) {
+            setConfirmationError('Passwords do not match.');
+            return;
+        }
+        setConfirmationError(null);
         form.post('/register', {
             onFinish: () => form.reset('password', 'password_confirmation'),
         });
     };
+
+    const confirmationErrorMessage = confirmationError ?? form.errors.password_confirmation;
 
     const ThemeIcon = mode === 'dark' ? Moon : mode === 'system' ? Monitor : Sun;
 
@@ -61,11 +69,19 @@ export default function Register() {
                             autoComplete="name"
                             value={form.data.name}
                             onChange={(e) => form.setData('name', e.target.value)}
+                            aria-invalid={Boolean(form.errors.name)}
+                            aria-describedby={form.errors.name ? 'register-name-error' : undefined}
                             placeholder="Maria Santos"
                             className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100"
                         />
                         {form.errors.name && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.name}</p>
+                            <p
+                                id="register-name-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {form.errors.name}
+                            </p>
                         )}
                     </div>
 
@@ -83,11 +99,19 @@ export default function Register() {
                             autoComplete="email"
                             value={form.data.email}
                             onChange={(e) => form.setData('email', e.target.value)}
+                            aria-invalid={Boolean(form.errors.email)}
+                            aria-describedby={form.errors.email ? 'register-email-error' : undefined}
                             placeholder="maria@company.com"
                             className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100"
                         />
                         {form.errors.email && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.email}</p>
+                            <p
+                                id="register-email-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {form.errors.email}
+                            </p>
                         )}
                     </div>
 
@@ -105,7 +129,12 @@ export default function Register() {
                                 required
                                 autoComplete="new-password"
                                 value={form.data.password}
-                                onChange={(e) => form.setData('password', e.target.value)}
+                                onChange={(e) => {
+                                    form.setData('password', e.target.value);
+                                    setConfirmationError(null);
+                                }}
+                                aria-invalid={Boolean(form.errors.password)}
+                                aria-describedby={form.errors.password ? 'register-password-error' : undefined}
                                 placeholder="Minimum 8 characters"
                                 className="w-full rounded-xl border border-slate-200 bg-white py-2.5 pr-10 pl-3.5 text-sm text-slate-900 transition-colors focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100"
                             />
@@ -119,7 +148,13 @@ export default function Register() {
                             </button>
                         </div>
                         {form.errors.password && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">{form.errors.password}</p>
+                            <p
+                                id="register-password-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {form.errors.password}
+                            </p>
                         )}
                     </div>
 
@@ -136,13 +171,22 @@ export default function Register() {
                             required
                             autoComplete="new-password"
                             value={form.data.password_confirmation}
-                            onChange={(e) => form.setData('password_confirmation', e.target.value)}
+                            onChange={(e) => {
+                                form.setData('password_confirmation', e.target.value);
+                                setConfirmationError(null);
+                            }}
+                            aria-invalid={Boolean(confirmationErrorMessage)}
+                            aria-describedby={confirmationErrorMessage ? 'register-password-confirm-error' : undefined}
                             placeholder="Re-enter password"
                             className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-900 transition-colors focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/15 focus:outline-none dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-100"
                         />
-                        {form.errors.password_confirmation && (
-                            <p className="mt-1 text-xs text-red-600 dark:text-red-400">
-                                {form.errors.password_confirmation}
+                        {confirmationErrorMessage && (
+                            <p
+                                id="register-password-confirm-error"
+                                role="alert"
+                                className="mt-1 text-xs text-red-600 dark:text-red-400"
+                            >
+                                {confirmationErrorMessage}
                             </p>
                         )}
                     </div>
@@ -150,7 +194,7 @@ export default function Register() {
                     <button
                         type="submit"
                         disabled={form.processing}
-                        className="flex h-11 w-full items-center justify-center rounded-xl bg-gradient-to-r from-[#2a9d8f] to-[#1f8a7c] text-sm font-semibold text-white shadow-sm transition-all hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
+                        className="flex h-11 w-full items-center justify-center rounded-xl bg-gradient-to-r from-[var(--color-app-action-primary)] to-[var(--color-app-action-primary-end)] text-sm font-semibold text-white shadow-sm transition-all hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-60"
                     >
                         {form.processing ? 'Creating account...' : 'Create account'}
                     </button>
@@ -158,7 +202,10 @@ export default function Register() {
 
                 <div className="mt-6 border-t border-slate-100 pt-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
                     Already have an account?{' '}
-                    <Link href="/login" className="font-semibold text-[#2a9d8f] hover:underline">
+                    <Link
+                        href="/login"
+                        className="font-semibold text-[var(--color-app-action-primary)] hover:underline dark:text-teal-300"
+                    >
                         Sign in
                     </Link>
                 </div>
