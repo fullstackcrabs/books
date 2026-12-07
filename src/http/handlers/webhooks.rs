@@ -10,7 +10,8 @@ use crate::http::handlers::workspaces::current_workspace;
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 use crate::webhooks::{
-    CreateWebhookEndpointInput, DEFAULT_REPLAY_WINDOW_SECS, WebhookService, WorkspaceApiTokenService, verify_signature,
+    CreateWebhookEndpointInput, DEFAULT_REPLAY_WINDOW_SECS, WebhookService, WorkspaceApiTokenService,
+    canonicalize_api_token_scopes, verify_signature,
 };
 
 #[derive(Deserialize)]
@@ -258,13 +259,26 @@ pub async fn tokens_store(auth: Auth<User>, request: Request) -> laravel::Result
     user.authorize(WorkspacePolicy::manage_settings, &current.workspace)
         .await?;
     let payload: CreateApiTokenPayload = parse_json(&request)?;
+    let scopes = match canonicalize_api_token_scopes(payload.scopes) {
+        Ok(scopes) => scopes,
+        Err(message) => {
+            let scope_error = message.clone();
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "message": message,
+                    "errors": { "scopes": [scope_error] },
+                })),
+            ));
+        }
+    };
 
     let ws_id = current.workspace.id;
     let actor_id = user.id as i64;
     let role = current.role;
 
     let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
-        WorkspaceApiTokenService::create(ws_id, actor_id, &payload.name, payload.scopes).await
+        WorkspaceApiTokenService::create(ws_id, actor_id, &payload.name, scopes).await
     })
     .await;
 
