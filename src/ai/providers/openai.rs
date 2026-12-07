@@ -197,11 +197,11 @@ fn part_body(part: &Part, kind: AiProviderKind) -> Value {
             }
             part
         }
-        Part::File { filename, data, .. } => json!({
+        Part::File { filename, mime, data } => json!({
             "type": "file",
             "file": {
                 "filename": filename,
-                "file_data": Part::base64(data),
+                "file_data": format!("data:{};base64,{}", mime.as_deref().unwrap_or("application/pdf"), Part::base64(data)),
             },
         }),
     }

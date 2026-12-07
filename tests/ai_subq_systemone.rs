@@ -587,3 +587,156 @@ async fn savant_is_not_used_as_a_snap_decision_model(app: Application) -> larave
     http.assert_nothing_sent();
     Ok(())
 }
+
+fn typed_reply(question: &str, answer: Value) -> Value {
+    json!({
+        "model": "subq-snap-1.3",
+        "usage": { "input_tokens": 120, "output_tokens": 8 },
+        "answers": { question: answer }
+    })
+}
+
+#[laravel::test]
+async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "ai-subq-answer-contract").await?;
+    let conn = connection(ws_id, "subq", None).await?;
+    let snap = model(ws_id, conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    set_default(ws_id, "decision", &[snap]).await?;
+
+    let invalid_choice_label = typed_reply(
+        "category",
+        json!({
+            "type": "choice",
+            "choice": "unknown",
+            "confidence": 0.94,
+            "probabilities": { "utilities": 0.94, "transport": 0.03, "payroll": 0.02, "rent": 0.01 }
+        }),
+    );
+    let invalid_choice_keys = typed_reply(
+        "category",
+        json!({
+            "type": "choice",
+            "choice": "utilities",
+            "confidence": 0.94,
+            "probabilities": { "utilities": 0.94, "transport": 0.03, "payroll": 0.02, "unknown": 0.01 }
+        }),
+    );
+    let invalid_noul = typed_reply("is_bill", json!({ "type": "noul", "noul": 1.01 }));
+    let invalid_score = typed_reply(
+        "quality",
+        json!({
+            "type": "score",
+            "score": 3.01,
+            "confidence": 0.8,
+            "legend": { "0": "bad", "1": "ok", "2": "great" },
+            "probabilities": { "0": 0.1, "1": 0.1, "2": 0.8 }
+        }),
+    );
+    let invalid_box = typed_reply(
+        "region",
+        json!({
+            "type": "box",
+            "box": { "top": 0.8, "bottom": 0.2, "left": 0.1, "right": 0.4 },
+            "confidence": 0.8
+        }),
+    );
+    let valid_score = typed_reply(
+        "quality",
+        json!({
+            "type": "score",
+            "score": 1.7,
+            "confidence": 0.8,
+            "legend": { "0": "bad", "1": "ok", "2": "great" },
+            "probabilities": { "0": 0.1, "1": 0.1, "2": 0.8 }
+        }),
+    );
+    let valid_box = typed_reply(
+        "region",
+        json!({
+            "type": "box",
+            "box": { "top": 0.1, "bottom": 0.4, "left": 0.2, "right": 0.8 },
+            "confidence": 0.7
+        }),
+    );
+    let responses = client::sequence()
+        .push(invalid_choice_label)
+        .push(invalid_choice_keys)
+        .push(invalid_noul)
+        .push(invalid_score)
+        .push(invalid_box)
+        .push(valid_score)
+        .push(valid_box);
+    let http = client::fake()
+        .with("api.subq.ai/v1/systemone", responses)
+        .prevent_stray_requests();
+
+    let ai = || Ai::for_workspace(ws_id, None);
+    assert_eq!(
+        ai().decide(DECIDE_TASK, &decision_request()).await?.unwrap_err(),
+        AiError::SchemaInvalid,
+        "a choice outside the question criteria must be rejected"
+    );
+    assert_eq!(
+        ai().decide(DECIDE_TASK, &decision_request()).await?.unwrap_err(),
+        AiError::SchemaInvalid,
+        "choice probabilities must use exactly the question criteria keys"
+    );
+    let noul_request =
+        DecisionRequest::new("Meralco electricity bill").question("is_bill", Question::noul("Is this a utility bill?"));
+    assert_eq!(
+        ai().decide(DECIDE_TASK, &noul_request).await?.unwrap_err(),
+        AiError::SchemaInvalid,
+        "noul probabilities outside [0, 1] must be rejected"
+    );
+    let score_request = DecisionRequest::new("Meralco electricity bill").question(
+        "quality",
+        Question::score("Rate extraction confidence", ["bad", "ok", "great"]),
+    );
+    assert_eq!(
+        ai().decide(DECIDE_TASK, &score_request).await?.unwrap_err(),
+        AiError::SchemaInvalid,
+        "scores outside the rubric index bounds must be rejected"
+    );
+    let box_request = DecisionRequest::new("Locate the total in the bill image.")
+        .question("region", Question::box_("the total amount"))
+        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+    assert_eq!(
+        ai().decide(DECIDE_TASK, &box_request).await?.unwrap_err(),
+        AiError::SchemaInvalid,
+        "inverted box coordinates must be rejected"
+    );
+
+    let score = ai()
+        .decide(DECIDE_TASK, &score_request)
+        .await?
+        .expect("valid score decision");
+    assert_eq!(score.value.score("quality").unwrap().score, 1.7);
+    let located = ai()
+        .decide(DECIDE_TASK, &box_request)
+        .await?
+        .expect("valid box decision");
+    assert_eq!(located.value.box_("region").unwrap().confidence, Some(0.7));
+    http.assert_sent_count(7);
+
+    #[derive(db::FromRow)]
+    struct Row {
+        status: String,
+        error_class: Option<String>,
+        tokens_in: Option<i32>,
+    }
+    let rows: Vec<Row> = with_admin_context(async move || {
+        db::query!("SELECT status, error_class, tokens_in FROM ai_invocations WHERE workspace_id = {ws_id}")
+            .select_as()
+            .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.iter().filter(|row| row.status == "error").count(), 5);
+    assert!(
+        rows.iter()
+            .filter(|row| row.status == "error")
+            .all(|row| row.error_class.as_deref() == Some("schema_invalid") && row.tokens_in == Some(120))
+    );
+    assert_eq!(rows.iter().filter(|row| row.status == "ok").count(), 2);
+    Ok(())
+}

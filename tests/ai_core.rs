@@ -179,7 +179,7 @@ async fn openai_sends_strict_json_schema_and_images_and_records_usage(app: Appli
             && body["response_format"]["json_schema"]["strict"] == true
             && body["messages"][1]["content"][1]["image_url"]["url"] == "data:image/png;base64,iVBORw=="
             && body["messages"][1]["content"][2]["file"]["filename"] == "receipt.pdf"
-            && body["messages"][1]["content"][2]["file"]["file_data"] == "JVBERg=="
+            && body["messages"][1]["content"][2]["file"]["file_data"] == "data:application/pdf;base64,JVBERg=="
             && body["messages"][1]["content"][2].get("file_data").is_none()
             && body["max_completion_tokens"] == 1024
             && body.get("max_tokens").is_none()

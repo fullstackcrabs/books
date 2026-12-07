@@ -122,15 +122,54 @@ pub(crate) fn answers_match(request: &DecisionRequest, response: &SystemOneRespo
         let Some(answer) = response.answers.get(name) else {
             return false;
         };
-        match question {
-            Question::Noul { .. } => matches!(answer, Answer::Noul(_)),
-            Question::Choice { .. } => matches!(answer, Answer::Choice(_)),
-            Question::Score { .. } => matches!(answer, Answer::Score(_)),
-            Question::Box { .. } => matches!(answer, Answer::Box(_)),
-            Question::Raw(_) => true,
-            _ => true,
+        match (question, answer) {
+            (Question::Noul { .. }, Answer::Noul(answer)) => unit_interval(answer.noul),
+            (Question::Choice { criteria, .. }, Answer::Choice(answer)) => {
+                criteria.contains_key(&answer.choice)
+                    && unit_interval(answer.confidence)
+                    && answer.probabilities.len() == criteria.len()
+                    && criteria.keys().all(|label| {
+                        answer
+                            .probabilities
+                            .get(label)
+                            .is_some_and(|probability| unit_interval(*probability))
+                    })
+            }
+            (Question::Score { criteria, .. }, Answer::Score(answer)) => {
+                let len = criteria.len();
+                let max_score = len.saturating_sub(1) as f64;
+                answer.score.is_finite()
+                    && (0.0..=max_score).contains(&answer.score)
+                    && unit_interval(answer.confidence)
+                    && answer.legend.len() == len
+                    && answer.probabilities.len() == len
+                    && (0..len).all(|index| {
+                        let index = index as u32;
+                        answer.legend.get(&index) == criteria.get(index as usize)
+                            && answer
+                                .probabilities
+                                .get(&index)
+                                .is_some_and(|probability| unit_interval(*probability))
+                    })
+            }
+            (Question::Box { .. }, Answer::Box(answer)) => {
+                let coordinates = &answer.box_;
+                unit_interval(coordinates.top)
+                    && unit_interval(coordinates.bottom)
+                    && unit_interval(coordinates.left)
+                    && unit_interval(coordinates.right)
+                    && coordinates.top <= coordinates.bottom
+                    && coordinates.left <= coordinates.right
+                    && answer.confidence.is_none_or(unit_interval)
+            }
+            (Question::Raw(_), _) => true,
+            _ => false,
         }
     })
+}
+
+fn unit_interval(value: f64) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
 fn multipart_body(json: &[u8], images: &[DecisionImage]) -> (String, Vec<u8>) {
