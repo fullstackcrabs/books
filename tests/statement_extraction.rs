@@ -560,6 +560,183 @@ async fn an_unrelated_screenshot_is_rejected_after_one_page(app: Application) ->
     Ok(())
 }
 
+#[derive(db::FromRow)]
+struct PageStatusRow {
+    page_index: i32,
+    status: String,
+}
+
+async fn page_statuses(ws_id: Uuid, extraction_id: Uuid) -> laravel::Result<Vec<(i32, String)>> {
+    let rows: Vec<PageStatusRow> = with_admin_context(async move || {
+        db::query!(
+            "SELECT page_index, status FROM statement_extraction_pages
+             WHERE workspace_id = {ws_id} AND extraction_id = {extraction_id}
+             ORDER BY page_index ASC"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+    Ok(rows.into_iter().map(|row| (row.page_index, row.status)).collect())
+}
+
+#[laravel::test]
+async fn a_transient_provider_timeout_is_retried_and_resumes_completed_pages(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-timeout-retry").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&november_page().to_string()))
+                .push(408)
+                .push(openai_reply(&november_page().to_string())),
+        )
+        .prevent_stray_requests();
+
+    let pages = vec![normalize_image(&png(800, 600))?, normalize_image(&png(800, 601))?];
+    let id = StatementReading::start(ws_id, owner, "two-page.png", "image/png", pages)
+        .await?
+        .unwrap();
+
+    let first = StatementReading::run(ws_id, id).await;
+    assert!(
+        first.is_err(),
+        "the timeout should bubble up for the queued job to retry"
+    );
+    assert_eq!(
+        page_statuses(ws_id, id).await?,
+        vec![(0, "completed".into()), (1, "pending".into())]
+    );
+    let (status, _) = StatementReading::find(ws_id, id).await?.unwrap();
+    assert_eq!(status, ExtractionStatus::Processing);
+
+    let result = StatementReading::run(ws_id, id).await?;
+    assert_eq!(result.status, ExtractionStatus::Completed);
+    assert!(result.pages.iter().all(|page| page.read));
+    http.assert_sent_count(3);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_transient_provider_5xx_is_retried_after_internal_retries(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-5xx-retry").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(500)
+                .push(500)
+                .push(500)
+                .push(openai_reply(&november_page().to_string())),
+        )
+        .prevent_stray_requests();
+
+    let id = StatementReading::start(
+        ws_id,
+        owner,
+        "one-page.png",
+        "image/png",
+        vec![normalize_image(&png(800, 600))?],
+    )
+    .await?
+    .unwrap();
+    let first = StatementReading::run(ws_id, id).await;
+    assert!(
+        first.is_err(),
+        "an exhausted 5xx provider call should bubble up for job retry"
+    );
+    assert_eq!(page_statuses(ws_id, id).await?, vec![(0, "pending".into())]);
+
+    let result = StatementReading::run(ws_id, id).await?;
+    assert_eq!(result.status, ExtractionStatus::Completed);
+    http.assert_sent_count(4);
+    Ok(())
+}
+
+#[laravel::test]
+async fn final_provider_timeout_failure_is_explicit_and_manual(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-timeout-exhausted").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let _http = client::fake()
+        .with("api.openai.com/v1/chat/completions", 408)
+        .prevent_stray_requests();
+
+    let id = StatementReading::start(
+        ws_id,
+        owner,
+        "timeout.png",
+        "image/png",
+        vec![normalize_image(&png(800, 600))?],
+    )
+    .await?
+    .unwrap();
+    let error = StatementReading::run(ws_id, id).await.expect_err("timeout error");
+    StatementReading::abandon(ws_id, id, &error).await?;
+
+    let (status, result) = StatementReading::find(ws_id, id).await?.unwrap();
+    assert_eq!(status, ExtractionStatus::Failed);
+    let result = result.unwrap();
+    assert!(
+        result
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("vision provider timed out")),
+        "unexpected reasons: {:?}",
+        result.reasons
+    );
+    let stored_error: Option<String> = with_admin_context(async move || {
+        db::query!("SELECT error FROM statement_extractions WHERE workspace_id = {ws_id} AND id = {id}")
+            .scalar()
+            .await
+    })
+    .await?;
+    assert_eq!(stored_error.as_deref(), Some("timeout"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_non_transient_provider_error_does_not_bubble_for_job_retry(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-nontransient").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let http = client::fake()
+        .with("api.openai.com/v1/chat/completions", 400)
+        .prevent_stray_requests();
+
+    let id = StatementReading::start(
+        ws_id,
+        owner,
+        "bad.png",
+        "image/png",
+        vec![normalize_image(&png(800, 600))?],
+    )
+    .await?
+    .unwrap();
+    let result = StatementReading::run(ws_id, id).await?;
+    assert_eq!(result.status, ExtractionStatus::Failed);
+    assert_eq!(page_statuses(ws_id, id).await?, vec![(0, "failed".into())]);
+    // OpenAI-compatible structured output retries once without native schema support after a 400.
+    http.assert_sent_count(2);
+    Ok(())
+}
+
 #[laravel::test]
 async fn without_a_vision_model_nothing_is_read(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-off").await?;

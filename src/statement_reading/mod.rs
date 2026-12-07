@@ -36,7 +36,9 @@ pub const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: u32 = 12_000;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 const MAX_EDGE: u32 = 2000;
-const PAGE_TIMEOUT: Duration = Duration::from_secs(90);
+// Dense statements can legitimately take most of a minute to emit thousands of structured
+// tokens. `send` also caps the whole provider call at twice this value, including its retries.
+const PAGE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SYSTEM_PROMPT: &str = "You read one page of a document for an accounting app. \
 First decide what the document is from what is visible on the page, never from its file name. \
@@ -197,6 +199,15 @@ struct IdRow {
 struct ClosingRow {
     financial_account_id: Uuid,
     statement_ending_balance: Decimal,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("transient AI provider error: {0}")]
+struct TransientProviderError(AiError);
+
+fn retryable_provider_error(error: &AiError) -> bool {
+    matches!(error, AiError::Timeout | AiError::Unreachable | AiError::RateLimited)
+        || matches!(error, AiError::Provider(status) if *status >= 500)
 }
 
 pub struct StatementReading;
@@ -362,6 +373,9 @@ impl StatementReading {
                     Self::finish(workspace_id, extraction_id, &failed, Some(error.class())).await?;
                     return Ok(failed);
                 }
+                Err(error) if retryable_provider_error(&error) => {
+                    return Err(laravel::Error::new(500, TransientProviderError(error)));
+                }
                 Err(error) => {
                     Self::store_page(workspace_id, extraction_id, page.page_index, "failed", None).await?;
                     page.status = format!("failed:{}", error.class());
@@ -444,9 +458,29 @@ impl StatementReading {
             return Ok(());
         }
         tracing::warn!(%extraction_id, %error, "statement extraction failed");
-        let failed =
-            StatementExtraction::failed("The statement couldn't be read. Enter the statement details manually.");
-        Self::finish(workspace_id, extraction_id, &failed, Some("job_failed")).await
+        let transient = error.downcast_ref::<TransientProviderError>().map(|error| &error.0);
+        let (reason, error_class) = match transient {
+            Some(AiError::Timeout) => (
+                "The vision provider timed out before the statement could be read. Retry the upload, or enter the statement details manually."
+                    .to_string(),
+                "timeout",
+            ),
+            Some(AiError::RateLimited) => (
+                "The vision provider is rate-limited. Retry the upload, or enter the statement details manually.".to_string(),
+                "rate_limited",
+            ),
+            Some(_) => (
+                "The vision provider was unavailable before the statement could be read. Retry the upload, or enter the statement details manually."
+                    .to_string(),
+                "provider_unavailable",
+            ),
+            None => (
+                "The statement couldn't be read. Enter the statement details manually.".to_string(),
+                "job_failed",
+            ),
+        };
+        let failed = StatementExtraction::failed(reason);
+        Self::finish(workspace_id, extraction_id, &failed, Some(error_class)).await
     }
 
     pub async fn find(
