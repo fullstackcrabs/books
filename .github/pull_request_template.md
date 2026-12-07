@@ -20,6 +20,7 @@
 - [ ] Workflow / DSL semantics
 - [ ] Unsafe / memory behavior
 - [ ] Property-test / fuzz surface
+- [ ] CI / verification architecture
 - [ ] No verification architecture impact
 
 Reason / affected invariants:
