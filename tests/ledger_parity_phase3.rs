@@ -439,7 +439,20 @@ async fn test_ledger_phase3_bank_and_journal_csv_imports(app: Application) {
     assert_eq!(import_count, 2);
     assert_eq!(loc_lines, 2);
 
-    // 5b. Re-committing the exact same bank CSV is idempotent (no duplicate journals)
+    // 5b. Re-committing the exact same bank CSV is idempotent after transient replay state expiry
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE operation_idempotency
+             SET expires_at = now() - INTERVAL '1 minute'
+             WHERE workspace_id = {ws_id} AND operation = 'journal.create'"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect("expire journal replay state");
+
     let bank_recommit = app
         .post("/w/ledger-p3-import/transactions/import/bank/commit")
         .acting_as(&owner)

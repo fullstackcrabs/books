@@ -539,6 +539,20 @@ impl JournalService {
         .delete()
         .await?;
 
+        // Deleting an editable draft intentionally retires its replay key. Replay metadata
+        // is not audit history; posted journals cannot reach this path and remain durable.
+        if let Some(ref key) = existing.idempotency_key {
+            let operation = "journal.create";
+            db::query!(
+                "DELETE FROM operation_idempotency
+                 WHERE workspace_id = {workspace_id}
+                   AND operation = {operation}
+                   AND idempotency_key = {key}"
+            )
+            .delete()
+            .await?;
+        }
+
         Self::log_activity(
             workspace_id,
             actor_user_id,
@@ -1468,13 +1482,15 @@ impl JournalService {
             response_body: Option<Value>,
         }
 
+        // Journal idempotency keys are permanently unique in `journal_headers`, so their
+        // replay metadata must be durable too. Pre-fix rows may carry a 24-hour expiry
+        // timestamp; accepting them here is required for backwards-compatible exact replay.
         let row: Option<IdemRow> = db::query!(
             "SELECT request_hash, response_body
              FROM operation_idempotency
              WHERE workspace_id = {workspace_id}
                AND operation = {operation}
-               AND idempotency_key = {idempotency_key}
-               AND expires_at > now()"
+               AND idempotency_key = {idempotency_key}"
         )
         .select_one_as()
         .await?;
@@ -1499,6 +1515,31 @@ impl JournalService {
         let journal_id = Uuid::parse_str(journal_id_str)
             .map_err(|e| laravel::Error::msg(format!("Invalid journal_id in idempotency record: {e}")))?;
 
+        let journal_exists: bool = db::query!(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM journal_headers
+                 WHERE workspace_id = {workspace_id} AND id = {journal_id}
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+
+        if !journal_exists {
+            // Pre-upgrade keyed drafts could be hard-deleted while replay metadata remained.
+            // Retire only that orphaned row so exact recreation can proceed coherently.
+            db::query!(
+                "DELETE FROM operation_idempotency
+                 WHERE workspace_id = {workspace_id}
+                   AND operation = {operation}
+                   AND idempotency_key = {idempotency_key}"
+            )
+            .delete()
+            .await?;
+            return Ok(None);
+        }
+
         Ok(Some(Self::get_journal(workspace_id, journal_id).await?))
     }
 
@@ -1511,6 +1552,8 @@ impl JournalService {
     ) -> laravel::Result<()> {
         let id = str::uuid();
         let body = json!({ "journal_id": journal_id.to_string() });
+        // `expires_at` is schema-required, but journal replay rows are permanent because
+        // the journal-side key uniqueness is permanent.
         db::query!(
             "INSERT INTO operation_idempotency (
                  id, workspace_id, operation, idempotency_key, request_hash,
@@ -1518,7 +1561,7 @@ impl JournalService {
              )
              VALUES (
                  {id}, {workspace_id}, {operation}, {idempotency_key}, {request_hash},
-                 201, {body}, now() + INTERVAL '24 hours'
+                 201, {body}, TIMESTAMPTZ 'infinity'
              )
              ON CONFLICT (workspace_id, operation, idempotency_key) DO NOTHING"
         )
