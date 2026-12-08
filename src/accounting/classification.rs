@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use laravel::str::Uuid;
 use serde::{Deserialize, Serialize};
@@ -285,6 +285,12 @@ fn valid_unit_interval(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
 }
 
+fn margin_meets_threshold(margin: f64) -> bool {
+    // Provider probabilities are binary floats; treat representation noise around the
+    // decimal policy boundary as the boundary, while genuinely smaller margins still fail closed.
+    margin + 1e-12 >= MINIMUM_TOP_TWO_MARGIN
+}
+
 fn classify_choice_values(
     choice_label: &str,
     confidence: f64,
@@ -324,7 +330,7 @@ fn classify_choice_values(
         suggestion.confidence = Some(confidence);
         return suggestion;
     }
-    if margin < MINIMUM_TOP_TWO_MARGIN {
+    if !margin_meets_threshold(margin) {
         let mut suggestion = BankImportCategorySuggestion::abstained(
             "unclear_margin",
             format!(
@@ -399,12 +405,21 @@ fn classify_structured_response(
     model_label: &str,
 ) -> HashMap<usize, BankImportCategorySuggestion> {
     let mut answers_by_row = HashMap::new();
+    let mut duplicate_rows = HashSet::new();
     for answer in &response.answers {
-        answers_by_row.entry(answer.row).or_insert(answer);
+        if answers_by_row.insert(answer.row, answer).is_some() {
+            duplicate_rows.insert(answer.row);
+        }
     }
     rows.iter()
         .map(|row| {
             let suggestion = match answers_by_row.get(&row.row) {
+                _ if duplicate_rows.contains(&row.row) => BankImportCategorySuggestion::abstained(
+                    "malformed_answer",
+                    "The structured provider returned duplicate answers for this row; no category was suggested.",
+                    Some(invocation_id),
+                    Some(model_label.to_string()),
+                ),
                 None => BankImportCategorySuggestion::abstained(
                     "missing_answer",
                     "The structured provider did not answer this row; no category was suggested.",

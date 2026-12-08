@@ -462,6 +462,19 @@ async fn rows_chunk_into_decision_batches_of_twenty_five(app: Application) -> la
             .all(|row| row["category_suggestion"]["status"] == "suggested")
     );
     http.assert_sent_count(2);
+    http.assert_sent(|request: &Request| {
+        let data = request.data();
+        let questions = data["questions"].as_object().unwrap();
+        questions.len() == 25
+            && questions.contains_key("row_1")
+            && questions.contains_key("row_25")
+            && !questions.contains_key("row_26")
+    });
+    http.assert_sent(|request: &Request| {
+        let data = request.data();
+        let questions = data["questions"].as_object().unwrap();
+        questions.len() == 1 && !questions.contains_key("row_1") && questions.contains_key("row_26")
+    });
     Ok(())
 }
 
@@ -584,6 +597,130 @@ async fn structured_text_provider_classifies_when_native_decision_is_unsupported
                 .as_str()
                 .is_some_and(|text| text.contains("acct_001") && text.contains("Synthetic office supplies"))
     });
+    Ok(())
+}
+
+#[laravel::test]
+async fn structured_duplicate_rows_boundaries_and_invalid_answers_fail_closed(app: Application) -> laravel::Result<()> {
+    let owner = make_user("bank-ai-structured-defense@example.com").await;
+    let ws_id = create_workspace(&app, &owner, "bank-ai-structured-defense").await;
+    let owner_id = owner.id as i64;
+    let bank_id = account_id(ws_id, owner_id, "10200").await;
+    let expense_id = account_id(ws_id, owner_id, "60100").await;
+
+    let openai_conn = connection(ws_id, "openai", None).await?;
+    let openai_model = model(ws_id, openai_conn, "gpt-5.2", json!(["decision"])).await?;
+    set_default(ws_id, "decision", &[openai_model]).await?;
+    let anthropic_conn = connection(ws_id, "anthropic", None).await?;
+    let anthropic_model = model(ws_id, anthropic_conn, "claude-haiku-5-5", json!(["text"])).await?;
+    set_default(ws_id, "text", &[anthropic_model]).await?;
+
+    let candidates = ai_candidates(ws_id, owner_id, bank_id).await;
+    let target = candidates
+        .iter()
+        .find(|(_, id, _, _)| *id == expense_id)
+        .expect("expense candidate")
+        .0
+        .clone();
+    let reply = json!({
+        "content": [{
+            "type": "tool_use",
+            "name": "emit_result",
+            "input": {
+                "answers": [
+                    {"row": 1, "choice": "acct_999", "confidence": 0.99, "choice_probability": 0.98, "runner_up_probability": 0.01},
+                    {"row": 1, "choice": target.clone(), "confidence": 0.99, "choice_probability": 0.98, "runner_up_probability": 0.01},
+                    {"row": 2, "choice": target.clone(), "confidence": 1.2, "choice_probability": 0.98, "runner_up_probability": 0.01},
+                    {"row": 3, "choice": target.clone(), "confidence": 0.94, "choice_probability": 0.93, "runner_up_probability": 0.04},
+                    {"row": 5, "choice": target.clone(), "confidence": 0.90, "choice_probability": 0.90, "runner_up_probability": 0.80},
+                    {"row": 6, "choice": "acct_999", "confidence": 0.99, "choice_probability": 0.98, "runner_up_probability": 0.01}
+                ]
+            }
+        }],
+        "usage": { "input_tokens": 900, "output_tokens": 90 }
+    });
+    let _http = client::fake()
+        .with("api.anthropic.com/v1/messages", reply)
+        .prevent_stray_requests();
+
+    let response = app
+        .post("/w/bank-ai-structured-defense/transactions/import/bank/validate")
+        .acting_as(&owner)
+        .json(import_payload(
+            bank_id,
+            expense_id,
+            json!([
+                row(1, "duplicate row answers"),
+                row(2, "invalid confidence"),
+                row(3, "valid answer"),
+                row(4, "missing answer"),
+                row(5, "exact policy boundary"),
+                row(6, "unknown candidate")
+            ]),
+        ))
+        .await;
+    response.assert_status(200);
+    let rows = response.json()["rows"].clone();
+    assert_eq!(rows[0]["category_suggestion"]["reason"], "malformed_answer");
+    assert_eq!(rows[1]["category_suggestion"]["reason"], "malformed_answer");
+    assert_eq!(rows[2]["category_suggestion"]["status"], "suggested");
+    assert_eq!(rows[3]["category_suggestion"]["reason"], "missing_answer");
+    assert_eq!(rows[4]["category_suggestion"]["status"], "suggested");
+    assert_eq!(rows[5]["category_suggestion"]["reason"], "candidate_mismatch");
+    Ok(())
+}
+
+#[laravel::test]
+async fn native_schema_invalid_decision_falls_back_to_structured_text(app: Application) -> laravel::Result<()> {
+    let owner = make_user("bank-ai-native-schema@example.com").await;
+    let ws_id = create_workspace(&app, &owner, "bank-ai-native-schema").await;
+    let owner_id = owner.id as i64;
+    let bank_id = account_id(ws_id, owner_id, "10200").await;
+    let expense_id = account_id(ws_id, owner_id, "60100").await;
+
+    let subq_conn = connection(ws_id, "subq", None).await?;
+    let subq_model = model(ws_id, subq_conn, "subq-snap-test", json!(["decision"])).await?;
+    set_default(ws_id, "decision", &[subq_model]).await?;
+    let anthropic_conn = connection(ws_id, "anthropic", None).await?;
+    let anthropic_model = model(ws_id, anthropic_conn, "claude-haiku-5-5", json!(["text"])).await?;
+    set_default(ws_id, "text", &[anthropic_model]).await?;
+
+    let candidates = ai_candidates(ws_id, owner_id, bank_id).await;
+    let target = candidates
+        .iter()
+        .find(|(_, id, _, _)| *id == expense_id)
+        .expect("expense candidate")
+        .0
+        .clone();
+    let reply = json!({
+        "content": [{
+            "type": "tool_use",
+            "name": "emit_result",
+            "input": {
+                "answers": [{"row": 1, "choice": target, "confidence": 0.94, "choice_probability": 0.93, "runner_up_probability": 0.04}]
+            }
+        }],
+        "usage": { "input_tokens": 900, "output_tokens": 90 }
+    });
+    let http = client::fake()
+        .with("api.subq.ai/v1/systemone", decision_response(vec![]))
+        .with("api.anthropic.com/v1/messages", reply)
+        .prevent_stray_requests();
+
+    let response = app
+        .post("/w/bank-ai-native-schema/transactions/import/bank/validate")
+        .acting_as(&owner)
+        .json(import_payload(
+            bank_id,
+            expense_id,
+            json!([row(1, "fallback after invalid native schema")]),
+        ))
+        .await;
+    response.assert_status(200);
+    let suggestion = &response.json()["rows"][0]["category_suggestion"];
+    assert_eq!(suggestion["status"], "suggested");
+    assert_eq!(suggestion["model_label"], "anthropic · claude-haiku-5-5");
+    http.assert_sent_count(2);
     Ok(())
 }
 

@@ -285,6 +285,7 @@ async fn anthropic_forces_a_tool_call_with_the_schema(app: Application) -> larav
             && request.header("authorization").is_none()
             && request.header("anthropic-version").is_some()
             && body["tool_choice"]["name"] == "emit_result"
+            && body["temperature"] == 0.0
             && body["tools"][0]["input_schema"]["required"][0] == "category"
     });
     http.assert_sent_count(2);

@@ -52,10 +52,10 @@ pub use ledger_read::{
 };
 pub use ledger_transfer::{
     BankImportCommitResult, BankImportCommitRowResult, BankImportReferenceDetails, BankImportRequest,
-    BankImportRowInput, BankImportRowOutcome, BankImportRowValidation, BankImportValidationResult,
-    FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult, JournalImportGroupValidation,
-    JournalImportLineValidation, JournalImportRequest, JournalImportRowInput, JournalImportValidationResult,
-    LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
+    BankImportRowInput, BankImportRowOutcome, BankImportRowValidation, BankImportValidationPlan,
+    BankImportValidationResult, FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult,
+    JournalImportGroupValidation, JournalImportLineValidation, JournalImportRequest, JournalImportRowInput,
+    JournalImportValidationResult, LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
 };
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;

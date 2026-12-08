@@ -95,6 +95,14 @@ pub struct BankImportValidationResult {
     pub invalid_count: usize,
 }
 
+/// Deterministic validation output plus tenant-scoped inputs needed by advisory AI.
+/// The AI phase intentionally runs after the workspace transaction has exited.
+pub struct BankImportValidationPlan {
+    pub result: BankImportValidationResult,
+    pub classification_rows: Vec<crate::accounting::BankImportClassificationRow>,
+    pub accounts: Vec<Account>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BankImportRowOutcome {
@@ -1052,11 +1060,10 @@ impl LedgerTransferService {
     // Bank Transactions CSV Import
     // -----------------------------------------------------------------------
 
-    pub async fn validate_bank_import(
+    pub async fn validate_bank_import_deterministic(
         ws_id: Uuid,
-        actor_user_id: Option<i64>,
         req: &BankImportRequest,
-    ) -> laravel::Result<BankImportValidationResult> {
+    ) -> laravel::Result<BankImportValidationPlan> {
         let lookups = WorkspaceLookups::load(ws_id).await?;
         let mut header_errors = Vec::new();
 
@@ -1171,27 +1178,15 @@ impl LedgerTransferService {
             });
         }
 
-        if !classification_rows.is_empty() {
-            let accounts: Vec<Account> = lookups.accounts_by_id.values().cloned().collect();
-            let mut suggestions = crate::accounting::classify_bank_import_rows(
-                ws_id,
-                actor_user_id,
-                req.bank_account_id,
-                &accounts,
-                &classification_rows,
-            )
-            .await;
-            for row in &mut rows {
-                if let Some(suggestion) = suggestions.remove(&row.row) {
-                    row.category_suggestion = Some(suggestion);
-                }
-            }
-        }
-
-        Ok(BankImportValidationResult {
-            rows,
-            valid_count,
-            invalid_count,
+        let accounts = lookups.accounts_by_id.values().cloned().collect();
+        Ok(BankImportValidationPlan {
+            result: BankImportValidationResult {
+                rows,
+                valid_count,
+                invalid_count,
+            },
+            classification_rows,
+            accounts,
         })
     }
 
