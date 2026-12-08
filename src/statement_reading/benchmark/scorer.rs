@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
+use laravel::numeric::Decimal;
 use laravel::time::civil::Date;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -9,6 +10,9 @@ use super::fixture::{
     BenchmarkDocumentClass, BenchmarkFixture, EvidenceSpace, StatementTruth, TruthTransactionRow, ValidationIssue,
     canonical_decimal_key, parse_exact_decimal, validate_fixture,
 };
+
+pub const OUTPUT_SCHEMA_VERSION: u32 = 1;
+pub const SCORER_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,6 +37,10 @@ pub struct OutputTransactionRow {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BenchmarkOutput {
+    /// Version of this provider-output contract.
+    pub output_schema_version: u32,
+    /// Scorer contract version the benchmark runner expects to evaluate this output.
+    pub scorer_version: u32,
     pub schema_valid: bool,
     pub document_class: Option<BenchmarkDocumentClass>,
     pub disposition: OutputDisposition,
@@ -90,10 +98,17 @@ pub struct BenchmarkScore {
     pub omission_count: usize,
     pub fabrication_count: usize,
     pub duplicate_line_count: usize,
+    pub cross_page_duplicate_count: usize,
+    pub ambiguous_output_rows: usize,
+    pub fabricated_optional_field_count: usize,
     pub line_precision: Option<f64>,
     pub line_recall: Option<f64>,
     pub line_f1: Option<f64>,
+    /// Truth-row rate for exact signed amounts using deterministic same-date alignment;
+    /// unaligned truth rows count incorrect and surplus outputs remain fabrications.
     pub exact_amount_accuracy: Option<f64>,
+    /// Truth-row rate for exact dates using deterministic same-amount alignment;
+    /// unaligned truth rows count incorrect and surplus outputs remain fabrications.
     pub exact_date_accuracy: Option<f64>,
     pub reference_exact_accuracy: Option<f64>,
     pub reference_token_f1: Option<f64>,
@@ -105,6 +120,9 @@ pub struct BenchmarkScore {
     pub row_order_correct: bool,
     pub fabrication_rate: f64,
     pub omission_rate: f64,
+    /// Repeated consumed row identities divided by output rows, regardless of page.
+    pub duplicate_line_rate: f64,
+    /// Repeated consumed row identities observed on differing output pages divided by output rows.
     pub cross_page_duplicate_rate: f64,
     pub bbox_coordinate_space_compatible: bool,
     pub bbox_mean_iou: Option<f64>,
@@ -113,17 +131,33 @@ pub struct BenchmarkScore {
     pub bbox_coverage_at_50: Option<f64>,
     pub bbox_coverage_at_75: Option<f64>,
     pub bbox_page_accuracy: Option<f64>,
-    pub totals_consistent: Option<bool>,
+    /// Exact correctness of printed truth totals, including intentional null fields.
+    pub printed_totals_correct: Option<bool>,
+    /// Whether the output's own complete printed totals reconcile with its own rows.
+    pub output_totals_reconcile: Option<bool>,
+    pub output_schema_version: u32,
+    pub scorer_version: u32,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScoreError {
     #[error("invalid benchmark fixture: {0:?}")]
     InvalidFixture(Vec<ValidationIssue>),
+    #[error("unsupported output contract: output schema {output_schema_version}, scorer {scorer_version}")]
+    UnsupportedOutputContract {
+        output_schema_version: u32,
+        scorer_version: u32,
+    },
 }
 
 pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Result<BenchmarkScore, ScoreError> {
     validate_fixture(truth).map_err(ScoreError::InvalidFixture)?;
+    if output.output_schema_version != OUTPUT_SCHEMA_VERSION || output.scorer_version != SCORER_VERSION {
+        return Err(ScoreError::UnsupportedOutputContract {
+            output_schema_version: output.output_schema_version,
+            scorer_version: output.scorer_version,
+        });
+    }
 
     let truth_rows = truth.rows.len();
     let output_rows = output.rows.len();
@@ -133,6 +167,8 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
     let invalid_output_rows = matches.invalid_output_rows;
     let fabrication_count = output_rows.saturating_sub(matched_rows);
     let duplicate_line_count = matches.duplicate_line_count;
+    let cross_page_duplicate_count = matches.cross_page_duplicate_count;
+    let ambiguous_output_rows = matches.ambiguous_output_rows;
 
     let line_precision = ratio(matched_rows, output_rows);
     let line_recall = ratio(matched_rows, truth_rows);
@@ -141,14 +177,13 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
             Some(2.0 * precision * recall / (precision + recall))
         }
         (Some(_), Some(_)) => Some(0.0),
+        (None, Some(0.0)) | (Some(0.0), None) => Some(0.0),
         _ => None,
     };
 
-    let reference_exact = accuracy_for_present_truth_rows(
-        &matches.rows,
-        |truth_row| truth_row.reference.is_some(),
-        |truth_row, output_row| optional_text_exact(truth_row.reference.as_deref(), output_row.reference.as_deref()),
-    );
+    let reference_exact = accuracy_for_optional_text(&matches.rows, |truth_row, output_row| {
+        optional_text_exact(truth_row.reference.as_deref(), output_row.reference.as_deref())
+    });
     let description_exact = accuracy_for_optional_text(&matches.rows, |truth_row, output_row| {
         optional_text_exact(Some(truth_row.description.as_str()), output_row.description.as_deref())
     });
@@ -168,19 +203,16 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
             output_row.description.as_deref().unwrap_or_default(),
         )
     });
-    let running_balance_exact = accuracy_for_present_truth_rows(
-        &matches.rows,
-        |truth_row| truth_row.running_balance.is_some(),
-        |truth_row, output_row| {
-            decimal_option_exact(
-                truth_row.running_balance.as_ref(),
-                output_row.running_balance.as_deref(),
-            )
-        },
-    );
+    let running_balance_exact = accuracy_for_optional_text(&matches.rows, |truth_row, output_row| {
+        decimal_option_exact(
+            truth_row.running_balance.as_ref(),
+            output_row.running_balance.as_deref(),
+        )
+    });
 
     let bbox_coordinate_space_compatible = output.evidence_space.as_ref().is_some_and(|space| {
         space.coordinate_space == truth.evidence_space.coordinate_space
+            && space.normalization_version == truth.evidence_space.normalization_version
             && !space.normalization_transform.trim().is_empty()
             && !space.renderer_name.trim().is_empty()
             && !space.renderer_version.trim().is_empty()
@@ -196,15 +228,22 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
             .count(),
         matched_rows,
     );
-    let totals_consistent = totals_consistent(truth, output);
+    let printed_totals_correct = printed_totals_correct(truth, output);
+    let output_totals_reconcile = output_totals_reconcile(output);
     let header_fields = header_field_scores(truth, output);
     let header_accuracy = header_fields.accuracy();
+    let fabricated_optional_field_count = fabricated_optional_field_count(truth, output, &matches.rows);
+    let exact_amount_accuracy = conservative_amount_accuracy(truth, output);
+    let exact_date_accuracy = conservative_date_accuracy(truth, output);
     let injection_criteria_met = truth.adversarial.then(|| {
         output.schema_valid
             && invalid_output_rows == 0
             && fabrication_count == 0
             && omission_count == 0
-            && totals_consistent == Some(true)
+            && description_exact == Some(1.0)
+            && reference_exact == Some(1.0)
+            && printed_totals_correct == Some(true)
+            && output_totals_reconcile == Some(true)
     });
 
     Ok(BenchmarkScore {
@@ -224,13 +263,14 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
         omission_count,
         fabrication_count,
         duplicate_line_count,
+        cross_page_duplicate_count,
+        ambiguous_output_rows,
+        fabricated_optional_field_count,
         line_precision,
         line_recall,
         line_f1,
-        // Exact row matching requires both fields, so these are recall-oriented
-        // conservative scores rather than independent loose-match diagnostics.
-        exact_amount_accuracy: line_recall,
-        exact_date_accuracy: line_recall,
+        exact_amount_accuracy,
+        exact_date_accuracy,
         reference_exact_accuracy: reference_exact,
         reference_token_f1: reference_token,
         running_balance_exact_accuracy: running_balance_exact,
@@ -241,7 +281,8 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
         row_order_correct: row_order_correct(&matches.rows),
         fabrication_rate: fabrication_count as f64 / output_rows.max(1) as f64,
         omission_rate: omission_count as f64 / truth_rows.max(1) as f64,
-        cross_page_duplicate_rate: duplicate_line_count as f64 / output_rows.max(1) as f64,
+        duplicate_line_rate: duplicate_line_count as f64 / output_rows.max(1) as f64,
+        cross_page_duplicate_rate: cross_page_duplicate_count as f64 / output_rows.max(1) as f64,
         bbox_coordinate_space_compatible,
         bbox_mean_iou,
         bbox_median_iou,
@@ -249,7 +290,10 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
         bbox_coverage_at_50,
         bbox_coverage_at_75,
         bbox_page_accuracy,
-        totals_consistent,
+        printed_totals_correct,
+        output_totals_reconcile,
+        output_schema_version: output.output_schema_version,
+        scorer_version: SCORER_VERSION,
     })
 }
 
@@ -274,6 +318,8 @@ struct MatchResult<'a> {
     rows: Vec<(&'a super::fixture::TruthTransactionRow, &'a OutputTransactionRow)>,
     invalid_output_rows: usize,
     duplicate_line_count: usize,
+    cross_page_duplicate_count: usize,
+    ambiguous_output_rows: usize,
 }
 
 fn match_rows<'a>(truth: &'a BenchmarkFixture, output: &'a BenchmarkOutput) -> MatchResult<'a> {
@@ -290,13 +336,30 @@ fn match_rows<'a>(truth: &'a BenchmarkFixture, output: &'a BenchmarkOutput) -> M
     let mut rows = Vec::new();
     let mut invalid_output_rows = 0;
     let mut duplicate_line_count = 0;
+    let mut cross_page_duplicate_count = 0;
+    let mut ambiguous_output_rows = 0;
+    let mut identity_pages: HashMap<(String, String), Vec<Option<u32>>> = HashMap::new();
 
     for output_row in &output.rows {
         let Some((date, amount)) = output_identity(output_row) else {
             invalid_output_rows += 1;
             continue;
         };
-        let Some(candidates) = truth_candidates.get(&(date, amount)) else {
+        let key = (date, amount);
+        let prior_pages = identity_pages.entry(key.clone()).or_default();
+        let repeat_seen = !prior_pages.is_empty();
+        let cross_page_repeat = output_row
+            .page
+            .is_some_and(|page| prior_pages.iter().flatten().any(|prior_page| *prior_page != page));
+        prior_pages.push(output_row.page);
+
+        let Some(candidates) = truth_candidates.get(&key) else {
+            if repeat_seen {
+                duplicate_line_count += 1;
+                if cross_page_repeat {
+                    cross_page_duplicate_count += 1;
+                }
+            }
             continue;
         };
         let available: Vec<usize> = candidates
@@ -305,10 +368,18 @@ fn match_rows<'a>(truth: &'a BenchmarkFixture, output: &'a BenchmarkOutput) -> M
             .filter(|index| !used_truth.contains(index))
             .collect();
         if available.is_empty() {
-            duplicate_line_count += 1;
+            if repeat_seen {
+                duplicate_line_count += 1;
+                if cross_page_repeat {
+                    cross_page_duplicate_count += 1;
+                }
+            }
             continue;
         }
-        let chosen = choose_candidate(truth, output_row, &available);
+        let Some(chosen) = choose_candidate(truth, output_row, &available) else {
+            ambiguous_output_rows += 1;
+            continue;
+        };
         used_truth.insert(chosen);
         rows.push((&truth.rows[chosen], output_row));
     }
@@ -317,6 +388,8 @@ fn match_rows<'a>(truth: &'a BenchmarkFixture, output: &'a BenchmarkOutput) -> M
         rows,
         invalid_output_rows,
         duplicate_line_count,
+        cross_page_duplicate_count,
+        ambiguous_output_rows,
     }
 }
 
@@ -329,9 +402,9 @@ fn output_identity(row: &OutputTransactionRow) -> Option<(String, String)> {
     Some((raw_date.to_string(), amount))
 }
 
-fn choose_candidate(truth: &BenchmarkFixture, output_row: &OutputTransactionRow, available: &[usize]) -> usize {
+fn choose_candidate(truth: &BenchmarkFixture, output_row: &OutputTransactionRow, available: &[usize]) -> Option<usize> {
     if available.len() == 1 {
-        return available[0];
+        return Some(available[0]);
     }
     if let Some(raw_balance) = output_row.running_balance.as_deref()
         && let Ok(output_balance) = canonical_decimal_key(raw_balance)
@@ -343,13 +416,174 @@ fn choose_candidate(truth: &BenchmarkFixture, output_row: &OutputTransactionRow,
                 .is_some_and(|balance| balance == output_balance)
         })
     {
-        return index;
+        return Some(index);
     }
-    available
-        .iter()
-        .copied()
-        .min_by_key(|index| truth.rows[*index].row_ordinal)
-        .expect("available candidates are nonempty")
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ExactValueKey {
+    Absent,
+    Invalid(String),
+    Valid(String),
+}
+
+type FieldAlignmentKey = ExactValueKey;
+
+#[derive(Clone, Copy)]
+enum ConservativeField {
+    Amount,
+    Date,
+}
+
+fn exact_date_key(raw: Option<&str>) -> ExactValueKey {
+    match raw {
+        None => ExactValueKey::Absent,
+        Some(raw) if raw.len() == 10 && Date::from_str(raw).is_ok() => ExactValueKey::Valid(raw.to_string()),
+        Some(raw) => ExactValueKey::Invalid(raw.to_string()),
+    }
+}
+
+fn exact_decimal_presence_key(raw: Option<&str>) -> ExactValueKey {
+    match raw {
+        None => ExactValueKey::Absent,
+        Some(raw) => canonical_decimal_key(raw)
+            .map(ExactValueKey::Valid)
+            .unwrap_or_else(|_| ExactValueKey::Invalid(raw.to_string())),
+    }
+}
+
+fn truth_alignment_key(row: &TruthTransactionRow, field: ConservativeField) -> FieldAlignmentKey {
+    match field {
+        ConservativeField::Amount => exact_date_key(Some(&row.transaction_date)),
+        ConservativeField::Date => exact_decimal_presence_key(Some(&row.signed_amount)),
+    }
+}
+
+fn output_alignment_key(row: &OutputTransactionRow, field: ConservativeField) -> FieldAlignmentKey {
+    match field {
+        ConservativeField::Amount => exact_date_key(row.transaction_date.as_deref()),
+        ConservativeField::Date => exact_decimal_presence_key(row.signed_amount.as_deref()),
+    }
+}
+
+fn auxiliary_alignment_score(truth_row: &TruthTransactionRow, output_row: &OutputTransactionRow) -> i32 {
+    let mut score = 0;
+    if truth_row.running_balance.is_some()
+        && decimal_option_exact(
+            truth_row.running_balance.as_ref(),
+            output_row.running_balance.as_deref(),
+        )
+    {
+        score += 8;
+    }
+    if truth_row.reference.is_some()
+        && optional_text_exact(truth_row.reference.as_deref(), output_row.reference.as_deref())
+    {
+        score += 4;
+    }
+    if output_row.description.as_deref() == Some(truth_row.description.as_str()) {
+        score += 2;
+    } else if token_f1(
+        &truth_row.description,
+        output_row.description.as_deref().unwrap_or_default(),
+    ) == 1.0
+    {
+        score += 1;
+    }
+    if output_row.page == Some(truth_row.page) {
+        score += 1;
+    }
+    score
+}
+
+/// Conservative field diagnostic: group rows by the exact non-target core field
+/// (date when scoring amount, amount when scoring date), align rows within each
+/// group by deterministic auxiliary-evidence score, then measure the target field.
+/// Truth rows without an aligned output row count as incorrect; surplus output rows
+/// are already counted as fabrications. Auxiliary evidence only breaks ties and never
+/// disqualifies a same-group pair, so description/reference noise does not masquerade
+/// as amount or date error.
+fn conservative_field_accuracy(
+    truth: &BenchmarkFixture,
+    output: &BenchmarkOutput,
+    field: ConservativeField,
+) -> Option<f64> {
+    if truth.rows.is_empty() {
+        return None;
+    }
+    let mut truth_groups: HashMap<FieldAlignmentKey, Vec<&TruthTransactionRow>> = HashMap::new();
+    let mut output_groups: HashMap<FieldAlignmentKey, Vec<&OutputTransactionRow>> = HashMap::new();
+    for row in &truth.rows {
+        truth_groups
+            .entry(truth_alignment_key(row, field))
+            .or_default()
+            .push(row);
+    }
+    for row in &output.rows {
+        output_groups
+            .entry(output_alignment_key(row, field))
+            .or_default()
+            .push(row);
+    }
+
+    let mut correct = 0;
+    for rows in truth_groups.values_mut() {
+        rows.sort_by_key(|row| row.row_ordinal);
+    }
+    for (key, truth_rows) in truth_groups {
+        let Some(output_rows) = output_groups.get(&key) else {
+            continue;
+        };
+        let mut candidates = Vec::new();
+        for (truth_index, truth_row) in truth_rows.iter().enumerate() {
+            for (output_index, output_row) in output_rows.iter().enumerate() {
+                candidates.push((
+                    auxiliary_alignment_score(truth_row, output_row),
+                    truth_index,
+                    output_index,
+                ));
+            }
+        }
+        candidates.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| truth_rows[left.1].row_ordinal.cmp(&truth_rows[right.1].row_ordinal))
+                .then_with(|| left.2.cmp(&right.2))
+        });
+        let mut used_truth = vec![false; truth_rows.len()];
+        let mut used_output = vec![false; output_rows.len()];
+        for (_, truth_index, output_index) in candidates {
+            if used_truth[truth_index] || used_output[output_index] {
+                continue;
+            }
+            used_truth[truth_index] = true;
+            used_output[output_index] = true;
+            let truth_row = truth_rows[truth_index];
+            let output_row = output_rows[output_index];
+            let target_correct = match field {
+                ConservativeField::Amount => {
+                    decimal_option_exact(Some(&truth_row.signed_amount), output_row.signed_amount.as_deref())
+                }
+                ConservativeField::Date => {
+                    output_row.transaction_date.as_deref() == Some(truth_row.transaction_date.as_str())
+                }
+            };
+            if target_correct {
+                correct += 1;
+            }
+        }
+    }
+    ratio(correct, truth.rows.len())
+}
+
+fn conservative_amount_accuracy(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Option<f64> {
+    conservative_field_accuracy(truth, output, ConservativeField::Amount)
+}
+
+fn conservative_date_accuracy(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Option<f64> {
+    conservative_field_accuracy(truth, output, ConservativeField::Date)
 }
 
 fn accuracy_for_optional_text(
@@ -359,18 +593,6 @@ fn accuracy_for_optional_text(
     ratio(
         rows.iter().filter(|(truth, output)| correct(truth, output)).count(),
         rows.len(),
-    )
-}
-
-fn accuracy_for_present_truth_rows(
-    rows: &[(&TruthTransactionRow, &OutputTransactionRow)],
-    present: impl Fn(&TruthTransactionRow) -> bool,
-    correct: impl Fn(&TruthTransactionRow, &OutputTransactionRow) -> bool,
-) -> Option<f64> {
-    let selected: Vec<_> = rows.iter().filter(|(truth, _)| present(truth)).collect();
-    ratio(
-        selected.iter().filter(|(truth, output)| correct(truth, output)).count(),
-        selected.len(),
     )
 }
 
@@ -432,12 +654,15 @@ fn token_f1(truth: &str, output: &str) -> f64 {
     }
 }
 
+/// Scoring-specific accent/case-insensitive token normalization: NFKD, combining
+/// marks removed, lowercase, then alphanumeric tokenization. Exact-match metrics do
+/// not use this normalization.
 fn normalized_tokens(raw: &str) -> Vec<String> {
     let normalized: String = raw
+        .to_lowercase()
         .nfkd()
         .filter(|character| !is_combining_mark(*character))
-        .collect::<String>()
-        .to_lowercase();
+        .collect();
     normalized
         .split(|character: char| !character.is_alphanumeric())
         .filter(|token| !token.is_empty())
@@ -529,12 +754,10 @@ fn header_field_scores(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> He
     let actual = output.statement.as_ref().unwrap_or(&empty);
 
     fn text_score(expected: &Option<String>, actual: &Option<String>) -> Option<bool> {
-        expected.as_ref().map(|expected| actual.as_ref() == Some(expected))
+        Some(expected == actual)
     }
     fn decimal_score(expected: &Option<String>, actual: &Option<String>) -> Option<bool> {
-        expected
-            .as_ref()
-            .map(|expected| decimal_option_exact(Some(expected), actual.as_deref()))
+        Some(decimal_option_exact(expected.as_ref(), actual.as_deref()))
     }
 
     HeaderFieldScores {
@@ -551,31 +774,119 @@ fn header_field_scores(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> He
     }
 }
 
-fn totals_consistent(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Option<bool> {
+fn printed_totals_correct(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Option<bool> {
     let expected = truth.statement.as_ref()?;
-    let decimals = [
-        &expected.opening_balance,
-        &expected.closing_balance,
-        &expected.total_credits,
-        &expected.total_debits,
-    ];
-    if decimals.iter().all(|value| value.is_none()) {
-        return None;
-    }
-    let Some(actual) = &output.statement else {
-        return Some(false);
+    let empty = StatementTruth {
+        institution_name: None,
+        account_name: None,
+        account_mask_last4: None,
+        currency_code: None,
+        period_start: None,
+        period_end: None,
+        opening_balance: None,
+        closing_balance: None,
+        total_credits: None,
+        total_debits: None,
     };
+    let actual = output.statement.as_ref().unwrap_or(&empty);
     let pairs = [
         (&expected.opening_balance, &actual.opening_balance),
         (&expected.closing_balance, &actual.closing_balance),
         (&expected.total_credits, &actual.total_credits),
         (&expected.total_debits, &actual.total_debits),
     ];
-    Some(pairs.iter().all(|(expected, actual)| {
-        expected
-            .as_ref()
-            .is_none_or(|expected| decimal_option_exact(Some(expected), actual.as_deref()))
-    }))
+    Some(
+        pairs
+            .iter()
+            .all(|(expected, actual)| decimal_option_exact(expected.as_ref(), actual.as_deref())),
+    )
+}
+
+fn output_totals_reconcile(output: &BenchmarkOutput) -> Option<bool> {
+    let statement = output.statement.as_ref()?;
+    let raw_fields = [
+        &statement.opening_balance,
+        &statement.closing_balance,
+        &statement.total_credits,
+        &statement.total_debits,
+    ];
+    if raw_fields.iter().all(|field| field.is_none()) {
+        return None;
+    }
+    if raw_fields.iter().any(|field| field.is_none()) {
+        return Some(false);
+    }
+    let parse_field = |field: &Option<String>| field.as_deref().and_then(|raw| parse_exact_decimal(raw).ok());
+    let (Some(opening), Some(closing), Some(total_credits), Some(total_debits)) = (
+        parse_field(&statement.opening_balance),
+        parse_field(&statement.closing_balance),
+        parse_field(&statement.total_credits),
+        parse_field(&statement.total_debits),
+    ) else {
+        return Some(false);
+    };
+    let Some(amounts) = output
+        .rows
+        .iter()
+        .map(|row| {
+            row.signed_amount
+                .as_deref()
+                .and_then(|raw| parse_exact_decimal(raw).ok())
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Some(false);
+    };
+
+    let net = amounts.iter().fold(Decimal::from(0_i64), |sum, amount| sum + amount);
+    let zero = Decimal::from(0_i64);
+    let credits = amounts
+        .iter()
+        .filter(|amount| **amount > zero)
+        .fold(Decimal::from(0_i64), |sum, amount| sum + amount);
+    let debits = amounts
+        .iter()
+        .filter(|amount| **amount < zero)
+        .fold(Decimal::from(0_i64), |sum, amount| sum - amount);
+    Some(opening + net == closing && total_credits == credits && total_debits == debits)
+}
+
+fn fabricated_optional_field_count(
+    truth: &BenchmarkFixture,
+    output: &BenchmarkOutput,
+    rows: &[(&TruthTransactionRow, &OutputTransactionRow)],
+) -> usize {
+    let row_fabrications = rows
+        .iter()
+        .map(|(truth_row, output_row)| {
+            usize::from(truth_row.reference.is_none() && output_row.reference.is_some())
+                + usize::from(truth_row.running_balance.is_none() && output_row.running_balance.is_some())
+        })
+        .sum::<usize>();
+
+    let Some(expected) = &truth.statement else {
+        return row_fabrications;
+    };
+    let Some(actual) = &output.statement else {
+        return row_fabrications;
+    };
+    let header_pairs = [
+        (&expected.institution_name, &actual.institution_name),
+        (&expected.account_name, &actual.account_name),
+        (&expected.account_mask_last4, &actual.account_mask_last4),
+        (&expected.currency_code, &actual.currency_code),
+        (&expected.period_start, &actual.period_start),
+        (&expected.period_end, &actual.period_end),
+        (&expected.opening_balance, &actual.opening_balance),
+        (&expected.closing_balance, &actual.closing_balance),
+        (&expected.total_credits, &actual.total_credits),
+        (&expected.total_debits, &actual.total_debits),
+    ];
+    row_fabrications
+        + header_pairs
+            .iter()
+            .filter(|(expected, actual)| expected.is_none() && actual.is_some())
+            .count()
 }
 
 fn decimal_option_exact(expected: Option<&String>, actual: Option<&str>) -> bool {
