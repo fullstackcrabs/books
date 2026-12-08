@@ -199,6 +199,34 @@ fn part_body(part: &Part) -> Value {
     }
 }
 
+fn capability_hints(model_id: &str) -> Vec<AiCapability> {
+    let mut hints = vec![AiCapability::Text];
+    if supports_vision(model_id) {
+        hints.push(AiCapability::Vision);
+    }
+    hints
+}
+
+fn supports_vision(model_id: &str) -> bool {
+    // Anthropic documents image input across Claude 3 and newer families; Claude 1.x/2.x are text-only.
+    // Modern IDs put the family before the generation (`claude-sonnet-4-5`, `claude-haiku-5-5`),
+    // while legacy 3.x IDs put the generation first (`claude-3-5-sonnet`).
+    let id = model_id.to_ascii_lowercase();
+    id.starts_with("claude-3-")
+        || [
+            "claude-opus-4",
+            "claude-sonnet-4",
+            "claude-haiku-4",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-haiku-5",
+            "claude-fable-5",
+            "claude-mythos-5",
+        ]
+        .iter()
+        .any(|prefix| id.starts_with(prefix))
+}
+
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
     let response = send(
         target,
@@ -215,10 +243,11 @@ pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderMode
     Ok(models
         .iter()
         .filter_map(|model| {
+            let id = model["id"].as_str()?.to_string();
             Some(ProviderModel {
-                id: model["id"].as_str()?.to_string(),
+                capability_hints: capability_hints(&id),
+                id,
                 display_name: model["display_name"].as_str().map(str::to_string),
-                capability_hints: vec![AiCapability::Text],
             })
         })
         .collect())

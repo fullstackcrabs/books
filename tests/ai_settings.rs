@@ -260,6 +260,60 @@ async fn subq_and_systemone_connection_endpoints_validate_and_normalize_base_url
 }
 
 #[laravel::test]
+async fn anthropic_connection_test_lists_conservative_text_and_vision_hints(app: Application) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@anthropic-discovery.test").await?;
+    create_workspace(&app, &owner, "anthropic-discovery").await;
+
+    let resp = app
+        .post("/w/anthropic-discovery/ai/connections")
+        .acting_as(&owner)
+        .json(json!({ "kind": "anthropic", "label": "Anthropic", "api_key": FAKE_KEY }))
+        .await;
+    resp.assert_status(201);
+    let connection_id = resp.json()["connection_id"].as_str().unwrap().to_string();
+    let _http = client::fake()
+        .with(
+            "api.anthropic.com/v1/models*",
+            json!({ "data": [
+                { "id": "claude-fable-5-2", "display_name": "Claude Fable 5.2" },
+                { "id": "claude-mythos-5", "display_name": "Claude Mythos 5" },
+                { "id": "claude-mythos-5-2", "display_name": "Claude Mythos 5.2" },
+                { "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" },
+                { "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5" },
+                { "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" },
+                { "id": "claude-sonnet-4-5", "display_name": "Claude Sonnet 4.5" },
+                { "id": "claude-opus-4-1", "display_name": "Claude Opus 4.1" },
+                { "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5" },
+                { "id": "claude-3-7-sonnet-20250224", "display_name": "Claude Sonnet 3.7" },
+                { "id": "claude-3-5-haiku-20241022", "display_name": "Claude Haiku 3.5" },
+                { "id": "claude-3-opus-20240229", "display_name": "Claude Opus 3" },
+                { "id": "claude-2.1", "display_name": "Claude 2.1" },
+                { "id": "claude-instant-1.2", "display_name": "Claude Instant 1.2" },
+                { "id": "unknown-future-model", "display_name": "Unknown Future" }
+            ] }),
+        )
+        .prevent_stray_requests();
+
+    let resp = app
+        .post(format!("/w/anthropic-discovery/ai/connections/{connection_id}/test"))
+        .acting_as(&owner)
+        .await;
+    resp.assert_status(200);
+    let body = resp.json();
+    assert_eq!(body["ok"], true, "{body}");
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 15);
+    let vision = json!(["text", "vision"]);
+    for model in models.iter().take(12) {
+        assert_eq!(model["capability_hints"], vision, "model {}", model["id"]);
+    }
+    for model in models.iter().skip(12) {
+        assert_eq!(model["capability_hints"], json!(["text"]), "model {}", model["id"]);
+    }
+    Ok(())
+}
+
+#[laravel::test]
 async fn subq_and_systemone_connection_tests_list_models_with_capability_hints(
     app: Application,
 ) -> laravel::Result<()> {
