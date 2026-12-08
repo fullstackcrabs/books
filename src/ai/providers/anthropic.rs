@@ -83,15 +83,45 @@ fn validate(request: &AiRequest) -> Result<(), AiError> {
 }
 
 fn is_claude_5_or_newer(model_id: &str) -> bool {
-    ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"]
-        .iter()
-        .any(|prefix| model_id.starts_with(prefix))
+    [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5",
+        "claude-fable-5",
+        "claude-mythos-5",
+    ]
+    .iter()
+    .any(|prefix| model_id.starts_with(prefix))
+}
+
+fn fable_or_mythos_rejects_forced_tool(model_id: &str) -> bool {
+    for family in ["claude-fable-5", "claude-mythos-5"] {
+        if model_id == family {
+            return false;
+        }
+        let Some(rest) = model_id.strip_prefix(family).and_then(|rest| rest.strip_prefix('-')) else {
+            continue;
+        };
+        return rest
+            .split('-')
+            .next()
+            .and_then(|minor| minor.parse::<u32>().ok())
+            .map(|minor| minor >= 1)
+            .unwrap_or(true);
+    }
+    false
 }
 
 fn supports_forced_tool_choice(model_id: &str) -> bool {
-    !["claude-opus-5", "claude-sonnet-5"]
+    if ["claude-opus-5", "claude-sonnet-5"]
         .iter()
         .any(|prefix| model_id.starts_with(prefix))
+    {
+        return false;
+    }
+    // Anthropic documents forced-tool rejection for Fable/Mythos 5.1 and 5.2, while base 5.0
+    // accepts it. Use the universally supported auto shape for later/unknown 5.x family variants.
+    !fable_or_mythos_rejects_forced_tool(model_id)
 }
 
 pub(crate) fn messages_body(model_id: &str, request: &AiRequest) -> Value {
