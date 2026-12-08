@@ -104,7 +104,12 @@ async fn owner_sets_up_connections_models_defaults_and_budget_without_seeing_key
     assert_eq!(body["connections"][0]["status"], "untested");
     let connection_id = body["connection_id"].as_str().unwrap().to_string();
 
-    for base_url in [None, Some("http://169.254.169.254/v1")] {
+    for base_url in [
+        None,
+        Some("http://169.254.169.254/v1"),
+        Some("https://openrouter.example.test/api/v1?key=1"),
+        Some("https://openrouter.example.test/api/v1#fragment"),
+    ] {
         app.post("/w/ai-settings/ai/connections")
             .acting_as(&owner)
             .json(json!({ "kind": "openai_compatible", "label": "Free", "base_url": base_url, "api_key": FAKE_KEY }))
@@ -161,6 +166,192 @@ async fn owner_sets_up_connections_models_defaults_and_budget_without_seeing_key
     resp.assert_status(200);
     assert_eq!(resp.json()["connections"], json!([]));
     assert_eq!(resp.json()["models"], json!([]));
+    Ok(())
+}
+
+#[laravel::test]
+async fn subq_and_systemone_connection_endpoints_validate_and_normalize_base_urls(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@ai-providers.test").await?;
+    create_workspace(&app, &owner, "ai-providers").await;
+
+    let resp = app
+        .post("/w/ai-providers/ai/connections")
+        .acting_as(&owner)
+        .json(json!({
+            "kind": "subq",
+            "label": "SubQ",
+            "base_url": "https://attacker.example.test/v1",
+            "api_key": FAKE_KEY,
+        }))
+        .await;
+    resp.assert_status(201);
+    let body = resp.json();
+    assert!(!body.to_string().contains(FAKE_KEY));
+    assert_eq!(body["connections"][0]["kind"], "subq");
+    assert_eq!(body["connections"][0]["base_url"], Value::Null);
+
+    for base_url in [
+        None,
+        Some(""),
+        Some("http://systemone.example.test"),
+        Some("https://system one.example.test"),
+        Some("https://systemone.example.test/v1/v1"),
+        Some("https://systemone.example.test/v1?next=/systemone"),
+        Some("https://systemone.example.test/v1#fragment"),
+        Some("https://169.254.169.254"),
+    ] {
+        app.post("/w/ai-providers/ai/connections")
+            .acting_as(&owner)
+            .json(json!({
+                "kind": "systemone_compatible",
+                "label": "System One",
+                "base_url": base_url,
+                "api_key": FAKE_KEY,
+            }))
+            .await
+            .assert_status(422);
+    }
+
+    let resp = app
+        .post("/w/ai-providers/ai/connections")
+        .acting_as(&owner)
+        .json(json!({
+            "kind": "systemone_compatible",
+            "label": "System One",
+            "base_url": "https://systemone.example.test/",
+            "api_key": FAKE_KEY,
+        }))
+        .await;
+    resp.assert_status(201);
+    let body = resp.json();
+    assert!(!body.to_string().contains(FAKE_KEY));
+    let connection_id = body["connection_id"].as_str().unwrap().to_string();
+    let systemone = body["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|connection| connection["id"] == connection_id)
+        .unwrap();
+    assert_eq!(systemone["base_url"], "https://systemone.example.test");
+
+    let resp = app
+        .patch(format!("/w/ai-providers/ai/connections/{connection_id}"))
+        .acting_as(&owner)
+        .json(json!({ "base_url": "https://systemone.example.test/v1/" }))
+        .await;
+    resp.assert_status(200);
+    let body = resp.json();
+    let connection = body["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|connection| connection["id"] == connection_id)
+        .unwrap();
+    assert_eq!(connection["base_url"], "https://systemone.example.test");
+
+    app.patch(format!("/w/ai-providers/ai/connections/{connection_id}"))
+        .acting_as(&owner)
+        .json(json!({ "base_url": "http://systemone.example.test" }))
+        .await
+        .assert_status(422);
+    Ok(())
+}
+
+#[laravel::test]
+async fn subq_and_systemone_connection_tests_list_models_with_capability_hints(
+    app: Application,
+) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@ai-discovery.test").await?;
+    create_workspace(&app, &owner, "ai-discovery").await;
+
+    let resp = app
+        .post("/w/ai-discovery/ai/connections")
+        .acting_as(&owner)
+        .json(json!({ "kind": "subq", "label": "SubQ", "api_key": FAKE_KEY }))
+        .await;
+    resp.assert_status(201);
+    let subq_id = resp.json()["connection_id"].as_str().unwrap().to_string();
+    let _http = client::fake()
+        .with(
+            "api.subq.ai/v1/models",
+            json!({ "data": [
+                { "id": "subq-savant-1.4", "name": "Savant" },
+                { "id": "subq-snap-1.3", "name": "Snap" },
+                { "id": "other-model", "name": "Other" }
+            ] }),
+        )
+        .prevent_stray_requests();
+    let resp = app
+        .post(format!("/w/ai-discovery/ai/connections/{subq_id}/test"))
+        .acting_as(&owner)
+        .await;
+    resp.assert_status(200);
+    let body = resp.json();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models[0]["capability_hints"], json!(["text", "vision"]));
+    assert_eq!(models[1]["capability_hints"], json!(["decision", "vision"]));
+    assert_eq!(models[2]["capability_hints"], json!([]));
+
+    let _http = client::fake()
+        .with(
+            "api.subq.ai/v1/models",
+            client::response().status(401).json(json!({ "error": FAKE_KEY })),
+        )
+        .prevent_stray_requests();
+    let resp = app
+        .post(format!("/w/ai-discovery/ai/connections/{subq_id}/test"))
+        .acting_as(&owner)
+        .await;
+    resp.assert_status(200);
+    assert!(!resp.json().to_string().contains(FAKE_KEY));
+    assert_eq!(resp.json()["ok"], false);
+    assert_eq!(resp.json()["error"], "auth");
+    assert_eq!(resp.json()["status"], "invalid");
+
+    let resp = app
+        .post("/w/ai-discovery/ai/connections")
+        .acting_as(&owner)
+        .json(json!({
+            "kind": "systemone_compatible",
+            "label": "System One",
+            "base_url": "https://systemone.example.test",
+            "api_key": FAKE_KEY,
+        }))
+        .await;
+    resp.assert_status(201);
+    let systemone_id = resp.json()["connection_id"].as_str().unwrap().to_string();
+    let _http = client::fake()
+        .with(
+            "systemone.example.test/v1/models",
+            json!({ "models": [{ "name": "snap-compatible", "description": "Decision model" }] }),
+        )
+        .prevent_stray_requests();
+    let resp = app
+        .post(format!("/w/ai-discovery/ai/connections/{systemone_id}/test"))
+        .acting_as(&owner)
+        .await;
+    resp.assert_status(200);
+    assert_eq!(resp.json()["ok"], true);
+    assert_eq!(resp.json()["models"][0]["id"], "snap-compatible");
+    assert_eq!(resp.json()["models"][0]["capability_hints"], json!(["decision"]));
+
+    let _http = client::fake()
+        .with(
+            "systemone.example.test/v1/models",
+            client::response().status(401).json(json!({ "error": FAKE_KEY })),
+        )
+        .prevent_stray_requests();
+    let resp = app
+        .post(format!("/w/ai-discovery/ai/connections/{systemone_id}/test"))
+        .acting_as(&owner)
+        .await;
+    resp.assert_status(200);
+    assert!(!resp.json().to_string().contains(FAKE_KEY));
+    assert_eq!(resp.json()["ok"], false);
+    assert_eq!(resp.json()["error"], "auth");
+    assert_eq!(resp.json()["status"], "invalid");
     Ok(())
 }
 
@@ -337,6 +528,80 @@ async fn budget_refusal_keeps_badges_and_disabled_models_leave_chains(app: Appli
         .json(json!({ "model_ids": [fallback] }))
         .await
         .assert_status(200);
+    Ok(())
+}
+
+#[laravel::test]
+async fn updating_a_systemone_base_url_resets_status_and_model_verification(app: Application) -> laravel::Result<()> {
+    let owner = make_user("Owner", "owner@ai-systemone-update.test").await?;
+    let ws_id = create_workspace(&app, &owner, "ai-systemone-update").await;
+    let resp = app
+        .post("/w/ai-systemone-update/ai/connections")
+        .acting_as(&owner)
+        .json(json!({
+            "kind": "systemone_compatible",
+            "label": "System One",
+            "base_url": "https://systemone.example.test/gateway",
+            "api_key": FAKE_KEY,
+        }))
+        .await;
+    resp.assert_status(201);
+    let body = resp.json();
+    let connection_id = body["connection_id"].as_str().unwrap().to_string();
+    let connection_uuid: Uuid = connection_id.parse().unwrap();
+    assert_eq!(
+        body["connections"][0]["base_url"],
+        "https://systemone.example.test/gateway"
+    );
+
+    let resp = app
+        .post("/w/ai-systemone-update/ai/models")
+        .acting_as(&owner)
+        .json(json!({
+            "connection_id": connection_id,
+            "model_id": "snap-compatible",
+            "capabilities": ["decision"],
+        }))
+        .await;
+    resp.assert_status(201);
+    let model_id = resp.json()["model_id"].as_str().unwrap().to_string();
+    let model_uuid: Uuid = model_id.parse().unwrap();
+    with_admin_context(async move || {
+        db::query!("UPDATE ai_connections SET status = 'ok' WHERE workspace_id = {ws_id} AND id = {connection_uuid}")
+            .update()
+            .await?;
+        db::query!(
+            "UPDATE ai_models SET verified_capabilities = '[\"decision\"]'::jsonb
+             WHERE workspace_id = {ws_id} AND id = {model_uuid}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let resp = app
+        .patch(format!("/w/ai-systemone-update/ai/connections/{connection_id}"))
+        .acting_as(&owner)
+        .json(json!({ "base_url": "https://systemone.example.test/other/v1/" }))
+        .await;
+    resp.assert_status(200);
+    let body = resp.json();
+    let connection = body["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|connection| connection["id"] == connection_id)
+        .unwrap();
+    assert_eq!(connection["base_url"], "https://systemone.example.test/other");
+    assert_eq!(connection["status"], "untested");
+    let model = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["id"] == model_id)
+        .unwrap();
+    assert_eq!(model["verified_capabilities"], json!([]));
     Ok(())
 }
 

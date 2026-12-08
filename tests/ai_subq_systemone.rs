@@ -1,5 +1,6 @@
+use app::ai::providers::{self, ProviderTarget};
 use app::ai::{Ai, AiError, AiRequest, AiTask, AiTool, AiToolCall, DecisionRequest};
-use app::models::{AiCapability, User, encrypt_api_key, mask_api_key};
+use app::models::{AiCapability, AiProviderKind, User, encrypt_api_key, mask_api_key};
 use app::tenancy::with_admin_context;
 use laravel::db;
 use laravel::foundation::Application;
@@ -290,7 +291,7 @@ async fn subq_snap_images_use_the_documented_inline_json_extension(app: Applicat
                 ],
             ),
         )
-        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+        .referenced_image("<photo>", "image/png", vec![0x89, b'P', b'N', b'G']);
     let outcome = Ai::for_workspace(ws_id, None)
         .decide(DECIDE_TASK, &request)
         .await?
@@ -310,7 +311,7 @@ async fn subq_snap_images_use_the_documented_inline_json_extension(app: Applicat
 #[laravel::test]
 async fn systemone_images_use_multipart_assets_on_the_guarded_transport(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "ai-systemone-image").await?;
-    let conn = connection(ws_id, "systemone_compatible", Some("https://systemone.example.test/v1")).await?;
+    let conn = connection(ws_id, "systemone_compatible", Some("https://systemone.example.test")).await?;
     let snap = model(ws_id, conn, "snap-compatible", json!(["decision", "vision"])).await?;
     set_default(ws_id, "decision", &[snap]).await?;
 
@@ -436,7 +437,7 @@ async fn native_snap_decision_verification_uses_typed_questions_and_marks_the_mo
 async fn subq_and_systemone_database_constraints_are_migration_tested(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "ai-subq-constraints").await?;
     connection(ws_id, "subq", None).await?;
-    connection(ws_id, "systemone_compatible", Some("https://systemone.example.test/v1")).await?;
+    connection(ws_id, "systemone_compatible", Some("https://systemone.example.test")).await?;
 
     let missing_base = str::uuid();
     let encrypted = encrypt_api_key(FAKE_KEY)?;
@@ -483,6 +484,27 @@ async fn invalid_decision_questions_fail_before_any_network_call(app: Applicatio
     let http = client::fake().prevent_stray_requests();
     let result = Ai::for_workspace(ws_id, None).decide(DECIDE_TASK, &request).await?;
     assert_eq!(result.unwrap_err(), AiError::Unsupported);
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn subq_snap_box_questions_are_unsupported_before_transport(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "ai-subq-box-question").await?;
+    let conn = connection(ws_id, "subq", None).await?;
+    let snap = model(ws_id, conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    set_default(ws_id, "decision", &[snap]).await?;
+
+    let request = DecisionRequest::new("Locate the total in the bill image.")
+        .question("region", Question::box_("the total amount"))
+        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+    let http = client::fake().prevent_stray_requests();
+    let result = Ai::for_workspace(ws_id, None).decide(DECIDE_TASK, &request).await?;
+    assert_eq!(
+        result.unwrap_err(),
+        AiError::Unsupported,
+        "live SubQ accepts typed image decisions but rejects box questions"
+    );
     http.assert_sent_count(0);
     Ok(())
 }
@@ -588,6 +610,164 @@ async fn savant_is_not_used_as_a_snap_decision_model(app: Application) -> larave
     Ok(())
 }
 
+#[laravel::test]
+async fn systemone_service_prefixes_build_versioned_decision_and_model_endpoints(
+    _app: Application,
+) -> laravel::Result<()> {
+    for (base_url, versioned) in [
+        ("https://systemone.example.test", "https://systemone.example.test/v1"),
+        (
+            "https://systemone.example.test/gateway",
+            "https://systemone.example.test/gateway/v1",
+        ),
+    ] {
+        let target = ProviderTarget {
+            kind: AiProviderKind::SystemOneCompatible,
+            base_url,
+            api_key: FAKE_KEY,
+            model_id: "snap-compatible",
+            supports_json_schema: true,
+        };
+        let pattern_prefix = base_url.trim_start_matches("https://");
+        let decision_pattern = format!("{pattern_prefix}/v1/systemone");
+        let models_pattern = format!("{pattern_prefix}/v1/models");
+        let http = client::fake()
+            .with(&decision_pattern, decision_reply())
+            .with(
+                &models_pattern,
+                json!({ "models": [{ "name": "snap-compatible", "description": "Decision model" }] }),
+            )
+            .prevent_stray_requests();
+
+        let decision = providers::decide(&target, &decision_request()).await?;
+        assert_eq!(decision.response.answers.len(), 1);
+        let models = providers::list_models(&target).await?;
+        assert_eq!(models[0].id, "snap-compatible");
+        assert_eq!(models[0].capability_hints, vec![AiCapability::Decision]);
+        http.assert_sent(|request: &Request| request.url() == format!("{versioned}/systemone"));
+        http.assert_sent(|request: &Request| request.url() == format!("{versioned}/models"));
+        http.assert_sent_count(2);
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn systemone_auth_failure_falls_back_to_subq_snap_with_images(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "ai-mixed-provider-fallback").await?;
+    let systemone_conn = connection(ws_id, "systemone_compatible", Some("https://systemone.example.test")).await?;
+    let systemone = model(ws_id, systemone_conn, "snap-compatible", json!(["decision", "vision"])).await?;
+    let subq_conn = connection(ws_id, "subq", None).await?;
+    let snap = model(ws_id, subq_conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    set_default(ws_id, "decision", &[systemone, snap]).await?;
+
+    let http = client::fake()
+        .with(
+            "systemone.example.test/v1/systemone",
+            client::response().status(401).json(json!({ "error": FAKE_KEY })),
+        )
+        .with("api.subq.ai/v1/systemone", decision_reply())
+        .prevent_stray_requests();
+    let request = DecisionRequest::new("Inspect <photo>, a synthetic bank statement row image.")
+        .question(
+            "category",
+            Question::choice(
+                "Classify this business transaction",
+                [
+                    ("utilities", None),
+                    ("transport", None),
+                    ("payroll", None),
+                    ("rent", None),
+                ],
+            ),
+        )
+        .referenced_image("<photo>", "image/png", vec![0x89, b'P', b'N', b'G']);
+    let outcome = Ai::for_workspace(ws_id, None)
+        .decide(DECIDE_TASK, &request)
+        .await?
+        .expect("mixed-provider decision");
+    assert_eq!(outcome.value.choice("category").unwrap().choice, "utilities");
+    assert_eq!(outcome.model_label, "subq · subq-snap-1.3");
+    http.assert_sent(|request: &Request| {
+        request.url() == "https://systemone.example.test/v1/systemone"
+            && request
+                .header("content-type")
+                .unwrap_or_default()
+                .starts_with("multipart/form-data")
+    });
+    http.assert_sent(|request: &Request| {
+        request.url() == "https://api.subq.ai/v1/systemone" && request.data()["images"][0]["mediaType"] == "image/png"
+    });
+    http.assert_sent_count(2);
+
+    #[derive(db::FromRow)]
+    struct Row {
+        status: String,
+        error_class: Option<String>,
+        connection_id: Option<Uuid>,
+    }
+    let rows: Vec<Row> = with_admin_context(async move || {
+        db::query!("SELECT status, error_class, connection_id FROM ai_invocations WHERE workspace_id = {ws_id}")
+            .select_as()
+            .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.status == "error"
+        && row.error_class.as_deref() == Some("auth")
+        && row.connection_id == Some(systemone_conn)));
+    assert!(
+        rows.iter()
+            .any(|row| row.status == "ok" && row.connection_id == Some(subq_conn))
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn subq_non_decision_model_falls_back_to_systemone_path_prefix(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "ai-mixed-path-prefix").await?;
+    let subq_conn = connection(ws_id, "subq", None).await?;
+    let savant = model(ws_id, subq_conn, "subq-savant-1.4", json!(["decision"])).await?;
+    let systemone_conn = connection(
+        ws_id,
+        "systemone_compatible",
+        Some("https://systemone.example.test/gateway"),
+    )
+    .await?;
+    let systemone = model(ws_id, systemone_conn, "snap-compatible", json!(["decision"])).await?;
+    set_default(ws_id, "decision", &[savant, systemone]).await?;
+
+    let http = client::fake()
+        .with("systemone.example.test/gateway/v1/systemone", decision_reply())
+        .prevent_stray_requests();
+    let outcome = Ai::for_workspace(ws_id, None)
+        .decide(DECIDE_TASK, &decision_request())
+        .await?
+        .expect("path-prefixed decision");
+    assert_eq!(outcome.value.choice("category").unwrap().choice, "utilities");
+    assert_eq!(outcome.model_label, "systemone_compatible · snap-compatible");
+    http.assert_sent(|request: &Request| request.url() == "https://systemone.example.test/gateway/v1/systemone");
+    http.assert_sent_count(1);
+
+    #[derive(db::FromRow)]
+    struct Row {
+        status: String,
+        error_class: Option<String>,
+    }
+    let rows: Vec<Row> = with_admin_context(async move || {
+        db::query!("SELECT status, error_class FROM ai_invocations WHERE workspace_id = {ws_id}")
+            .select_as()
+            .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row.status == "error" && row.error_class.as_deref() == Some("unsupported"))
+    );
+    assert!(rows.iter().any(|row| row.status == "ok"));
+    Ok(())
+}
+
 fn typed_reply(question: &str, answer: Value) -> Value {
     json!({
         "model": "subq-snap-1.3",
@@ -598,9 +778,9 @@ fn typed_reply(question: &str, answer: Value) -> Value {
 
 #[laravel::test]
 async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> laravel::Result<()> {
-    let ws_id = workspace(&app, "ai-subq-answer-contract").await?;
-    let conn = connection(ws_id, "subq", None).await?;
-    let snap = model(ws_id, conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    let ws_id = workspace(&app, "ai-systemone-answer-contract").await?;
+    let conn = connection(ws_id, "systemone_compatible", Some("https://systemone.example.test")).await?;
+    let snap = model(ws_id, conn, "snap-compatible", json!(["decision", "vision"])).await?;
     set_default(ws_id, "decision", &[snap]).await?;
 
     let invalid_choice_label = typed_reply(
@@ -667,7 +847,7 @@ async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> 
         .push(valid_score)
         .push(valid_box);
     let http = client::fake()
-        .with("api.subq.ai/v1/systemone", responses)
+        .with("systemone.example.test/v1/systemone", responses)
         .prevent_stray_requests();
 
     let ai = || Ai::for_workspace(ws_id, None);
@@ -697,9 +877,9 @@ async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> 
         AiError::SchemaInvalid,
         "scores outside the rubric index bounds must be rejected"
     );
-    let box_request = DecisionRequest::new("Locate the total in the bill image.")
+    let box_request = DecisionRequest::new("Locate the total in the bill image <photo>.")
         .question("region", Question::box_("the total amount"))
-        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+        .referenced_image("<photo>", "image/png", vec![0x89, b'P', b'N', b'G']);
     assert_eq!(
         ai().decide(DECIDE_TASK, &box_request).await?.unwrap_err(),
         AiError::SchemaInvalid,

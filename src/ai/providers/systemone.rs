@@ -7,6 +7,7 @@ use super::{ProviderDecisionReply, ProviderModel, ProviderTarget, endpoint, json
 use crate::ai::decision::{DecisionImage, DecisionRequest};
 use crate::ai::errors::AiError;
 use crate::ai::request::Part;
+use crate::http::outbound::validate_outbound_url;
 use crate::models::AiCapability;
 use laravel::http::client;
 
@@ -20,6 +21,59 @@ pub enum ImageTransport {
     InlineJson,
     /// The generic System One wire contract: multipart `assets` and `asset-N` parts.
     MultipartAssets,
+}
+
+pub(crate) fn validate_base_url(raw: &str, allow_local_dev: bool) -> Result<String, String> {
+    let url = raw.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Err("Base URL is required for a compatible provider.".to_string());
+    }
+    validate_outbound_url(url, allow_local_dev).map_err(|err| format!("Base URL is not allowed: {err}"))?;
+    canonical_base_url(url)
+}
+
+fn canonical_base_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim().trim_end_matches('/');
+    if url.is_empty() {
+        return Err("Base URL is required for a compatible provider.".to_string());
+    }
+    if url.chars().any(char::is_whitespace) || url.contains('?') || url.contains('#') {
+        return Err("Base URL must be a clean HTTPS service root without whitespace, query, or fragment.".to_string());
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("Base URL must include scheme (https://).".to_string());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("Base URL must use https://.".to_string());
+    }
+    let path = rest.find('/').map(|index| &rest[index..]).unwrap_or_default();
+    if !path.is_empty()
+        && path
+            .strip_prefix('/')
+            .unwrap_or_default()
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err("Base URL path must not contain empty, `.`, or `..` segments.".to_string());
+    }
+
+    let canonical = url.strip_suffix("/v1").unwrap_or(url).to_string();
+    if canonical.ends_with("/v1") {
+        return Err("Base URL must not duplicate the terminal `/v1` segment.".to_string());
+    }
+    Ok(canonical)
+}
+
+fn systemone_endpoint(target: &ProviderTarget<'_>, path: &str) -> Result<String, AiError> {
+    if target.kind != crate::models::AiProviderKind::SystemOneCompatible {
+        return Ok(endpoint(target, path));
+    }
+    let base = canonical_base_url(target.base_url).map_err(AiError::BlockedUrl)?;
+    Ok(format!(
+        "{}/v1/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    ))
 }
 
 pub async fn decide(target: &ProviderTarget<'_>, request: &DecisionRequest) -> Result<ProviderDecisionReply, AiError> {
@@ -38,7 +92,8 @@ async fn decide_with_transport(
     request: &DecisionRequest,
     transport: ImageTransport,
 ) -> Result<ProviderDecisionReply, AiError> {
-    validate(request, transport)?;
+    validate(target, request, transport)?;
+    let endpoint = systemone_endpoint(target, "systemone")?;
     let mut body = SystemOneRequest {
         state: request.state.clone(),
         model: Some(target.model_id.to_string()),
@@ -66,14 +121,14 @@ async fn decide_with_transport(
                 );
             }
             let body = serde_json::to_value(&body).map_err(|_| AiError::SchemaInvalid)?;
-            client::post(endpoint(target, "systemone"))
+            client::post(endpoint.clone())
                 .token(target.api_key)
                 .accept_json()
                 .json(body)
         }
         ImageTransport::MultipartAssets if request.images.is_empty() => {
             let body = serde_json::to_value(&body).map_err(|_| AiError::SchemaInvalid)?;
-            client::post(endpoint(target, "systemone"))
+            client::post(endpoint.clone())
                 .token(target.api_key)
                 .accept_json()
                 .json(body)
@@ -98,7 +153,7 @@ async fn decide_with_transport(
             body.extra.insert("assets".to_string(), assets);
             let json = serde_json::to_vec(&body).map_err(|_| AiError::SchemaInvalid)?;
             let (content_type, bytes) = multipart_body(&json, &request.images);
-            client::post(endpoint(target, "systemone"))
+            client::post(endpoint.clone())
                 .token(target.api_key)
                 .accept_json()
                 .body(bytes, content_type)
@@ -250,16 +305,25 @@ fn json_falsy(value: &Value) -> bool {
     }
 }
 
-fn validate(request: &DecisionRequest, transport: ImageTransport) -> Result<(), AiError> {
+fn is_box_question(question: &Question) -> bool {
+    match question {
+        Question::Box { .. } => true,
+        Question::Raw(map) => map.get("type").and_then(Value::as_str) == Some("box"),
+        _ => false,
+    }
+}
+
+fn validate(target: &ProviderTarget<'_>, request: &DecisionRequest, transport: ImageTransport) -> Result<(), AiError> {
     if request.questions.is_empty() || request.questions.len() > 256 {
         return Err(AiError::Unsupported);
     }
-    if request
-        .questions
-        .iter()
-        .any(|(_, question)| matches!(question, Question::Box { .. }))
-        && request.images.is_empty()
-    {
+    let has_box_question = request.questions.iter().any(|(_, question)| is_box_question(question));
+    if has_box_question && request.images.is_empty() {
+        return Err(AiError::Unsupported);
+    }
+    // Live SubQ accepts typed image decisions, but its `/systemone` schema rejects box questions
+    // even though the generic typesafe wire includes them.
+    if target.kind == crate::models::AiProviderKind::SubQ && has_box_question {
         return Err(AiError::Unsupported);
     }
     let mut question_names = BTreeSet::new();
@@ -289,11 +353,10 @@ fn validate(request: &DecisionRequest, transport: ImageTransport) -> Result<(), 
 }
 
 pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderModel>, AiError> {
+    let endpoint = systemone_endpoint(target, "models")?;
     let response = send(
         target,
-        client::get(endpoint(target, "models"))
-            .token(target.api_key)
-            .accept_json(),
+        client::get(endpoint).token(target.api_key).accept_json(),
         std::time::Duration::from_secs(20),
     )
     .await?;
