@@ -306,6 +306,59 @@ async fn anthropic_forces_a_tool_call_with_the_schema(app: Application) -> larav
 }
 
 #[laravel::test]
+async fn anthropic_fable_and_mythos_request_shapes_match_their_model_generation(
+    app: Application,
+) -> laravel::Result<()> {
+    for (slug, model_id, expect_temperature, expect_forced_tool) in [
+        ("ai-fable50", "claude-fable-5", false, true),
+        ("ai-fable51", "claude-fable-5-1", false, false),
+        ("ai-fable52", "claude-fable-5-2", false, false),
+        ("ai-fable53", "claude-fable-5-3", false, false),
+        ("ai-mythos50", "claude-mythos-5", false, true),
+        ("ai-mythos51", "claude-mythos-5-1", false, false),
+        ("ai-mythos52", "claude-mythos-5-2", false, false),
+        ("ai-haiku55", "claude-haiku-5-5", false, true),
+        ("ai-haiku45-shape", "claude-haiku-4-5", true, true),
+    ] {
+        let ws_id = workspace(&app, slug).await?;
+        let conn = connection(ws_id, "anthropic", None, true).await?;
+        let text = model(ws_id, conn, model_id, json!(["text"])).await?;
+        set_default(ws_id, "text", &[text]).await?;
+
+        let http = client::fake()
+            .with(
+                "api.anthropic.com/v1/messages",
+                json!({
+                    "content": [{ "type": "tool_use", "name": "emit_result", "input": { "category": "Utilities" } }],
+                    "usage": { "input_tokens": 90, "output_tokens": 12 },
+                }),
+            )
+            .prevent_stray_requests();
+
+        let outcome = Ai::for_workspace(ws_id, None)
+            .json::<Suggestion>(CATEGORIZE, &suggestion_request())
+            .await?
+            .expect("suggestion");
+        assert_eq!(outcome.value.category, "Utilities");
+
+        http.assert_sent(|request: &Request| {
+            let body = request.data();
+            (body["temperature"].is_null() != expect_temperature)
+                && if expect_forced_tool {
+                    body["tool_choice"]["type"] == "tool" && body["tool_choice"]["name"] == "emit_result"
+                } else {
+                    body["tool_choice"].is_null()
+                        && body["system"]
+                            .as_str()
+                            .is_some_and(|system| system.contains("Return the result by calling the emit_result tool."))
+                }
+        });
+        http.assert_sent_count(1);
+    }
+    Ok(())
+}
+
+#[laravel::test]
 async fn gemini_sends_inline_images_and_a_response_schema(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "ai-gemini").await?;
     let conn = connection(ws_id, "gemini", None, true).await?;
