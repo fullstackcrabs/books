@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::accounting::bank_reference::{BankReferenceMatch, find_bank_reference_match, strong_bank_reference};
 use crate::accounting::{
     CreateJournalInput, JournalLineInput, JournalService, LedgerQueryFilter, LedgerReadContext, LedgerReadService,
     LedgerRowItem, PeriodCloseService, ReportService, TransactionKind,
@@ -90,22 +91,122 @@ pub struct BankImportValidationResult {
     pub invalid_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BankImportRowOutcome {
+    Created,
+    AlreadyImported,
+    Duplicate,
+    Conflict,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BankImportReferenceDetails {
+    pub code: &'static str,
+    pub message: String,
+    pub correction: &'static str,
+    pub existing_journal_id: Uuid,
+    pub existing_entry_number: String,
+    pub existing_status: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mismatched_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BankImportCommitRowResult {
     pub row: usize,
     pub success: bool,
+    pub outcome: BankImportRowOutcome,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub journal_status: Option<String>,
+    /// Whether this row mutated the ledger. Reused, conflicting, and failed rows are false.
+    pub mutated: bool,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duplicate: Option<BankImportReferenceDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<BankImportReferenceDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BankImportCommitResult {
+    /// Legacy compatibility count: rows whose outcome is successful, including
+    /// exact replays and semantic duplicates. Use `created` for new journals.
     pub imported: usize,
     pub failed: usize,
+    pub created: usize,
+    pub already_imported: usize,
+    pub duplicates: usize,
+    pub conflicts: usize,
     pub total: usize,
     pub results: Vec<BankImportCommitRowResult>,
+}
+
+#[derive(Debug)]
+struct BankImportRowSuccess {
+    journal_id: Uuid,
+    entry_number: String,
+    status: String,
+    outcome: BankImportRowOutcome,
+}
+
+#[derive(Debug)]
+enum BankImportRowFailure {
+    Error(String),
+    Conflict {
+        message: String,
+        existing: crate::accounting::bank_reference::BankReferenceExisting,
+        mismatched_fields: Vec<&'static str>,
+    },
+}
+
+impl From<String> for BankImportRowFailure {
+    fn from(message: String) -> Self {
+        Self::Error(message)
+    }
+}
+
+fn duplicate_details(existing: crate::accounting::bank_reference::BankReferenceExisting) -> BankImportReferenceDetails {
+    let message = format!(
+        "Already imported as {}. The row was not imported again because workspace, bank account, direction, amount, date, and strong reference all match.",
+        existing.entry_number
+    );
+    BankImportReferenceDetails {
+        code: "strong_reference_duplicate",
+        message,
+        correction: "Edit the existing journal to correct category, party, or dimensions; use the journal correction workflow for accounting changes.",
+        existing_journal_id: existing.journal_id,
+        existing_entry_number: existing.entry_number,
+        existing_status: existing.status,
+        mismatched_fields: Vec::new(),
+    }
+}
+
+fn conflict_details(
+    existing: crate::accounting::bank_reference::BankReferenceExisting,
+    mismatched_fields: Vec<&'static str>,
+) -> BankImportReferenceDetails {
+    let fields = mismatched_fields.join(", ");
+    let message = format!(
+        "Strong reference conflict with {}: mismatched {fields}. The row was not imported because duplicate resolution is not available yet.",
+        existing.entry_number
+    );
+    BankImportReferenceDetails {
+        code: "strong_reference_conflict",
+        message,
+        correction: "Review the existing journal and either correct it through the journal workflow or use a distinct bank reference for a legitimately different transaction.",
+        existing_journal_id: existing.journal_id,
+        existing_entry_number: existing.entry_number,
+        existing_status: existing.status,
+        mismatched_fields: mismatched_fields.iter().map(|field| (*field).to_string()).collect(),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1065,14 +1166,24 @@ impl LedgerTransferService {
             ));
         }
 
+        // Serialize bank-import commits in a workspace so concurrent strong-reference
+        // checks cannot both pass before either journal insert becomes visible.
+        let _: Option<Uuid> = db::query!("SELECT id FROM workspaces WHERE id = {ws_id} FOR UPDATE")
+            .scalar()
+            .await?;
+
         let mut results = Vec::with_capacity(req.rows.len());
         let mut imported = 0usize;
         let mut failed = 0usize;
+        let mut created_count = 0usize;
+        let mut already_imported_count = 0usize;
+        let mut duplicates_count = 0usize;
+        let mut conflicts_count = 0usize;
 
         for row in &req.rows {
             db::query!("SAVEPOINT ledger_bank_import_row").statement().await?;
 
-            let outcome: Result<String, String> = async {
+            let outcome: Result<BankImportRowSuccess, BankImportRowFailure> = async {
                 let entry_date = parse_import_date(&row.date, &req.date_format)?;
                 PeriodCloseService::assert_date_open(ws_id, entry_date)
                     .await
@@ -1080,7 +1191,7 @@ impl LedgerTransferService {
 
                 let raw_amount = parse_import_decimal(&row.amount)?;
                 if raw_amount.is_zero() {
-                    return Err("Amount must be non-zero".to_string());
+                    return Err(BankImportRowFailure::Error("Amount must be non-zero".to_string()));
                 }
                 let signed = if req.positive_is_inflow {
                     raw_amount
@@ -1093,13 +1204,15 @@ impl LedgerTransferService {
 
                 let description = row.description.trim();
                 if description.is_empty() {
-                    return Err("Description is required".to_string());
+                    return Err(BankImportRowFailure::Error("Description is required".to_string()));
                 }
 
                 let category_id = row.category_id.unwrap_or(req.default_category_id);
                 lookups.validate_postable_account(category_id, "Row category account")?;
                 if category_id == req.bank_account_id {
-                    return Err("Row category account cannot be the same as the bank account".to_string());
+                    return Err(BankImportRowFailure::Error(
+                        "Row category account cannot be the same as the bank account".to_string(),
+                    ));
                 }
 
                 let dept_id = lookups.resolve_department(row.department.as_deref())?;
@@ -1122,7 +1235,7 @@ impl LedgerTransferService {
                             JournalLineInput {
                                 account_id: category_id,
                                 debit: Decimal::from(0),
-                                credit: abs_amount,
+                                credit: abs_amount.clone(),
                                 description: Some(description.to_string()),
                                 party_id,
                                 tax_code_id: None,
@@ -1146,7 +1259,7 @@ impl LedgerTransferService {
                             JournalLineInput {
                                 account_id: req.bank_account_id,
                                 debit: Decimal::from(0),
-                                credit: abs_amount,
+                                credit: abs_amount.clone(),
                                 description: Some(description.to_string()),
                                 party_id,
                                 tax_code_id: None,
@@ -1179,28 +1292,71 @@ impl LedgerTransferService {
                     ),
                 );
 
-                let created = JournalService::create_journal(
-                    ws_id,
-                    functional_currency,
-                    actor_user_id,
-                    CreateJournalInput {
-                        entry_date,
-                        transaction_type: tx_type,
-                        description: description.to_string(),
-                        reference: trimmed_ref,
-                        party_id,
-                        currency_code: functional_currency.to_string(),
-                        exchange_rate: None,
-                        idempotency_key: Some(idem_key),
-                        lines,
-                    },
-                    false,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
+                let strong_reference = trimmed_ref.as_deref().and_then(strong_bank_reference);
+                let input = CreateJournalInput {
+                    entry_date,
+                    transaction_type: tx_type,
+                    description: description.to_string(),
+                    reference: trimmed_ref,
+                    party_id,
+                    currency_code: functional_currency.to_string(),
+                    exchange_rate: None,
+                    idempotency_key: Some(idem_key),
+                    lines,
+                };
 
-                if created.header.status == "draft" {
-                    let jid = created.header.id;
+                let exact_replay = JournalService::lookup_exact_journal_replay(ws_id, &input, false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                let (journal, row_outcome) = if let Some(existing) = exact_replay {
+                    (existing, BankImportRowOutcome::AlreadyImported)
+                } else {
+                    if let Some(reference) = strong_reference.as_deref() {
+                        match find_bank_reference_match(
+                            ws_id,
+                            req.bank_account_id,
+                            entry_date,
+                            abs_amount.clone(),
+                            is_inflow,
+                            reference,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                        {
+                            BankReferenceMatch::Duplicate(existing) => {
+                                return Ok(BankImportRowSuccess {
+                                    journal_id: existing.journal_id,
+                                    entry_number: existing.entry_number,
+                                    status: existing.status,
+                                    outcome: BankImportRowOutcome::Duplicate,
+                                });
+                            }
+                            BankReferenceMatch::Conflict {
+                                existing,
+                                mismatched_fields,
+                            } => {
+                                let details = conflict_details(existing.clone(), mismatched_fields.clone());
+                                return Err(BankImportRowFailure::Conflict {
+                                    message: details.message,
+                                    existing,
+                                    mismatched_fields,
+                                });
+                            }
+                            BankReferenceMatch::None => {}
+                        }
+                    }
+
+                    let created =
+                        JournalService::create_journal(ws_id, functional_currency, actor_user_id, input, false)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    (created, BankImportRowOutcome::Created)
+                };
+
+                let mut final_status = journal.header.status.clone();
+                if row_outcome == BankImportRowOutcome::Created && journal.header.status == "draft" {
+                    let jid = journal.header.id;
                     db::query!(
                         "UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}"
                     )
@@ -1222,27 +1378,57 @@ impl LedgerTransferService {
                         JournalService::post_draft(ws_id, actor_user_id, jid)
                             .await
                             .map_err(|e| e.to_string())?;
+                        final_status = "posted".to_string();
                     }
                 }
 
-                Ok(created.header.entry_number)
+                Ok(BankImportRowSuccess {
+                    journal_id: journal.header.id,
+                    entry_number: journal.header.entry_number,
+                    status: final_status,
+                    outcome: row_outcome,
+                })
             }
             .await;
 
             match outcome {
-                Ok(entry_number) => {
+                Ok(success) => {
                     db::query!("RELEASE SAVEPOINT ledger_bank_import_row")
                         .statement()
                         .await?;
                     imported += 1;
+                    match success.outcome {
+                        BankImportRowOutcome::Created => created_count += 1,
+                        BankImportRowOutcome::AlreadyImported => already_imported_count += 1,
+                        BankImportRowOutcome::Duplicate => duplicates_count += 1,
+                        BankImportRowOutcome::Conflict | BankImportRowOutcome::Failed => {}
+                    }
+                    let duplicate = if matches!(success.outcome, BankImportRowOutcome::Duplicate) {
+                        Some(duplicate_details(
+                            crate::accounting::bank_reference::BankReferenceExisting {
+                                journal_id: success.journal_id,
+                                entry_number: success.entry_number.clone(),
+                                status: success.status.clone(),
+                            },
+                        ))
+                    } else {
+                        None
+                    };
                     results.push(BankImportCommitRowResult {
                         row: row.row,
                         success: true,
-                        entry_number: Some(entry_number),
+                        outcome: success.outcome,
+                        entry_number: Some(success.entry_number),
+                        journal_id: Some(success.journal_id),
+                        journal_status: Some(success.status),
+                        mutated: matches!(success.outcome, BankImportRowOutcome::Created),
+                        warnings: Vec::new(),
+                        duplicate,
+                        conflict: None,
                         error: None,
                     });
                 }
-                Err(msg) => {
+                Err(failure) => {
                     db::query!("ROLLBACK TO SAVEPOINT ledger_bank_import_row")
                         .statement()
                         .await?;
@@ -1250,11 +1436,39 @@ impl LedgerTransferService {
                         .statement()
                         .await?;
                     failed += 1;
+                    let (message, conflict, outcome, entry_number, journal_id, journal_status) = match failure {
+                        BankImportRowFailure::Error(message) => {
+                            (message, None, BankImportRowOutcome::Failed, None, None, None)
+                        }
+                        BankImportRowFailure::Conflict {
+                            message,
+                            existing,
+                            mismatched_fields,
+                        } => {
+                            conflicts_count += 1;
+                            let details = conflict_details(existing.clone(), mismatched_fields);
+                            (
+                                message,
+                                Some(details),
+                                BankImportRowOutcome::Conflict,
+                                Some(existing.entry_number),
+                                Some(existing.journal_id),
+                                Some(existing.status),
+                            )
+                        }
+                    };
                     results.push(BankImportCommitRowResult {
                         row: row.row,
                         success: false,
-                        entry_number: None,
-                        error: Some(msg),
+                        outcome,
+                        entry_number,
+                        journal_id,
+                        journal_status,
+                        mutated: false,
+                        warnings: Vec::new(),
+                        duplicate: None,
+                        conflict,
+                        error: Some(message),
                     });
                 }
             }
@@ -1265,6 +1479,10 @@ impl LedgerTransferService {
                 "kind": "bank_csv",
                 "imported": imported,
                 "failed": failed,
+                "created": created_count,
+                "already_imported": already_imported_count,
+                "duplicates": duplicates_count,
+                "conflicts": conflicts_count,
                 "posted": req.post,
                 "bank_account_id": req.bank_account_id,
             });
@@ -1280,6 +1498,10 @@ impl LedgerTransferService {
         Ok(BankImportCommitResult {
             imported,
             failed,
+            created: created_count,
+            already_imported: already_imported_count,
+            duplicates: duplicates_count,
+            conflicts: conflicts_count,
             total: req.rows.len(),
             results,
         })

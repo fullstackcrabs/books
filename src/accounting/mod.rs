@@ -1,4 +1,5 @@
 pub mod accounts_service;
+pub mod bank_reference;
 pub mod category_activity;
 pub mod category_resolver;
 pub mod coa;
@@ -45,10 +46,11 @@ pub use ledger_read::{
     default_workspace_month_range, parse_csv_strings, parse_csv_uuids, parse_optional_date, parse_optional_decimal,
 };
 pub use ledger_transfer::{
-    BankImportCommitResult, BankImportCommitRowResult, BankImportRequest, BankImportRowInput, BankImportRowValidation,
-    BankImportValidationResult, FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult,
-    JournalImportGroupValidation, JournalImportLineValidation, JournalImportRequest, JournalImportRowInput,
-    JournalImportValidationResult, LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
+    BankImportCommitResult, BankImportCommitRowResult, BankImportReferenceDetails, BankImportRequest,
+    BankImportRowInput, BankImportRowOutcome, BankImportRowValidation, BankImportValidationResult,
+    FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult, JournalImportGroupValidation,
+    JournalImportLineValidation, JournalImportRequest, JournalImportRowInput, JournalImportValidationResult,
+    LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
 };
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;

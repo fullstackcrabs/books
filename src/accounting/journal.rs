@@ -321,6 +321,19 @@ impl JournalService {
         ])
     }
 
+    /// Looks up the exact durable replay for this create request without creating a journal.
+    pub(crate) async fn lookup_exact_journal_replay(
+        workspace_id: Uuid,
+        input: &CreateJournalInput,
+        post_immediately: bool,
+    ) -> laravel::Result<Option<JournalWithLines>> {
+        let req_hash = compute_request_hash(input, post_immediately)?;
+        let Some(ref key) = input.idempotency_key else {
+            return Ok(None);
+        };
+        Self::lookup_idempotent_journal(workspace_id, "journal.create", key, &req_hash).await
+    }
+
     /// Creates a draft journal (or creates + posts atomically when `post_immediately = true`).
     /// Must be called inside `with_workspace_context`.
     pub async fn create_journal(
