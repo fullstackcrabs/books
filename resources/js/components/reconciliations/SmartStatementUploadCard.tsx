@@ -796,7 +796,7 @@ export default function SmartStatementUploadCard({
                                     {extractionDetail.model && (
                                         <p
                                             data-extraction-model-attribution
-                                            className="mt-0.5 break-anywhere text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/80"
+                                            className="mt-0.5 wrap-anywhere text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/80"
                                         >
                                             Read by {extractionDetail.model}
                                         </p>
