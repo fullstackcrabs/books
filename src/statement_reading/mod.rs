@@ -212,6 +212,11 @@ fn retryable_provider_error(error: &AiError) -> bool {
 
 pub struct StatementReading;
 
+pub struct StatementExtractionStart {
+    pub extraction_id: Uuid,
+    pub reused: bool,
+}
+
 impl StatementReading {
     /// Stores the uploaded pages and queues the read. Returns `None` when the
     /// workspace has no vision model, so callers keep the manual flow.
@@ -234,6 +239,22 @@ impl StatementReading {
         pages: Vec<NormalizedImage>,
         file_data: Option<Vec<u8>>,
     ) -> laravel::Result<Option<Uuid>> {
+        Self::start_with_file_outcome(workspace_id, user_id, filename, content_type, pages, file_data, false)
+            .await
+            .map(|outcome| outcome.map(|outcome| outcome.extraction_id))
+    }
+
+    /// Same as [`Self::start_with_file`], while reporting byte-identical reuse and
+    /// optionally forcing a fresh read of the same original document.
+    pub async fn start_with_file_outcome(
+        workspace_id: Uuid,
+        user_id: i64,
+        filename: &str,
+        content_type: &str,
+        pages: Vec<NormalizedImage>,
+        file_data: Option<Vec<u8>>,
+        force_re_read: bool,
+    ) -> laravel::Result<Option<StatementExtractionStart>> {
         if pages.is_empty() || !AiCapabilities::for_workspace(workspace_id).await?.vision {
             return Ok(None);
         }
@@ -248,18 +269,23 @@ impl StatementReading {
         };
 
         let existing = file_sha256.clone();
-        let reused: Option<IdRow> =
+        let current_prompt_version = PROMPT_VERSION;
+        let reused: Option<IdRow> = if force_re_read {
+            None
+        } else {
             with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
                 db::query!(
                     "SELECT id FROM statement_extractions
                  WHERE workspace_id = {workspace_id} AND file_sha256 = {existing}
+                   AND prompt_version = {current_prompt_version}
                    AND status IN ('processing', 'completed') AND expires_at > now()
                  ORDER BY created_at DESC LIMIT 1"
                 )
                 .select_one_as()
                 .await
             })
-            .await?;
+            .await?
+        };
         if let Some(row) = reused {
             let reused_id = row.id;
             if let Some(bytes) = file_data {
@@ -274,7 +300,10 @@ impl StatementReading {
                 })
                 .await?;
             }
-            return Ok(Some(reused_id));
+            return Ok(Some(StatementExtractionStart {
+                extraction_id: reused_id,
+                reused: true,
+            }));
         }
 
         let id = str::uuid();
@@ -325,7 +354,10 @@ impl StatementReading {
         }
         .dispatch()
         .await?;
-        Ok(Some(id))
+        Ok(Some(StatementExtractionStart {
+            extraction_id: id,
+            reused: false,
+        }))
     }
 
     /// Reads every pending page, then validates and stores the result. Pages
