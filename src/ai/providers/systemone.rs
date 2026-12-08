@@ -92,7 +92,7 @@ async fn decide_with_transport(
     request: &DecisionRequest,
     transport: ImageTransport,
 ) -> Result<ProviderDecisionReply, AiError> {
-    validate(request, transport)?;
+    validate(target, request, transport)?;
     let endpoint = systemone_endpoint(target, "systemone")?;
     let mut body = SystemOneRequest {
         state: request.state.clone(),
@@ -305,16 +305,25 @@ fn json_falsy(value: &Value) -> bool {
     }
 }
 
-fn validate(request: &DecisionRequest, transport: ImageTransport) -> Result<(), AiError> {
+fn is_box_question(question: &Question) -> bool {
+    match question {
+        Question::Box { .. } => true,
+        Question::Raw(map) => map.get("type").and_then(Value::as_str) == Some("box"),
+        _ => false,
+    }
+}
+
+fn validate(target: &ProviderTarget<'_>, request: &DecisionRequest, transport: ImageTransport) -> Result<(), AiError> {
     if request.questions.is_empty() || request.questions.len() > 256 {
         return Err(AiError::Unsupported);
     }
-    if request
-        .questions
-        .iter()
-        .any(|(_, question)| matches!(question, Question::Box { .. }))
-        && request.images.is_empty()
-    {
+    let has_box_question = request.questions.iter().any(|(_, question)| is_box_question(question));
+    if has_box_question && request.images.is_empty() {
+        return Err(AiError::Unsupported);
+    }
+    // Live SubQ accepts typed image decisions, but its `/systemone` schema rejects box questions
+    // even though the generic typesafe wire includes them.
+    if target.kind == crate::models::AiProviderKind::SubQ && has_box_question {
         return Err(AiError::Unsupported);
     }
     let mut question_names = BTreeSet::new();

@@ -489,6 +489,27 @@ async fn invalid_decision_questions_fail_before_any_network_call(app: Applicatio
 }
 
 #[laravel::test]
+async fn subq_snap_box_questions_are_unsupported_before_transport(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "ai-subq-box-question").await?;
+    let conn = connection(ws_id, "subq", None).await?;
+    let snap = model(ws_id, conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    set_default(ws_id, "decision", &[snap]).await?;
+
+    let request = DecisionRequest::new("Locate the total in the bill image.")
+        .question("region", Question::box_("the total amount"))
+        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+    let http = client::fake().prevent_stray_requests();
+    let result = Ai::for_workspace(ws_id, None).decide(DECIDE_TASK, &request).await?;
+    assert_eq!(
+        result.unwrap_err(),
+        AiError::Unsupported,
+        "live SubQ accepts typed image decisions but rejects box questions"
+    );
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[laravel::test]
 async fn decision_replies_missing_typed_answers_are_schema_invalid(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "ai-subq-missing-answer").await?;
     let conn = connection(ws_id, "subq", None).await?;
@@ -757,9 +778,9 @@ fn typed_reply(question: &str, answer: Value) -> Value {
 
 #[laravel::test]
 async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> laravel::Result<()> {
-    let ws_id = workspace(&app, "ai-subq-answer-contract").await?;
-    let conn = connection(ws_id, "subq", None).await?;
-    let snap = model(ws_id, conn, "subq-snap-1.3", json!(["decision", "vision"])).await?;
+    let ws_id = workspace(&app, "ai-systemone-answer-contract").await?;
+    let conn = connection(ws_id, "systemone_compatible", Some("https://systemone.example.test")).await?;
+    let snap = model(ws_id, conn, "snap-compatible", json!(["decision", "vision"])).await?;
     set_default(ws_id, "decision", &[snap]).await?;
 
     let invalid_choice_label = typed_reply(
@@ -826,7 +847,7 @@ async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> 
         .push(valid_score)
         .push(valid_box);
     let http = client::fake()
-        .with("api.subq.ai/v1/systemone", responses)
+        .with("systemone.example.test/v1/systemone", responses)
         .prevent_stray_requests();
 
     let ai = || Ai::for_workspace(ws_id, None);
@@ -856,9 +877,9 @@ async fn typed_decision_answers_enforce_semantic_contracts(app: Application) -> 
         AiError::SchemaInvalid,
         "scores outside the rubric index bounds must be rejected"
     );
-    let box_request = DecisionRequest::new("Locate the total in the bill image.")
+    let box_request = DecisionRequest::new("Locate the total in the bill image <photo>.")
         .question("region", Question::box_("the total amount"))
-        .image("image/png", vec![0x89, b'P', b'N', b'G']);
+        .referenced_image("<photo>", "image/png", vec![0x89, b'P', b'N', b'G']);
     assert_eq!(
         ai().decide(DECIDE_TASK, &box_request).await?.unwrap_err(),
         AiError::SchemaInvalid,
