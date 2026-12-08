@@ -793,6 +793,14 @@ export default function SmartStatementUploadCard({
                                     <p className="text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
                                         Nothing is imported until you confirm below.
                                     </p>
+                                    {extractionDetail.model && (
+                                        <p
+                                            data-extraction-model-attribution
+                                            className="mt-0.5 break-words text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/80"
+                                        >
+                                            Read by {extractionDetail.model}
+                                        </p>
+                                    )}
                                 </div>
                                 <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
                                     <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
