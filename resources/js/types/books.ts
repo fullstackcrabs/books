@@ -543,6 +543,7 @@ export interface StatementExtractionResponse {
 export interface SmartUploadProbeResult {
     extraction_id: string | null;
     extraction: StatementExtraction | null;
+    extraction_reused: boolean;
     detected_financial_account_id: string | null;
     detected_financial_account_name: string | null;
     detected_year: number | null;

@@ -1,6 +1,7 @@
 import { router } from '@inertiajs/react';
-import { AlertCircle, ArrowRight, CheckCircle2, FileUp, Loader2, Upload, X } from 'lucide-react';
+import { AlertCircle, ArrowRight, CheckCircle2, FileUp, Loader2, RefreshCw, Upload, X } from 'lucide-react';
 import { type ChangeEvent, type DragEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmModal } from '@/components/shared/ConfirmModal';
 import { useToast } from '@/components/ui/Toast';
 import { getCsrfHeaders, getJsonHeaders } from '@/lib/csrf';
 import {
@@ -78,6 +79,7 @@ export default function SmartStatementUploadCard({
     const accountSelectRef = useRef<HTMLSelectElement | null>(null);
     const probeSeqRef = useRef(0);
     const probeAbortRef = useRef<AbortController | null>(null);
+    const probeInFlightRef = useRef(false);
     const extractionSeqRef = useRef(0);
     const extractionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const extractionAbortRef = useRef<AbortController | null>(null);
@@ -97,6 +99,8 @@ export default function SmartStatementUploadCard({
     const [extractionError, setExtractionError] = useState<string | null>(null);
     const [manualFallback, setManualFallbackState] = useState(false);
     const [acknowledgeRejected, setAcknowledgeRejected] = useState(false);
+    const [reReadPending, setReReadPending] = useState(false);
+    const [reReadConfirmOpen, setReReadConfirmOpen] = useState(false);
 
     const setManualFallback = (value: boolean) => {
         manualFallbackRef.current = value;
@@ -215,7 +219,10 @@ export default function SmartStatementUploadCard({
         probeSeqRef.current += 1;
         probeAbortRef.current?.abort();
         probeAbortRef.current = null;
+        probeInFlightRef.current = false;
         setProbing(false);
+        setReReadPending(false);
+        setReReadConfirmOpen(false);
         clearExtractionState();
         setFile(null);
         setProbe(null);
@@ -229,36 +236,50 @@ export default function SmartStatementUploadCard({
         setConfirmReplaceStatement(false);
     };
 
-    const runProbe = async (pickedFile: File) => {
+    const runProbe = async (
+        pickedFile: File,
+        options: { forceReRead?: boolean; preserveCurrentReview?: boolean } = {},
+    ) => {
         if (pickedFile.size > MAX_UPLOAD_BYTES) {
             setProbeErrorKind(null);
             setPdfRuntimeManualMessage(null);
             setError('Statement file exceeds the 15 MB limit.');
             return;
         }
+        const forceReRead = options.forceReRead === true;
+        const preserveCurrentReview = options.preserveCurrentReview === true;
         probeSeqRef.current += 1;
         const seq = probeSeqRef.current;
         probeAbortRef.current?.abort();
         const controller = new AbortController();
         probeAbortRef.current = controller;
+        probeInFlightRef.current = true;
 
         setFile(pickedFile);
-        setProbe(null);
-        clearExtractionState();
+        if (!preserveCurrentReview) {
+            setProbe(null);
+            clearExtractionState();
+        }
         setError(null);
         setProbeErrorKind(null);
         setPdfRuntimeManualMessage(null);
-        setAccountId('');
-        setStartDate('');
-        setEndDate('');
-        setEndingBalance('');
-        setConfirmReplaceStatement(false);
+        if (!preserveCurrentReview) {
+            setAccountId('');
+            setStartDate('');
+            setEndDate('');
+            setEndingBalance('');
+            setConfirmReplaceStatement(false);
+        }
+        setReReadPending(forceReRead);
         setProbing(true);
 
         try {
             const form = new FormData();
             form.append('file', pickedFile);
             form.append('commit', 'false');
+            if (forceReRead) {
+                form.append('force_re_read', 'true');
+            }
 
             const res = await fetch(workspacePath(slug, '/reconciliations/smart-upload'), {
                 method: 'POST',
@@ -282,6 +303,14 @@ export default function SmartStatementUploadCard({
             }
             const data = (await res.json()) as SmartUploadProbeResult;
             if (seq !== probeSeqRef.current) return;
+            if (preserveCurrentReview) {
+                clearExtractionState();
+                setAccountId('');
+                setStartDate('');
+                setEndDate('');
+                setEndingBalance('');
+                setConfirmReplaceStatement(false);
+            }
             setProbe(data);
             if (data.extraction_id) {
                 const initialExtraction: StatementExtractionResponse = {
@@ -321,7 +350,9 @@ export default function SmartStatementUploadCard({
             setError(err instanceof Error ? err.message : 'Could not inspect statement file.');
         } finally {
             if (seq === probeSeqRef.current) {
+                probeInFlightRef.current = false;
                 setProbing(false);
+                setReReadPending(false);
             }
         }
     };
@@ -383,6 +414,8 @@ export default function SmartStatementUploadCard({
     const extractionDetail = extractionState?.extraction ?? null;
     const extractionFlaggedLineCount = extractionDetail?.lines.filter((line) => line.flags.length > 0).length ?? 0;
     const hasExtraction = Boolean(extractionState?.extraction_id);
+    const extractionReused = Boolean(probe?.extraction_reused && extractionState?.extraction_id);
+    const canReReadCachedExtraction = extractionReused && extractionStatus === 'completed' && Boolean(file);
     const useExtractionCommit =
         extractionStatus === 'completed' && !manualFallback && Boolean(extractionState?.extraction_id);
     const canUseLegacyCommit =
@@ -446,6 +479,10 @@ export default function SmartStatementUploadCard({
                 : !hasExtraction
                   ? 'Automatic extraction is unavailable. Manual entry is available.'
                   : '';
+    const extractionAccessibleMessage =
+        extractionReused && extractionLiveMessage
+            ? `${extractionLiveMessage} Reusing the saved extraction for this exact file; no new AI call was made.`
+            : extractionLiveMessage;
 
     const manualFallbackDetail =
         extractionStatus === 'processing'
@@ -463,6 +500,12 @@ export default function SmartStatementUploadCard({
             accountSelectRef.current?.focus();
         }
     }, [manualFallback, showReviewForm]);
+
+    const confirmReRead = () => {
+        setReReadConfirmOpen(false);
+        if (!file || probing || probeInFlightRef.current) return;
+        void runProbe(file, { forceReRead: true, preserveCurrentReview: true });
+    };
 
     const handleCommit = async () => {
         if (!file || !accountId || !startDate || !endDate) {
@@ -583,6 +626,7 @@ export default function SmartStatementUploadCard({
             statement_ending_balance: null,
             existing_reconciliation_id: null,
             existing_reconciliation_status: null,
+            extraction_reused: false,
             confidence: 'none',
             reasons: [],
         });
@@ -692,7 +736,7 @@ export default function SmartStatementUploadCard({
                     </div>
 
                     <div role="status" aria-live="polite" className="sr-only" data-smart-upload-live-status>
-                        {extractionLiveMessage}
+                        {extractionAccessibleMessage}
                     </div>
 
                     {probe && extractionStatus === 'processing' && !manualFallback && (
@@ -722,6 +766,15 @@ export default function SmartStatementUploadCard({
                                                   ? 'Check the status again, or stop waiting and enter the statement details manually.'
                                                   : `Keep this page open. The extracted account, period, balance, and ${extractionDetail?.pages.length ?? 0} page${(extractionDetail?.pages.length ?? 0) === 1 ? '' : 's'} will be prefilled for your review.`}
                                         </p>
+                                        {extractionReused && (
+                                            <p
+                                                data-extraction-cache-disclosure
+                                                className="text-[10px] font-medium text-teal-900/80 dark:text-teal-200/80"
+                                            >
+                                                This exact file already has an extraction in progress. Reusing it — no
+                                                new AI call was made.
+                                            </p>
+                                        )}
                                     </div>
                                 </div>
                                 <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -762,6 +815,17 @@ export default function SmartStatementUploadCard({
                                     <p className="text-[11px] text-slate-600 dark:text-slate-400">
                                         {manualFallbackDetail} The original file will use the standard upload path.
                                     </p>
+                                    {extractionReused &&
+                                        (extractionStatus === 'processing' || extractionStatus === 'completed') && (
+                                            <p
+                                                data-extraction-cache-disclosure
+                                                className="text-[10px] font-medium text-slate-600 dark:text-slate-400"
+                                            >
+                                                {extractionStatus === 'processing'
+                                                    ? 'This exact file already has an extraction in progress. Reusing it — no new AI call was made.'
+                                                    : 'The extraction is a saved read of this exact file — no new AI call was made.'}
+                                            </p>
+                                        )}
                                 </div>
                             </div>
                             {extractionStatus === 'completed' && (
@@ -801,11 +865,31 @@ export default function SmartStatementUploadCard({
                                             Read by {extractionDetail.model}
                                         </p>
                                     )}
+                                    {extractionReused && (
+                                        <p
+                                            data-extraction-cache-disclosure
+                                            className="mt-0.5 wrap-anywhere text-[10px] font-medium text-emerald-900/75 dark:text-emerald-200/75"
+                                        >
+                                            Using the saved read of this exact file — no new AI call was made.
+                                        </p>
+                                    )}
                                 </div>
                                 <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
                                     <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-900/50 dark:text-emerald-200">
                                         {extractionDetail.confidence} extraction confidence
                                     </span>
+                                    {canReReadCachedExtraction && (
+                                        <button
+                                            type="button"
+                                            data-smart-upload-reread-button
+                                            disabled={probing || committing}
+                                            onClick={() => setReReadConfirmOpen(true)}
+                                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-55 dark:border-teal-800 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/50"
+                                        >
+                                            <RefreshCw className={`h-3 w-3 ${reReadPending ? 'animate-spin' : ''}`} />
+                                            {reReadPending ? 'Re-reading…' : 'Re-read using current AI settings'}
+                                        </button>
+                                    )}
                                     <button
                                         type="button"
                                         onClick={() => setManualFallback(true)}
@@ -1305,6 +1389,33 @@ export default function SmartStatementUploadCard({
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     {error}
                 </div>
+            )}
+
+            {reReadConfirmOpen && (
+                <ConfirmModal
+                    title="Re-read this statement?"
+                    subtitle="Uses the current Vision model chain"
+                    message={
+                        <div className="space-y-2">
+                            <p>
+                                This starts a new AI extraction of the same file using the workspace's current Vision
+                                model chain, which may use paid AI capacity.
+                            </p>
+                            <p>
+                                When the new extraction starts, it replaces the saved review shown here. New extracted
+                                values may overwrite the prefilled account, period, balance, and lines. Nothing is
+                                imported or posted automatically.
+                            </p>
+                        </div>
+                    }
+                    confirmLabel="Re-read statement"
+                    cancelLabel="Keep saved read"
+                    destructive={false}
+                    icon={<RefreshCw className="h-6 w-6" style={{ color: '#2a9d8f' }} />}
+                    onCancel={() => setReReadConfirmOpen(false)}
+                    onConfirm={confirmReRead}
+                    isLoading={probing}
+                />
             )}
         </div>
     );
