@@ -510,6 +510,7 @@ export default function ImportBankTransactionsModal({
                                     onChange={setBankAccountId}
                                     placeholder="Select bank or cash account…"
                                     searchPlaceholder="Search accounts…"
+                                    ariaLabel="Bank or cash account"
                                     triggerClassName="h-9 text-xs"
                                 />
                             </div>
@@ -523,6 +524,7 @@ export default function ImportBankTransactionsModal({
                                     onChange={setDefaultCategoryId}
                                     placeholder="Select default category…"
                                     searchPlaceholder="Search categories…"
+                                    ariaLabel="Default offset category"
                                     triggerClassName="h-9 text-xs"
                                 />
                             </div>

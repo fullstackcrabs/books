@@ -103,6 +103,7 @@ export function useEscapeKey(active: boolean, onEscape: () => void): void {
 
         const onKeyDown = (e: KeyboardEvent) => {
             if (e.key !== 'Escape') return;
+            if (e.target instanceof HTMLElement && e.target.closest('[data-combobox-popup]')) return;
             if (escapeStack[escapeStack.length - 1] !== entry) return;
             e.stopPropagation();
             entry();

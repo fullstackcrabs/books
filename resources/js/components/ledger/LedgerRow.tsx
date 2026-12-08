@@ -421,6 +421,7 @@ export default function LedgerRow({
                             onChange={(val) => onInlineChange?.({ party_id: val ? val : null })}
                             placeholder="Unknown Party"
                             searchPlaceholder="Find party…"
+                            ariaLabel={`Ledger entry ${row.entry_date} party`}
                             allowClear
                             triggerClassName="h-7 px-2 text-[11px]"
                         />
@@ -471,6 +472,7 @@ export default function LedgerRow({
                             }}
                             placeholder={row.category_name || 'Category…'}
                             searchPlaceholder="Find category…"
+                            ariaLabel={`Ledger entry ${row.entry_date} category`}
                             triggerClassName="h-7 px-2 text-[11px]"
                         />
                     </div>
@@ -500,6 +502,7 @@ export default function LedgerRow({
                             onChange={(val) => onInlineChange?.({ department_id: val ? val : null })}
                             placeholder="—"
                             searchPlaceholder="Department…"
+                            ariaLabel={`Ledger entry ${row.entry_date} department`}
                             allowClear
                             triggerClassName="h-7 px-1.5 text-[11px]"
                         />
@@ -521,6 +524,7 @@ export default function LedgerRow({
                             onChange={(val) => onInlineChange?.({ location_id: val ? val : null })}
                             placeholder="—"
                             searchPlaceholder="Location…"
+                            ariaLabel={`Ledger entry ${row.entry_date} location`}
                             allowClear
                             triggerClassName="h-7 px-1.5 text-[11px]"
                         />

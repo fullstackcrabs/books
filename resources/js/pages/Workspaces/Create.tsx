@@ -189,6 +189,7 @@ export default function WorkspaceCreate({
                                 id="workspace-currency"
                                 options={currencyOptions}
                                 value={form.data.functional_currency}
+                                ariaLabel="Functional base currency"
                                 onChange={(val) => form.setData('functional_currency', val)}
                                 placeholder="Select currency..."
                                 searchPlaceholder="Search ISO code or currency..."
@@ -211,6 +212,7 @@ export default function WorkspaceCreate({
                                 id="workspace-timezone"
                                 options={timezoneOptions}
                                 value={form.data.timezone}
+                                ariaLabel="Reporting timezone"
                                 onChange={(val) => form.setData('timezone', val)}
                                 placeholder="Select timezone..."
                                 searchPlaceholder="Search IANA timezone..."

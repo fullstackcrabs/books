@@ -42,6 +42,7 @@ export const TransferForm: React.FC<TransferFormProps> = ({
                         value={fromAccountId}
                         onChange={onFromAccountChange}
                         placeholder="Select source account…"
+                        ariaLabel="Transfer from account"
                         disabled={readOnly}
                     />
                 </div>
@@ -58,6 +59,7 @@ export const TransferForm: React.FC<TransferFormProps> = ({
                         value={toAccountId}
                         onChange={onToAccountChange}
                         placeholder="Select destination account…"
+                        ariaLabel="Transfer to account"
                         disabled={readOnly}
                     />
                 </div>

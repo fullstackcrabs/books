@@ -74,6 +74,9 @@ export const PayForm: React.FC<PayFormProps> = ({
                         value={bankAccountId}
                         onChange={onBankAccountChange}
                         placeholder="Select bank or cash account…"
+                        ariaLabel={
+                            mode === 'pay_in' ? 'Deposit to bank or cash account' : 'Pay from bank or cash account'
+                        }
                         disabled={readOnly}
                     />
                 </div>
@@ -86,6 +89,7 @@ export const PayForm: React.FC<PayFormProps> = ({
                         value={partyId}
                         onChange={onPartyChange}
                         placeholder={partyOptions.length > 0 ? 'Select party (optional)…' : 'No parties yet'}
+                        ariaLabel={mode === 'pay_in' ? 'Received from party' : 'Paid to party'}
                         disabled={readOnly}
                     />
                 </div>
@@ -114,6 +118,7 @@ export const PayForm: React.FC<PayFormProps> = ({
                                         value={split.account_id}
                                         onChange={(val) => onUpdateSplit(split.key, 'account_id', val)}
                                         placeholder="Select category…"
+                                        ariaLabel={`Split ${idx + 1} allocation category`}
                                         disabled={readOnly}
                                     />
                                 </div>
@@ -164,6 +169,7 @@ export const PayForm: React.FC<PayFormProps> = ({
                                             value={split.tax_code_id}
                                             onChange={(val) => onUpdateSplit(split.key, 'tax_code_id', val)}
                                             placeholder="Tax / ATC code (optional)"
+                                            ariaLabel={`Split ${idx + 1} tax code`}
                                             disabled={readOnly}
                                         />
                                     )}
@@ -173,6 +179,7 @@ export const PayForm: React.FC<PayFormProps> = ({
                                             value={split.dimension_id}
                                             onChange={(val) => onUpdateSplit(split.key, 'dimension_id', val)}
                                             placeholder="Dimension (optional)"
+                                            ariaLabel={`Split ${idx + 1} dimension`}
                                             disabled={readOnly}
                                         />
                                     )}
