@@ -68,6 +68,21 @@ interface BankImportResultMetadata {
     error?: string | null;
 }
 
+type BankImportCategorySuggestionStatus = 'suggested' | 'abstained' | 'unavailable';
+
+interface BankImportCategorySuggestion {
+    status: BankImportCategorySuggestionStatus;
+    reason: string;
+    message: string;
+    account_id?: string | null;
+    account_number?: string | null;
+    account_name?: string | null;
+    account_type?: string | null;
+    confidence?: number | null;
+    invocation_id?: string | null;
+    model_label?: string | null;
+}
+
 interface EditableBankRow {
     row: number;
     date: string;
@@ -86,6 +101,9 @@ interface EditableBankRow {
     reviewOutcome?: BankImportRowOutcome;
     reviewMessage?: string | null;
     reviewWarnings?: string[];
+    categoryId?: string | null;
+    aiSuggestion?: BankImportCategorySuggestion | null;
+    aiSuggestionApplied?: boolean;
 }
 
 interface BankValidateRow extends BankImportResultMetadata {
@@ -94,6 +112,7 @@ interface BankValidateRow extends BankImportResultMetadata {
     normalized_date?: string | null;
     normalized_amount?: string | null;
     errors?: string[];
+    category_suggestion?: BankImportCategorySuggestion | null;
 }
 
 interface BankValidateResponse {
@@ -289,6 +308,9 @@ function markEditableRowDirty(item: EditableBankRow, patch: Partial<EditableBank
         reviewOutcome: undefined,
         reviewMessage: undefined,
         reviewWarnings: undefined,
+        categoryId: item.aiSuggestionApplied ? undefined : item.categoryId,
+        aiSuggestion: undefined,
+        aiSuggestionApplied: false,
     };
 }
 
@@ -366,6 +388,173 @@ function editableReviewRowClass(row: EditableBankRow): string {
     }
     if (row.reviewOutcome === 'already_imported') return 'bg-sky-50/50 dark:bg-sky-950/20';
     return 'bg-white dark:bg-slate-900';
+}
+
+function formatSuggestionConfidence(confidence: number | null | undefined): string | null {
+    if (typeof confidence !== 'number' || !Number.isFinite(confidence)) return null;
+    return `${Math.round(confidence * 100)}% confidence`;
+}
+
+function suggestedAccountLabel(suggestion: BankImportCategorySuggestion): string {
+    if (suggestion.account_number && suggestion.account_name) {
+        return `${suggestion.account_number} · ${suggestion.account_name}`;
+    }
+    return suggestion.account_name ?? suggestion.account_number ?? 'Suggested account';
+}
+
+function suggestionAttribution(suggestion: BankImportCategorySuggestion): string | null {
+    const parts = [
+        formatSuggestionConfidence(suggestion.confidence),
+        suggestion.model_label ? `Model: ${suggestion.model_label}` : null,
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+function bankImportRowPayload(row: EditableBankRow) {
+    return {
+        row: row.row,
+        date: row.date,
+        amount: row.amount,
+        description: row.description,
+        ...(row.party ? { party: row.party } : {}),
+        ...(row.department ? { department: row.department } : {}),
+        ...(row.location ? { location: row.location } : {}),
+        ...(row.reference ? { reference: row.reference } : {}),
+        ...(row.categoryId ? { category_id: row.categoryId } : {}),
+    };
+}
+
+function CategorySuggestionCell({
+    row,
+    defaultCategoryLabel,
+    onApply,
+    onUseDefault,
+}: {
+    row: EditableBankRow;
+    defaultCategoryLabel: string;
+    onApply: (rowNumber: number) => void;
+    onUseDefault: (rowNumber: number) => void;
+}) {
+    const suggestion = row.aiSuggestion ?? null;
+    const invocation = suggestion?.invocation_id ? `Invocation ${suggestion.invocation_id.slice(0, 8)}…` : null;
+
+    if (row.dirty) {
+        return <span className="text-[11px] text-slate-500 dark:text-slate-400">Re-validation required</span>;
+    }
+
+    if (row.aiSuggestionApplied && row.categoryId && suggestion) {
+        return (
+            <div className="min-w-[180px] space-y-1">
+                <div className="flex flex-wrap items-center gap-1">
+                    <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800 ring-1 ring-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:ring-teal-900">
+                        AI selected
+                    </span>
+                    <span className="break-words text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                        {suggestedAccountLabel(suggestion)}
+                    </span>
+                </div>
+                {suggestionAttribution(suggestion) && (
+                    <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">
+                        {suggestionAttribution(suggestion)}
+                    </p>
+                )}
+                {invocation && (
+                    <p
+                        title={suggestion.invocation_id ?? undefined}
+                        aria-label={`Invocation ${suggestion.invocation_id}`}
+                        className="font-mono text-[10px] text-slate-400 dark:text-slate-500"
+                    >
+                        {invocation}
+                    </p>
+                )}
+                <button
+                    type="button"
+                    aria-label={`Use default category for row ${row.row}`}
+                    onClick={() => onUseDefault(row.row)}
+                    className="min-h-7 cursor-pointer rounded-md px-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                    Use default instead
+                </button>
+            </div>
+        );
+    }
+
+    if (!suggestion) {
+        return (
+            <div className="min-w-[140px] space-y-0.5">
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    Default category
+                </span>
+                <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">{defaultCategoryLabel}</p>
+            </div>
+        );
+    }
+
+    if (suggestion.status === 'suggested') {
+        return (
+            <div className="min-w-[190px] space-y-1">
+                <div className="flex flex-wrap items-center gap-1">
+                    <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:ring-indigo-900">
+                        AI suggestion
+                    </span>
+                    <span className="break-words text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                        {suggestedAccountLabel(suggestion)}
+                    </span>
+                </div>
+                {suggestion.account_type && (
+                    <p className="text-[11px] capitalize text-slate-500 dark:text-slate-400">
+                        {suggestion.account_type.replaceAll('_', ' ')}
+                    </p>
+                )}
+                {suggestionAttribution(suggestion) && (
+                    <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">
+                        {suggestionAttribution(suggestion)}
+                    </p>
+                )}
+                {invocation && (
+                    <p
+                        title={suggestion.invocation_id ?? undefined}
+                        aria-label={`Invocation ${suggestion.invocation_id}`}
+                        className="font-mono text-[10px] text-slate-400 dark:text-slate-500"
+                    >
+                        {invocation}
+                    </p>
+                )}
+                <div className="flex flex-wrap items-center gap-1">
+                    <button
+                        type="button"
+                        aria-label={`Apply AI category suggestion for row ${row.row}`}
+                        onClick={() => onApply(row.row)}
+                        className="min-h-7 cursor-pointer rounded-md bg-indigo-600 px-2 text-[11px] font-medium text-white hover:bg-indigo-500"
+                    >
+                        Apply suggestion
+                    </button>
+                </div>
+            </div>
+        );
+    }
+
+    const unavailable = suggestion.status === 'unavailable';
+    return (
+        <div className="min-w-[170px] space-y-1">
+            <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${
+                    unavailable
+                        ? 'bg-slate-50 text-slate-600 ring-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:ring-slate-700'
+                        : 'bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-900'
+                }`}
+            >
+                {unavailable ? 'AI unavailable' : 'AI abstained'}
+            </span>
+            <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">{suggestion.message}</p>
+            {suggestionAttribution(suggestion) && (
+                <p className="break-words text-[11px] text-slate-500 dark:text-slate-400">
+                    {suggestionAttribution(suggestion)}
+                </p>
+            )}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">Using default: {defaultCategoryLabel}</p>
+        </div>
+    );
 }
 
 function summaryToneClass(tone: 'rose' | 'amber' | 'sky' | 'emerald'): string {
@@ -526,6 +715,12 @@ export default function ImportBankTransactionsModal({
         [activeAccounts, bankAccountId],
     );
 
+    const defaultCategoryLabel = useMemo(() => {
+        const account = activeAccounts.find((a) => a.id === defaultCategoryId);
+        if (!account) return 'selected default category';
+        return account.account_number ? `${account.account_number} · ${account.name}` : account.name;
+    }, [activeAccounts, defaultCategoryId]);
+
     const resetWizard = useCallback(() => {
         setStep('upload');
         setFileName('');
@@ -575,16 +770,7 @@ export default function ImportBankTransactionsModal({
                     default_category_id: defaultCategoryId,
                     date_format: dateFormat,
                     positive_is_inflow: positiveIsInflow,
-                    rows: rowsToValidate.map((r) => ({
-                        row: r.row,
-                        date: r.date,
-                        amount: r.amount,
-                        description: r.description,
-                        ...(r.party ? { party: r.party } : {}),
-                        ...(r.department ? { department: r.department } : {}),
-                        ...(r.location ? { location: r.location } : {}),
-                        ...(r.reference ? { reference: r.reference } : {}),
-                    })),
+                    rows: rowsToValidate.map(bankImportRowPayload),
                 };
                 const res = await fetch(workspacePath(slug, '/transactions/import/bank/validate'), {
                     method: 'POST',
@@ -617,6 +803,11 @@ export default function ImportBankTransactionsModal({
                         reviewOutcome: v?.outcome,
                         reviewMessage: v?.duplicate?.message ?? v?.conflict?.message ?? v?.error ?? null,
                         reviewWarnings: v?.warnings ?? [],
+                        aiSuggestion: valid
+                            ? (v?.category_suggestion ??
+                              (r.aiSuggestionApplied && r.categoryId ? (r.aiSuggestion ?? null) : null))
+                            : null,
+                        aiSuggestionApplied: Boolean(valid && r.aiSuggestionApplied && r.categoryId),
                     };
                 });
                 setEditableRows(merged);
@@ -651,6 +842,42 @@ export default function ImportBankTransactionsModal({
         void runValidate(initial);
     }, [mapping, rawRows, runValidate]);
 
+    const applyCategorySuggestion = useCallback((rowNumber: number) => {
+        setEditableRows((prev) =>
+            prev.map((item) => {
+                const suggestion = item.aiSuggestion;
+                if (
+                    item.row !== rowNumber ||
+                    item.dirty ||
+                    !item.valid ||
+                    suggestion?.status !== 'suggested' ||
+                    !suggestion.account_id
+                ) {
+                    return item;
+                }
+                return {
+                    ...item,
+                    categoryId: suggestion.account_id,
+                    aiSuggestionApplied: true,
+                };
+            }),
+        );
+    }, []);
+
+    const useDefaultCategory = useCallback((rowNumber: number) => {
+        setEditableRows((prev) =>
+            prev.map((item) =>
+                item.row === rowNumber
+                    ? {
+                          ...item,
+                          categoryId: undefined,
+                          aiSuggestionApplied: false,
+                      }
+                    : item,
+            ),
+        );
+    }, []);
+
     const handleCommit = useCallback(async () => {
         const selectedRows = editableRows.filter((r) => r.valid && !r.dirty && r.selected);
         if (!slug || selectedRows.length === 0 || isCommitting) return;
@@ -663,16 +890,7 @@ export default function ImportBankTransactionsModal({
                 date_format: dateFormat,
                 positive_is_inflow: positiveIsInflow,
                 post: canPost && postImmediately,
-                rows: selectedRows.map((r) => ({
-                    row: r.row,
-                    date: r.date,
-                    amount: r.amount,
-                    description: r.description,
-                    ...(r.party ? { party: r.party } : {}),
-                    ...(r.department ? { department: r.department } : {}),
-                    ...(r.location ? { location: r.location } : {}),
-                    ...(r.reference ? { reference: r.reference } : {}),
-                })),
+                rows: selectedRows.map(bankImportRowPayload),
             };
             const res = await fetch(workspacePath(slug, '/transactions/import/bank/commit'), {
                 method: 'POST',
@@ -713,6 +931,18 @@ export default function ImportBankTransactionsModal({
         () => editableRows.filter((r) => r.valid && !r.dirty && r.selected).length,
         [editableRows],
     );
+
+    const aiReviewCounts = useMemo(() => {
+        let pending = 0;
+        let applied = 0;
+        let explanatory = 0;
+        for (const row of editableRows) {
+            if (row.aiSuggestionApplied) applied += 1;
+            else if (row.aiSuggestion?.status === 'suggested') pending += 1;
+            else if (row.aiSuggestion) explanatory += 1;
+        }
+        return { pending, applied, explanatory };
+    }, [editableRows]);
 
     const visibleReviewRows = useMemo(() => {
         if (reviewTab === 'valid') return editableRows.filter((r) => r.valid);
@@ -1123,7 +1353,28 @@ export default function ImportBankTransactionsModal({
                                     </button>
                                 ))}
                             </div>
-                            <span className="text-xs text-slate-500">{selectedValidCount} selected to import</span>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                                <span>{selectedValidCount} selected to import</span>
+                                {(aiReviewCounts.pending > 0 ||
+                                    aiReviewCounts.applied > 0 ||
+                                    aiReviewCounts.explanatory > 0) && (
+                                    <span>
+                                        · {aiReviewCounts.applied} AI-selected · {aiReviewCounts.pending} suggestion
+                                        {aiReviewCounts.pending === 1 ? '' : 's'} pending
+                                        {aiReviewCounts.explanatory > 0
+                                            ? ` · ${aiReviewCounts.explanatory} using default`
+                                            : ''}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="flex items-start gap-2 rounded-lg border border-indigo-100 bg-indigo-50/60 px-3 py-2 text-[11px] text-indigo-900 dark:border-indigo-900 dark:bg-indigo-950/30 dark:text-indigo-200">
+                            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <p>
+                                AI category suggestions are advisory only. Apply them row by row; unapplied rows keep
+                                the default offset category.
+                            </p>
                         </div>
 
                         <div className="max-h-80 overflow-auto rounded-lg border border-slate-200 dark:border-slate-700">
@@ -1135,13 +1386,14 @@ export default function ImportBankTransactionsModal({
                                         <th className="px-2 py-2">Date</th>
                                         <th className="px-2 py-2">Amount</th>
                                         <th className="px-2 py-2">Description</th>
+                                        <th className="px-2 py-2">Category</th>
                                         <th className="px-2 py-2">Status</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                                     {visibleReviewRows.length === 0 && (
                                         <tr>
-                                            <td colSpan={6} className="px-4 py-10 text-center">
+                                            <td colSpan={7} className="px-4 py-10 text-center">
                                                 <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                                                     {reviewTab === 'invalid'
                                                         ? 'No invalid rows'
@@ -1240,6 +1492,14 @@ export default function ImportBankTransactionsModal({
                                                     }
                                                     aria-label={`Row ${r.row} description`}
                                                     className="h-7 w-full min-w-[160px] rounded border border-slate-200 bg-white px-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                                                />
+                                            </td>
+                                            <td className="px-2 py-1.5 align-top">
+                                                <CategorySuggestionCell
+                                                    row={r}
+                                                    defaultCategoryLabel={defaultCategoryLabel}
+                                                    onApply={applyCategorySuggestion}
+                                                    onUseDefault={useDefaultCategory}
                                                 />
                                             </td>
                                             <td className="px-2 py-1.5">
