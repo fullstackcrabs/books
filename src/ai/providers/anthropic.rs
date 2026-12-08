@@ -221,6 +221,7 @@ fn supports_vision(model_id: &str) -> bool {
             "claude-sonnet-5",
             "claude-haiku-5",
             "claude-fable-5",
+            "claude-mythos-5",
         ]
         .iter()
         .any(|prefix| id.starts_with(prefix))

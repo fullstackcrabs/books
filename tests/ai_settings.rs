@@ -276,6 +276,8 @@ async fn anthropic_connection_test_lists_conservative_text_and_vision_hints(app:
             "api.anthropic.com/v1/models*",
             json!({ "data": [
                 { "id": "claude-fable-5-2", "display_name": "Claude Fable 5.2" },
+                { "id": "claude-mythos-5", "display_name": "Claude Mythos 5" },
+                { "id": "claude-mythos-5-2", "display_name": "Claude Mythos 5.2" },
                 { "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5" },
                 { "id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5" },
                 { "id": "claude-haiku-5-5", "display_name": "Claude Haiku 5.5" },
@@ -300,12 +302,12 @@ async fn anthropic_connection_test_lists_conservative_text_and_vision_hints(app:
     let body = resp.json();
     assert_eq!(body["ok"], true, "{body}");
     let models = body["models"].as_array().unwrap();
-    assert_eq!(models.len(), 13);
+    assert_eq!(models.len(), 15);
     let vision = json!(["text", "vision"]);
-    for model in models.iter().take(10) {
+    for model in models.iter().take(12) {
         assert_eq!(model["capability_hints"], vision, "model {}", model["id"]);
     }
-    for model in models.iter().skip(10) {
+    for model in models.iter().skip(12) {
         assert_eq!(model["capability_hints"], json!(["text"]), "model {}", model["id"]);
     }
     Ok(())
