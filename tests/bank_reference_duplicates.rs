@@ -1,4 +1,6 @@
-use app::accounting::{CreateJournalInput, JournalLineInput, JournalService, TransactionKind};
+use app::accounting::{
+    AmendJournalInput, CreateJournalInput, JournalLineInput, JournalService, SugarLine, TransactionKind,
+};
 use app::models::{User, WorkspaceRole};
 use app::tenancy::with_workspace_context;
 use laravel::db;
@@ -189,6 +191,7 @@ async fn strong_reference_duplicate_repro_preserves_exact_replay_and_existing_jo
     assert_eq!(replay["duplicates"], 0);
     assert_eq!(replay["results"][0]["outcome"], "already_imported");
     assert_eq!(replay["results"][0]["mutated"], false);
+    assert_eq!(replay["results"][0]["journal_reversed"], false);
     assert_eq!(replay["results"][0]["entry_number"], original_entry);
     assert_eq!(
         journal_count(ws_id, owner_id).await,
@@ -754,5 +757,271 @@ async fn concurrent_strong_reference_imports_create_at_most_one_journal(app: App
         journal_count(ws_id, owner_id).await,
         1,
         "concurrent imports must serialize to one journal"
+    );
+}
+
+#[laravel::test]
+async fn reversed_original_and_reversal_entry_do_not_suppress_real_bank_transaction(app: Application) {
+    let owner = create_user("bank-reversal-owner@example.com", "Reversal Owner").await;
+    let owner_id = owner.id as i64;
+    let ws_id = create_workspace(&app, &owner, "Bank Reversal Co", "bank-ref-reversal").await;
+    let bank_id = find_account_id(ws_id, owner_id, "10200").await;
+    let expense_id = find_account_id(ws_id, owner_id, "60100").await;
+    let revenue_id = find_account_id(ws_id, owner_id, "40100").await;
+
+    let original_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Original reversed deposit",
+        Some("REVREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let first = commit_bank(
+        &app,
+        &owner,
+        "bank-ref-reversal",
+        bank_id,
+        expense_id,
+        original_rows.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(first["results"][0]["outcome"], "created");
+    let original_journal_id: Uuid = first["results"][0]["journal_id"].as_str().unwrap().parse().unwrap();
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        JournalService::amend_journal(
+            ws_id,
+            "PHP",
+            owner_id,
+            original_journal_id,
+            AmendJournalInput {
+                amendment_date: Date::new(2026, 12, 1).expect("valid date"),
+                reason: "Imported in error".to_string(),
+                replacement: None,
+            },
+        )
+        .await
+    })
+    .await
+    .expect("reverse original");
+    assert_eq!(journal_count(ws_id, owner_id).await, 2);
+
+    let replay = commit_bank(
+        &app,
+        &owner,
+        "bank-ref-reversal",
+        bank_id,
+        expense_id,
+        original_rows,
+        true,
+    )
+    .await;
+    assert_eq!(replay["results"][0]["outcome"], "already_imported");
+    assert_eq!(replay["results"][0]["journal_reversed"], true);
+    assert_eq!(
+        journal_count(ws_id, owner_id).await,
+        2,
+        "exact replay may return the reversed original without mutating it"
+    );
+
+    let dirty_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Corrected deposit narrative",
+        Some("REVREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let dirty = commit_bank(&app, &owner, "bank-ref-reversal", bank_id, expense_id, dirty_rows, true).await;
+    assert_eq!(dirty["results"][0]["outcome"], "created");
+    assert_eq!(dirty["results"][0]["mutated"], true);
+    assert_eq!(dirty["results"][0]["journal_reversed"], false);
+    assert_eq!(
+        journal_count(ws_id, owner_id).await,
+        3,
+        "neither reversed original nor its reversal entry may suppress the real transaction"
+    );
+}
+
+#[laravel::test]
+async fn active_replacement_is_semantic_duplicate_but_reversal_entry_is_not(app: Application) {
+    let owner = create_user("bank-replacement-owner@example.com", "Replacement Owner").await;
+    let owner_id = owner.id as i64;
+    let ws_id = create_workspace(&app, &owner, "Bank Replacement Co", "bank-ref-replacement").await;
+    let bank_id = find_account_id(ws_id, owner_id, "10200").await;
+    let expense_id = find_account_id(ws_id, owner_id, "60100").await;
+    let revenue_id = find_account_id(ws_id, owner_id, "40100").await;
+
+    let original_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Original deposit before amendment",
+        Some("REPLREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let first = commit_bank(
+        &app,
+        &owner,
+        "bank-ref-replacement",
+        bank_id,
+        expense_id,
+        original_rows,
+        true,
+    )
+    .await;
+    assert_eq!(first["results"][0]["outcome"], "created");
+    let original_journal_id: Uuid = first["results"][0]["journal_id"].as_str().unwrap().parse().unwrap();
+
+    let replacement_journal_id =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let replacement_lines = JournalService::build_pay_in_lines(
+                bank_id,
+                vec![SugarLine {
+                    account_id: revenue_id,
+                    amount: Decimal::from(1000_i64),
+                    description: Some("Corrected deposit".to_string()),
+                    tax_code_id: None,
+                    dimension_id: None,
+                }],
+                None,
+            )?;
+            let amended = JournalService::amend_journal(
+                ws_id,
+                "PHP",
+                owner_id,
+                original_journal_id,
+                AmendJournalInput {
+                    amendment_date: Date::new(2026, 12, 1).expect("valid date"),
+                    reason: "Correct narration".to_string(),
+                    replacement: Some(CreateJournalInput {
+                        entry_date: Date::new(2026, 12, 1).expect("valid date"),
+                        transaction_type: TransactionKind::PayIn,
+                        description: "Corrected deposit".to_string(),
+                        reference: Some("REPLREF001".to_string()),
+                        currency_code: "PHP".to_string(),
+                        exchange_rate: None,
+                        party_id: None,
+                        idempotency_key: None,
+                        lines: replacement_lines,
+                    }),
+                },
+            )
+            .await?;
+            Ok(amended.replacement.expect("replacement").header.id)
+        })
+        .await
+        .expect("amend with replacement");
+    assert_eq!(journal_count(ws_id, owner_id).await, 3);
+
+    let dirty_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Edited deposit description after correction",
+        Some("REPLREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let dirty = commit_bank(
+        &app,
+        &owner,
+        "bank-ref-replacement",
+        bank_id,
+        expense_id,
+        dirty_rows,
+        true,
+    )
+    .await;
+    assert_eq!(dirty["results"][0]["outcome"], "duplicate");
+    assert_eq!(dirty["results"][0]["journal_id"], replacement_journal_id.to_string());
+    assert_eq!(dirty["results"][0]["journal_reversed"], false);
+    assert_eq!(
+        dirty["results"][0]["duplicate"]["existing_journal_id"],
+        replacement_journal_id.to_string()
+    );
+    assert_eq!(
+        journal_count(ws_id, owner_id).await,
+        3,
+        "active replacement may represent the transaction; reversal entry must not conflict or duplicate it"
+    );
+}
+
+#[laravel::test]
+async fn voided_exact_replay_is_explicit_and_semantic_reimport_can_create_fresh(app: Application) {
+    let owner = create_user("bank-void-owner@example.com", "Void Owner").await;
+    let owner_id = owner.id as i64;
+    let ws_id = create_workspace(&app, &owner, "Bank Void Co", "bank-ref-void").await;
+    let bank_id = find_account_id(ws_id, owner_id, "10200").await;
+    let expense_id = find_account_id(ws_id, owner_id, "60100").await;
+    let revenue_id = find_account_id(ws_id, owner_id, "40100").await;
+
+    let original_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Original voided deposit",
+        Some("VOIDREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let first = commit_bank(
+        &app,
+        &owner,
+        "bank-ref-void",
+        bank_id,
+        expense_id,
+        original_rows.clone(),
+        true,
+    )
+    .await;
+    assert_eq!(first["results"][0]["outcome"], "created");
+    let original_journal_id: Uuid = first["results"][0]["journal_id"].as_str().unwrap().parse().unwrap();
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        JournalService::void_journal(ws_id, owner_id, original_journal_id).await
+    })
+    .await
+    .expect("void original");
+    assert_eq!(journal_count(ws_id, owner_id).await, 1);
+
+    let replay = commit_bank(&app, &owner, "bank-ref-void", bank_id, expense_id, original_rows, true).await;
+    assert_eq!(replay["results"][0]["outcome"], "already_imported");
+    assert_eq!(replay["results"][0]["journal_status"], "void");
+    assert_eq!(replay["results"][0]["journal_reversed"], false);
+    assert_eq!(replay["results"][0]["mutated"], false);
+    assert_eq!(
+        journal_count(ws_id, owner_id).await,
+        1,
+        "durable exact replay returns the voided journal without mutating or recreating it"
+    );
+
+    let dirty_rows = json!([bank_row(
+        1,
+        "1,000.00",
+        "Corrected deposit after void",
+        Some("VOIDREF001"),
+        Some(revenue_id),
+        None,
+        None,
+        None,
+    )]);
+    let dirty = commit_bank(&app, &owner, "bank-ref-void", bank_id, expense_id, dirty_rows, true).await;
+    assert_eq!(dirty["results"][0]["outcome"], "created");
+    assert_eq!(dirty["results"][0]["mutated"], true);
+    assert_eq!(
+        journal_count(ws_id, owner_id).await,
+        2,
+        "voided journals are not active semantic representations"
     );
 }

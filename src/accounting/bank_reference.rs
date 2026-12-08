@@ -16,9 +16,13 @@ pub fn normalize_bank_reference(raw: &str) -> String {
 
 /// Returns the canonical reference only when it is specific enough to identify
 /// one bank transaction. The conservative boundary is intentionally strict: at
-/// least six canonical characters, at least one digit, no generic placeholders,
-/// no trivial repetition/sequence, and no check-number-like `chk/check/cheque`
-/// form. Uncertain references are weak and therefore never hard-dedupe.
+/// least six canonical characters, at least one digit, no generic placeholders
+/// or generic word plus serial number, no trivial repetition/sequence, and no
+/// check-number-like `chk/check/cheque` form. Numeric-only references must also
+/// be at least eight digits, retain at least six digits after leading zeroes,
+/// contain at least four distinct digits, and not become a monotone sequence
+/// after leading zeroes are removed. Uncertain references are weak and therefore
+/// never hard-dedupe.
 pub fn strong_bank_reference(raw: &str) -> Option<String> {
     let normalized = normalize_bank_reference(raw);
     if normalized.len() < 6 || !normalized.bytes().any(|b| b.is_ascii_digit()) {
@@ -38,7 +42,13 @@ pub fn strong_bank_reference(raw: &str) -> Option<String> {
         "ref",
         "reference",
     ];
-    if GENERIC.contains(&normalized.as_str()) {
+    if GENERIC.contains(&normalized.as_str())
+        || GENERIC.iter().any(|prefix| {
+            normalized
+                .strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
         return None;
     }
 
@@ -63,16 +73,31 @@ pub fn strong_bank_reference(raw: &str) -> Option<String> {
         return None;
     }
 
-    let sequence = bytes.len() >= 4
-        && bytes.windows(2).all(|pair| {
-            let diff = pair[1] as i16 - pair[0] as i16;
-            diff == 1 || diff == -1
-        });
-    if sequence {
+    if is_monotone_sequence(bytes) {
         return None;
     }
 
+    if bytes.iter().all(|b| b.is_ascii_digit()) {
+        let significant = normalized.trim_start_matches('0');
+        let distinct_digits = bytes.iter().collect::<std::collections::BTreeSet<_>>().len();
+        if bytes.len() < 8
+            || significant.len() < 6
+            || distinct_digits < 4
+            || is_monotone_sequence(significant.as_bytes())
+        {
+            return None;
+        }
+    }
+
     Some(normalized)
+}
+
+fn is_monotone_sequence(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes.windows(2).all(|pair| {
+            let diff = pair[1] as i16 - pair[0] as i16;
+            diff == 1 || diff == -1
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,9 +135,11 @@ struct BankLineRow {
     is_financial_account: bool,
 }
 
-/// Finds an existing non-void journal carrying the same strong canonical bank
-/// reference. The SQL normalization expression is only a candidate filter;
-/// canonical normalization and strong/weak classification remain owned by Rust.
+/// Finds an active non-void journal carrying the same strong canonical bank
+/// reference. Reversed originals and reversal entries are not active economic
+/// representations; replacement journals remain eligible. The SQL normalization
+/// expression is only a candidate filter; canonical normalization and strong/weak
+/// classification remain owned by Rust.
 pub async fn find_bank_reference_match(
     workspace_id: Uuid,
     bank_account_id: Uuid,
@@ -126,6 +153,8 @@ pub async fn find_bank_reference_match(
          FROM journal_headers
          WHERE workspace_id = {workspace_id}
            AND status <> 'void'
+           AND reversed_by_journal_id IS NULL
+           AND reverses_journal_id IS NULL
            AND reference IS NOT NULL
            AND lower(regexp_replace(reference, '[^A-Za-z0-9]', '', 'g')) = {strong_reference}
          ORDER BY created_at ASC, entry_number ASC"

@@ -124,6 +124,10 @@ pub struct BankImportCommitRowResult {
     pub journal_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub journal_status: Option<String>,
+    /// Whether the returned journal has been reversed by a later amendment.
+    /// Semantic duplicate candidates are never reversed, but exact replay can
+    /// truthfully return a reversed original because replay identity is durable.
+    pub journal_reversed: bool,
     /// Whether this row mutated the ledger. Reused, conflicting, and failed rows are false.
     pub mutated: bool,
     pub warnings: Vec<String>,
@@ -154,6 +158,7 @@ struct BankImportRowSuccess {
     journal_id: Uuid,
     entry_number: String,
     status: String,
+    journal_reversed: bool,
     outcome: BankImportRowOutcome,
 }
 
@@ -1329,6 +1334,7 @@ impl LedgerTransferService {
                                     journal_id: existing.journal_id,
                                     entry_number: existing.entry_number,
                                     status: existing.status,
+                                    journal_reversed: false,
                                     outcome: BankImportRowOutcome::Duplicate,
                                 });
                             }
@@ -1386,6 +1392,7 @@ impl LedgerTransferService {
                     journal_id: journal.header.id,
                     entry_number: journal.header.entry_number,
                     status: final_status,
+                    journal_reversed: journal.header.reversed_by_journal_id.is_some(),
                     outcome: row_outcome,
                 })
             }
@@ -1421,6 +1428,7 @@ impl LedgerTransferService {
                         entry_number: Some(success.entry_number),
                         journal_id: Some(success.journal_id),
                         journal_status: Some(success.status),
+                        journal_reversed: success.journal_reversed,
                         mutated: matches!(success.outcome, BankImportRowOutcome::Created),
                         warnings: Vec::new(),
                         duplicate,
@@ -1464,6 +1472,7 @@ impl LedgerTransferService {
                         entry_number,
                         journal_id,
                         journal_status,
+                        journal_reversed: false,
                         mutated: false,
                         warnings: Vec::new(),
                         duplicate: None,
