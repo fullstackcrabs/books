@@ -788,7 +788,7 @@ export default function SmartStatementUploadCard({
                             className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/25 dark:text-emerald-100"
                         >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div>
+                                <div className="min-w-0 flex-1">
                                     <p className="font-semibold">Statement read — review before confirming</p>
                                     <p className="text-[11px] text-emerald-900/70 dark:text-emerald-200/70">
                                         Nothing is imported until you confirm below.
@@ -796,7 +796,7 @@ export default function SmartStatementUploadCard({
                                     {extractionDetail.model && (
                                         <p
                                             data-extraction-model-attribution
-                                            className="mt-0.5 break-words text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/80"
+                                            className="mt-0.5 break-anywhere text-[10px] font-medium text-emerald-900/80 dark:text-emerald-200/80"
                                         >
                                             Read by {extractionDetail.model}
                                         </p>
