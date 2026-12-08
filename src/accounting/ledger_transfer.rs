@@ -82,6 +82,10 @@ pub struct BankImportRowValidation {
     pub normalized_date: Option<String>,
     pub normalized_amount: Option<String>,
     pub errors: Vec<String>,
+    /// Advisory AI category metadata for valid rows without an explicit category.
+    /// Absent for invalid rows and rows that already carry an explicit category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_suggestion: Option<crate::accounting::BankImportCategorySuggestion>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1050,6 +1054,7 @@ impl LedgerTransferService {
 
     pub async fn validate_bank_import(
         ws_id: Uuid,
+        actor_user_id: Option<i64>,
         req: &BankImportRequest,
     ) -> laravel::Result<BankImportValidationResult> {
         let lookups = WorkspaceLookups::load(ws_id).await?;
@@ -1066,6 +1071,7 @@ impl LedgerTransferService {
         }
 
         let mut rows = Vec::with_capacity(req.rows.len());
+        let mut classification_rows = Vec::new();
         let mut valid_count = 0usize;
         let mut invalid_count = 0usize;
 
@@ -1085,19 +1091,19 @@ impl LedgerTransferService {
                 }
             };
 
-            let normalized_amount = match parse_import_decimal(&row.amount) {
+            let (normalized_amount, signed_amount) = match parse_import_decimal(&row.amount) {
                 Ok(amt) => {
                     if amt.is_zero() {
                         errors.push("Amount must be non-zero".to_string());
-                        None
+                        (None, None)
                     } else {
                         let signed = if req.positive_is_inflow { amt } else { -amt };
-                        Some(fmt_dec2(&signed))
+                        (Some(fmt_dec2(&signed)), Some(signed))
                     }
                 }
                 Err(e) => {
                     errors.push(e);
-                    None
+                    (None, None)
                 }
             };
 
@@ -1128,13 +1134,58 @@ impl LedgerTransferService {
                 invalid_count += 1;
             }
 
+            if valid
+                && row.category_id.is_none()
+                && let (Some(entry_date), Some(signed)) = (parsed_date, &signed_amount)
+            {
+                let is_inflow = *signed > Decimal::from(0);
+                let absolute = if is_inflow { signed.clone() } else { -signed.clone() };
+                classification_rows.push(crate::accounting::BankImportClassificationRow {
+                    row: row.row,
+                    entry_date: entry_date.to_string(),
+                    amount: fmt_dec2(&absolute),
+                    is_inflow,
+                    description: row.description.trim().to_string(),
+                    reference: row
+                        .reference
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    party: row
+                        .party
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+
             rows.push(BankImportRowValidation {
                 row: row.row,
                 valid,
                 normalized_date: parsed_date.map(|d| d.to_string()),
                 normalized_amount,
                 errors,
+                category_suggestion: None,
             });
+        }
+
+        if !classification_rows.is_empty() {
+            let accounts: Vec<Account> = lookups.accounts_by_id.values().cloned().collect();
+            let mut suggestions = crate::accounting::classify_bank_import_rows(
+                ws_id,
+                actor_user_id,
+                req.bank_account_id,
+                &accounts,
+                &classification_rows,
+            )
+            .await;
+            for row in &mut rows {
+                if let Some(suggestion) = suggestions.remove(&row.row) {
+                    row.category_suggestion = Some(suggestion);
+                }
+            }
         }
 
         Ok(BankImportValidationResult {

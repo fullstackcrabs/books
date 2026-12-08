@@ -247,7 +247,7 @@ pub async fn bank_import_validate(
     let role = current.role;
 
     let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_tx| {
-        LedgerTransferService::validate_bank_import(ws_id, &import_req).await
+        LedgerTransferService::validate_bank_import(ws_id, Some(actor_id), &import_req).await
     })
     .await;
 
