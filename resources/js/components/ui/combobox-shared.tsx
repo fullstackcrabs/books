@@ -107,10 +107,20 @@ function isFocusable(element: Element): element is HTMLElement {
     return style.display !== 'none' && style.visibility !== 'hidden';
 }
 
-function focusRelativeTo(anchor: HTMLElement, direction: 1 | -1) {
+function focusRelativeTo(anchor: HTMLElement, direction: 1 | -1, exclude?: HTMLElement | null) {
     const selector = ['a[href]', 'button', 'input', 'select', 'textarea', '[tabindex]'].join(',');
-    const focusable = Array.from(document.querySelectorAll(selector)).filter(isFocusable);
+    const dialog = anchor.closest('[role="dialog"]');
+    const root = dialog ?? document;
+    const focusable = Array.from(root.querySelectorAll(selector))
+        .filter(isFocusable)
+        .filter((element) => !exclude?.contains(element));
     const index = focusable.indexOf(anchor);
+    if (index === -1) return;
+    if (dialog && focusable.length > 0) {
+        const target = focusable[(index + direction + focusable.length) % focusable.length];
+        target.focus();
+        return;
+    }
     const target = focusable[index + direction];
     if (target) target.focus();
 }
@@ -305,31 +315,24 @@ export function ComboboxBase({
     );
 
     const moveActive = useCallback(
-        (offset: number) => {
+        (offset: number, wrap = true) => {
             if (navigableEntries.length === 0) return;
-            const currentIndex = Math.max(
-                0,
-                navigableEntries.findIndex((entry) => entry.id === activeId),
-            );
-            const nextIndex = (currentIndex + offset + navigableEntries.length) % navigableEntries.length;
+            const currentIndex = navigableEntries.findIndex((entry) => entry.id === activeId);
+            if (currentIndex === -1) {
+                setActiveId(navigableEntries[offset >= 0 ? 0 : navigableEntries.length - 1].id);
+                return;
+            }
+            const unclampedIndex = currentIndex + offset;
+            const nextIndex = wrap
+                ? (unclampedIndex + navigableEntries.length) % navigableEntries.length
+                : Math.max(0, Math.min(unclampedIndex, navigableEntries.length - 1));
             setActiveId(navigableEntries[nextIndex].id);
         },
         [activeId, navigableEntries],
     );
 
-    const moveActiveTo = useCallback(
-        (index: number) => {
-            if (navigableEntries.length === 0) return;
-            const clamped = Math.max(0, Math.min(index, navigableEntries.length - 1));
-            setActiveId(navigableEntries[clamped].id);
-        },
-        [navigableEntries],
-    );
-
     const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-        if (
-            ['Escape', 'ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp', 'Enter', 'Tab'].includes(event.key)
-        ) {
+        if (['Escape', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Enter', 'Tab'].includes(event.key)) {
             event.stopPropagation();
         }
         if (event.key === 'Escape') {
@@ -347,24 +350,14 @@ export function ComboboxBase({
             moveActive(-1);
             return;
         }
-        if (event.key === 'Home') {
-            event.preventDefault();
-            moveActiveTo(0);
-            return;
-        }
-        if (event.key === 'End') {
-            event.preventDefault();
-            moveActiveTo(navigableEntries.length - 1);
-            return;
-        }
         if (event.key === 'PageDown') {
             event.preventDefault();
-            moveActive(10);
+            moveActive(10, false);
             return;
         }
         if (event.key === 'PageUp') {
             event.preventDefault();
-            moveActive(-10);
+            moveActive(-10, false);
             return;
         }
         if (event.key === 'Enter') {
@@ -372,19 +365,14 @@ export function ComboboxBase({
             if (activeEntry) activateEntry(activeEntry);
             return;
         }
-        if (event.key === ' ' && search.trim() === '') {
-            event.preventDefault();
-            event.stopPropagation();
-            if (activeEntry) activateEntry(activeEntry);
-            return;
-        }
         if (event.key === 'Tab') {
             event.preventDefault();
             const direction = event.shiftKey ? -1 : 1;
             const trigger = triggerRef.current;
+            const popup = popupRef.current;
             setOpen(false);
             requestAnimationFrame(() => {
-                if (trigger) focusRelativeTo(trigger, direction);
+                if (trigger) focusRelativeTo(trigger, direction, popup);
             });
         }
     };
