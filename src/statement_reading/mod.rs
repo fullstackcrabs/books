@@ -1,6 +1,7 @@
 //! Reads statement images through the workspace's vision model and stores the
 //! validated [`StatementExtraction`]. Upload wiring lives in the smart-upload handler.
 
+pub mod benchmark;
 pub mod extraction;
 pub mod pdf;
 
