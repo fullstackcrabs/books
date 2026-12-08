@@ -2,6 +2,7 @@ pub mod accounts_service;
 pub mod bank_reference;
 pub mod category_activity;
 pub mod category_resolver;
+pub mod classification;
 pub mod coa;
 pub mod exchange_rate;
 pub mod journal;
@@ -26,6 +27,10 @@ pub use category_activity::{
     is_debit_normal_type, resolve_granularity, signed_normal_amount,
 };
 pub use category_resolver::CategoryResolver;
+pub use classification::{
+    BankImportCategorySuggestion, BankImportCategorySuggestionStatus, BankImportClassificationRow,
+    classify_bank_import_rows,
+};
 pub use coa::{
     CoaPreset, CoaPresetApplyResult, CoaPresetCatalog, CoaPresetPreview, apply_coa_preset,
     apply_coa_preset_with_options, preset_catalog, preview_coa_preset, seed_ph_bir_tax_codes,
@@ -47,10 +52,10 @@ pub use ledger_read::{
 };
 pub use ledger_transfer::{
     BankImportCommitResult, BankImportCommitRowResult, BankImportReferenceDetails, BankImportRequest,
-    BankImportRowInput, BankImportRowOutcome, BankImportRowValidation, BankImportValidationResult,
-    FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult, JournalImportGroupValidation,
-    JournalImportLineValidation, JournalImportRequest, JournalImportRowInput, JournalImportValidationResult,
-    LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
+    BankImportRowInput, BankImportRowOutcome, BankImportRowValidation, BankImportValidationPlan,
+    BankImportValidationResult, FinancialPackageRequest, JournalImportCommitGroupResult, JournalImportCommitResult,
+    JournalImportGroupValidation, JournalImportLineValidation, JournalImportRequest, JournalImportRowInput,
+    JournalImportValidationResult, LedgerTransferService, build_zip_archive, parse_import_date, parse_import_decimal,
 };
 pub use money::{MONEY_SCALE, Money, normalize_currency, parse_strict_decimal};
 pub use period_close::PeriodCloseService;

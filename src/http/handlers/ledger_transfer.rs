@@ -246,19 +246,40 @@ pub async fn bank_import_validate(
     let actor_id = user.id as i64;
     let role = current.role;
 
+    let bank_account_id = import_req.bank_account_id;
     let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_tx| {
-        LedgerTransferService::validate_bank_import(ws_id, &import_req).await
+        LedgerTransferService::validate_bank_import_deterministic(ws_id, &import_req).await
     })
     .await;
 
-    match res {
-        Ok(v) => Ok((StatusCode::OK, Json(v)).into_response()),
-        Err(err) => Ok((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "message": err.to_string() })),
+    let mut plan = match res {
+        Ok(plan) => plan,
+        Err(err) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "message": err.to_string() })),
+            )
+                .into_response());
+        }
+    };
+
+    if !plan.classification_rows.is_empty() {
+        let mut suggestions = crate::accounting::classify_bank_import_rows(
+            ws_id,
+            Some(actor_id),
+            bank_account_id,
+            &plan.accounts,
+            &plan.classification_rows,
         )
-            .into_response()),
+        .await;
+        for row in &mut plan.result.rows {
+            if let Some(suggestion) = suggestions.remove(&row.row) {
+                row.category_suggestion = Some(suggestion);
+            }
+        }
     }
+
+    Ok((StatusCode::OK, Json(plan.result)).into_response())
 }
 
 /// `POST /w/{slug}/transactions/import/bank/commit`

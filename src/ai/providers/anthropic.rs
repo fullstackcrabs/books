@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use super::{ProviderModel, ProviderReply, ProviderTarget, endpoint, json_body, send, token_count};
 use crate::ai::errors::AiError;
 use crate::ai::request::{AiMessage, AiRequest, AiToolCall, Part};
+use crate::models::AiCapability;
 use laravel::http::client;
 
 const API_VERSION: &str = "2023-06-01";
@@ -81,14 +82,39 @@ fn validate(request: &AiRequest) -> Result<(), AiError> {
     Ok(())
 }
 
+fn is_claude_5_or_newer(model_id: &str) -> bool {
+    ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5"]
+        .iter()
+        .any(|prefix| model_id.starts_with(prefix))
+}
+
+fn supports_forced_tool_choice(model_id: &str) -> bool {
+    !["claude-opus-5", "claude-sonnet-5"]
+        .iter()
+        .any(|prefix| model_id.starts_with(prefix))
+}
+
 pub(crate) fn messages_body(model_id: &str, request: &AiRequest) -> Value {
+    let system = if request.schema.is_some() && !supports_forced_tool_choice(model_id) {
+        format!(
+            "{}
+
+Return the result by calling the {STRUCTURED_TOOL} tool.",
+            request.system
+        )
+    } else {
+        request.system.clone()
+    };
     let mut body = json!({
         "model": model_id,
-        "system": request.system,
+        "system": system,
         "max_tokens": request.max_tokens,
-        "temperature": request.temperature,
         "messages": anthropic_messages(request),
     });
+    // Live Claude 5.5 models reject the deprecated temperature parameter; older Claude models still accept it.
+    if !is_claude_5_or_newer(model_id) {
+        body["temperature"] = json!(request.temperature);
+    }
     let mut tools = Vec::new();
     if let Some(schema) = &request.schema {
         tools.push(json!({
@@ -96,7 +122,9 @@ pub(crate) fn messages_body(model_id: &str, request: &AiRequest) -> Value {
             "description": format!("Return the {} result.", schema.name),
             "input_schema": schema.schema,
         }));
-        body["tool_choice"] = json!({ "type": "tool", "name": STRUCTURED_TOOL });
+        if supports_forced_tool_choice(model_id) {
+            body["tool_choice"] = json!({ "type": "tool", "name": STRUCTURED_TOOL });
+        }
     } else {
         tools.extend(request.tools.iter().map(|tool| {
             json!({
@@ -190,7 +218,7 @@ pub async fn list_models(target: &ProviderTarget<'_>) -> Result<Vec<ProviderMode
             Some(ProviderModel {
                 id: model["id"].as_str()?.to_string(),
                 display_name: model["display_name"].as_str().map(str::to_string),
-                capability_hints: Vec::new(),
+                capability_hints: vec![AiCapability::Text],
             })
         })
         .collect())

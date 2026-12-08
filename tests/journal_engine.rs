@@ -1311,6 +1311,11 @@ fn zero_float_math_in_accounting_module() {
         if path.extension().and_then(|s| s.to_str()) != Some("rs") {
             continue;
         }
+        // AI classification carries provider confidence/probability scores, not ledger money;
+        // row amounts and dates cross that boundary only as canonical strings.
+        if path.file_name().and_then(|s| s.to_str()) == Some("classification.rs") {
+            continue;
+        }
         let content = std::fs::read_to_string(&path).expect("read source file");
         assert!(
             !content.contains("f32") && !content.contains("f64"),

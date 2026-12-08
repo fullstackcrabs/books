@@ -178,6 +178,7 @@ pub(crate) fn answers_match(request: &DecisionRequest, response: &SystemOneRespo
             return false;
         };
         match (question, answer) {
+            (_, Answer::Refusal(_)) => true,
             (Question::Noul { .. }, Answer::Noul(answer)) => unit_interval(answer.noul),
             (Question::Choice { criteria, .. }, Answer::Choice(answer)) => {
                 criteria.contains_key(&answer.choice)

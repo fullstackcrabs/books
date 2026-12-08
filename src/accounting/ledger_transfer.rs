@@ -82,6 +82,10 @@ pub struct BankImportRowValidation {
     pub normalized_date: Option<String>,
     pub normalized_amount: Option<String>,
     pub errors: Vec<String>,
+    /// Advisory AI category metadata for valid rows without an explicit category.
+    /// Absent for invalid rows and rows that already carry an explicit category.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_suggestion: Option<crate::accounting::BankImportCategorySuggestion>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +93,14 @@ pub struct BankImportValidationResult {
     pub rows: Vec<BankImportRowValidation>,
     pub valid_count: usize,
     pub invalid_count: usize,
+}
+
+/// Deterministic validation output plus tenant-scoped inputs needed by advisory AI.
+/// The AI phase intentionally runs after the workspace transaction has exited.
+pub struct BankImportValidationPlan {
+    pub result: BankImportValidationResult,
+    pub classification_rows: Vec<crate::accounting::BankImportClassificationRow>,
+    pub accounts: Vec<Account>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1048,10 +1060,10 @@ impl LedgerTransferService {
     // Bank Transactions CSV Import
     // -----------------------------------------------------------------------
 
-    pub async fn validate_bank_import(
+    pub async fn validate_bank_import_deterministic(
         ws_id: Uuid,
         req: &BankImportRequest,
-    ) -> laravel::Result<BankImportValidationResult> {
+    ) -> laravel::Result<BankImportValidationPlan> {
         let lookups = WorkspaceLookups::load(ws_id).await?;
         let mut header_errors = Vec::new();
 
@@ -1066,6 +1078,7 @@ impl LedgerTransferService {
         }
 
         let mut rows = Vec::with_capacity(req.rows.len());
+        let mut classification_rows = Vec::new();
         let mut valid_count = 0usize;
         let mut invalid_count = 0usize;
 
@@ -1085,19 +1098,19 @@ impl LedgerTransferService {
                 }
             };
 
-            let normalized_amount = match parse_import_decimal(&row.amount) {
+            let (normalized_amount, signed_amount) = match parse_import_decimal(&row.amount) {
                 Ok(amt) => {
                     if amt.is_zero() {
                         errors.push("Amount must be non-zero".to_string());
-                        None
+                        (None, None)
                     } else {
                         let signed = if req.positive_is_inflow { amt } else { -amt };
-                        Some(fmt_dec2(&signed))
+                        (Some(fmt_dec2(&signed)), Some(signed))
                     }
                 }
                 Err(e) => {
                     errors.push(e);
-                    None
+                    (None, None)
                 }
             };
 
@@ -1128,19 +1141,52 @@ impl LedgerTransferService {
                 invalid_count += 1;
             }
 
+            if valid
+                && row.category_id.is_none()
+                && let (Some(entry_date), Some(signed)) = (parsed_date, &signed_amount)
+            {
+                let is_inflow = *signed > Decimal::from(0);
+                let absolute = if is_inflow { signed.clone() } else { -signed.clone() };
+                classification_rows.push(crate::accounting::BankImportClassificationRow {
+                    row: row.row,
+                    entry_date: entry_date.to_string(),
+                    amount: fmt_dec2(&absolute),
+                    is_inflow,
+                    description: row.description.trim().to_string(),
+                    reference: row
+                        .reference
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    party: row
+                        .party
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            }
+
             rows.push(BankImportRowValidation {
                 row: row.row,
                 valid,
                 normalized_date: parsed_date.map(|d| d.to_string()),
                 normalized_amount,
                 errors,
+                category_suggestion: None,
             });
         }
 
-        Ok(BankImportValidationResult {
-            rows,
-            valid_count,
-            invalid_count,
+        let accounts = lookups.accounts_by_id.values().cloned().collect();
+        Ok(BankImportValidationPlan {
+            result: BankImportValidationResult {
+                rows,
+                valid_count,
+                invalid_count,
+            },
+            classification_rows,
+            accounts,
         })
     }
 
