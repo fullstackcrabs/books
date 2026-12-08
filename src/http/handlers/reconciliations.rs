@@ -1466,6 +1466,8 @@ pub struct SmartUploadForm {
     auto_match: Option<bool>,
     #[serde(default)]
     extraction_id: Option<String>,
+    #[serde(default)]
+    force_re_read: Option<bool>,
 }
 
 async fn load_ledger_candidates_for_reconciliation(
@@ -2019,6 +2021,7 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
     let is_inertia = request.headers().contains_key("x-inertia");
     let commit = data.commit.unwrap_or(false);
     let auto_match_enabled = data.auto_match.unwrap_or(true);
+    let force_re_read = data.force_re_read.unwrap_or(false);
 
     let extraction_id = match data
         .extraction_id
@@ -2206,6 +2209,7 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
 
         let (detection, existing) = map_domain_err(probe_res)?;
         let mut extraction_id = None;
+        let mut extraction_reused = false;
         let mut extraction = Value::Null;
         let prepared_pages = match content_type {
             "image/png" | "image/jpeg" => normalize_image(&bytes).ok().map(|page| vec![page]),
@@ -2213,24 +2217,28 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
             _ => None,
         };
         if let Some(pages) = prepared_pages {
-            extraction_id = StatementReading::start_with_file(
+            let start = StatementReading::start_with_file_outcome(
                 ws_id,
                 actor_id,
                 &safe_filename,
                 content_type,
                 pages,
                 Some(bytes.clone()),
+                force_re_read,
             )
             .await?;
-            if let Some(id) = extraction_id
-                && let Some((_, stored)) = StatementReading::find(ws_id, id).await?
-            {
-                extraction = json!(stored);
+            if let Some(start) = start {
+                extraction_reused = start.reused;
+                extraction_id = Some(start.extraction_id);
+                if let Some((_, stored)) = StatementReading::find(ws_id, start.extraction_id).await? {
+                    extraction = json!(stored);
+                }
             }
         }
         return Ok(Json(json!({
             "extraction_id": extraction_id,
             "extraction": extraction,
+            "extraction_reused": extraction_reused,
             "detected_financial_account_id": detection.detected_financial_account_id,
             "detected_financial_account_name": detection.detected_financial_account_name,
             "detected_year": detection.detected_year,

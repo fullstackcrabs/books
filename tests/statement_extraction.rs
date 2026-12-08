@@ -2,8 +2,8 @@ use app::accounting::{CreateReconciliationInput, ReconciliationService};
 use app::jobs::ExtractStatementJob;
 use app::models::{User, WorkspaceRole, encrypt_api_key, mask_api_key};
 use app::statement_reading::extraction::{
-    AccountCandidate, Confidence, ExtractionStatus, PageInput, PageReading, StatementExtraction, TextLineEvidence,
-    assemble, assemble_with_text_lines, parse_money, valid_bbox,
+    AccountCandidate, Confidence, ExtractionStatus, PROMPT_VERSION, PageInput, PageReading, StatementExtraction,
+    TextLineEvidence, assemble, assemble_with_text_lines, parse_money, valid_bbox,
 };
 use app::statement_reading::{StatementReading, normalize_image};
 use app::tenancy::{with_admin_context, with_workspace_context};
@@ -571,6 +571,63 @@ async fn extraction_reuse_requires_the_same_original_file_bytes(app: Application
 }
 
 #[laravel::test]
+async fn extraction_reuse_requires_the_current_prompt_version(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-reuse-prompt").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let queue = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+
+    let bytes = base64_bytes(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAADXRFWHRDb21tZW50AGZpcnN0Qp7m9QAAAABJRU5ErkJggg==",
+    );
+    let page = normalize_image(&bytes)?;
+    let first_id = StatementReading::start_with_file(
+        ws_id,
+        owner,
+        "first.png",
+        "image/png",
+        vec![page.clone()],
+        Some(bytes.clone()),
+    )
+    .await?
+    .expect("vision is configured");
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET prompt_version = 'statement-v0'
+             WHERE workspace_id = {ws_id} AND id = {first_id}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let second_id = StatementReading::start_with_file(ws_id, owner, "copy.png", "image/png", vec![page], Some(bytes))
+        .await?
+        .expect("stale prompt output must not be reused");
+    assert_ne!(second_id, first_id);
+    queue.assert_pushed_times::<ExtractStatementJob>(2);
+
+    let prompt_version: String = with_admin_context(async move || {
+        db::query!(
+            "SELECT prompt_version FROM statement_extractions
+             WHERE workspace_id = {ws_id} AND id = {second_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing prompt version"))
+    })
+    .await?;
+    assert_eq!(prompt_version, PROMPT_VERSION);
+
+    Ok(())
+}
+
+#[laravel::test]
 async fn an_unrelated_screenshot_is_rejected_after_one_page(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-reject").await?;
     let conn = connection(ws_id, "openai", None, true).await?;
@@ -949,7 +1006,7 @@ async fn smart_upload_exposes_extraction_poll_and_idempotent_commit(app: Applica
     let conn = connection(ws_id, "openai", None, true).await?;
     let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
     set_default(ws_id, "vision", &[vision]).await?;
-    let _queue = queue::fake();
+    let queue = queue::fake();
     let _http = client::fake().prevent_stray_requests();
     let fa_id = create_financial_account(ws_id, owner).await?;
     let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
@@ -973,6 +1030,46 @@ async fn smart_upload_exposes_extraction_poll_and_idempotent_commit(app: Applica
         .unwrap();
     assert_eq!(probe_body["extraction"]["status"], "processing");
     assert_eq!(probe_body["extraction"]["pages"][0]["index"], 0);
+    assert_eq!(probe_body["extraction_reused"], false);
+    queue.assert_pushed_times::<ExtractStatementJob>(1);
+
+    let repeat_probe = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "filename": "renamed-copy.png",
+            "content_type": "image/png",
+            "data_base64": png_b64,
+            "commit": false,
+        }))
+        .await;
+    assert_eq!(repeat_probe.status(), 200, "body: {}", repeat_probe.text());
+    let repeat_body: Value = repeat_probe.json();
+    assert_eq!(repeat_body["extraction_id"], extraction_id.to_string());
+    assert_eq!(repeat_body["extraction_reused"], true);
+    queue.assert_pushed_times::<ExtractStatementJob>(1);
+
+    let forced_probe = app
+        .post("/w/statement-contract/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "filename": "fresh-read.png",
+            "content_type": "image/png",
+            "data_base64": png_b64,
+            "commit": false,
+            "force_re_read": true,
+        }))
+        .await;
+    assert_eq!(forced_probe.status(), 200, "body: {}", forced_probe.text());
+    let forced_body: Value = forced_probe.json();
+    let forced_extraction_id: Uuid = forced_body["extraction_id"]
+        .as_str()
+        .expect("forced extraction_id")
+        .parse()
+        .unwrap();
+    assert_ne!(forced_extraction_id, extraction_id);
+    assert_eq!(forced_body["extraction_reused"], false);
+    queue.assert_pushed_times::<ExtractStatementJob>(2);
 
     let poll = app
         .get(format!(
