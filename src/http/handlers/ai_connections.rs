@@ -6,6 +6,7 @@ use laravel::str::{self, Uuid};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::ai::providers::validate_systemone_base_url;
 use crate::http::handlers::ai_settings::{AiAdmin, parse_json, settings_payload};
 use crate::http::outbound::validate_outbound_url;
 use crate::models::{AiConnection, AiProviderKind, User, encrypt_api_key, mask_api_key};
@@ -68,6 +69,18 @@ fn clean_base_url(kind: AiProviderKind, raw: Option<&str>) -> laravel::Result<Op
     let url = raw.map(str::trim).unwrap_or_default().trim_end_matches('/');
     if url.is_empty() {
         laravel::abort!(422, "Base URL is required for a compatible provider.");
+    }
+    if url.chars().any(char::is_whitespace) || url.contains('?') || url.contains('#') {
+        laravel::abort!(
+            422,
+            "Base URL must not contain whitespace, a query string, or a fragment."
+        );
+    }
+    if kind == AiProviderKind::SystemOneCompatible {
+        return match validate_systemone_base_url(url, laravel::config().app.env.is_local()) {
+            Ok(canonical) => Ok(Some(canonical)),
+            Err(message) => laravel::abort!(422, "{message}"),
+        };
     }
     if let Err(err) = validate_outbound_url(url, laravel::config().app.env.is_local()) {
         laravel::abort!(422, "Base URL is not allowed: {err}");

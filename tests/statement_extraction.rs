@@ -418,6 +418,43 @@ async fn set_default(ws_id: Uuid, capability: &str, model_ids: &[Uuid]) -> larav
 }
 
 #[laravel::test]
+async fn reading_a_statement_image_can_use_subq_savant_as_the_vision_model(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-subq-savant").await?;
+    let conn = connection(ws_id, "subq", None, true).await?;
+    let vision = model(ws_id, conn, "subq-savant-1.4", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let q = queue::fake();
+    let http = client::fake()
+        .with(
+            "api.subq.ai/v1/chat/completions",
+            openai_reply(&november_page().to_string()),
+        )
+        .prevent_stray_requests();
+
+    let image = normalize_image(&png(800, 1000))?;
+    let id = StatementReading::start(ws_id, owner, "synthetic-bpi-statement.png", "image/png", vec![image])
+        .await?
+        .expect("vision is configured");
+    q.assert_pushed::<ExtractStatementJob>();
+
+    let result = StatementReading::run(ws_id, id).await?;
+    assert_eq!(result.status, ExtractionStatus::Completed);
+    assert_eq!(result.lines.len(), 2);
+    assert_eq!(result.model.as_deref(), Some("subq · subq-savant-1.4"));
+    http.assert_sent(|request: &Request| {
+        let body = request.data();
+        request.url() == "https://api.subq.ai/v1/chat/completions"
+            && body["model"] == "subq-savant-1.4"
+            && body["max_tokens"] == 8000
+            && body.get("max_completion_tokens").is_none()
+            && body.get("temperature").is_none()
+            && body["response_format"]["json_schema"]["name"] == "statement_page"
+    });
+    Ok(())
+}
+
+#[laravel::test]
 async fn reading_a_statement_image_stores_a_validated_extraction(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-vision").await?;
     let conn = connection(ws_id, "openai", None, true).await?;

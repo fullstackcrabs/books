@@ -4,6 +4,8 @@ mod openai;
 mod subq;
 mod systemone;
 
+pub(crate) use systemone::validate_base_url as validate_systemone_base_url;
+
 use laravel::config::app::Environment;
 use laravel::http::client::{self, Backoff, PendingRequest, Response};
 use laravel::prelude::*;
