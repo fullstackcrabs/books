@@ -239,7 +239,6 @@ export default function WorkspaceSettings({
             WEBHOOK_EVENT_OPTIONS.map((ev) => ({
                 value: ev.value,
                 label: ev.label,
-                sublabel: ev.value,
             })),
         [],
     );
@@ -716,6 +715,7 @@ export default function WorkspaceSettings({
                                     <Combobox
                                         options={currencyOptions}
                                         value={generalForm.data.functional_currency}
+                                        ariaLabel="Functional currency"
                                         onChange={(val) => generalForm.setData('functional_currency', val)}
                                         disabled={!canManage || hasPostedJournals}
                                     />
@@ -733,6 +733,7 @@ export default function WorkspaceSettings({
                                     <Combobox
                                         options={timezoneOptions}
                                         value={generalForm.data.timezone}
+                                        ariaLabel="Timezone"
                                         onChange={(val) => generalForm.setData('timezone', val)}
                                         disabled={!canManage}
                                     />
@@ -745,6 +746,7 @@ export default function WorkspaceSettings({
                                     <Combobox
                                         options={MONTHS}
                                         value={generalForm.data.fiscal_year_start_month}
+                                        ariaLabel="Fiscal year start month"
                                         onChange={(val) => generalForm.setData('fiscal_year_start_month', val)}
                                         disabled={!canManage}
                                     />
@@ -838,6 +840,7 @@ export default function WorkspaceSettings({
                                                                 <Combobox
                                                                     options={roleSelectOptions}
                                                                     value={member.role}
+                                                                    ariaLabel={`Workspace role for ${member.name}`}
                                                                     onChange={(val) =>
                                                                         handleRoleChange(member, val as WorkspaceRole)
                                                                     }
@@ -1015,6 +1018,7 @@ export default function WorkspaceSettings({
                                             <Combobox
                                                 options={accountOptions}
                                                 value={mappingDrafts[mapping.mapping_key] ?? ''}
+                                                ariaLabel={`Posting account for ${mapping.label}`}
                                                 onChange={(val) =>
                                                     setMappingDrafts((prev) => ({
                                                         ...prev,
@@ -1516,6 +1520,7 @@ export default function WorkspaceSettings({
                         <Combobox
                             options={roleSelectOptions}
                             value={inviteForm.data.role}
+                            ariaLabel="Workspace role for invitation"
                             onChange={(val) => inviteForm.setData('role', val as WorkspaceRole)}
                         />
                         <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
@@ -1595,6 +1600,7 @@ export default function WorkspaceSettings({
                         <MultiCheckboxCombobox
                             options={webhookEventOptions}
                             values={webhookEvents}
+                            ariaLabel="Subscribed webhook events"
                             onChange={(vals) => {
                                 setWebhookEvents(vals);
                                 setWebhookFormError(null);

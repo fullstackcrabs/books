@@ -249,6 +249,7 @@ export default function BatchActionBar({
                             partyOverride === undefined && preloaded.partyMultiple ? 'Multiple parties' : 'Party…'
                         }
                         searchPlaceholder="Find party…"
+                        ariaLabel="Batch party override"
                         allowClear
                         triggerClassName="h-8 text-xs"
                     />
@@ -265,6 +266,7 @@ export default function BatchActionBar({
                                 : 'Category…'
                         }
                         searchPlaceholder="Find category…"
+                        ariaLabel="Batch category override"
                         triggerClassName="h-8 text-xs"
                     />
                 </div>
@@ -283,6 +285,7 @@ export default function BatchActionBar({
                                     : 'Department…'
                             }
                             searchPlaceholder="Find department…"
+                            ariaLabel="Batch department override"
                             allowClear
                             triggerClassName="h-8 text-xs"
                         />
@@ -301,6 +304,7 @@ export default function BatchActionBar({
                                     : 'Location…'
                             }
                             searchPlaceholder="Find location…"
+                            ariaLabel="Batch location override"
                             allowClear
                             triggerClassName="h-8 text-xs"
                         />
@@ -315,6 +319,7 @@ export default function BatchActionBar({
                             onChange={(val) => setMoveToOverride(val || undefined)}
                             placeholder="Move to account…"
                             searchPlaceholder="Find account…"
+                            ariaLabel="Batch move-to account"
                             allowClear
                             triggerClassName="h-8 text-xs"
                         />

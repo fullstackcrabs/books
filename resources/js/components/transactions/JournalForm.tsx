@@ -200,6 +200,7 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                                         onChange={(val) => onUpdateLine(line.key, 'account_id', val)}
                                         placeholder="Select account…"
                                         searchPlaceholder="Search account name or code…"
+                                        ariaLabel={`Line ${idx + 1} account`}
                                     />
                                 </div>
                             </div>
@@ -288,6 +289,7 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                                         value={line.party_id}
                                         onChange={(val) => onUpdateLine(line.key, 'party_id', val)}
                                         placeholder="Party (optional)"
+                                        ariaLabel={`Line ${idx + 1} party`}
                                     />
                                 )}
                                 {taxCodeOptions.length > 0 && (
@@ -296,6 +298,7 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                                         value={line.tax_code_id}
                                         onChange={(val) => onUpdateLine(line.key, 'tax_code_id', val)}
                                         placeholder="Tax / ATC code (optional)"
+                                        ariaLabel={`Line ${idx + 1} tax code`}
                                     />
                                 )}
                                 {dimensionOptions.length > 0 && (
@@ -304,6 +307,7 @@ export const JournalForm: React.FC<JournalFormProps> = ({
                                         value={line.dimension_id}
                                         onChange={(val) => onUpdateLine(line.key, 'dimension_id', val)}
                                         placeholder="Dimension (optional)"
+                                        ariaLabel={`Line ${idx + 1} dimension`}
                                     />
                                 )}
                             </div>
