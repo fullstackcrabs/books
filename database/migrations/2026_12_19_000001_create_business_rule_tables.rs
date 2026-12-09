@@ -343,11 +343,19 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              END IF;
              IF NEW.approved_version_id IS DISTINCT FROM OLD.approved_version_id
                 AND NOT (
-                    (NEW.status = 'approved' AND NEW.revision_version_id IS NULL)
-                    OR (NEW.revision_status = 'approved' AND NEW.revision_version_id = NEW.approved_version_id)
-                    OR (NEW.status = 'enabled' AND NEW.current_enabled_version_id = NEW.approved_version_id)
+                    (OLD.status = 'pending_approval'
+                     AND NEW.status = 'approved'
+                     AND OLD.revision_version_id IS NULL
+                     AND NEW.revision_version_id IS NULL)
+                    OR (OLD.revision_version_id IS NOT NULL
+                        AND OLD.revision_version_id = NEW.approved_version_id
+                        AND OLD.revision_status IN ('approved', 'disabled')
+                        AND NEW.status = 'enabled'
+                        AND NEW.current_enabled_version_id = NEW.approved_version_id
+                        AND NEW.revision_version_id IS NULL
+                        AND NEW.revision_status IS NULL)
                 ) THEN
-                 RAISE EXCEPTION 'business rule approved pointer moves only through approval or enablement fencing';
+                 RAISE EXCEPTION 'business rule approved pointer moves only through approval or revision activation fencing';
              END IF;
              IF OLD.status = 'rejected' AND NEW.status = 'draft'
                 AND nullif(current_setting('app.current_user_id', true), '') IS NULL THEN

@@ -2031,6 +2031,33 @@ async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_ap
     assert_eq!(rule.revision_version_id, None);
     assert_eq!(rule.revision_status, None);
 
+    let direct_enabled_swap = db::query!(
+        "UPDATE business_rules
+         SET current_enabled_version_id = {revision.version_id},
+             approved_version_id = {revision.version_id},
+             approved_by = (
+                 SELECT approved_by FROM business_rule_version_approvals
+                 WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+                   AND rule_version_id = {revision.version_id}
+             ),
+             approved_at = (
+                 SELECT approved_at FROM business_rule_version_approvals
+                 WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+                   AND rule_version_id = {revision.version_id}
+             ),
+             lifecycle_version = lifecycle_version + 1,
+             updated_at = now()
+         WHERE workspace_id = {ws_id} AND id = {created.rule_id}"
+    )
+    .update()
+    .await;
+    assert!(
+        direct_enabled_swap
+            .unwrap_err()
+            .to_string()
+            .contains("approved pointer moves only through approval or revision activation fencing")
+    );
+
     let disabled = transition_rule(
         ws_id,
         user_id,
@@ -2065,6 +2092,37 @@ async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_ap
     .await?
     .unwrap_or(0);
     assert_eq!(revision_disable_events, 0);
+    let direct_substituted_enable =
+        with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            db::query!(
+                "UPDATE business_rules
+         SET status = 'enabled',
+             current_enabled_version_id = {revision.version_id},
+             approved_version_id = {revision.version_id},
+             approved_by = (
+                 SELECT approved_by FROM business_rule_version_approvals
+                 WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+                   AND rule_version_id = {revision.version_id}
+             ),
+             approved_at = (
+                 SELECT approved_at FROM business_rule_version_approvals
+                 WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+                   AND rule_version_id = {revision.version_id}
+             ),
+             lifecycle_version = lifecycle_version + 1,
+             updated_at = now()
+         WHERE workspace_id = {ws_id} AND id = {created.rule_id}"
+            )
+            .update()
+            .await
+        })
+        .await;
+    assert!(
+        direct_substituted_enable
+            .unwrap_err()
+            .to_string()
+            .contains("approved pointer moves only through approval or revision activation fencing")
+    );
     let reenable_input = TransitionBusinessRuleInput {
         workspace_id: ws_id,
         rule_id: created.rule_id,
