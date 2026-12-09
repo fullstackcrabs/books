@@ -1599,3 +1599,297 @@ async fn original_upload_hash_mismatch_quarantines_without_candidate_rows(app: A
     assert_quarantined_reason(ws, "original_upload_sha256_mismatch").await;
     Ok(())
 }
+
+async fn add_member(workspace_id: Uuid, user_id: i64, role: WorkspaceRole) {
+    let member_id = str::uuid();
+    let role = role.as_str().to_string();
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({member_id}, {workspace_id}, {user_id}, {role})"
+    )
+    .insert()
+    .await
+    .expect("add member");
+}
+
+#[laravel::test]
+async fn extraction_provenance_http_detail_is_scoped_redacted_and_readonly(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "extract-prov-http").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut first = line(0, "1250.75", 0);
+    first.description = "Café  deposit with a very long unicode description —  café — extraction audit".into();
+    first.reference = Some("réf-001".into());
+    first.confidence = 0.42;
+    first.flags = vec!["bbox_uncertain".to_string()];
+    let mut second = line(1, "40.25 DR", 1);
+    second.description = "Second page card fee".into();
+    let result = completed_result(vec![first, second], 2, Some("PHP"), Some(fa));
+    seed_extraction(ws, user.id as i64, "application/pdf", result, 2).await;
+    let extraction: Uuid = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT id FROM statement_extractions WHERE workspace_id = {ws}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("extraction missing"))
+    })
+    .await?;
+    bridge(ws, extraction).await?;
+    let before = counts(ws).await;
+
+    let items = app
+        .get("/w/extract-prov-http/ingestion/items?limit=500")
+        .acting_as(&user)
+        .await;
+    items.assert_status(200);
+    let items_json = items.json()["items"].as_array().expect("items array").clone();
+    assert_eq!(items_json.len(), 2);
+    let first_id = items_json
+        .iter()
+        .find(|item| item["row_index"] == json!(0))
+        .and_then(|item| item["id"].as_str())
+        .expect("first row item id");
+
+    let detail_response = app
+        .get(format!("/w/extract-prov-http/ingestion/items/{first_id}"))
+        .acting_as(&user)
+        .await;
+    detail_response.assert_status(200);
+    let detail = detail_response.json();
+    let provenance = &detail["extraction_provenance"];
+    assert_eq!(provenance["extraction_id"], json!(extraction.to_string()));
+    assert_eq!(provenance["evidence_state"], json!("present"));
+    assert_eq!(provenance["extraction_row"]["status"], json!("completed"));
+    assert_eq!(provenance["extraction_row"]["source"], json!("vision"));
+    assert_eq!(provenance["envelope"]["semantic_input_mode"], json!("rendered_png"));
+    assert_eq!(provenance["envelope"]["prompt_version"], json!("statement-v1"));
+    assert_eq!(provenance["envelope"]["model_version"], json!("claude-sonnet-5-5"));
+    assert_eq!(
+        provenance["envelope"]["normalization_version"],
+        json!("books.extraction-text-normalizer.v1")
+    );
+    assert_eq!(
+        provenance["evidence"]["evidence_normalization"]["coordinate_space"],
+        json!("final_normalized_page_1000")
+    );
+    assert_eq!(
+        provenance["evidence"]["evidence_normalization"]["normalization_version"],
+        json!(1)
+    );
+    assert_eq!(provenance["evidence"]["pages"].as_array().expect("pages").len(), 2);
+    assert_eq!(detail["item"]["page"], json!(0));
+    assert_eq!(detail["item"]["bbox"], json!([100, 50, 112, 950]));
+    assert_eq!(detail["item"]["review_state"], json!("needs_review"));
+    assert_eq!(detail["item"]["commit_state"], json!("not_ready"));
+
+    let artifacts = detail["artifacts"].as_array().expect("artifact array");
+    assert_eq!(artifacts.len(), 4);
+    assert!(
+        artifacts
+            .iter()
+            .any(|artifact| artifact["artifact_kind"] == json!("extraction_evidence"))
+    );
+    let rendered_zero = artifacts
+        .iter()
+        .find(|artifact| artifact["artifact_kind"] == json!("rendered_page") && artifact["page_index"] == json!(0))
+        .expect("rendered page zero");
+    let artifact_id = rendered_zero["id"].as_str().expect("artifact id");
+    let evidence_artifact_id = artifacts
+        .iter()
+        .find(|artifact| artifact["artifact_kind"] == json!("extraction_evidence"))
+        .and_then(|artifact| artifact["id"].as_str())
+        .expect("evidence artifact id");
+
+    let serialized = serde_json::to_string(&detail).expect("serialize detail");
+    for forbidden in [
+        "sk-test-secret",
+        "provider reply body",
+        "raw provider response",
+        "system prompt text",
+    ] {
+        assert!(!serialized.contains(forbidden), "detail leaked {forbidden}");
+    }
+
+    let bytes = app
+        .get(format!("/w/extract-prov-http/ingestion/artifacts/{artifact_id}/bytes"))
+        .acting_as(&user)
+        .await;
+    bytes.assert_status(200);
+    assert_eq!(bytes.header("content-type"), Some("image/png"));
+    assert_eq!(bytes.header("cache-control"), Some("private, no-store"));
+    assert_eq!(bytes.header("x-content-type-options"), Some("nosniff"));
+
+    let evidence_bytes = app
+        .get(format!(
+            "/w/extract-prov-http/ingestion/artifacts/{evidence_artifact_id}/bytes"
+        ))
+        .acting_as(&user)
+        .await;
+    evidence_bytes.assert_status(404);
+
+    let viewer = create_user("extract-prov-viewer@example.com").await;
+    add_member(ws, viewer.id as i64, WorkspaceRole::Viewer).await;
+    let viewer_detail = app
+        .get(format!("/w/extract-prov-http/ingestion/items/{first_id}"))
+        .acting_as(&viewer)
+        .await;
+    viewer_detail.assert_status(200);
+    let viewer_bytes = app
+        .get(format!("/w/extract-prov-http/ingestion/artifacts/{artifact_id}/bytes"))
+        .acting_as(&viewer)
+        .await;
+    viewer_bytes.assert_status(200);
+
+    let outsider = create_user("extract-prov-outsider@example.com").await;
+    let cross_detail = app
+        .get(format!("/w/extract-prov-http/ingestion/items/{first_id}"))
+        .acting_as(&outsider)
+        .await;
+    cross_detail.assert_status(403);
+    let cross_bytes = app
+        .get(format!("/w/extract-prov-http/ingestion/artifacts/{artifact_id}/bytes"))
+        .acting_as(&outsider)
+        .await;
+    cross_bytes.assert_status(403);
+
+    let (_other_ws, other_owner) = workspace(&app, "extract-prov-other").await;
+    let wrong_workspace_detail = app
+        .get(format!("/w/extract-prov-other/ingestion/items/{first_id}"))
+        .acting_as(&other_owner)
+        .await;
+    wrong_workspace_detail.assert_status(404);
+    let wrong_workspace_bytes = app
+        .get(format!("/w/extract-prov-other/ingestion/artifacts/{artifact_id}/bytes"))
+        .acting_as(&other_owner)
+        .await;
+    wrong_workspace_bytes.assert_status(404);
+
+    assert_eq!(
+        counts(ws).await,
+        before,
+        "read-only detail endpoints mutated ingestion state"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_csv_item_detail_has_explicit_empty_extraction_provenance(app: Application) -> laravel::Result<()> {
+    let (_ws, user) = workspace(&app, "extract-manual-http").await;
+    let csv = concat!(
+        "date,description,amount,reference,payee,currency,external_line_id\n",
+        "2026-12-01,HILLTOP FUEL,-54.20,REF-1,Hilltop,PHP,line-1\n"
+    );
+    let upload = app
+        .post("/w/extract-manual-http/ingestion/uploads")
+        .acting_as(&user)
+        .json(json!({
+            "ingestion_idempotency_key": "manual-no-provenance",
+            "filename": "manual.csv",
+            "csv_content": csv,
+        }))
+        .await;
+    upload.assert_status(201);
+    let upload_json = upload.json();
+    let envelope_id = upload_json["upload"]["envelope_id"]
+        .as_str()
+        .expect("envelope id")
+        .to_string();
+    let items = app
+        .get(format!(
+            "/w/extract-manual-http/ingestion/items?envelope_id={envelope_id}"
+        ))
+        .acting_as(&user)
+        .await;
+    items.assert_status(200);
+    let items_json = items.json();
+    let item_id = items_json["items"][0]["id"].as_str().expect("item id").to_string();
+    let detail = app
+        .get(format!("/w/extract-manual-http/ingestion/items/{item_id}"))
+        .acting_as(&user)
+        .await;
+    detail.assert_status(200);
+    assert!(detail.json()["extraction_provenance"].is_null());
+    assert!(
+        detail.json()["artifacts"]
+            .as_array()
+            .expect("artifacts")
+            .iter()
+            .all(|artifact| artifact["artifact_kind"] != json!("extraction_evidence")
+                && artifact["artifact_kind"] != json!("rendered_page"))
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn zero_line_and_quarantined_envelopes_expose_truthful_read_only_states(app: Application) -> laravel::Result<()> {
+    let (zero_ws, zero_user) = workspace(&app, "extract-zero-http").await;
+    let zero_fa = financial_account(zero_ws, zero_user.id as i64, "PHP").await;
+    let zero_result = completed_result(Vec::new(), 1, Some("PHP"), Some(zero_fa));
+    let zero_extraction = seed_extraction(zero_ws, zero_user.id as i64, "image/png", zero_result, 1).await;
+    bridge(zero_ws, zero_extraction).await?;
+    let zero_envelope: Uuid = with_workspace_context(zero_ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT id FROM ingestion_envelopes WHERE workspace_id = {zero_ws}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("zero envelope missing"))
+    })
+    .await?;
+    let zero_detail = app
+        .get(format!("/w/extract-zero-http/ingestion/envelopes/{zero_envelope}"))
+        .acting_as(&zero_user)
+        .await;
+    zero_detail.assert_status(200);
+    let zero_json = zero_detail.json();
+    assert_eq!(zero_json["item_count"], json!(0));
+    assert_eq!(zero_json["envelope"]["ingestion_state"], json!("normalized"));
+    assert_eq!(zero_json["extraction_provenance"]["evidence"]["line_count"], json!(0));
+    assert_eq!(zero_json["extraction_provenance"]["evidence_state"], json!("present"));
+
+    let (quarantine_ws, quarantine_user) = workspace(&app, "extract-quarantine-http").await;
+    let quarantine_fa = financial_account(quarantine_ws, quarantine_user.id as i64, "PHP").await;
+    let mut quarantine_result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(quarantine_fa));
+    quarantine_result.model = None;
+    let quarantine_extraction = seed_extraction(
+        quarantine_ws,
+        quarantine_user.id as i64,
+        "image/png",
+        quarantine_result,
+        1,
+    )
+    .await;
+    bridge(quarantine_ws, quarantine_extraction).await?;
+    let quarantine_envelope: Uuid =
+        with_workspace_context(quarantine_ws, None, WorkspaceRole::Owner, async move |_ctx| {
+            db::query!("SELECT id FROM ingestion_envelopes WHERE workspace_id = {quarantine_ws}")
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("quarantine envelope missing"))
+        })
+        .await?;
+    let quarantine_detail = app
+        .get(format!(
+            "/w/extract-quarantine-http/ingestion/envelopes/{quarantine_envelope}"
+        ))
+        .acting_as(&quarantine_user)
+        .await;
+    quarantine_detail.assert_status(200);
+    let quarantine_json = quarantine_detail.json();
+    assert_eq!(quarantine_json["item_count"], json!(0));
+    assert_eq!(quarantine_json["envelope"]["ingestion_state"], json!("quarantined"));
+    assert!(
+        quarantine_json["envelope"]["quarantine_reason"]
+            .as_str()
+            .expect("quarantine reason")
+            .contains("missing_result_model_provenance")
+    );
+    assert!(
+        quarantine_json["extraction_provenance"]["evidence"]["hard_validation_errors"]
+            .as_array()
+            .expect("hard validation errors")
+            .iter()
+            .any(|error| error == "missing_result_model_provenance")
+    );
+    assert_eq!(
+        quarantine_json["extraction_provenance"]["envelope"]["semantic_input_mode"],
+        json!("rendered_png")
+    );
+    Ok(())
+}

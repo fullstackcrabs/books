@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchWorkspaceJson } from '@/components/review/api';
+import { ExtractionRowBadges } from '@/components/review/ExtractionEvidencePanel';
 import { EnvelopeInspector, ItemInspector } from '@/components/review/IngestionInspectors';
 import {
     EmptyValue,
@@ -545,6 +546,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                                 <StateBadge axis="review" value={item.review_state} />
                                                                 <StateBadge axis="commit" value={item.commit_state} />
                                                             </div>
+                                                            <ExtractionRowBadges item={item} />
                                                         </td>
                                                         <td className="hidden max-w-[170px] px-2 py-2.5 text-xs text-slate-500 2xl:table-cell dark:text-slate-400">
                                                             <p className="truncate">
@@ -607,6 +609,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                             <StateBadge axis="review" value={item.review_state} />
                                                             <StateBadge axis="commit" value={item.commit_state} />
                                                         </div>
+                                                        <ExtractionRowBadges item={item} />
                                                         <div className="mt-3 flex items-center justify-between gap-2">
                                                             <p className="min-w-0 truncate text-xs text-slate-500 dark:text-slate-400">
                                                                 {envelope?.filename ?? <EmptyValue />}

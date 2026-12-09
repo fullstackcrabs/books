@@ -326,6 +326,8 @@ export interface IngestionEnvelope {
     extraction_version: string | null;
     model_version: string | null;
     normalization_version: string | null;
+    semantic_input_mode: string | null;
+    prompt_version: string | null;
     envelope_version: number;
     ingestion_state: IngestionEnvelopeState;
     quarantine_reason: string | null;
@@ -432,16 +434,93 @@ export interface IngestionItem {
     updated_at: string;
 }
 
+export interface ExtractionEvidencePageSummary {
+    page_index?: number;
+    width?: number;
+    height?: number;
+    status?: string;
+    has_png?: boolean;
+    png_sha256?: string | null;
+    has_page_result?: boolean;
+    model?: string | null;
+}
+
+export interface ExtractionEvidenceCheck {
+    name?: string;
+    passed?: boolean;
+    severity?: string;
+    detail?: string | null;
+}
+
+export interface ExtractionEvidenceProvenance {
+    schema_version?: string;
+    status?: string;
+    confidence?: string;
+    model?: string | null;
+    extraction_row_model?: string | null;
+    extraction_row_source?: string;
+    source?: string;
+    extraction_row_prompt_version?: string | null;
+    prompt_version?: string;
+    semantic_input_mode?: string | null;
+    text_normalization?: JsonValue;
+    evidence_normalization?: JsonValue;
+    pages?: ExtractionEvidencePageSummary[];
+    checks?: ExtractionEvidenceCheck[];
+    reasons?: string[];
+    line_count?: number;
+    hard_validation_errors?: string[];
+    bounded_omissions?: string[];
+    line_provenance_truncated?: boolean;
+}
+
+export interface ExtractionProvenanceDetail {
+    extraction_id: string;
+    evidence_state:
+        | 'present'
+        | 'artifact_missing'
+        | 'artifact_purged'
+        | 'artifact_bytes_missing'
+        | 'artifact_unreadable'
+        | (string & {});
+    extraction_row: {
+        status: string;
+        source: string;
+        model: string | null;
+        prompt_version: string | null;
+        error_recorded: boolean;
+        created_at: string;
+    } | null;
+    envelope: {
+        ingestion_state: IngestionEnvelopeState;
+        quarantine_reason: string | null;
+        semantic_input_mode: string | null;
+        prompt_version: string | null;
+        model_version: string | null;
+        parser_version: string | null;
+        extraction_version: string | null;
+        normalization_version: string | null;
+        payload_sha256: string;
+        normalized_payload_sha256: string | null;
+    };
+    evidence_artifact: IngestionArtifactSummary | null;
+    evidence: ExtractionEvidenceProvenance | null;
+}
+
 export interface IngestionEnvelopeDetail {
     envelope: IngestionEnvelope;
     artifacts: IngestionArtifactSummary[];
     events: IngestionEvent[];
     item_count: number;
+    extraction_provenance: ExtractionProvenanceDetail | null;
 }
 
 export interface IngestionItemDetail {
     item: IngestionItem;
+    envelope: IngestionEnvelope | null;
+    artifacts: IngestionArtifactSummary[];
     events: IngestionEvent[];
+    extraction_provenance: ExtractionProvenanceDetail | null;
 }
 
 export interface ManualCsvValidationError {

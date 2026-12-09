@@ -69,6 +69,123 @@ struct ArtifactSummary {
     created_at: Timestamp,
 }
 
+#[derive(db::FromRow)]
+struct ExtractionRowProvenance {
+    status: String,
+    source: String,
+    model: Option<String>,
+    prompt_version: Option<String>,
+    error: Option<String>,
+    created_at: Timestamp,
+}
+
+#[derive(db::FromRow)]
+struct EvidenceArtifactBytes {
+    data: Option<Vec<u8>>,
+}
+
+fn project_extraction_evidence(evidence: &Value) -> Value {
+    const KEYS: &[&str] = &[
+        "schema_version",
+        "status",
+        "confidence",
+        "model",
+        "extraction_row_model",
+        "extraction_row_source",
+        "source",
+        "extraction_row_prompt_version",
+        "prompt_version",
+        "semantic_input_mode",
+        "text_normalization",
+        "evidence_normalization",
+        "pages",
+        "checks",
+        "reasons",
+        "line_count",
+        "hard_validation_errors",
+        "bounded_omissions",
+        "line_provenance_truncated",
+    ];
+    let mut projected = serde_json::Map::new();
+    if let Some(object) = evidence.as_object() {
+        for key in KEYS {
+            if let Some(value) = object.get(*key) {
+                projected.insert((*key).to_string(), value.clone());
+            }
+        }
+    }
+    Value::Object(projected)
+}
+
+async fn extraction_provenance_payload(
+    ws_id: Uuid,
+    envelope: &IngestionEnvelope,
+    artifacts: &[ArtifactSummary],
+) -> laravel::Result<Value> {
+    let Some(extraction_id) = envelope.source_extraction_id else {
+        return Ok(Value::Null);
+    };
+
+    let extraction_row: Option<ExtractionRowProvenance> = db::query!(
+        "SELECT status, source, model, prompt_version, error, created_at
+         FROM statement_extractions
+         WHERE workspace_id = {ws_id} AND id = {extraction_id}"
+    )
+    .select_one_as()
+    .await?;
+
+    let evidence_artifact = artifacts
+        .iter()
+        .find(|artifact| artifact.artifact_kind == "extraction_evidence");
+    let (evidence_state, evidence) = match evidence_artifact {
+        None => ("artifact_missing", Value::Null),
+        Some(artifact) if artifact.retention_state == "purged" => ("artifact_purged", Value::Null),
+        Some(artifact) => {
+            let artifact_id = artifact.id;
+            let row: Option<EvidenceArtifactBytes> = db::query!(
+                "SELECT data FROM ingestion_artifacts
+                 WHERE workspace_id = {ws_id} AND id = {artifact_id}"
+            )
+            .select_one_as()
+            .await?;
+            match row.and_then(|row| row.data) {
+                None => ("artifact_bytes_missing", Value::Null),
+                Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(value) => ("present", project_extraction_evidence(&value)),
+                    Err(_) => ("artifact_unreadable", Value::Null),
+                },
+            }
+        }
+    };
+
+    Ok(json!({
+        "extraction_id": extraction_id,
+        "evidence_state": evidence_state,
+        "extraction_row": extraction_row.map(|row| json!({
+            "status": row.status,
+            "source": row.source,
+            "model": row.model,
+            "prompt_version": row.prompt_version,
+            "error_recorded": row.error.is_some(),
+            "created_at": row.created_at,
+        })),
+        "envelope": {
+            "ingestion_state": envelope.ingestion_state,
+            "quarantine_reason": envelope.quarantine_reason,
+            "semantic_input_mode": envelope.semantic_input_mode,
+            "prompt_version": envelope.prompt_version,
+            "model_version": envelope.model_version,
+            "parser_version": envelope.parser_version,
+            "extraction_version": envelope.extraction_version,
+            "normalization_version": envelope.normalization_version,
+            "payload_sha256": envelope.payload_sha256,
+            "normalized_payload_sha256": envelope.normalized_payload_sha256,
+        },
+        "evidence_artifact": evidence_artifact,
+        "evidence": evidence,
+    }))
+}
+
 pub async fn review_transactions_page(
     auth: Auth<User>,
     inertia: Inertia,
@@ -242,11 +359,12 @@ pub async fn envelopes_show(
         .scalar()
         .await?
         .unwrap_or(0);
-        Ok(Some((envelope, artifacts, events, item_count)))
+        let extraction_provenance = extraction_provenance_payload(ws_id, &envelope, &artifacts).await?;
+        Ok(Some((envelope, artifacts, events, item_count, extraction_provenance)))
     })
     .await?;
 
-    let Some((envelope, artifacts, events, item_count)) = result else {
+    let Some((envelope, artifacts, events, item_count, extraction_provenance)) = result else {
         laravel::abort!(404, "Ingestion envelope not found");
     };
     Ok(Json(json!({
@@ -254,6 +372,7 @@ pub async fn envelopes_show(
         "artifacts": artifacts,
         "events": events,
         "item_count": item_count,
+        "extraction_provenance": extraction_provenance,
     })))
 }
 
@@ -324,6 +443,22 @@ pub async fn items_show(
         let Some(item) = item else {
             return Ok(None);
         };
+        let envelope_id = item.envelope_id;
+        let envelope: Option<IngestionEnvelope> = db::query!(
+            "SELECT * FROM ingestion_envelopes
+             WHERE workspace_id = {ws_id} AND id = {envelope_id}"
+        )
+        .select_one_as()
+        .await?;
+        let artifacts: Vec<ArtifactSummary> = db::query!(
+            "SELECT id, artifact_kind, storage_backend, sha256, content_type, byte_size, page_index,
+                    renderer_name, renderer_version, normalized_transform, retention_state, expires_at, purged_at, created_at
+             FROM ingestion_artifacts
+             WHERE workspace_id = {ws_id} AND envelope_id = {envelope_id}
+             ORDER BY created_at ASC, id ASC"
+        )
+        .select_as()
+        .await?;
         let events: Vec<IngestionEvent> = db::query!(
             "SELECT * FROM ingestion_events
              WHERE workspace_id = {ws_id} AND item_id = {item_id}
@@ -332,12 +467,77 @@ pub async fn items_show(
         )
         .select_as()
         .await?;
-        Ok(Some((item, events)))
+        let extraction_provenance = match envelope.as_ref() {
+            Some(envelope) => extraction_provenance_payload(ws_id, envelope, &artifacts).await?,
+            None => Value::Null,
+        };
+        Ok(Some((item, envelope, artifacts, events, extraction_provenance)))
     })
     .await?;
 
-    let Some((item, events)) = result else {
+    let Some((item, envelope, artifacts, events, extraction_provenance)) = result else {
         laravel::abort!(404, "Ingestion item not found");
     };
-    Ok(Json(json!({ "item": item, "events": events })))
+    Ok(Json(json!({
+        "item": item,
+        "envelope": envelope,
+        "artifacts": artifacts,
+        "events": events,
+        "extraction_provenance": extraction_provenance,
+    })))
+}
+
+pub async fn artifact_bytes(
+    auth: Auth<User>,
+    Params(params): Params<WorkspaceIngestionParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = Some(user.id as i64);
+    let role = current.role;
+    let artifact_id = params.id;
+    let artifact = with_workspace_context(ws_id, actor_id, role, async move |_ctx| {
+        #[derive(db::FromRow)]
+        struct ArtifactBytesRow {
+            artifact_kind: String,
+            content_type: String,
+            retention_state: String,
+            data: Option<Vec<u8>>,
+        }
+
+        let artifact: Option<ArtifactBytesRow> = db::query!(
+            "SELECT artifact_kind, content_type, retention_state, data
+             FROM ingestion_artifacts
+             WHERE workspace_id = {ws_id} AND id = {artifact_id}"
+        )
+        .select_one_as()
+        .await?;
+        Ok(artifact)
+    })
+    .await?;
+
+    let Some(artifact) = artifact else {
+        laravel::abort!(404, "Ingestion artifact not found");
+    };
+    if artifact.artifact_kind != "rendered_page" || artifact.content_type != "image/png" {
+        laravel::abort!(404, "Ingestion artifact bytes are not available for this artifact kind");
+    }
+    if artifact.retention_state == "purged" {
+        laravel::abort!(410, "Ingestion artifact evidence has been purged");
+    }
+    let Some(data) = artifact.data else {
+        laravel::abort!(404, "Ingestion artifact bytes are unavailable");
+    };
+
+    Ok(Response::new(data)
+        .with_status(StatusCode::OK)
+        .with_header("content-type", artifact.content_type.as_str())
+        .with_header("cache-control", "private, no-store")
+        .with_header("x-content-type-options", "nosniff"))
 }

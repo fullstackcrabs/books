@@ -121,6 +121,7 @@ pub fn routes(route: &mut Router) {
             route.get("/ingestion/envelopes/{id}", ingestion::envelopes_show);
             route.get("/ingestion/items", ingestion::items_index);
             route.get("/ingestion/items/{id}", ingestion::items_show);
+            route.get("/ingestion/artifacts/{id}/bytes", ingestion::artifact_bytes);
 
             // Core accounting engine (Phase 2) & Ledger Parity (Phases 1-2)
             route.get("/transactions", transactions::index);
