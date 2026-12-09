@@ -18,7 +18,7 @@ pub use ai::{
 };
 pub use business_rule::{
     BusinessRule, BusinessRuleEvent, BusinessRuleOperationIdempotency, BusinessRuleVersion,
-    BusinessRuleVersionApproval, RuleEvaluation, RuleSimulation,
+    BusinessRuleVersionApproval, RuleEvaluation, RuleGenerationBatch, RuleProposalItem, RuleSimulation,
 };
 pub use ingestion::{IngestionArtifact, IngestionEnvelope, IngestionEvent, IngestionItem};
 pub use otp::EmailOtpCode;
