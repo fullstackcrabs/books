@@ -728,6 +728,7 @@ impl ManualCsvStagingService {
         }
 
         let workspace_id = input.workspace_id;
+        let filename = input.filename.clone();
         let idempotency_key = input.ingestion_idempotency_key.clone();
         let date_format = canonical_date_format(&input.date_format);
         if !supported_date_format(&date_format) {
@@ -742,15 +743,17 @@ impl ManualCsvStagingService {
             .await?;
 
         if let Some(existing) = find_accepted_upload_identity(workspace_id, &idempotency_key).await? {
-            let (Some(original_date_format), Some(original_positive_is_inflow)) =
-                (existing.date_format.as_deref(), existing.positive_is_inflow)
-            else {
+            let (Some(original_payload_sha256), Some(original_date_format), Some(original_positive_is_inflow)) = (
+                existing.payload_sha256.as_deref(),
+                existing.date_format.as_deref(),
+                existing.positive_is_inflow,
+            ) else {
                 return Err(laravel::Error::msg(
                     "accepted manual CSV upload is missing immutable parser identity metadata",
                 ));
             };
             let mut conflicts = Vec::new();
-            if existing.payload_sha256 != payload_sha256 {
+            if original_payload_sha256 != payload_sha256 {
                 conflicts.push("csv_bytes");
             }
             if existing.financial_account_id != input.financial_account_id {
@@ -803,7 +806,7 @@ impl ManualCsvStagingService {
         );
         envelope_input.financial_account_id = input.financial_account_id;
         envelope_input.normalized_payload_sha256 = parsed.normalized_payload_sha256.clone();
-        envelope_input.filename = input.filename;
+        envelope_input.filename = filename.clone();
         envelope_input.content_type = Some("text/csv".to_string());
         envelope_input.byte_size = Some(byte_size);
         envelope_input.parser_version = Some(MANUAL_CSV_PARSER_VERSION.to_string());
@@ -818,7 +821,7 @@ impl ManualCsvStagingService {
                 storage_backend: StorageBackend::PostgresBytea,
                 storage_key: None,
                 data: Some(input.csv_bytes),
-                sha256: payload_sha256,
+                sha256: payload_sha256.clone(),
                 content_type: "text/csv".to_string(),
                 byte_size,
                 page_index: None,
@@ -827,6 +830,9 @@ impl ManualCsvStagingService {
                 normalized_transform: Some(json!({
                     "parser_version": MANUAL_CSV_PARSER_VERSION,
                     "normalization_version": MANUAL_CSV_NORMALIZER_VERSION,
+                    "payload_sha256": payload_sha256,
+                    "filename": filename,
+                    "financial_account_id": input.financial_account_id,
                     "date_format": date_format,
                     "positive_is_inflow": input.positive_is_inflow,
                     "expected_currency": expected_currency,
@@ -1041,7 +1047,7 @@ async fn find_payload_reuse(workspace_id: Uuid, payload_sha256: &str) -> laravel
 #[derive(db::FromRow)]
 struct AcceptedUploadIdentity {
     id: Uuid,
-    payload_sha256: String,
+    payload_sha256: Option<String>,
     financial_account_id: Option<Uuid>,
     filename: Option<String>,
     date_format: Option<String>,
@@ -1053,7 +1059,10 @@ async fn find_accepted_upload_identity(
     idempotency_key: &str,
 ) -> laravel::Result<Option<AcceptedUploadIdentity>> {
     db::query!(
-        "SELECT e.id, e.payload_sha256, e.financial_account_id, e.filename,
+        "SELECT e.id,
+                a.normalized_transform ->> 'payload_sha256' AS payload_sha256,
+                CAST(a.normalized_transform ->> 'financial_account_id' AS uuid) AS financial_account_id,
+                a.normalized_transform ->> 'filename' AS filename,
                 a.normalized_transform ->> 'date_format' AS date_format,
                 CAST(a.normalized_transform ->> 'positive_is_inflow' AS boolean) AS positive_is_inflow
          FROM ingestion_envelopes e

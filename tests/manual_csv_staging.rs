@@ -74,12 +74,21 @@ async fn account_id(workspace_id: Uuid, user_id: i64, account_number: &str) -> U
 }
 
 async fn financial_account_id(workspace_id: Uuid, user_id: i64) -> Uuid {
-    let bank_account_id = account_id(workspace_id, user_id, "10200").await;
+    financial_account_id_named(workspace_id, user_id, "Operating Bank").await
+}
+
+async fn financial_account_id_named(workspace_id: Uuid, user_id: i64, name: &str) -> Uuid {
+    financial_account_id_for_account(workspace_id, user_id, name, "10200").await
+}
+
+async fn financial_account_id_for_account(workspace_id: Uuid, user_id: i64, name: &str, account_number: &str) -> Uuid {
+    let bank_account_id = account_id(workspace_id, user_id, account_number).await;
     let id = str::uuid();
+    let name = name.to_string();
     with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
             "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
-             VALUES ({id}, {workspace_id}, {bank_account_id}, 'Operating Bank', 'bank', 'PHP')"
+             VALUES ({id}, {workspace_id}, {bank_account_id}, {name}, 'bank', 'PHP')"
         )
         .insert()
         .await
@@ -711,6 +720,23 @@ async fn same_key_conflicts_for_different_semantic_upload_input(app: Application
     assert_eq!(exact_replay.json()["upload"]["envelope_id"], accepted_envelope_id);
     assert_eq!(exact_replay.json()["upload"]["idempotent_replay"], true);
 
+    let mut no_filename = upload_payload("no-filename", csv);
+    no_filename.as_object_mut().expect("payload object").remove("filename");
+    let no_filename_accepted = post_upload(&app, &owner, "csv-conflict", no_filename.clone()).await;
+    no_filename_accepted.assert_status(201);
+    let no_filename_replay = post_upload(&app, &owner, "csv-conflict", no_filename).await;
+    no_filename_replay.assert_status(200);
+    let mut added_filename = upload_payload("no-filename", csv);
+    added_filename["filename"] = json!("added-later.csv");
+    let filename_mismatch = post_upload(&app, &owner, "csv-conflict", added_filename).await;
+    filename_mismatch.assert_status(409);
+    assert!(
+        filename_mismatch.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("filename")
+    );
+
     let mut unsupported_format = upload_payload("unsupported-format", csv);
     unsupported_format["date_format"] = json!("NOT-A-FORMAT");
     let response = post_upload(&app, &owner, "csv-conflict", unsupported_format).await;
@@ -740,7 +766,7 @@ async fn same_key_conflicts_for_different_semantic_upload_input(app: Application
         })
         .await
         .expect("count conflict outcomes");
-    assert_eq!((envelope_count, item_count, artifact_count), (1, 1, 1));
+    assert_eq!((envelope_count, item_count, artifact_count), (2, 2, 2));
 }
 
 #[laravel::test]
@@ -803,4 +829,126 @@ async fn out_of_range_amount_quarantines_with_durable_evidence(app: Application)
         .await
         .expect("verify durable overflow quarantine");
     assert_eq!((item_count, artifact_count, quarantine_events), (0, 1, 1));
+}
+
+#[laravel::test]
+async fn exact_replay_survives_account_assignment_and_correction(app: Application) {
+    let owner = create_user("csv-account-replay-owner@example.com", "CSV Account Replay Owner").await;
+    let ws_id = create_workspace(&app, &owner, "CSV Account Replay Co", "csv-account-replay").await;
+    let owner_id = owner.id as i64;
+    let first_account = financial_account_id_named(ws_id, owner_id, "Operating Bank One").await;
+    let second_account = financial_account_id_for_account(ws_id, owner_id, "Operating Bank Two", "10100").await;
+    let csv = "date,description,amount\n2026-12-01,Account replay row,10.00\n";
+
+    let accepted = post_upload(
+        &app,
+        &owner,
+        "csv-account-replay",
+        upload_payload("account-replay", csv),
+    )
+    .await;
+    accepted.assert_status(201);
+    let envelope_id: Uuid = accepted.json()["upload"]["envelope_id"]
+        .as_str()
+        .expect("envelope id")
+        .parse()
+        .expect("uuid");
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(
+            ws_id,
+            envelope_id,
+            first_account,
+            IngestionActor::user(owner_id, str::uuid()),
+        )
+        .await
+    })
+    .await
+    .expect("assign initial financial account");
+
+    let replay_after_assignment = post_upload(
+        &app,
+        &owner,
+        "csv-account-replay",
+        upload_payload("account-replay", csv),
+    )
+    .await;
+    replay_after_assignment.assert_status(200);
+    assert_eq!(
+        replay_after_assignment.json()["upload"]["envelope_id"],
+        envelope_id.to_string()
+    );
+    assert_eq!(replay_after_assignment.json()["upload"]["idempotent_replay"], true);
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(
+            ws_id,
+            envelope_id,
+            second_account,
+            IngestionActor::user(owner_id, str::uuid()),
+        )
+        .await
+    })
+    .await
+    .expect("correct financial account");
+
+    let replay_after_correction = post_upload(
+        &app,
+        &owner,
+        "csv-account-replay",
+        upload_payload("account-replay", csv),
+    )
+    .await;
+    replay_after_correction.assert_status(200);
+    assert_eq!(
+        replay_after_correction.json()["upload"]["envelope_id"],
+        envelope_id.to_string()
+    );
+
+    let mut mismatched_account = upload_payload("account-replay", csv);
+    mismatched_account["financial_account_id"] = json!(first_account);
+    let mismatch = post_upload(&app, &owner, "csv-account-replay", mismatched_account).await;
+    mismatch.assert_status(409);
+    assert_eq!(mismatch.json()["code"], "manual_csv_idempotency_conflict");
+
+    let mut originally_accounted_payload = upload_payload("originally-accounted", csv);
+    originally_accounted_payload["financial_account_id"] = json!(first_account);
+    let originally_accounted =
+        post_upload(&app, &owner, "csv-account-replay", originally_accounted_payload.clone()).await;
+    originally_accounted.assert_status(201);
+    let accounted_envelope_id: Uuid = originally_accounted.json()["upload"]["envelope_id"]
+        .as_str()
+        .expect("accounted envelope id")
+        .parse()
+        .expect("uuid");
+
+    with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(
+            ws_id,
+            accounted_envelope_id,
+            second_account,
+            IngestionActor::user(owner_id, str::uuid()),
+        )
+        .await
+    })
+    .await
+    .expect("correct originally accounted envelope");
+
+    let replay_original_account = post_upload(&app, &owner, "csv-account-replay", originally_accounted_payload).await;
+    replay_original_account.assert_status(200);
+    assert_eq!(
+        replay_original_account.json()["upload"]["envelope_id"],
+        accounted_envelope_id.to_string()
+    );
+
+    let mut missing_original_account = upload_payload("originally-accounted", csv);
+    missing_original_account["financial_account_id"] = Value::Null;
+    let mismatch = post_upload(&app, &owner, "csv-account-replay", missing_original_account).await;
+    mismatch.assert_status(409);
+    assert!(
+        mismatch.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("financial_account_id")
+    );
 }
