@@ -107,6 +107,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'system', 'agent', 'job')),
             actor_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
             correlation_id UUID NOT NULL,
+            sealed_at TIMESTAMPTZ,
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             UNIQUE (workspace_id, id),
             UNIQUE (workspace_id, proposal_id, version_number),
@@ -286,7 +287,28 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE FUNCTION enforce_immutable_proposal_payload_version()
          RETURNS trigger AS $$
          BEGIN
-             RAISE EXCEPTION 'proposal payload versions are immutable audit artifacts';
+             IF TG_OP = 'DELETE' THEN
+                 RAISE EXCEPTION 'proposal payload versions are immutable audit artifacts';
+             END IF;
+             IF OLD.sealed_at IS NOT NULL OR NEW.sealed_at IS NULL THEN
+                 RAISE EXCEPTION 'proposal payload versions are immutable after item membership is sealed';
+             END IF;
+             IF NEW.id IS DISTINCT FROM OLD.id
+                OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id
+                OR NEW.proposal_id IS DISTINCT FROM OLD.proposal_id
+                OR NEW.version_number IS DISTINCT FROM OLD.version_number
+                OR NEW.schema_version IS DISTINCT FROM OLD.schema_version
+                OR NEW.canonical_payload_json IS DISTINCT FROM OLD.canonical_payload_json
+                OR NEW.payload_sha256 IS DISTINCT FROM OLD.payload_sha256
+                OR NEW.canonical_base_state_json IS DISTINCT FROM OLD.canonical_base_state_json
+                OR NEW.base_state_sha256 IS DISTINCT FROM OLD.base_state_sha256
+                OR NEW.actor_type IS DISTINCT FROM OLD.actor_type
+                OR NEW.actor_user_id IS DISTINCT FROM OLD.actor_user_id
+                OR NEW.correlation_id IS DISTINCT FROM OLD.correlation_id
+                OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+                 RAISE EXCEPTION 'proposal payload version content is immutable';
+             END IF;
+             RETURN NEW;
          END;
          $$ LANGUAGE plpgsql"
     )
@@ -297,6 +319,34 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE TRIGGER proposal_payload_versions_immutable
          BEFORE UPDATE OR DELETE ON proposal_payload_versions
          FOR EACH ROW EXECUTE FUNCTION enforce_immutable_proposal_payload_version()"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_proposal_payload_version_sealed()
+         RETURNS trigger AS $$
+         DECLARE
+             committed_sealed_at TIMESTAMPTZ;
+         BEGIN
+             SELECT sealed_at INTO committed_sealed_at
+               FROM proposal_payload_versions
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.id;
+             IF committed_sealed_at IS NULL THEN
+                 RAISE EXCEPTION 'proposal payload item membership must be sealed before commit';
+             END IF;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        tx,
+        "CREATE CONSTRAINT TRIGGER proposal_payload_versions_membership_sealed
+         AFTER INSERT OR UPDATE ON proposal_payload_versions
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION validate_proposal_payload_version_sealed()"
     )
     .statement()
     .await?;
@@ -497,11 +547,21 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          DECLARE
              proposal_status TEXT;
              active_version UUID;
+             payload_sealed_at TIMESTAMPTZ;
          BEGIN
              SELECT status, active_payload_version_id
                INTO proposal_status, active_version
                FROM proposals
               WHERE workspace_id = NEW.workspace_id AND id = NEW.proposal_id;
+             SELECT sealed_at INTO payload_sealed_at
+               FROM proposal_payload_versions
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.payload_version_id;
+             IF NOT FOUND THEN
+                 RAISE EXCEPTION 'proposal item payload version does not exist';
+             END IF;
+             IF TG_OP = 'INSERT' AND payload_sealed_at IS NOT NULL THEN
+                 RAISE EXCEPTION 'proposal payload item membership is sealed';
+             END IF;
 
              IF NEW.open_status IS NOT NULL THEN
                  IF NEW.payload_version_id IS DISTINCT FROM active_version THEN
@@ -544,13 +604,25 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     .await?;
     db::query!(
         tx,
-        "GRANT SELECT, INSERT ON proposal_payload_versions, proposal_operation_idempotency, proposal_events TO app_runtime"
+        "GRANT SELECT, INSERT, UPDATE ON proposal_payload_versions TO app_runtime"
     )
     .statement()
     .await?;
     db::query!(
         tx,
-        "REVOKE UPDATE, DELETE ON proposal_payload_versions, proposal_operation_idempotency, proposal_events FROM app_runtime"
+        "GRANT SELECT, INSERT ON proposal_operation_idempotency, proposal_events TO app_runtime"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        tx,
+        "REVOKE DELETE ON proposal_payload_versions, proposal_operation_idempotency, proposal_events FROM app_runtime"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        tx,
+        "REVOKE UPDATE ON proposal_operation_idempotency, proposal_events FROM app_runtime"
     )
     .statement()
     .await?;

@@ -62,6 +62,7 @@ pub struct ProposalPayloadVersion {
     pub actor_type: String,
     pub actor_user_id: Option<i64>,
     pub correlation_id: Uuid,
+    pub sealed_at: Option<Timestamp>,
     pub created_at: Timestamp,
 }
 

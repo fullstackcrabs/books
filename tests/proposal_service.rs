@@ -128,18 +128,22 @@ fn category_effect(item_id: Uuid, account_id: Uuid) -> ProposalEffectInput {
         action_family: ProposalActionFamily::AssignCategory,
         target_account_id: Some(account_id),
         target_party_id: None,
-        tag: None,
+        tags: Vec::new(),
         review_route: None,
     }
 }
 
 fn tag_effect(item_id: Uuid, tag: &str) -> ProposalEffectInput {
+    tag_set_effect(item_id, &[tag])
+}
+
+fn tag_set_effect(item_id: Uuid, tags: &[&str]) -> ProposalEffectInput {
     ProposalEffectInput {
         ingestion_item_id: item_id,
         action_family: ProposalActionFamily::AddTag,
         target_account_id: None,
         target_party_id: None,
-        tag: Some(tag.into()),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         review_route: None,
     }
 }
@@ -242,7 +246,10 @@ async fn draft_revision_submission_freeze_nonce_expiry_and_idempotent_replay(_ap
                 workspace_id: ws_id,
                 proposal_id: created.proposal_id,
                 idempotency_key: "revise-lifecycle".into(),
-                effects: vec![tag_effect(item_id, "  Vehicle   Expense ")],
+                effects: vec![tag_set_effect(
+                    item_id,
+                    &["  Vehicle   Expense ", "zulu", "Alpha", "alpha"],
+                )],
             },
             actor(user_id),
         )
@@ -256,7 +263,7 @@ async fn draft_revision_submission_freeze_nonce_expiry_and_idempotent_replay(_ap
         workspace_id: ws_id,
         proposal_id: created.proposal_id,
         idempotency_key: "revise-lifecycle".into(),
-        effects: vec![tag_effect(item_id, "  Vehicle   Expense ")],
+        effects: vec![tag_set_effect(item_id, &["alpha", "zulu", "Vehicle Expense"])],
     };
     let revise_replay = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         ProposalService::revise_draft(revise_replay_input, actor(user_id)).await
@@ -298,7 +305,10 @@ async fn draft_revision_submission_freeze_nonce_expiry_and_idempotent_replay(_ap
     .scalar()
     .await?
     .expect("canonical payload");
-    assert!(canonical_payload.contains("vehicle expense"));
+    assert!(
+        canonical_payload.contains(r#""tags":["alpha","vehicle expense","zulu"]"#),
+        "add_tag effects canonicalize as a sorted unique set: {canonical_payload}"
+    );
 
     let stale_draft_hash = created.payload_sha256.clone();
     let draft_hash_mismatch = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
@@ -391,6 +401,76 @@ async fn draft_revision_submission_freeze_nonce_expiry_and_idempotent_replay(_ap
     .await;
     assert!(immutable_version.is_err(), "payload versions must be immutable");
 
+    let extra_item_id = str::uuid();
+    let extra_effect = json!({"tags": ["late"]});
+    let extra_refs = json!({});
+    let extra_payload_item = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO proposal_items (
+                 id, workspace_id, proposal_id, payload_version_id, ingestion_item_id,
+                 action_family, effect, base_entity_refs
+             ) VALUES (
+                 {extra_item_id}, {ws_id}, {created.proposal_id}, {revised.payload_version_id}, {item_id},
+                 'add_tag', {extra_effect}, {extra_refs}
+             )"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await;
+    let extra_payload_item_error =
+        extra_payload_item.expect_err("sealed payload versions must reject direct-SQL membership additions");
+    assert!(
+        extra_payload_item_error.to_string().contains("membership is sealed"),
+        "unexpected sealed-membership error: {extra_payload_item_error}"
+    );
+
+    let unsealed_membership_commit =
+        with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            let unsealed_proposal_id = str::uuid();
+            let unsealed_payload_version_id = str::uuid();
+            let hash = "0".repeat(64);
+            let creation_key = "direct-unsealed-proposal";
+            let canonical_payload = "{}";
+            let correlation_id = str::uuid();
+            db::query!(
+                "INSERT INTO proposals (
+                 id, workspace_id, proposal_type, status, active_payload_version_id,
+                 active_payload_sha256, base_state_sha256, creation_idempotency_key,
+                 actor_type, correlation_id
+             ) VALUES (
+                 {unsealed_proposal_id}, {ws_id}, 'staged_row_effects', 'draft', {unsealed_payload_version_id},
+                 {hash}, {hash}, {creation_key}, 'system', {correlation_id}
+             )"
+            )
+            .insert()
+            .await?;
+            db::query!(
+                "INSERT INTO proposal_payload_versions (
+                 id, workspace_id, proposal_id, version_number, schema_version,
+                 canonical_payload_json, payload_sha256, canonical_base_state_json, base_state_sha256,
+                 actor_type, correlation_id
+             ) VALUES (
+                 {unsealed_payload_version_id}, {ws_id}, {unsealed_proposal_id}, 1, 'books.proposal.payload.v1',
+                 {canonical_payload}, {hash}, {canonical_payload}, {hash}, 'system', {correlation_id}
+             )"
+            )
+            .insert()
+            .await?;
+            db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+            Ok(())
+        })
+        .await;
+    let unsealed_membership_error = unsealed_membership_commit
+        .expect_err("deferred commit-time validation must reject unsealed payload membership");
+    assert!(
+        unsealed_membership_error
+            .to_string()
+            .contains("must be sealed before commit"),
+        "unexpected unsealed-commit error: {unsealed_membership_error}"
+    );
+
     Ok(())
 }
 
@@ -446,7 +526,7 @@ async fn open_overlap_is_rejected_and_compatible_families_can_coexist(_app: Appl
                     action_family: ProposalActionFamily::AssignParty,
                     target_account_id: None,
                     target_party_id: Some(party_id),
-                    tag: None,
+                    tags: Vec::new(),
                     review_route: None,
                 }],
             ),
@@ -846,6 +926,14 @@ async fn expiry_consumes_nonce_releases_overlap_and_cancellation_is_audited(_app
     .await?
     .unwrap_or(0);
     assert_eq!(open_count, 0);
+    let expired_outcome: Option<String> = db::query!(
+        "SELECT outcome_status || ':' || outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {first.proposal_id}
+           AND payload_version_id = {first.payload_version_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(expired_outcome.as_deref(), Some("expired:proposal_expired"));
 
     let second = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         ProposalService::create_draft(
@@ -891,6 +979,14 @@ async fn expiry_consumes_nonce_releases_overlap_and_cancellation_is_audited(_app
     .await?
     .unwrap_or(0);
     assert_eq!(cancellation_events, 1);
+    let cancelled_outcome: Option<String> = db::query!(
+        "SELECT outcome_status || ':' || outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {second.proposal_id}
+           AND payload_version_id = {second.payload_version_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(cancelled_outcome.as_deref(), Some("cancelled:proposal_cancelled"));
     Ok(())
 }
 
@@ -987,7 +1083,7 @@ async fn evaluable_payload_validation_rejects_reserved_malformed_and_duplicate_e
                     action_family: ProposalActionFamily::JournalCommit,
                     target_account_id: None,
                     target_party_id: None,
-                    tag: None,
+                    tags: Vec::new(),
                     review_route: None,
                 }],
             ),
@@ -1009,7 +1105,7 @@ async fn evaluable_payload_validation_rejects_reserved_malformed_and_duplicate_e
                     action_family: ProposalActionFamily::RouteReview,
                     target_account_id: Some(account_id),
                     target_party_id: None,
-                    tag: None,
+                    tags: Vec::new(),
                     review_route: Some(ReviewRoute::Ready),
                 }],
             ),

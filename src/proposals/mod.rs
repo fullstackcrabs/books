@@ -61,7 +61,6 @@ pub enum ReviewRoute {
     Unreviewed,
     NeedsReview,
     Ready,
-    Rejected,
 }
 
 impl ReviewRoute {
@@ -70,7 +69,6 @@ impl ReviewRoute {
             Self::Unreviewed => "unreviewed",
             Self::NeedsReview => "needs_review",
             Self::Ready => "ready",
-            Self::Rejected => "rejected",
         }
     }
 }
@@ -89,7 +87,7 @@ pub struct ProposalEffectInput {
     pub action_family: ProposalActionFamily,
     pub target_account_id: Option<Uuid>,
     pub target_party_id: Option<Uuid>,
-    pub tag: Option<String>,
+    pub tags: Vec<String>,
     pub review_route: Option<ReviewRoute>,
 }
 
@@ -210,6 +208,7 @@ impl ProposalService {
         })
         .await?;
         insert_proposal_items(workspace_id, proposal_id, payload_version_id, &input.effects).await?;
+        seal_payload_version(workspace_id, payload_version_id).await?;
         insert_event(
             workspace_id,
             proposal_id,
@@ -306,6 +305,7 @@ impl ProposalService {
         .update()
         .await?;
         insert_proposal_items(workspace_id, proposal_id, payload_version_id, &input.effects).await?;
+        seal_payload_version(workspace_id, payload_version_id).await?;
         insert_event(
             workspace_id,
             proposal_id,
@@ -844,7 +844,7 @@ fn validate_effect_shapes(effects: &[ProposalEffectInput]) -> laravel::Result<()
             ProposalActionFamily::AssignCategory => {
                 if effect.target_account_id.is_none()
                     || effect.target_party_id.is_some()
-                    || effect.tag.is_some()
+                    || !effect.tags.is_empty()
                     || effect.review_route.is_some()
                 {
                     return Err(laravel::Error::msg(
@@ -855,29 +855,26 @@ fn validate_effect_shapes(effects: &[ProposalEffectInput]) -> laravel::Result<()
             ProposalActionFamily::AssignParty => {
                 if effect.target_party_id.is_none()
                     || effect.target_account_id.is_some()
-                    || effect.tag.is_some()
+                    || !effect.tags.is_empty()
                     || effect.review_route.is_some()
                 {
                     return Err(laravel::Error::msg("assign_party requires exactly target_party_id"));
                 }
             }
             ProposalActionFamily::AddTag => {
-                let Some(tag) = effect.tag.as_deref() else {
-                    return Err(laravel::Error::msg("add_tag requires tag"));
-                };
-                if normalize_manual_csv_text(tag).is_empty()
-                    || effect.target_account_id.is_some()
+                canonical_tag_set(&effect.tags)?;
+                if effect.target_account_id.is_some()
                     || effect.target_party_id.is_some()
                     || effect.review_route.is_some()
                 {
-                    return Err(laravel::Error::msg("add_tag requires exactly one non-empty tag"));
+                    return Err(laravel::Error::msg("add_tag requires exactly a non-empty tag set"));
                 }
             }
             ProposalActionFamily::RouteReview => {
                 if effect.review_route.is_none()
                     || effect.target_account_id.is_some()
                     || effect.target_party_id.is_some()
-                    || effect.tag.is_some()
+                    || !effect.tags.is_empty()
                 {
                     return Err(laravel::Error::msg("route_review requires exactly review_route"));
                 }
@@ -935,7 +932,7 @@ async fn validate_effect_targets(workspace_id: Uuid, effects: &[ProposalEffectIn
 
 fn canonical_payload_json(proposal_type: &str, effects: &[ProposalEffectInput]) -> laravel::Result<String> {
     canonical_json(&json!({
-        "effects": canonical_effects_json(effects),
+        "effects": canonical_effects_json(effects)?,
         "evaluator_version": PROPOSAL_EVALUATOR_VERSION,
         "normalizer_version": PROPOSAL_NORMALIZER_VERSION,
         "proposal_type": proposal_type,
@@ -943,24 +940,24 @@ fn canonical_payload_json(proposal_type: &str, effects: &[ProposalEffectInput]) 
     }))
 }
 
-fn canonical_effects_json(effects: &[ProposalEffectInput]) -> Vec<Value> {
+fn canonical_effects_json(effects: &[ProposalEffectInput]) -> laravel::Result<Vec<Value>> {
     let mut sorted = effects.to_vec();
     sorted.sort_by_key(|effect| (effect.ingestion_item_id, effect.action_family));
     sorted
         .iter()
         .map(|effect| {
-            json!({
+            Ok(json!({
                 "action_family": effect.action_family.as_str(),
-                "effect": effect_payload_json(effect),
+                "effect": effect_payload_json(effect)?,
                 "ingestion_item_id": effect.ingestion_item_id,
-            })
+            }))
         })
         .collect()
 }
 
 fn canonical_create_request(input: &NewProposalInput) -> laravel::Result<String> {
     canonical_json(&json!({
-        "effects": canonical_effects_json(&input.effects),
+        "effects": canonical_effects_json(&input.effects)?,
         "operation": "create",
         "proposal_type": input.proposal_type,
         "provenance": {
@@ -973,18 +970,18 @@ fn canonical_create_request(input: &NewProposalInput) -> laravel::Result<String>
 
 fn canonical_revise_request(input: &ReviseProposalInput) -> laravel::Result<String> {
     canonical_json(&json!({
-        "effects": canonical_effects_json(&input.effects),
+        "effects": canonical_effects_json(&input.effects)?,
         "operation": "revise",
         "proposal_id": input.proposal_id,
     }))
 }
 
-fn effect_payload_json(effect: &ProposalEffectInput) -> Value {
-    match effect.action_family {
+fn effect_payload_json(effect: &ProposalEffectInput) -> laravel::Result<Value> {
+    Ok(match effect.action_family {
         ProposalActionFamily::AssignCategory => json!({"target_account_id": effect.target_account_id}),
         ProposalActionFamily::AssignParty => json!({"target_party_id": effect.target_party_id}),
         ProposalActionFamily::AddTag => json!({
-            "tag": normalize_manual_csv_text(effect.tag.as_deref().unwrap_or_default())
+            "tags": canonical_tag_set(&effect.tags)?
         }),
         ProposalActionFamily::RouteReview => json!({
             "target_review_state": effect.review_route.map(ReviewRoute::as_str)
@@ -992,7 +989,24 @@ fn effect_payload_json(effect: &ProposalEffectInput) -> Value {
         ProposalActionFamily::JournalCommit
         | ProposalActionFamily::StatementCommit
         | ProposalActionFamily::ReconciliationMatch => json!({}),
+    })
+}
+
+fn canonical_tag_set(tags: &[String]) -> laravel::Result<Vec<String>> {
+    if tags.is_empty() {
+        return Err(laravel::Error::msg("add_tag requires a non-empty tag set"));
     }
+    let mut canonical = BTreeSet::new();
+    for raw in tags {
+        let tag = normalize_manual_csv_text(raw);
+        if tag.is_empty() || tag.chars().count() > 128 {
+            return Err(laravel::Error::msg(
+                "add_tag tags must normalize to 1 to 128 characters",
+            ));
+        }
+        canonical.insert(tag);
+    }
+    Ok(canonical.into_iter().collect())
 }
 
 fn agent_provenance_json(agent: &AgentProvenance) -> Value {
@@ -1264,7 +1278,7 @@ async fn insert_proposal_items(
         let id = str::uuid();
         let ingestion_item_id = effect.ingestion_item_id;
         let action_family = effect.action_family.as_str();
-        let effect_json = effect_payload_json(&effect);
+        let effect_json = effect_payload_json(&effect)?;
         let base_refs = match effect.action_family {
             ProposalActionFamily::AssignCategory => json!({"target_account_id": effect.target_account_id}),
             ProposalActionFamily::AssignParty => json!({"target_party_id": effect.target_party_id}),
@@ -1282,6 +1296,17 @@ async fn insert_proposal_items(
         .insert()
         .await?;
     }
+    Ok(())
+}
+
+async fn seal_payload_version(workspace_id: Uuid, payload_version_id: Uuid) -> laravel::Result<()> {
+    db::query!(
+        "UPDATE proposal_payload_versions
+         SET sealed_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {payload_version_id} AND sealed_at IS NULL"
+    )
+    .update()
+    .await?;
     Ok(())
 }
 
@@ -1333,13 +1358,27 @@ async fn transition_open_proposal_terminal(
     )
     .update()
     .await?;
+    let outcome_reason = match next_status {
+        "expired" => "proposal_expired",
+        "cancelled" => "proposal_cancelled",
+        "superseded" => "proposal_superseded",
+        _ => "proposal_terminal_transition",
+    };
     db::query!(
         "UPDATE proposal_items
-         SET open_status = NULL, updated_at = now()
+         SET open_status = NULL, outcome_status = {next_status}, outcome_reason = {outcome_reason}, updated_at = now()
          WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_payload_version_id}"
     )
     .update()
     .await?;
+    let affected_item_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
+           AND payload_version_id = {active_payload_version_id} AND outcome_status = {next_status}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
     insert_event(
         workspace_id,
         proposal_id,
@@ -1354,7 +1393,11 @@ async fn transition_open_proposal_terminal(
         Some(previous_status),
         Some(next_status),
         reason,
-        json!({}),
+        json!({
+            "affected_item_count": affected_item_count,
+            "terminal_outcome_reason": outcome_reason,
+            "terminal_outcome_status": next_status,
+        }),
     )
     .await
 }
