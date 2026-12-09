@@ -1461,9 +1461,20 @@ pub fn evaluate_rules(
         );
     }
 
-    let mut ordered_rules = rules.to_vec();
-    ordered_rules.sort_by(|left, right| left.canonical_sha256.cmp(&right.canonical_sha256));
-    ordered_rules.dedup_by(|left, right| left.canonical_sha256 == right.canonical_sha256);
+    let mut canonical_rules = BTreeMap::<String, RuleVersion>::new();
+    for rule in rules {
+        canonical_rules
+            .entry(rule.canonical_sha256.clone())
+            .and_modify(|canonical| {
+                if (rule.specificity.origin_rank, rule.priority)
+                    > (canonical.specificity.origin_rank, canonical.priority)
+                {
+                    *canonical = rule.clone();
+                }
+            })
+            .or_insert_with(|| rule.clone());
+    }
+    let ordered_rules = canonical_rules.into_values().collect::<Vec<_>>();
 
     let rules_by_hash = ordered_rules
         .iter()
@@ -1724,7 +1735,7 @@ fn compare_rule_specificity(left: Option<&RuleVersion>, right: Option<&RuleVersi
         return None;
     };
     match left.specificity.partial_compare(&right.specificity) {
-        Some(Ordering::Equal) | None => Some(left.priority.cmp(&right.priority)),
+        Some(Ordering::Equal) => Some(left.priority.cmp(&right.priority)),
         ordering => ordering,
     }
 }

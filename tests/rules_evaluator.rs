@@ -168,8 +168,15 @@ fn versioned_conformance_vectors() {
                 }
                 let row = RuleRowInput::from_json(&rows[vector["row"].as_str().unwrap()])
                     .unwrap_or_else(|err| panic!("{name}: row should parse: {err}"));
-                let batch = evaluate_rules(&rules, &[row], &context)
+                let batch = evaluate_rules(&rules, std::slice::from_ref(&row), &context)
                     .unwrap_or_else(|err| panic!("{name}: evaluation should succeed: {err}"));
+                if vector["check_reverse_order"].as_bool().unwrap_or(false) {
+                    let mut reversed_rules = rules.clone();
+                    reversed_rules.reverse();
+                    let reversed = evaluate_rules(&reversed_rules, std::slice::from_ref(&row), &context)
+                        .unwrap_or_else(|err| panic!("{name}: reversed evaluation should succeed: {err}"));
+                    assert_eq!(reversed, batch, "{name}: reversed input order");
+                }
                 let evaluation = &batch.rows[0];
                 let expected = &vector["expect"];
                 assert_eq!(
