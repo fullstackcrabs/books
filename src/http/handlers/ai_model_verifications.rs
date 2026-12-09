@@ -263,6 +263,7 @@ pub async fn store(
                 api_key: &api_key,
                 model_id: &model.model_id,
                 supports_json_schema: connection.supports_json_schema,
+                max_http_attempts: 3,
             };
             let started = Instant::now();
             if capability == AiCapability::Decision && uses_native_decisions(kind, &model.model_id) {

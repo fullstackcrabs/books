@@ -627,6 +627,7 @@ async fn systemone_service_prefixes_build_versioned_decision_and_model_endpoints
             api_key: FAKE_KEY,
             model_id: "snap-compatible",
             supports_json_schema: true,
+            max_http_attempts: 3,
         };
         let pattern_prefix = base_url.trim_start_matches("https://");
         let decision_pattern = format!("{pattern_prefix}/v1/systemone");

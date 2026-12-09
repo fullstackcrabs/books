@@ -282,6 +282,7 @@ impl Ai {
             api_key: &api_key,
             model_id: &candidate.model_id,
             supports_json_schema: candidate.supports_json_schema,
+            max_http_attempts: 3,
         };
         Ok(providers::complete(&target, request).await)
     }
@@ -308,6 +309,7 @@ impl Ai {
             api_key: &api_key,
             model_id: &candidate.model_id,
             supports_json_schema: candidate.supports_json_schema,
+            max_http_attempts: 3,
         };
         Ok(providers::decide(&target, request).await)
     }

@@ -1,0 +1,39 @@
+{
+  "corpus_dir": "benchmark/corpus",
+  "output_dir": "benchmark/results/local",
+  "repetitions": 3,
+  "max_cost_usd": 10.0,
+  "concurrency": 1,
+  "environment_label": "local",
+  "fixture_ids": null,
+  "providers": [
+    {
+      "label": "anthropic-haiku-4-5",
+      "kind": "anthropic",
+      "base_url": null,
+      "model_id": "claude-haiku-4-5",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "supports_json_schema": true,
+      "input_modes": ["direct_pdf", "rendered_png", "text_assisted_rendered"],
+      "input_cost_per_mtok_usd": 1.0,
+      "output_cost_per_mtok_usd": 5.0,
+      "timeout_seconds": 120,
+      "retry_limit": 1,
+      "cost_per_input_page_usd": 0.0
+    },
+    {
+      "label": "subq-savant-1-4",
+      "kind": "subq",
+      "base_url": null,
+      "model_id": "subq-savant-1.4",
+      "api_key_env": "SUBQ_BUWIZ_BOOKS_API",
+      "supports_json_schema": true,
+      "input_modes": ["rendered_png", "text_assisted_rendered"],
+      "input_cost_per_mtok_usd": 1.0,
+      "output_cost_per_mtok_usd": 5.0,
+      "timeout_seconds": 120,
+      "retry_limit": 1,
+      "cost_per_input_page_usd": 0.0
+    }
+  ]
+}

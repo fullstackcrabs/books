@@ -42,6 +42,7 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
         tokens_in: token_count(&usage["promptTokenCount"]),
         tokens_out,
         tool_calls: Vec::new(),
+        truncated: payload["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS"),
     })
 }
 

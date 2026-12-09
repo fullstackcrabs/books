@@ -80,6 +80,7 @@ async fn call(target: &ProviderTarget<'_>, request: &AiRequest, native_schema: b
         tokens_in: token_count(&payload["usage"]["prompt_tokens"]),
         tokens_out: token_count(&payload["usage"]["completion_tokens"]),
         tool_calls,
+        truncated: payload["choices"][0]["finish_reason"].as_str() == Some("length"),
     })
 }
 

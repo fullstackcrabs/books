@@ -55,6 +55,7 @@ pub async fn complete(target: &ProviderTarget<'_>, request: &AiRequest) -> Resul
         tokens_in: token_count(&payload["usage"]["input_tokens"]),
         tokens_out: token_count(&payload["usage"]["output_tokens"]),
         tool_calls,
+        truncated: payload["stop_reason"].as_str() == Some("max_tokens"),
     })
 }
 
