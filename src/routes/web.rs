@@ -4,8 +4,8 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
-    ai_settings, auth, ingestion, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference,
-    reports, statement_extractions, transactions, webhooks, welcome, workspaces,
+    ai_settings, auth, ingestion, invitations, ledger_batch, ledger_transfer, periods, proposals, reconciliations,
+    reference, reports, statement_extractions, transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -102,7 +102,11 @@ pub fn routes(route: &mut Router) {
             route.delete("/members/{member_id}", workspaces::members_destroy);
             route.post("/invitations", invitations::store);
 
+            route.get("/review", proposals::approval_center_page);
             route.get("/review/transactions", ingestion::review_transactions_page);
+            route.get("/proposals", proposals::index);
+            route.get("/proposals/{id}", proposals::show);
+            route.post("/proposals/{id}/approve", proposals::approve);
             route
                 .post("/ingestion/uploads", ingestion::store_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));

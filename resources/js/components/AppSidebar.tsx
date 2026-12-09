@@ -3,6 +3,7 @@ import type { ComponentType } from 'react';
 import { Link, router, usePage } from '@inertiajs/react';
 import {
     BookOpen,
+    ClipboardCheck,
     ChevronLeft,
     ChevronRight,
     FileJson,
@@ -55,6 +56,12 @@ export function AppSidebar() {
                   label: 'Overview',
                   href: workspacePath(slug, ''),
                   icon: LayoutDashboard,
+              },
+              {
+                  key: 'review-approvals',
+                  label: 'Approvals',
+                  href: workspacePath(slug, '/review'),
+                  icon: ClipboardCheck,
               },
               {
                   key: 'review-transactions',
