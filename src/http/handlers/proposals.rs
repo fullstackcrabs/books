@@ -7,7 +7,7 @@ use laravel::inertia::{Inertia, props};
 use laravel::numeric::Decimal;
 use laravel::prelude::{Params, Query};
 use laravel::str::{self, Uuid};
-use laravel::time::civil::Date;
+use laravel::time::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -18,6 +18,7 @@ use crate::models::{
     Account, Party, Proposal, ProposalEffectApplication, ProposalEvent, ProposalPayloadVersion, User, WorkspacePolicy,
 };
 use crate::proposals::{ApprovalRequestInput, ProposalService};
+use crate::rule_proposals::generation_create_key_fingerprint;
 use crate::tenancy::with_workspace_context;
 
 #[laravel::query]
@@ -90,6 +91,46 @@ struct ProposalDetailItemRow {
     assigned_party_id: Option<Uuid>,
     assignment_tags: Option<Value>,
     assignment_version: Option<i32>,
+}
+
+#[derive(Serialize, db::FromRow)]
+struct RuleGenerationBatchSummaryRow {
+    id: Uuid,
+    generation_fingerprint_sha256: String,
+    actor_type: String,
+    actor_user_id: Option<i64>,
+    correlation_id: Uuid,
+    created_at: Timestamp,
+}
+
+#[derive(Serialize, db::FromRow)]
+struct RuleProvenanceRow {
+    proposal_item_id: Uuid,
+    rule_proposal_item_id: Uuid,
+    rule_id: Uuid,
+    rule_name: Option<String>,
+    rule_source: Option<String>,
+    rule_status: String,
+    rule_origin: String,
+    rule_version_id: Uuid,
+    rule_version_number: i32,
+    rule_canonical_sha256: String,
+    rule_evaluation_id: Uuid,
+    evaluation_outcome: String,
+    evaluation_input_sha256: Option<String>,
+    evaluation_created_at: Timestamp,
+    canonical_provenance_sha256: String,
+    rule_proposal_actor_type: String,
+    rule_proposal_actor_user_id: Option<i64>,
+    rule_proposal_correlation_id: Uuid,
+    rule_proposal_created_at: Timestamp,
+    rule_effect_application_id: Option<Uuid>,
+    proposal_effect_application_id: Option<Uuid>,
+    application_canonical_provenance_sha256: Option<String>,
+    application_actor_type: Option<String>,
+    application_actor_user_id: Option<i64>,
+    application_correlation_id: Option<Uuid>,
+    application_created_at: Option<Timestamp>,
 }
 
 #[derive(Serialize, db::FromRow)]
@@ -297,6 +338,67 @@ pub async fn show(
         )
         .select_as()
         .await?;
+        let rule_provenance: Vec<RuleProvenanceRow> = db::query!(
+            "SELECT rpi.id AS rule_proposal_item_id,
+                    rpi.proposal_item_id,
+                    br.id AS rule_id,
+                    br.provenance_summary->>'name' AS rule_name,
+                    br.provenance_summary->>'source' AS rule_source,
+                    br.status AS rule_status,
+                    br.rule_origin,
+                    brv.id AS rule_version_id,
+                    brv.version_number AS rule_version_number,
+                    brv.canonical_sha256 AS rule_canonical_sha256,
+                    rpi.rule_evaluation_id,
+                    re.outcome AS evaluation_outcome,
+                    re.evaluation_input_sha256,
+                    re.created_at AS evaluation_created_at,
+                    rpi.canonical_provenance_sha256,
+                    rpi.actor_type AS rule_proposal_actor_type,
+                    rpi.actor_user_id AS rule_proposal_actor_user_id,
+                    rpi.correlation_id AS rule_proposal_correlation_id,
+                    rpi.created_at AS rule_proposal_created_at,
+                    rea.id AS rule_effect_application_id,
+                    rea.proposal_effect_application_id,
+                    rea.canonical_provenance_sha256 AS application_canonical_provenance_sha256,
+                    rea.actor_type AS application_actor_type,
+                    rea.actor_user_id AS application_actor_user_id,
+                    rea.correlation_id AS application_correlation_id,
+                    rea.created_at AS application_created_at
+             FROM rule_proposal_items rpi
+             INNER JOIN business_rule_versions brv
+               ON brv.workspace_id = rpi.workspace_id
+              AND brv.id = rpi.rule_version_id
+             INNER JOIN business_rules br
+               ON br.workspace_id = brv.workspace_id
+              AND br.id = brv.rule_id
+             INNER JOIN rule_evaluations re
+               ON re.workspace_id = rpi.workspace_id
+              AND re.id = rpi.rule_evaluation_id
+             LEFT JOIN rule_effect_applications rea
+               ON rea.workspace_id = rpi.workspace_id
+              AND rea.rule_proposal_item_id = rpi.id
+             WHERE rpi.workspace_id = {ws_id}
+               AND rpi.proposal_id = {proposal_id}
+             ORDER BY rpi.proposal_item_id ASC, brv.version_number ASC, rpi.id ASC"
+        )
+        .select_as()
+        .await?;
+        let generation_fingerprint = (!rule_provenance.is_empty())
+            .then(|| generation_create_key_fingerprint(&proposal.creation_idempotency_key))
+            .flatten();
+        let rule_generation_batch: Option<RuleGenerationBatchSummaryRow> =
+            if let Some(fingerprint) = generation_fingerprint {
+                db::query!(
+                    "SELECT id, generation_fingerprint_sha256, actor_type, actor_user_id, correlation_id, created_at
+                 FROM rule_generation_batches
+                 WHERE workspace_id = {ws_id} AND generation_fingerprint_sha256 = {fingerprint}"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                None
+            };
         let accounts: Vec<Account> = db::query!(
             "SELECT * FROM accounts
              WHERE workspace_id = {ws_id}
@@ -326,6 +428,8 @@ pub async fn show(
             items,
             events,
             applications,
+            rule_provenance,
+            rule_generation_batch,
             accounts,
             parties,
             actors,
@@ -333,7 +437,19 @@ pub async fn show(
     })
     .await?;
 
-    let Some((proposal, payload_version, items, events, applications, accounts, parties, actors)) = result else {
+    let Some((
+        proposal,
+        payload_version,
+        items,
+        events,
+        applications,
+        rule_provenance,
+        rule_generation_batch,
+        accounts,
+        parties,
+        actors,
+    )) = result
+    else {
         laravel::abort!(404, "Proposal not found");
     };
     let base_states = payload_version
@@ -375,6 +491,8 @@ pub async fn show(
         "items": items,
         "events": events,
         "applications": applications,
+        "rule_provenance": rule_provenance,
+        "rule_generation_batch": rule_generation_batch,
         "accounts": accounts,
         "parties": parties,
         "actors": actors,

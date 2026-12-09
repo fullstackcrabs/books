@@ -1,9 +1,12 @@
+use app::business_rules::{BusinessRuleService, BusinessRuleStatus, NewBusinessRuleInput, TransitionBusinessRuleInput};
 use app::ingestion::IngestionActor;
 use app::models::{User, WorkspaceRole};
 use app::proposals::{
     NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalOperationOutcome, ProposalService,
     ReviseProposalInput, SubmitProposalInput,
 };
+use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalService};
+use app::rules::RuleOrigin;
 use app::tenancy::with_workspace_context;
 use laravel::db;
 use laravel::foundation::Application;
@@ -195,6 +198,234 @@ async fn setup_pending_proposal(
     (ws_id, submitted, items)
 }
 
+fn rule_category_ast(account_id: Uuid) -> Value {
+    json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "direction", "op": "eq", "value": "outflow"}]},
+        "actions": [{"family": "assign_category", "target_account_id": account_id}],
+    })
+}
+
+async fn transition_rule(
+    workspace_id: Uuid,
+    user_id: i64,
+    rule_id: Uuid,
+    target: BusinessRuleStatus,
+    key: &str,
+) -> laravel::Result<()> {
+    let input = TransitionBusinessRuleInput {
+        workspace_id,
+        rule_id,
+        target_status: target,
+        reason: None,
+        idempotency_key: key.into(),
+    };
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::transition(input, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    Ok(())
+}
+
+async fn create_enabled_named_rule(
+    workspace_id: Uuid,
+    user_id: i64,
+    key: &str,
+    name: &str,
+    account_id: Uuid,
+) -> laravel::Result<(Uuid, Uuid)> {
+    let input = NewBusinessRuleInput {
+        workspace_id,
+        owner_user_id: Some(user_id),
+        origin: RuleOrigin::Workspace,
+        priority: 0,
+        initial_status: BusinessRuleStatus::Draft,
+        ast: rule_category_ast(account_id),
+        provenance_summary: json!({"name": name, "surface": "test_rule_editor"}),
+        agent_provenance: None,
+        idempotency_key: key.into(),
+    };
+    let created = with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::create(input, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    for (target, suffix) in [
+        (BusinessRuleStatus::PendingApproval, "submit"),
+        (BusinessRuleStatus::Approved, "approve"),
+        (BusinessRuleStatus::Enabled, "enable"),
+    ] {
+        transition_rule(
+            workspace_id,
+            user_id,
+            created.rule_id,
+            target,
+            &format!("{key}-{suffix}"),
+        )
+        .await?;
+    }
+    Ok((created.rule_id, created.version_id))
+}
+
+#[laravel::test]
+async fn proposal_detail_exposes_rule_generation_and_application_provenance(app: Application) {
+    let owner = create_user("rule-provenance-owner@example.com", "Rule Provenance Owner").await;
+    let viewer = create_user("rule-provenance-viewer@example.com", "Rule Provenance Viewer").await;
+    let ws_id = create_workspace(&app, &owner, "Rule Provenance Co", "rule-provenance").await;
+    add_member(ws_id, viewer.id as i64, WorkspaceRole::Viewer).await;
+    let items = stage_two_items(&app, &owner, "rule-provenance", "rule-provenance-upload").await;
+    let item_id: Uuid = items[0]["id"].as_str().expect("item id").parse().expect("uuid");
+    let account_id = expense_account_id(ws_id, owner.id as i64).await;
+    let (rule_id, rule_version_id) = create_enabled_named_rule(
+        ws_id,
+        owner.id as i64,
+        "rule-provenance-rule",
+        "Fuel outflow category",
+        account_id,
+    )
+    .await
+    .expect("enabled rule");
+
+    let generated = with_workspace_context(ws_id, Some(owner.id as i64), WorkspaceRole::Owner, async move |_ctx| {
+        RuleProposalService::generate(
+            GenerateRuleProposalsInput {
+                workspace_id: ws_id,
+                ingestion_item_ids: vec![item_id],
+                rule_version_ids: None,
+                submit_for_review: true,
+                idempotency_key: "rule-provenance-generation".into(),
+            },
+            actor(owner.id as i64),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await
+    .expect("generate rule proposal");
+    let generated_proposal = generated.generated_proposals.first().expect("generated proposal");
+    let proposal_id = generated_proposal.proposal_id;
+
+    let before_link_count: i64 = db::query!("SELECT COUNT(*) FROM rule_proposal_items WHERE workspace_id = {ws_id}")
+        .scalar()
+        .await
+        .expect("rule link count")
+        .unwrap_or(0);
+    let before_application_count: i64 =
+        db::query!("SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await
+            .expect("rule application count")
+            .unwrap_or(0);
+    let detail = app
+        .get(format!("/w/rule-provenance/proposals/{proposal_id}"))
+        .acting_as(&viewer)
+        .await;
+    detail.assert_status(200);
+    let body = detail.json().clone();
+    let batch = body["rule_generation_batch"].clone();
+    assert_eq!(batch["id"], generated.generation_batch_id.to_string());
+    assert_eq!(
+        batch["generation_fingerprint_sha256"],
+        generated.generation_fingerprint_sha256
+    );
+    let provenance = body["rule_provenance"].as_array().expect("rule provenance").clone();
+    assert_eq!(provenance.len(), 1);
+    let link = provenance[0].clone();
+    assert_eq!(link["rule_id"], rule_id.to_string());
+    assert_eq!(link["rule_name"], "Fuel outflow category");
+    assert_eq!(link["rule_status"], "enabled");
+    assert_eq!(link["rule_origin"], "workspace");
+    assert_eq!(link["rule_version_id"], rule_version_id.to_string());
+    assert_eq!(link["rule_version_number"], 1);
+    assert_eq!(link["rule_canonical_sha256"].as_str().expect("hash").len(), 64);
+    assert_eq!(link["evaluation_outcome"], "match");
+    assert_eq!(link["evaluation_input_sha256"].as_str().expect("input hash").len(), 64);
+    assert_eq!(
+        link["canonical_provenance_sha256"].as_str().expect("prov hash").len(),
+        64
+    );
+    assert_eq!(link["rule_effect_application_id"], Value::Null);
+    assert_eq!(link["application_created_at"], Value::Null);
+    assert!(body["rule_provenance"][0].get("intended_diff_json").is_none());
+
+    let after_read_link_count: i64 =
+        db::query!("SELECT COUNT(*) FROM rule_proposal_items WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await
+            .expect("rule link count after read")
+            .unwrap_or(0);
+    let after_read_application_count: i64 =
+        db::query!("SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await
+            .expect("rule application count after read")
+            .unwrap_or(0);
+    assert_eq!(before_link_count, after_read_link_count);
+    assert_eq!(before_application_count, after_read_application_count);
+
+    let other_slug = "rule-provenance-other";
+    create_workspace(&app, &owner, "Rule Provenance Other", other_slug).await;
+    let cross = app
+        .get(format!("/w/{other_slug}/proposals/{proposal_id}"))
+        .acting_as(&owner)
+        .await;
+    cross.assert_status(404);
+
+    let rows = body["items"].as_array().expect("items").clone();
+    assert_eq!(rows.len(), 1);
+    let selected = vec![rows[0]["proposal_item_id"].as_str().expect("selected").to_string()];
+    let nonce = body["proposal"]["nonce"].as_str().expect("nonce").to_string();
+    let approved = app
+        .post(format!("/w/rule-provenance/proposals/{proposal_id}/approve"))
+        .acting_as(&owner)
+        .json(json!({
+            "payload_version_id": body["payload_version"]["id"],
+            "payload_sha256": body["payload_version"]["payload_sha256"],
+            "base_state_sha256": body["payload_version"]["base_state_sha256"],
+            "nonce": nonce,
+            "selected_proposal_item_ids": selected,
+            "idempotency_key": "rule-provenance-approve",
+        }))
+        .await;
+    approved.assert_status(200);
+    assert_eq!(approved.json()["outcome"]["applied_count"], 1);
+
+    let after = app
+        .get(format!("/w/rule-provenance/proposals/{proposal_id}"))
+        .acting_as(&owner)
+        .await;
+    after.assert_status(200);
+    let after_body = after.json().clone();
+    let after_link = after_body["rule_provenance"][0].clone();
+    let effect_application_id = after_link["rule_effect_application_id"]
+        .as_str()
+        .expect("rule application");
+    let proposal_effect_application_id = after_link["proposal_effect_application_id"]
+        .as_str()
+        .expect("proposal application");
+    assert_eq!(after_link["application_actor_type"], "user");
+    assert_eq!(
+        after_link["application_canonical_provenance_sha256"]
+            .as_str()
+            .expect("application hash")
+            .len(),
+        64
+    );
+    assert!(after_link["application_created_at"].is_string());
+    let applications = after_body["applications"].as_array().expect("applications").clone();
+    assert!(
+        applications
+            .iter()
+            .any(|application| application["id"] == proposal_effect_application_id)
+    );
+    assert!(
+        applications
+            .iter()
+            .all(|application| application["id"] != effect_application_id)
+    );
+}
+
 #[laravel::test]
 async fn approval_center_reads_enforce_authz_and_workspace_scope(app: Application) {
     let owner = create_user("proposal-owner@example.com", "Proposal Owner").await;
@@ -248,6 +479,8 @@ async fn approval_center_reads_enforce_authz_and_workspace_scope(app: Applicatio
     assert!(body["events"].as_array().expect("events").len() >= 2);
     assert!(!body["accounts"].as_array().expect("accounts").is_empty());
     assert!(body["payload_version"].get("canonical_payload_json").is_none());
+    assert_eq!(body["rule_provenance"].as_array().expect("manual provenance").len(), 0);
+    assert!(body["rule_generation_batch"].is_null());
 
     let other_slug = "proposal-other";
     create_workspace(&app, &owner, "Other Co", other_slug).await;
