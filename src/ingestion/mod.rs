@@ -166,7 +166,7 @@ impl ReviewState {
         }
     }
 
-    fn parse(value: &str) -> laravel::Result<Self> {
+    pub(crate) fn parse(value: &str) -> laravel::Result<Self> {
         match value {
             "unreviewed" => Ok(Self::Unreviewed),
             "needs_review" => Ok(Self::NeedsReview),
@@ -178,7 +178,7 @@ impl ReviewState {
         }
     }
 
-    fn can_transition_to(self, next: Self) -> bool {
+    pub(crate) fn can_transition_to(self, next: Self) -> bool {
         match self {
             Self::Unreviewed => matches!(next, Self::NeedsReview | Self::Ready | Self::Rejected),
             Self::NeedsReview => matches!(next, Self::Ready | Self::Rejected),
@@ -219,7 +219,7 @@ impl CommitState {
         }
     }
 
-    fn parse(value: &str) -> laravel::Result<Self> {
+    pub(crate) fn parse(value: &str) -> laravel::Result<Self> {
         match value {
             "not_ready" => Ok(Self::NotReady),
             "ready_to_commit" => Ok(Self::ReadyToCommit),

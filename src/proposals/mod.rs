@@ -8,8 +8,12 @@ use laravel::time::civil::Date;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::ingestion::{IngestionActor, manual_csv::normalize_manual_csv_text};
-use crate::models::{Account, IngestionItemStagingAssignment, Party, Proposal};
+use crate::ingestion::{
+    ActorType, CommitState, IngestionActor, IngestionService, ReviewState, manual_csv::normalize_manual_csv_text,
+};
+use crate::models::{
+    Account, IngestionItemStagingAssignment, Party, Proposal, ProposalItem, ProposalPayloadVersion, WorkspaceRole,
+};
 
 pub const PROPOSAL_PAYLOAD_SCHEMA_VERSION: &str = "books.proposal.payload.v1";
 pub const PROPOSAL_BASE_STATE_SCHEMA_VERSION: &str = "books.proposal.base_state.v1";
@@ -17,6 +21,10 @@ pub const PROPOSAL_EVALUATOR_VERSION: &str = "books.staged-effects-evaluator.v1"
 pub const PROPOSAL_NORMALIZER_VERSION: &str = "books.proposal-normalizer.v1";
 pub const DEFAULT_PENDING_REVIEW_EXPIRY_MINUTES: i64 = 30;
 pub const MAX_PROPOSAL_EFFECTS: usize = 1_000;
+pub const MAX_SYNC_APPROVAL_ITEMS: usize = 100;
+pub const MAX_APPROVAL_ITEMS: usize = 1_000;
+pub const MAX_APPLY_ATTEMPTS: i32 = 3;
+pub const APPLY_LEASE_SECONDS: i64 = 120;
 
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_AGENT_TEXT_BYTES: usize = 256;
@@ -121,6 +129,7 @@ pub struct SubmitProposalInput {
 
 #[derive(Debug, Clone)]
 pub struct ApprovalRequestInput {
+    pub workspace_id: Uuid,
     pub proposal_id: Uuid,
     pub payload_version_id: Uuid,
     pub payload_sha256: String,
@@ -128,6 +137,29 @@ pub struct ApprovalRequestInput {
     pub nonce: Uuid,
     pub selected_proposal_item_ids: Vec<Uuid>,
     pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOutcome {
+    pub proposal_id: Uuid,
+    pub payload_version_id: Uuid,
+    pub status: String,
+    pub mode: String,
+    pub apply_token: Option<Uuid>,
+    pub selected_count: i64,
+    pub applied_count: i64,
+    pub skipped_already_applied_count: i64,
+    pub validation_failed_count: i64,
+    pub stale_count: i64,
+    pub not_selected_count: i64,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyChunkOutcome {
+    pub claimed: bool,
+    pub complete: bool,
+    pub processed_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,6 +596,517 @@ impl ProposalService {
             ));
         }
         Ok(())
+    }
+}
+
+impl ProposalService {
+    /// Approves a pending-review staged-effects proposal. Must run inside `with_workspace_context`.
+    pub async fn approve(
+        workspace_id: Uuid,
+        input: ApprovalRequestInput,
+        actor: IngestionActor,
+    ) -> laravel::Result<ApprovalOutcome> {
+        let canonical_request = canonical_approval_request_json(&input)?;
+        if input.workspace_id != workspace_id {
+            return Err(laravel::Error::msg(
+                "proposal_workspace_mismatch: approval request workspace does not match the service workspace",
+            ));
+        }
+        if input.selected_proposal_item_ids.is_empty() {
+            return Err(laravel::Error::msg(
+                "approval requires at least one selected proposal item",
+            ));
+        }
+        if input.selected_proposal_item_ids.len() > MAX_APPROVAL_ITEMS {
+            return Err(laravel::Error::msg("approval exceeds maximum 1000 selected items"));
+        }
+
+        lock_operation(workspace_id, "approve", &input.idempotency_key).await?;
+        if let Some(existing) = find_operation(workspace_id, "approve", &input.idempotency_key).await? {
+            return replay_approval_or_conflict(existing, &canonical_request);
+        }
+        if actor.actor_type != ActorType::User {
+            return Err(laravel::Error::msg(
+                "proposal_approval_forbidden: approval requires an explicit user actor",
+            ));
+        }
+        require_approval_capability(workspace_id, actor.user_id).await?;
+
+        let proposal = Self::validate_pending_review_approval(
+            workspace_id,
+            input.proposal_id,
+            &input.payload_sha256,
+            &input.base_state_sha256,
+            input.nonce,
+        )
+        .await?;
+        if proposal.active_payload_version_id != input.payload_version_id {
+            return Err(laravel::Error::msg(
+                "proposal_stale_hash: approval payload version does not match the active payload version",
+            ));
+        }
+        let payload_version = lock_payload_version(workspace_id, input.payload_version_id).await?;
+        let item_rows = active_proposal_items(workspace_id, input.proposal_id, input.payload_version_id).await?;
+        if item_rows.is_empty() {
+            return Err(laravel::Error::msg("approval proposal has no active payload items"));
+        }
+        let selected = input
+            .selected_proposal_item_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let item_ids = item_rows.iter().map(|row| row.id).collect::<BTreeSet<_>>();
+        if let Some(missing) = selected.difference(&item_ids).next() {
+            return Err(laravel::Error::msg(format!(
+                "approval selected proposal item {missing} is not in the active payload version"
+            )));
+        }
+
+        lock_application_entities(workspace_id, &item_rows).await?;
+        let effect_rows = active_effect_rows(workspace_id, input.proposal_id, input.payload_version_id).await?;
+        let snapshot = snapshot_base_state_for_rows(workspace_id, &effect_rows).await?;
+        let live_hash = proposal_base_state_hash(&snapshot.canonical_json);
+        if live_hash != proposal.base_state_sha256 {
+            return Err(laravel::Error::msg(
+                "proposal_stale_base_state: live base-state hash differs from frozen proposal hash",
+            ));
+        }
+
+        let apply_token = str::uuid();
+        let approval_hash = approval_request_hash(&canonical_request);
+        let proposal_id = input.proposal_id;
+        let payload_version_id = input.payload_version_id;
+        let approval_key = input.idempotency_key.clone();
+        let approved_by = actor.user_id;
+        db::query!(
+            "UPDATE proposals
+             SET status = 'approved', approved_by = {approved_by}, approved_at = now(),
+                 approval_request_sha256 = {approval_hash}, approval_idempotency_key = {approval_key},
+                 apply_token = {apply_token}, apply_attempts = 0,
+                 apply_lease_expires_at = now() + INTERVAL '120 seconds',
+                 apply_worker_id = NULL, apply_heartbeat_at = NULL, nonce_consumed_at = now(), updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND status = 'pending_review'"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE proposal_items
+             SET open_status = 'approved', updated_at = now()
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+        )
+        .update()
+        .await?;
+
+        let mut selected_rows = Vec::new();
+        let mut unselected_ids = Vec::new();
+        for row in &item_rows {
+            if selected.contains(&row.id) {
+                selected_rows.push(row.clone());
+            } else {
+                unselected_ids.push(row.id);
+            }
+        }
+        for item_id in &unselected_ids {
+            let reason = "not_selected";
+            db::query!(
+                "UPDATE proposal_items
+                 SET outcome_status = 'not_selected', outcome_reason = {reason}, updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND id = {item_id}"
+            )
+            .update()
+            .await?;
+        }
+        let selected_count = selected_rows.len() as i64;
+        let not_selected_count = unselected_ids.len() as i64;
+        insert_event(
+            workspace_id,
+            proposal_id,
+            Some(payload_version_id),
+            None,
+            actor,
+            "proposal.approved",
+            Some("pending_review"),
+            Some("approved"),
+            None,
+            json!({
+                "approval_request_sha256": approval_hash,
+                "selected_count": selected_count,
+                "not_selected_count": not_selected_count,
+            }),
+        )
+        .await?;
+
+        let frozen_base_state: Value =
+            serde_json::from_str(&payload_version.canonical_base_state_json).map_err(laravel::Error::from)?;
+        let outcome = if selected_rows.len() <= MAX_SYNC_APPROVAL_ITEMS {
+            let item_outcomes = apply_item_rows(
+                workspace_id,
+                &proposal,
+                &selected_rows,
+                &frozen_base_state,
+                false,
+                apply_token,
+                1,
+                0,
+                actor,
+                &input.idempotency_key,
+            )
+            .await?;
+            let counts = outcome_counts(&item_outcomes);
+            let successful = counts.applied + counts.skipped_already_applied;
+            let terminal_status = if successful == selected_count && not_selected_count == 0 {
+                "applied"
+            } else {
+                "partially_applied"
+            };
+            db::query!(
+                "UPDATE proposals
+                 SET status = {terminal_status}, updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND status = 'approved'"
+            )
+            .update()
+            .await?;
+            db::query!(
+                "UPDATE proposal_items
+                 SET open_status = NULL, updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+            )
+            .update()
+            .await?;
+            insert_event(
+                workspace_id,
+                proposal_id,
+                Some(payload_version_id),
+                None,
+                actor,
+                "proposal.apply_completed",
+                Some("approved"),
+                Some(terminal_status),
+                None,
+                json!({
+                    "apply_token": apply_token,
+                    "mode": "synchronous",
+                    "applied_count": counts.applied,
+                    "skipped_already_applied_count": counts.skipped_already_applied,
+                    "validation_failed_count": counts.validation_failed,
+                    "stale_count": counts.stale,
+                    "not_selected_count": not_selected_count,
+                }),
+            )
+            .await?;
+            ApprovalOutcome {
+                proposal_id,
+                payload_version_id,
+                status: terminal_status.into(),
+                mode: "synchronous".into(),
+                apply_token: Some(apply_token),
+                selected_count,
+                applied_count: counts.applied,
+                skipped_already_applied_count: counts.skipped_already_applied,
+                validation_failed_count: counts.validation_failed,
+                stale_count: counts.stale,
+                not_selected_count,
+                idempotent_replay: false,
+            }
+        } else {
+            db::query!(
+                "UPDATE proposals
+                 SET status = 'applying', apply_attempts = 1, updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND status = 'approved'"
+            )
+            .update()
+            .await?;
+            db::query!(
+                "UPDATE proposal_items
+                 SET open_status = 'applying', updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+            )
+            .update()
+            .await?;
+            insert_event(
+                workspace_id,
+                proposal_id,
+                Some(payload_version_id),
+                None,
+                actor,
+                "proposal.apply_started",
+                Some("approved"),
+                Some("applying"),
+                None,
+                json!({
+                    "apply_token": apply_token,
+                    "attempt": 1,
+                    "selected_count": selected_count,
+                }),
+            )
+            .await?;
+            ApprovalOutcome {
+                proposal_id,
+                payload_version_id,
+                status: "applying".into(),
+                mode: "asynchronous".into(),
+                apply_token: Some(apply_token),
+                selected_count,
+                applied_count: 0,
+                skipped_already_applied_count: 0,
+                validation_failed_count: 0,
+                stale_count: 0,
+                not_selected_count,
+                idempotent_replay: false,
+            }
+        };
+
+        insert_approval_operation(
+            workspace_id,
+            proposal_id,
+            &input.idempotency_key,
+            &canonical_request,
+            &outcome,
+        )
+        .await?;
+
+        if outcome.mode == "asynchronous" {
+            crate::jobs::ApplyProposalJob {
+                workspace_id,
+                proposal_id,
+                apply_token,
+                attempt: 1,
+                worker_id: str::uuid(),
+            }
+            .dispatch()
+            .await?;
+        }
+        Ok(outcome)
+    }
+
+    /// Claims and applies at most one deterministic chunk. Must run inside `with_workspace_context`.
+    pub async fn apply_next_chunk(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        apply_token: Uuid,
+        worker_id: Uuid,
+        attempt: i32,
+    ) -> laravel::Result<ApplyChunkOutcome> {
+        let proposal = lock_proposal(workspace_id, proposal_id).await?;
+        if proposal.status != "applying"
+            || proposal.apply_token != Some(apply_token)
+            || proposal.apply_attempts != attempt
+        {
+            return Ok(ApplyChunkOutcome {
+                claimed: false,
+                complete: proposal.status != "applying",
+                processed_count: 0,
+            });
+        }
+        let lease_active: bool = db::query!(
+            "SELECT (apply_lease_expires_at IS NOT NULL AND apply_lease_expires_at > now())
+             FROM proposals WHERE workspace_id = {workspace_id} AND id = {proposal_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if lease_active
+            && proposal
+                .apply_worker_id
+                .is_some_and(|active_worker| active_worker != worker_id)
+        {
+            return Ok(ApplyChunkOutcome {
+                claimed: false,
+                complete: false,
+                processed_count: 0,
+            });
+        }
+        db::query!(
+            "UPDATE proposals
+             SET apply_worker_id = {worker_id}, apply_heartbeat_at = now(),
+                 apply_lease_expires_at = now() + INTERVAL '120 seconds', updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {proposal_id}"
+        )
+        .update()
+        .await?;
+
+        let approval_capability = current_approval_capability(workspace_id, proposal.approved_by).await?;
+        let payload_version = lock_payload_version(workspace_id, proposal.active_payload_version_id).await?;
+        let rows = active_proposal_items(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
+        lock_application_entities(workspace_id, &rows).await?;
+        let pending = rows
+            .iter()
+            .filter(|row| row.outcome_status.is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        let actor = IngestionActor {
+            actor_type: ActorType::Job,
+            user_id: proposal.approved_by,
+            correlation_id: proposal.correlation_id,
+        };
+        if pending.is_empty() {
+            finalize_application(workspace_id, &proposal, &rows, actor, "asynchronous").await?;
+            return Ok(ApplyChunkOutcome {
+                claimed: true,
+                complete: true,
+                processed_count: 0,
+            });
+        }
+
+        let mut grouped: Vec<(Uuid, Vec<ProposalItem>)> = Vec::new();
+        for row in pending {
+            if let Some((_, rows)) = grouped
+                .last_mut()
+                .filter(|(item_id, _)| *item_id == row.ingestion_item_id)
+            {
+                rows.push(row);
+            } else {
+                grouped.push((row.ingestion_item_id, vec![row]));
+            }
+        }
+        let mut chunk = Vec::new();
+        for (_, group) in grouped {
+            if !chunk.is_empty() && chunk.len() + group.len() > MAX_SYNC_APPROVAL_ITEMS {
+                break;
+            }
+            chunk.extend(group);
+            if chunk.len() >= MAX_SYNC_APPROVAL_ITEMS {
+                break;
+            }
+        }
+        let chunk_index: i32 = db::query!(
+            "SELECT COALESCE(MAX(chunk_index) + 1, 0)
+             FROM proposal_effect_applications
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND apply_token = {apply_token}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        let frozen_base_state: Value =
+            serde_json::from_str(&payload_version.canonical_base_state_json).map_err(laravel::Error::from)?;
+        let idempotency_key = proposal
+            .approval_idempotency_key
+            .clone()
+            .ok_or_else(|| laravel::Error::msg("applying proposal is missing approval idempotency key"))?;
+        let outcomes = if approval_capability.is_some() {
+            apply_item_rows(
+                workspace_id,
+                &proposal,
+                &chunk,
+                &frozen_base_state,
+                true,
+                apply_token,
+                attempt,
+                chunk_index,
+                actor,
+                &idempotency_key,
+            )
+            .await?
+        } else {
+            let mut outcomes = Vec::new();
+            for row in &chunk {
+                outcomes.push(
+                    record_item_outcome(
+                        workspace_id,
+                        &proposal,
+                        row,
+                        "validation_failed",
+                        Some("approval_capability_revoked".into()),
+                        json!({"approved_by": proposal.approved_by}),
+                        apply_token,
+                        attempt,
+                        chunk_index,
+                        "applying",
+                        actor,
+                        &idempotency_key,
+                    )
+                    .await?,
+                );
+            }
+            outcomes
+        };
+        db::query!(
+            "UPDATE proposals
+             SET apply_heartbeat_at = now(), apply_lease_expires_at = now() + INTERVAL '120 seconds', updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND apply_worker_id = {worker_id}"
+        )
+        .update()
+        .await?;
+        Ok(ApplyChunkOutcome {
+            claimed: true,
+            complete: false,
+            processed_count: outcomes.len(),
+        })
+    }
+
+    /// Marks a terminal apply failure after the configured attempt budget. Must run inside workspace context.
+    pub async fn fail_apply_attempt(workspace_id: Uuid, proposal_id: Uuid, reason: String) -> laravel::Result<()> {
+        let proposal = lock_proposal(workspace_id, proposal_id).await?;
+        if proposal.status != "applying" {
+            return Ok(());
+        }
+        let rows = active_proposal_items(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
+        let apply_token = proposal
+            .apply_token
+            .ok_or_else(|| laravel::Error::msg("applying proposal is missing apply token"))?;
+        let approval_key = proposal
+            .approval_idempotency_key
+            .clone()
+            .ok_or_else(|| laravel::Error::msg("applying proposal is missing approval idempotency key"))?;
+        let chunk_index: i32 = db::query!(
+            "SELECT COALESCE(MAX(chunk_index) + 1, 0)
+             FROM proposal_effect_applications
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND apply_token = {apply_token}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        let failure_actor = IngestionActor::system(proposal.correlation_id);
+        for row in rows.iter().filter(|row| row.outcome_status.is_none()) {
+            record_item_outcome(
+                workspace_id,
+                &proposal,
+                row,
+                "failed_internal",
+                Some("apply_attempt_exhausted".into()),
+                json!({
+                    "failure_classification": "internal_error",
+                    "failure_detail": reason,
+                    "retryable": false,
+                }),
+                apply_token,
+                proposal.apply_attempts,
+                chunk_index,
+                "applying",
+                failure_actor,
+                &approval_key,
+            )
+            .await?;
+        }
+        db::query!(
+            "UPDATE proposals
+             SET status = 'failed', failure_reason = {reason}, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND status = 'applying'"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE proposal_items
+             SET open_status = NULL, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
+               AND payload_version_id = {proposal.active_payload_version_id}"
+        )
+        .update()
+        .await?;
+        let actor = IngestionActor::system(proposal.correlation_id);
+        insert_event(
+            workspace_id,
+            proposal_id,
+            Some(proposal.active_payload_version_id),
+            None,
+            actor,
+            "proposal.apply_failed",
+            Some("applying"),
+            Some("failed"),
+            Some(reason),
+            json!({"apply_token": proposal.apply_token, "apply_attempts": proposal.apply_attempts}),
+        )
+        .await
     }
 }
 
@@ -1043,6 +1586,809 @@ fn canonical_submit_request(input: &SubmitProposalInput) -> laravel::Result<Stri
         "operation": "submit",
         "proposal_id": input.proposal_id,
     }))
+}
+
+#[derive(Debug, Clone)]
+enum EffectPlan {
+    AssignCategory(Uuid),
+    AssignParty(Uuid),
+    AddTags(Vec<String>),
+    RouteReview(ReviewState),
+}
+
+#[derive(Debug)]
+enum EffectValidation {
+    Valid(EffectPlan),
+    Failed {
+        status: &'static str,
+        reason: String,
+        metadata: Value,
+    },
+}
+
+#[derive(Debug, Default)]
+struct OutcomeCounts {
+    applied: i64,
+    skipped_already_applied: i64,
+    validation_failed: i64,
+    stale: i64,
+}
+
+fn outcome_counts(outcomes: &[ItemApplicationOutcome]) -> OutcomeCounts {
+    let mut counts = OutcomeCounts::default();
+    for outcome in outcomes {
+        match outcome.status {
+            "applied" => counts.applied += 1,
+            "skipped_already_applied" => counts.skipped_already_applied += 1,
+            "validation_failed" => counts.validation_failed += 1,
+            "stale" => counts.stale += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+#[derive(Debug)]
+struct ItemApplicationOutcome {
+    proposal_item_id: Uuid,
+    status: &'static str,
+}
+
+async fn current_approval_capability(
+    workspace_id: Uuid,
+    user_id: Option<i64>,
+) -> laravel::Result<Option<WorkspaceRole>> {
+    let Some(user_id) = user_id else {
+        return Ok(None);
+    };
+    let role: Option<String> = db::query!(
+        "SELECT role FROM workspace_members
+         WHERE workspace_id = {workspace_id} AND user_id = {user_id}
+         FOR UPDATE"
+    )
+    .scalar()
+    .await?;
+    let Some(role) = role else {
+        return Ok(None);
+    };
+    let role = role.parse::<WorkspaceRole>().map_err(laravel::Error::msg)?;
+    Ok(role.can_post_journals().then_some(role))
+}
+
+async fn require_approval_capability(workspace_id: Uuid, user_id: Option<i64>) -> laravel::Result<WorkspaceRole> {
+    current_approval_capability(workspace_id, user_id)
+        .await?
+        .ok_or_else(|| {
+            laravel::Error::msg(
+                "proposal_approval_forbidden: approving categorization proposals requires an authenticated workspace user with can_post_journals",
+            )
+        })
+}
+
+async fn lock_payload_version(workspace_id: Uuid, payload_version_id: Uuid) -> laravel::Result<ProposalPayloadVersion> {
+    db::query!(
+        "SELECT * FROM proposal_payload_versions
+         WHERE workspace_id = {workspace_id} AND id = {payload_version_id}
+         FOR UPDATE"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("proposal payload version not found"))
+}
+
+async fn active_proposal_items(
+    workspace_id: Uuid,
+    proposal_id: Uuid,
+    payload_version_id: Uuid,
+) -> laravel::Result<Vec<ProposalItem>> {
+    db::query!(
+        "SELECT * FROM proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}
+         ORDER BY ingestion_item_id, action_family, id"
+    )
+    .select_as()
+    .await
+}
+
+fn effect_uuid(effect: &Value, key: &str) -> laravel::Result<Option<Uuid>> {
+    effect
+        .get(key)
+        .and_then(Value::as_str)
+        .map(Uuid::from_str)
+        .transpose()
+        .map_err(|_| laravel::Error::msg(format!("invalid {key} in proposal effect")))
+}
+
+async fn lock_application_entities(workspace_id: Uuid, rows: &[ProposalItem]) -> laravel::Result<()> {
+    let mut item_ids = BTreeSet::new();
+    let mut account_ids = BTreeSet::new();
+    let mut party_ids = BTreeSet::new();
+    for row in rows {
+        item_ids.insert(row.ingestion_item_id);
+        if let Some(id) = effect_uuid(&row.effect, "target_account_id")? {
+            account_ids.insert(id);
+        }
+        if let Some(id) = effect_uuid(&row.effect, "target_party_id")? {
+            party_ids.insert(id);
+        }
+    }
+    for item_id in item_ids.clone() {
+        let assignment_lock_key = format!("proposal-staging-assignment:{workspace_id}:{item_id}");
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({assignment_lock_key}, 0))")
+            .statement()
+            .await?;
+        db::query!(
+            "SELECT id FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    for account_id in account_ids {
+        db::query!(
+            "SELECT id FROM accounts
+             WHERE workspace_id = {workspace_id} AND id = {account_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    for party_id in party_ids {
+        db::query!(
+            "SELECT id FROM parties
+             WHERE workspace_id = {workspace_id} AND id = {party_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    for item_id in item_ids {
+        db::query!(
+            "SELECT id FROM ingestion_item_staging_assignments
+             WHERE workspace_id = {workspace_id} AND item_id = {item_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct ItemApplicationState {
+    ingestion_state: String,
+    review_state: String,
+    commit_state: String,
+}
+
+async fn item_application_state(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<ItemApplicationState> {
+    db::query!(
+        "SELECT ingestion_state, review_state, commit_state
+         FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("ingestion item not found during proposal application"))
+}
+
+fn json_array_contains_exact(array: Option<&Value>, expected: &Value) -> bool {
+    array
+        .and_then(Value::as_array)
+        .is_some_and(|values| values.iter().any(|value| value == expected))
+}
+
+async fn frozen_item_matches(workspace_id: Uuid, item_id: Uuid, frozen: &Value) -> laravel::Result<bool> {
+    let live = snapshot_item(workspace_id, item_id).await?;
+    Ok(json_array_contains_exact(frozen.get("items"), &live))
+}
+
+async fn frozen_target_matches(
+    workspace_id: Uuid,
+    family: &str,
+    target_id: Uuid,
+    frozen: &Value,
+) -> laravel::Result<bool> {
+    match family {
+        "assign_category" => {
+            let live = snapshot_account(workspace_id, target_id).await?;
+            Ok(json_array_contains_exact(
+                frozen
+                    .get("target_entities")
+                    .and_then(|entities| entities.get("accounts")),
+                &live,
+            ))
+        }
+        "assign_party" => {
+            let live = snapshot_party(workspace_id, target_id).await?;
+            Ok(json_array_contains_exact(
+                frozen
+                    .get("target_entities")
+                    .and_then(|entities| entities.get("parties")),
+                &live,
+            ))
+        }
+        _ => Ok(true),
+    }
+}
+
+async fn validate_effect(
+    workspace_id: Uuid,
+    row: &ProposalItem,
+    item_state: &ItemApplicationState,
+    frozen: &Value,
+    item_is_fresh: bool,
+    validate_freshness: bool,
+) -> laravel::Result<EffectValidation> {
+    if validate_freshness && !item_is_fresh {
+        return Ok(EffectValidation::Failed {
+            status: "stale",
+            reason: "base_state_changed".into(),
+            metadata: json!({"ingestion_item_id": row.ingestion_item_id}),
+        });
+    }
+    if item_state.ingestion_state != "normalized" {
+        return Ok(EffectValidation::Failed {
+            status: "validation_failed",
+            reason: "ingestion_item_not_normalized".into(),
+            metadata: json!({"ingestion_state": item_state.ingestion_state}),
+        });
+    }
+    let commit_state = CommitState::parse(&item_state.commit_state)?;
+    if matches!(
+        commit_state,
+        CommitState::CommitInProgress
+            | CommitState::JournalDraftCommitted
+            | CommitState::JournalPostCommitted
+            | CommitState::StatementLineCommitted
+    ) {
+        return Ok(EffectValidation::Failed {
+            status: "validation_failed",
+            reason: "commit_already_started".into(),
+            metadata: json!({"commit_state": item_state.commit_state}),
+        });
+    }
+
+    match row.action_family.as_str() {
+        "assign_category" => {
+            let Some(target) = effect_uuid(&row.effect, "target_account_id")? else {
+                return Ok(validation_failure("missing_target_account_id"));
+            };
+            if validate_freshness && !frozen_target_matches(workspace_id, "assign_category", target, frozen).await? {
+                return Ok(stale_target_failure("target_account_state_changed"));
+            }
+            let account: Option<Account> =
+                db::query!("SELECT * FROM accounts WHERE workspace_id = {workspace_id} AND id = {target}")
+                    .select_one_as()
+                    .await?;
+            let Some(account) = account else {
+                return Ok(validation_failure("target_account_not_found"));
+            };
+            if !account.is_active {
+                return Ok(validation_failure("target_account_inactive"));
+            }
+            Ok(EffectValidation::Valid(EffectPlan::AssignCategory(target)))
+        }
+        "assign_party" => {
+            let Some(target) = effect_uuid(&row.effect, "target_party_id")? else {
+                return Ok(validation_failure("missing_target_party_id"));
+            };
+            if validate_freshness && !frozen_target_matches(workspace_id, "assign_party", target, frozen).await? {
+                return Ok(stale_target_failure("target_party_state_changed"));
+            }
+            let party: Option<Party> =
+                db::query!("SELECT * FROM parties WHERE workspace_id = {workspace_id} AND id = {target}")
+                    .select_one_as()
+                    .await?;
+            let Some(party) = party else {
+                return Ok(validation_failure("target_party_not_found"));
+            };
+            if !party.is_active {
+                return Ok(validation_failure("target_party_inactive"));
+            }
+            Ok(EffectValidation::Valid(EffectPlan::AssignParty(target)))
+        }
+        "add_tag" => {
+            let tags = row
+                .effect
+                .get("tags")
+                .and_then(Value::as_array)
+                .ok_or_else(|| laravel::Error::msg("add_tag effect missing tags array"))?
+                .iter()
+                .map(|tag| {
+                    tag.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| laravel::Error::msg("add_tag effect tags must be strings"))
+                })
+                .collect::<laravel::Result<Vec<_>>>()?;
+            let tags = match canonical_tag_set(&tags) {
+                Ok(tags) => tags,
+                Err(_) => return Ok(validation_failure("invalid_tag_set")),
+            };
+            Ok(EffectValidation::Valid(EffectPlan::AddTags(tags)))
+        }
+        "route_review" => {
+            let target = match row.effect.get("target_review_state").and_then(Value::as_str) {
+                Some("unreviewed") => ReviewState::Unreviewed,
+                Some("needs_review") => ReviewState::NeedsReview,
+                Some("ready") => ReviewState::Ready,
+                _ => return Ok(validation_failure("invalid_review_route")),
+            };
+            let current = ReviewState::parse(&item_state.review_state)?;
+            if current != target && !current.can_transition_to(target) {
+                return Ok(EffectValidation::Failed {
+                    status: "validation_failed",
+                    reason: "invalid_review_transition".into(),
+                    metadata: json!({
+                        "current_review_state": current.as_str(),
+                        "target_review_state": target.as_str(),
+                    }),
+                });
+            }
+            Ok(EffectValidation::Valid(EffectPlan::RouteReview(target)))
+        }
+        _ => Ok(validation_failure("unsupported_action_family")),
+    }
+}
+
+fn validation_failure(reason: &str) -> EffectValidation {
+    EffectValidation::Failed {
+        status: "validation_failed",
+        reason: reason.into(),
+        metadata: json!({}),
+    }
+}
+
+fn stale_target_failure(reason: &str) -> EffectValidation {
+    EffectValidation::Failed {
+        status: "stale",
+        reason: reason.into(),
+        metadata: json!({}),
+    }
+}
+
+async fn current_assignment(
+    workspace_id: Uuid,
+    item_id: Uuid,
+) -> laravel::Result<Option<IngestionItemStagingAssignment>> {
+    db::query!(
+        "SELECT * FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {workspace_id} AND item_id = {item_id}"
+    )
+    .select_one_as()
+    .await
+}
+
+fn assignment_tags(assignment: Option<&IngestionItemStagingAssignment>) -> laravel::Result<Vec<String>> {
+    let Some(assignment) = assignment else {
+        return Ok(Vec::new());
+    };
+    assignment
+        .tags
+        .as_array()
+        .ok_or_else(|| laravel::Error::msg("staging assignment tags must be an array"))?
+        .iter()
+        .map(|tag| {
+            tag.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| laravel::Error::msg("staging assignment tags must be strings"))
+        })
+        .collect()
+}
+
+async fn execute_effect_plan(
+    workspace_id: Uuid,
+    item_id: Uuid,
+    plan: &EffectPlan,
+    actor: IngestionActor,
+) -> laravel::Result<&'static str> {
+    match plan {
+        EffectPlan::AssignCategory(target) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            if assignment.as_ref().and_then(|row| row.assigned_account_id) == Some(*target) {
+                return Ok("skipped_already_applied");
+            }
+            upsert_assignment(workspace_id, item_id, Some(*target), None, None).await?;
+            Ok("applied")
+        }
+        EffectPlan::AssignParty(target) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            if assignment.as_ref().and_then(|row| row.assigned_party_id) == Some(*target) {
+                return Ok("skipped_already_applied");
+            }
+            upsert_assignment(workspace_id, item_id, None, Some(*target), None).await?;
+            Ok("applied")
+        }
+        EffectPlan::AddTags(tags) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            let existing = assignment_tags(assignment.as_ref())?;
+            let existing_set = existing.iter().cloned().collect::<BTreeSet<_>>();
+            if tags.iter().all(|tag| existing_set.contains(tag)) {
+                return Ok("skipped_already_applied");
+            }
+            let union = existing_set
+                .into_iter()
+                .chain(tags.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            upsert_assignment(workspace_id, item_id, None, None, Some(union)).await?;
+            Ok("applied")
+        }
+        EffectPlan::RouteReview(target) => {
+            let current: Option<String> = db::query!(
+                "SELECT review_state FROM ingestion_items
+                 WHERE workspace_id = {workspace_id} AND id = {item_id}"
+            )
+            .scalar()
+            .await?;
+            if current.as_deref() == Some(target.as_str()) {
+                return Ok("skipped_already_applied");
+            }
+            IngestionService::transition_review_state(
+                workspace_id,
+                item_id,
+                *target,
+                actor,
+                Some("proposal approval applied review routing".into()),
+            )
+            .await?;
+            Ok("applied")
+        }
+    }
+}
+
+async fn upsert_assignment(
+    workspace_id: Uuid,
+    item_id: Uuid,
+    account: Option<Uuid>,
+    party: Option<Uuid>,
+    tags: Option<Vec<String>>,
+) -> laravel::Result<()> {
+    let existing = current_assignment(workspace_id, item_id).await?;
+    if let Some(existing) = existing {
+        let assigned_account = account.or(existing.assigned_account_id);
+        let assigned_party = party.or(existing.assigned_party_id);
+        let tags_json = tags.map_or(existing.tags, |tags| json!(tags));
+        let assignment_id = existing.id;
+        db::query!(
+            "UPDATE ingestion_item_staging_assignments
+             SET assigned_account_id = {assigned_account}, assigned_party_id = {assigned_party},
+                 tags = {tags_json}, assignment_version = assignment_version + 1, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {assignment_id}"
+        )
+        .update()
+        .await?;
+    } else {
+        let id = str::uuid();
+        let tags_json = json!(tags.unwrap_or_default());
+        db::query!(
+            "INSERT INTO ingestion_item_staging_assignments (
+                 id, workspace_id, item_id, assigned_account_id, assigned_party_id, tags
+             ) VALUES ({id}, {workspace_id}, {item_id}, {account}, {party}, {tags_json})"
+        )
+        .insert()
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_item_rows(
+    workspace_id: Uuid,
+    proposal: &Proposal,
+    rows: &[ProposalItem],
+    frozen_base_state: &Value,
+    validate_freshness: bool,
+    apply_token: Uuid,
+    attempt: i32,
+    chunk_index: i32,
+    actor: IngestionActor,
+    approval_idempotency_key: &str,
+) -> laravel::Result<Vec<ItemApplicationOutcome>> {
+    let mut grouped: Vec<(Uuid, Vec<ProposalItem>)> = Vec::new();
+    for row in rows {
+        if let Some((_, grouped_rows)) = grouped
+            .last_mut()
+            .filter(|(item_id, _)| *item_id == row.ingestion_item_id)
+        {
+            grouped_rows.push(row.clone());
+        } else {
+            grouped.push((row.ingestion_item_id, vec![row.clone()]));
+        }
+    }
+
+    let mut outcomes = Vec::new();
+    let event_from_status = if validate_freshness { "applying" } else { "approved" };
+    for (item_id, group) in grouped {
+        let item_state = item_application_state(workspace_id, item_id).await?;
+        let item_is_fresh = if validate_freshness {
+            frozen_item_matches(workspace_id, item_id, frozen_base_state).await?
+        } else {
+            true
+        };
+        let mut executable = Vec::new();
+        for row in group {
+            match validate_effect(
+                workspace_id,
+                &row,
+                &item_state,
+                frozen_base_state,
+                item_is_fresh,
+                validate_freshness,
+            )
+            .await?
+            {
+                EffectValidation::Valid(plan) => executable.push((row, plan)),
+                EffectValidation::Failed {
+                    status,
+                    reason,
+                    metadata,
+                } => {
+                    let outcome = record_item_outcome(
+                        workspace_id,
+                        proposal,
+                        &row,
+                        status,
+                        Some(reason),
+                        metadata,
+                        apply_token,
+                        attempt,
+                        chunk_index,
+                        event_from_status,
+                        actor,
+                        approval_idempotency_key,
+                    )
+                    .await?;
+                    outcomes.push(outcome);
+                }
+            }
+        }
+        for (row, plan) in executable {
+            let status = execute_effect_plan(workspace_id, row.ingestion_item_id, &plan, actor).await?;
+            let reason = (status == "skipped_already_applied").then(|| "exact_effect_already_present".to_owned());
+            let outcome = record_item_outcome(
+                workspace_id,
+                proposal,
+                &row,
+                status,
+                reason,
+                json!({}),
+                apply_token,
+                attempt,
+                chunk_index,
+                event_from_status,
+                actor,
+                approval_idempotency_key,
+            )
+            .await?;
+            outcomes.push(outcome);
+        }
+    }
+    outcomes.sort_by_key(|outcome| outcome.proposal_item_id);
+    Ok(outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_item_outcome(
+    workspace_id: Uuid,
+    proposal: &Proposal,
+    row: &ProposalItem,
+    status: &'static str,
+    reason: Option<String>,
+    metadata: Value,
+    apply_token: Uuid,
+    attempt: i32,
+    chunk_index: i32,
+    event_from_status: &'static str,
+    actor: IngestionActor,
+    approval_idempotency_key: &str,
+) -> laravel::Result<ItemApplicationOutcome> {
+    let row_id = row.id;
+    db::query!(
+        "UPDATE proposal_items
+         SET outcome_status = {status}, outcome_reason = {reason}, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {row_id}"
+    )
+    .update()
+    .await?;
+
+    let application_id = str::uuid();
+    let proposal_id = proposal.id;
+    let payload_version_id = proposal.active_payload_version_id;
+    let ingestion_item_id = row.ingestion_item_id;
+    let action_family = row.action_family.as_str();
+    let effect = row.effect.clone();
+    let idempotency_key = format!("apply:{approval_idempotency_key}:{apply_token}:{chunk_index}:{row_id}");
+    let actor_type = actor.actor_type.as_str();
+    let actor_user_id = actor.user_id;
+    let correlation_id = actor.correlation_id;
+    let record_metadata = json!({
+        "effect_metadata": metadata,
+        "proposal_item_id": row_id,
+    });
+    db::query!(
+        "INSERT INTO proposal_effect_applications (
+             id, workspace_id, proposal_id, proposal_item_id, payload_version_id, ingestion_item_id,
+             action_family, effect, apply_token, attempt, chunk_index, idempotency_key,
+             outcome_status, outcome_reason, metadata, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {application_id}, {workspace_id}, {proposal_id}, {row_id}, {payload_version_id}, {ingestion_item_id},
+             {action_family}, {effect}, {apply_token}, {attempt}, {chunk_index}, {idempotency_key},
+             {status}, {reason}, {record_metadata}, {actor_type}, {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    insert_event(
+        workspace_id,
+        proposal.id,
+        Some(proposal.active_payload_version_id),
+        Some(row.id),
+        actor,
+        "proposal.item_outcome",
+        Some(event_from_status),
+        Some(status),
+        reason.clone(),
+        json!({
+            "apply_token": apply_token,
+            "attempt": attempt,
+            "chunk_index": chunk_index,
+            "outcome_status": status,
+        }),
+    )
+    .await?;
+    Ok(ItemApplicationOutcome {
+        proposal_item_id: row.id,
+        status,
+    })
+}
+
+async fn finalize_application(
+    workspace_id: Uuid,
+    proposal: &Proposal,
+    rows: &[ProposalItem],
+    actor: IngestionActor,
+    mode: &str,
+) -> laravel::Result<()> {
+    let successful = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.outcome_status.as_deref(),
+                Some("applied" | "skipped_already_applied")
+            )
+        })
+        .count();
+    let terminal_status = if successful == rows.len() {
+        "applied"
+    } else {
+        "partially_applied"
+    };
+    let proposal_id = proposal.id;
+    db::query!(
+        "UPDATE proposals
+         SET status = {terminal_status}, apply_worker_id = NULL, apply_lease_expires_at = NULL,
+             apply_heartbeat_at = NULL, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {proposal_id} AND status = 'applying'"
+    )
+    .update()
+    .await?;
+    let payload_version_id = proposal.active_payload_version_id;
+    db::query!(
+        "UPDATE proposal_items
+         SET open_status = NULL, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+    )
+    .update()
+    .await?;
+    insert_event(
+        workspace_id,
+        proposal.id,
+        Some(proposal.active_payload_version_id),
+        None,
+        actor,
+        "proposal.apply_completed",
+        Some("applying"),
+        Some(terminal_status),
+        None,
+        json!({
+            "apply_token": proposal.apply_token,
+            "mode": mode,
+            "item_count": rows.len(),
+            "successful_count": successful,
+        }),
+    )
+    .await
+}
+
+fn approval_outcome_json(outcome: &ApprovalOutcome) -> Value {
+    json!({
+        "applied_count": outcome.applied_count,
+        "apply_token": outcome.apply_token,
+        "mode": outcome.mode,
+        "not_selected_count": outcome.not_selected_count,
+        "payload_version_id": outcome.payload_version_id,
+        "proposal_id": outcome.proposal_id,
+        "selected_count": outcome.selected_count,
+        "skipped_already_applied_count": outcome.skipped_already_applied_count,
+        "stale_count": outcome.stale_count,
+        "status": outcome.status,
+        "validation_failed_count": outcome.validation_failed_count,
+    })
+}
+
+fn parse_approval_outcome(value: &Value) -> laravel::Result<ApprovalOutcome> {
+    let string = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| laravel::Error::msg(format!("approval operation result missing {field}")))
+    };
+    let count = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| laravel::Error::msg(format!("approval operation result missing {field}")))
+    };
+    let uuid = |field: &str| {
+        Uuid::parse_str(&string(field)?)
+            .map_err(|_| laravel::Error::msg(format!("invalid {field} in approval operation result")))
+    };
+    let apply_token = value
+        .get("apply_token")
+        .and_then(Value::as_str)
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| laravel::Error::msg("invalid apply_token in approval operation result"))?;
+    Ok(ApprovalOutcome {
+        proposal_id: uuid("proposal_id")?,
+        payload_version_id: uuid("payload_version_id")?,
+        status: string("status")?,
+        mode: string("mode")?,
+        apply_token,
+        selected_count: count("selected_count")?,
+        applied_count: count("applied_count")?,
+        skipped_already_applied_count: count("skipped_already_applied_count")?,
+        validation_failed_count: count("validation_failed_count")?,
+        stale_count: count("stale_count")?,
+        not_selected_count: count("not_selected_count")?,
+        idempotent_replay: false,
+    })
+}
+
+fn replay_approval_or_conflict(existing: OperationRow, canonical_request: &str) -> laravel::Result<ApprovalOutcome> {
+    if existing.canonical_request_json != canonical_request {
+        return Err(laravel::Error::msg(
+            "proposal_idempotency_conflict: approval idempotency key was already used with a different request",
+        ));
+    }
+    parse_approval_outcome(&existing.result_json).map(|mut outcome| {
+        outcome.idempotent_replay = true;
+        outcome
+    })
+}
+
+async fn insert_approval_operation(
+    workspace_id: Uuid,
+    proposal_id: Uuid,
+    key: &str,
+    canonical_request: &str,
+    outcome: &ApprovalOutcome,
+) -> laravel::Result<()> {
+    let id = str::uuid();
+    let result_json = approval_outcome_json(outcome);
+    db::query!(
+        "INSERT INTO proposal_operation_idempotency (
+             id, workspace_id, proposal_id, operation, idempotency_key, canonical_request_json, result_json
+         ) VALUES ({id}, {workspace_id}, {proposal_id}, 'approve', {key}, {canonical_request}, {result_json})"
+    )
+    .insert()
+    .await?;
+    Ok(())
 }
 
 fn write_canonical_json(value: &Value, out: &mut String) -> laravel::Result<()> {

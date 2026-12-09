@@ -42,6 +42,8 @@ pub struct Proposal {
     pub apply_token: Option<Uuid>,
     pub apply_attempts: i32,
     pub apply_lease_expires_at: Option<Timestamp>,
+    pub apply_worker_id: Option<Uuid>,
+    pub apply_heartbeat_at: Option<Timestamp>,
     pub failure_reason: Option<String>,
     pub correlation_id: Uuid,
     pub created_at: Timestamp,
@@ -109,6 +111,29 @@ pub struct ProposalEvent {
     pub next_status: Option<String>,
     pub reason: Option<String>,
     pub metadata: Value,
+    pub correlation_id: Uuid,
+    pub created_at: Timestamp,
+}
+
+#[model]
+pub struct ProposalEffectApplication {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub proposal_id: Uuid,
+    pub proposal_item_id: Uuid,
+    pub payload_version_id: Uuid,
+    pub ingestion_item_id: Uuid,
+    pub action_family: String,
+    pub effect: Value,
+    pub apply_token: Uuid,
+    pub attempt: i32,
+    pub chunk_index: i32,
+    pub idempotency_key: String,
+    pub outcome_status: String,
+    pub outcome_reason: Option<String>,
+    pub metadata: Value,
+    pub actor_type: String,
+    pub actor_user_id: Option<i64>,
     pub correlation_id: Uuid,
     pub created_at: Timestamp,
 }

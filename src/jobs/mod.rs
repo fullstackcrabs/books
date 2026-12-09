@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::http::outbound::pin_to_checked_addrs;
 use crate::models::WorkspaceRole;
+use crate::proposals::{MAX_APPLY_ATTEMPTS, ProposalService};
 use crate::tenancy::{with_admin_context, with_workspace_context};
 use crate::webhooks::{WebhookService, sign_payload, verify_delivery_target_ssrf};
 
@@ -273,4 +274,131 @@ impl ExtractStatementJob {
     async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
         crate::statement_reading::StatementReading::abandon(self.workspace_id, self.extraction_id, error).await
     }
+}
+
+#[derive(Debug, Clone, Queueable)]
+pub struct ApplyProposalJob {
+    pub workspace_id: Uuid,
+    pub proposal_id: Uuid,
+    pub apply_token: Uuid,
+    pub attempt: i32,
+    pub worker_id: Uuid,
+}
+
+#[job(queue = "proposals", tries = 1, timeout = 10.minutes())]
+impl ApplyProposalJob {
+    pub async fn handle(self) -> laravel::Result<()> {
+        loop {
+            let workspace_id = self.workspace_id;
+            let proposal_id = self.proposal_id;
+            let apply_token = self.apply_token;
+            let worker_id = self.worker_id;
+            let attempt = self.attempt;
+            let outcome = with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+                ProposalService::apply_next_chunk(workspace_id, proposal_id, apply_token, worker_id, attempt).await
+            })
+            .await?;
+            if !outcome.claimed || outcome.complete || outcome.processed_count == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+        if self.attempt < MAX_APPLY_ATTEMPTS {
+            return Ok(());
+        }
+        let workspace_id = self.workspace_id;
+        let proposal_id = self.proposal_id;
+        let reason = format!("apply_attempt_exhausted: {error}");
+        with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+            ProposalService::fail_apply_attempt(workspace_id, proposal_id, reason).await
+        })
+        .await
+    }
+}
+
+#[derive(db::FromRow)]
+struct StaleApplyingProposalRow {
+    workspace_id: Uuid,
+    id: Uuid,
+    apply_token: Option<Uuid>,
+    apply_attempts: i32,
+}
+
+pub async fn sweep_stale_apply_proposals_task() -> laravel::Result<()> {
+    sweep_stale_apply_proposals().await.map(|_| ())
+}
+
+/// Requeues stale `applying` proposals after lease expiry, or terminally fails them after three attempts.
+pub async fn sweep_stale_apply_proposals() -> laravel::Result<usize> {
+    let rows: Vec<StaleApplyingProposalRow> = with_admin_context(async move || {
+        db::query!(
+            "SELECT workspace_id, id, apply_token, apply_attempts
+             FROM proposals
+             WHERE status = 'applying'
+               AND (apply_lease_expires_at IS NULL OR apply_lease_expires_at <= now())
+             ORDER BY workspace_id, id"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+
+    let mut handled = 0;
+    for row in rows {
+        let workspace_id = row.workspace_id;
+        let proposal_id = row.id;
+        if row.apply_attempts >= MAX_APPLY_ATTEMPTS {
+            with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+                ProposalService::fail_apply_attempt(
+                    workspace_id,
+                    proposal_id,
+                    "apply_attempt_exhausted: maximum 3 attempts reached".into(),
+                )
+                .await
+            })
+            .await?;
+            handled += 1;
+            continue;
+        }
+        let Some(apply_token) = row.apply_token else {
+            continue;
+        };
+        let next_attempt = row.apply_attempts + 1;
+        let claimed: Option<Uuid> =
+            with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+                let claimed: Option<Uuid> = db::query!(
+                    "UPDATE proposals
+                 SET apply_attempts = {next_attempt}, apply_worker_id = NULL, apply_heartbeat_at = NULL,
+                     apply_lease_expires_at = now() + INTERVAL '120 seconds', updated_at = now()
+                 WHERE workspace_id = {workspace_id}
+                   AND id = {proposal_id}
+                   AND status = 'applying'
+                   AND apply_token = {apply_token}
+                   AND apply_attempts = {row.apply_attempts}
+                   AND (apply_lease_expires_at IS NULL OR apply_lease_expires_at <= now())
+                 RETURNING id"
+                )
+                .scalar()
+                .await?;
+                if claimed.is_some() {
+                    ApplyProposalJob {
+                        workspace_id,
+                        proposal_id,
+                        apply_token,
+                        attempt: next_attempt,
+                        worker_id: str::uuid(),
+                    }
+                    .dispatch()
+                    .await?;
+                }
+                Ok(claimed)
+            })
+            .await?;
+        if claimed.is_some() {
+            handled += 1;
+        }
+    }
+    Ok(handled)
 }

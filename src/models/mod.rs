@@ -18,8 +18,8 @@ pub use ai::{
 pub use ingestion::{IngestionArtifact, IngestionEnvelope, IngestionEvent, IngestionItem};
 pub use otp::EmailOtpCode;
 pub use proposal::{
-    IngestionItemStagingAssignment, Proposal, ProposalEvent, ProposalItem, ProposalOperationIdempotency,
-    ProposalPayloadVersion,
+    IngestionItemStagingAssignment, Proposal, ProposalEffectApplication, ProposalEvent, ProposalItem,
+    ProposalOperationIdempotency, ProposalPayloadVersion,
 };
 pub use user::{User, UserFactory};
 pub use webhook::{WebhookDelivery, WebhookEndpoint};
