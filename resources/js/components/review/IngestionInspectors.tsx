@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { FileSearch, Landmark, Loader2 } from 'lucide-react';
 import { fetchWorkspaceJson } from '@/components/review/api';
+import { ExtractionEvidencePanel, ExtractionProvenanceOverview } from '@/components/review/ExtractionEvidencePanel';
 import {
     EmptyValue,
     ErrorPanel,
@@ -194,6 +195,14 @@ export function EnvelopeInspector({
                         </dl>
                     </Section>
 
+                    <Section title="Extraction provenance">
+                        {detail ? (
+                            <ExtractionProvenanceOverview provenance={detail.extraction_provenance} />
+                        ) : (
+                            <SkeletonRows rows={2} />
+                        )}
+                    </Section>
+
                     <Section title={`Artifacts${detail ? ` · ${detail.artifacts.length}` : ''}`}>
                         {!detail || detail.artifacts.length === 0 ? (
                             <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -290,7 +299,8 @@ export function ItemInspector({
         };
     }, [slug, item]);
 
-    const current = detail?.item ?? item;
+    const detailForCurrent = detail?.item.id === item?.id ? detail : null;
+    const current = detailForCurrent?.item ?? item;
     const duplicate = current?.duplicate_metadata;
     const existingJournalMatch = asRecord(duplicate?.existing_journal_match ?? null);
     const rawPayload = current?.raw_payload ?? null;
@@ -361,6 +371,15 @@ export function ItemInspector({
                             </Field>
                         </dl>
                     </Section>
+
+                    <ExtractionEvidencePanel
+                        slug={slug}
+                        item={current}
+                        artifacts={detailForCurrent?.artifacts ?? []}
+                        provenance={detailForCurrent?.extraction_provenance ?? null}
+                        provenanceLoading={detailForCurrent === null && !error}
+                        events={detailForCurrent?.events ?? []}
+                    />
 
                     <Section title="Duplicate and source metadata">
                         <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
