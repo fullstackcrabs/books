@@ -1,0 +1,2734 @@
+{
+  "version": 1,
+  "workspace_timezone": "Asia/Manila",
+  "rows": {
+    "base": {
+      "direction": "outflow",
+      "amount": "-125.50",
+      "currency_code": "PHP",
+      "transaction_date": "2026-11-15",
+      "description_normalized": "Café RENÉ — Fuel Stop 123!",
+      "reference_normalized": "Ref ABC-123",
+      "strong_reference": "STRONG-999",
+      "source_channel": "manual_csv",
+      "target_kind": "ledger_transaction_candidate",
+      "financial_account_id": "11111111-1111-1111-1111-111111111111"
+    },
+    "inflow": {
+      "direction": "inflow",
+      "amount": "250.25",
+      "currency_code": "USD",
+      "transaction_date": "2026-11-20",
+      "description_normalized": "Employer payroll deposit",
+      "reference_normalized": null,
+      "strong_reference": null,
+      "source_channel": "api",
+      "target_kind": "ledger_transaction_candidate",
+      "financial_account_id": null
+    },
+    "nullref": {
+      "direction": "outflow",
+      "amount": "-125.50",
+      "currency_code": "PHP",
+      "transaction_date": "2026-11-15",
+      "description_normalized": "Café RENÉ — Fuel Stop 123!",
+      "reference_normalized": null,
+      "strong_reference": null,
+      "source_channel": "manual_csv",
+      "target_kind": "ledger_transaction_candidate",
+      "financial_account_id": null
+    },
+    "unicode": {
+      "direction": "outflow",
+      "amount": "-125.50",
+      "currency_code": "PHP",
+      "transaction_date": "2026-11-15",
+      "description_normalized": "Große Café Straße",
+      "reference_normalized": "Ref ABC-123",
+      "strong_reference": "STRONG-999",
+      "source_channel": "manual_csv",
+      "target_kind": "ledger_transaction_candidate",
+      "financial_account_id": "11111111-1111-1111-1111-111111111111"
+    },
+    "max_outflow": {
+      "direction": "outflow",
+      "amount": "-999999999999.99999999",
+      "currency_code": "PHP",
+      "transaction_date": "2026-11-15",
+      "description_normalized": "Café RENÉ — Fuel Stop 123!",
+      "reference_normalized": "Ref ABC-123",
+      "strong_reference": "STRONG-999",
+      "source_channel": "manual_csv",
+      "target_kind": "ledger_transaction_candidate",
+      "financial_account_id": "11111111-1111-1111-1111-111111111111"
+    }
+  },
+  "vectors": [
+    {
+      "kind": "match",
+      "name": "eq_direction_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "ne_direction_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "ne",
+              "value": "outflow"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "in_direction_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "in",
+              "value": [
+                "inflow",
+                "outflow"
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "eq_amount_exact_scale_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "-125.50000000",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "lt_amount_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "lt",
+              "value": "0",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "lte_amount_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "lte",
+              "value": "-125.5",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "gt_amount_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "gt",
+              "value": "-100",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "gte_amount_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "gte",
+              "value": "-125.5",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "in_amount_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "in",
+              "value": [
+                "-1",
+                "-125.5"
+              ],
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "cross_currency_amount_never_matches",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "lt",
+              "value": "0",
+              "currency": "USD"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "currency_eq_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "currency_code",
+              "op": "eq",
+              "value": "php"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "currency_in_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "currency_code",
+              "op": "in",
+              "value": [
+                "USD",
+                "EUR"
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "date_eq_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "eq",
+              "value": "2026-11-15"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "date_lt_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "lt",
+              "value": "2026-11-15"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "date_gte_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "gte",
+              "value": "2026-11-15"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "date_between_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "date_between",
+              "value": {
+                "start": "2026-11-01",
+                "end": "2026-11-30"
+              }
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "date_between_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "date_between",
+              "value": {
+                "start": "2026-11-16",
+                "end": "2026-11-30"
+              }
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "contains_token_unicode_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "café"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "contains_token_whole_token_only",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "rene"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "contains_token_full_casefold",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "grosse"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "unicode",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "starts_with_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "starts_with",
+              "value": "Café rené"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "ends_with_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "ends_with",
+              "value": "123!"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "eq_normalized_text_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "eq",
+              "value": "café rené — fuel stop 123!"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "strong_reference_normalized_eq",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "strong_reference",
+              "op": "eq",
+              "value": "strong-999"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "source_channel_eq_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "source_channel",
+              "op": "eq",
+              "value": "manual_csv"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "source_channel_in_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "source_channel",
+              "op": "in",
+              "value": [
+                "api",
+                "webhook"
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "target_kind_eq_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "target_kind",
+              "op": "eq",
+              "value": "ledger_transaction_candidate"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "financial_account_eq_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "financial_account_id",
+              "op": "eq",
+              "value": "11111111-1111-1111-1111-111111111111"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "financial_account_ne_same_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "financial_account_id",
+              "op": "ne",
+              "value": "11111111-1111-1111-1111-111111111111"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "is_null_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "reference_normalized",
+              "op": "is_null"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "nullref",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "is_not_null_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "reference_normalized",
+              "op": "is_not_null"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "null_value_comparison_false",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "reference_normalized",
+              "op": "ne",
+              "value": "abc"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "nullref",
+      "expect": false
+    },
+    {
+      "kind": "match",
+      "name": "any_logic_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "any": [
+                {
+                  "field": "amount",
+                  "op": "gt",
+                  "value": "0",
+                  "currency": "PHP"
+                },
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "match",
+      "name": "not_logic_true",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "not": {
+                "field": "direction",
+                "op": "eq",
+                "value": "inflow"
+              }
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "base",
+      "expect": true
+    },
+    {
+      "kind": "schema_error",
+      "name": "unknown_field_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "payee_normalized",
+              "op": "eq",
+              "value": "x"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.unknown_field"
+    },
+    {
+      "kind": "schema_error",
+      "name": "unknown_operator_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "regex",
+              "value": "outflow"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.unknown_operator"
+    },
+    {
+      "kind": "schema_error",
+      "name": "unknown_action_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "journal_commit",
+            "target_account_id": "22222222-2222-2222-2222-222222222222"
+          }
+        ]
+      },
+      "expect_code": "schema.unknown_action"
+    },
+    {
+      "kind": "schema_error",
+      "name": "unsupported_version_is_hard_error",
+      "rule": {
+        "schema_version": 2,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.unsupported_version"
+    },
+    {
+      "kind": "schema_error",
+      "name": "decimal_scale_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "0.123456789",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_decimal_scale"
+    },
+    {
+      "kind": "schema_error",
+      "name": "decimal_numeric20_boundary_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "1000000000000",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_decimal_magnitude"
+    },
+    {
+      "kind": "schema_error",
+      "name": "amount_currency_required",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "-1"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_shape"
+    },
+    {
+      "kind": "schema_error",
+      "name": "comparison_wrong_type",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "lt",
+              "value": "x"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_operator_type"
+    },
+    {
+      "kind": "schema_error",
+      "name": "date_between_wrong_type",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "date_between",
+              "value": {
+                "start": "2026-01-01",
+                "end": "2026-01-02"
+              },
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_operator_type"
+    },
+    {
+      "kind": "schema_error",
+      "name": "invalid_date_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "eq",
+              "value": "2026-02-30"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_date"
+    },
+    {
+      "kind": "schema_error",
+      "name": "invalid_date_range_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "transaction_date",
+              "op": "date_between",
+              "value": {
+                "start": "2026-02-02",
+                "end": "2026-02-01"
+              }
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_date_range"
+    },
+    {
+      "kind": "schema_error",
+      "name": "invalid_currency_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "currency_code",
+              "op": "eq",
+              "value": "XX1"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_currency"
+    },
+    {
+      "kind": "schema_error",
+      "name": "invalid_uuid_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "financial_account_id",
+              "op": "eq",
+              "value": "not-a-uuid"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_uuid"
+    },
+    {
+      "kind": "schema_error",
+      "name": "null_check_nonnullable_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "is_null"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_operator_type"
+    },
+    {
+      "kind": "schema_error",
+      "name": "unknown_predicate_key_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow",
+              "extra": true
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.unknown_field"
+    },
+    {
+      "kind": "schema_error",
+      "name": "max_text_length_is_hard_error",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "limit.max_text_length"
+    },
+    {
+      "kind": "row_error",
+      "name": "zero_amount_row_is_invalid",
+      "row": {
+        "direction": "outflow",
+        "amount": "0",
+        "currency_code": "PHP",
+        "transaction_date": "2026-11-15",
+        "description_normalized": "Café RENÉ — Fuel Stop 123!",
+        "reference_normalized": "Ref ABC-123",
+        "strong_reference": "STRONG-999",
+        "source_channel": "manual_csv",
+        "target_kind": "ledger_transaction_candidate",
+        "financial_account_id": "11111111-1111-1111-1111-111111111111"
+      },
+      "expect_code": "input.zero_amount"
+    },
+    {
+      "kind": "row_error",
+      "name": "direction_sign_row_is_invalid",
+      "row": {
+        "direction": "outflow",
+        "amount": "125",
+        "currency_code": "PHP",
+        "transaction_date": "2026-11-15",
+        "description_normalized": "Café RENÉ — Fuel Stop 123!",
+        "reference_normalized": "Ref ABC-123",
+        "strong_reference": "STRONG-999",
+        "source_channel": "manual_csv",
+        "target_kind": "ledger_transaction_candidate",
+        "financial_account_id": "11111111-1111-1111-1111-111111111111"
+      },
+      "expect_code": "input.direction_sign"
+    },
+    {
+      "kind": "canonical_equivalent",
+      "name": "canonicalization_order_decimal_unicode_tags",
+      "left_rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow"
+            },
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "CAFÉ"
+            },
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "-125.50000000",
+              "currency": "php"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              " zulu ",
+              "Alpha",
+              "alpha"
+            ]
+          },
+          {
+            "family": "assign_category",
+            "target_account_id": "22222222-2222-2222-2222-222222222222"
+          }
+        ]
+      },
+      "right_rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "café"
+            },
+            {
+              "field": "direction",
+              "op": "eq",
+              "value": "outflow"
+            },
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "-125.5",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "assign_category",
+            "target_account_id": "22222222-2222-2222-2222-222222222222"
+          },
+          {
+            "family": "add_tag",
+            "tags": [
+              "alpha",
+              "zulu"
+            ]
+          }
+        ]
+      },
+      "expect": true
+    },
+    {
+      "kind": "canonical_hash",
+      "name": "canonical_hash_stable_v1",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "café"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "fuel"
+            ]
+          }
+        ]
+      },
+      "expect_sha256": "2b5d6755f6a0a22ca435a5700be346ccd16ef94b5ad44e03eb6c56e9f835af04"
+    },
+    {
+      "kind": "composition",
+      "name": "compatible_families_compose_sorted_tags",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "direction",
+                  "op": "eq",
+                  "value": "outflow"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "add_tag",
+                "tags": [
+                  " zulu ",
+                  "Alpha",
+                  "alpha"
+                ]
+              },
+              {
+                "family": "assign_party",
+                "target_party_id": "44444444-4444-4444-4444-444444444444"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": "44444444-4444-4444-4444-444444444444",
+        "tags": [
+          "alpha",
+          "zulu"
+        ],
+        "route_review": null,
+        "conflict_families": []
+      },
+      "expect_candidate_order": true
+    },
+    {
+      "kind": "composition",
+      "name": "tied_conflicting_assignment_routes_review",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": null,
+        "assign_party": null,
+        "tags": [],
+        "route_review": "needs_review",
+        "conflict_families": [
+          "assign_category"
+        ]
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "workspace_specificity_wins_template",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "template",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "33333333-3333-3333-3333-333333333333",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "priority_breaks_specificity_tie",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 7
+        }
+      ],
+      "expect": {
+        "assign_category": "33333333-3333-3333-3333-333333333333",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "contained_amount_range_wins_broader",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "amount",
+                  "op": "gte",
+                  "value": "-200",
+                  "currency": "PHP"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "amount",
+                  "op": "eq",
+                  "value": "-125.5",
+                  "currency": "PHP"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "33333333-3333-3333-3333-333333333333",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "generated_schema_error",
+      "name": "max_depth_limit",
+      "generator": "depth",
+      "depth": 9,
+      "expect_code": "limit.max_depth"
+    },
+    {
+      "kind": "generated_schema_error",
+      "name": "max_condition_nodes_limit",
+      "generator": "nodes",
+      "nodes": 129,
+      "expect_code": "limit.max_condition_nodes"
+    },
+    {
+      "kind": "generated_schema_error",
+      "name": "max_actions_limit",
+      "generator": "actions",
+      "actions": 9,
+      "expect_code": "limit.max_actions"
+    },
+    {
+      "kind": "generated_schema_error",
+      "name": "max_in_list_limit",
+      "generator": "in_list",
+      "values": 33,
+      "expect_code": "limit.max_in_list_values"
+    },
+    {
+      "kind": "generated_schema_error",
+      "name": "max_tags_limit",
+      "generator": "tags",
+      "tags": 33,
+      "expect_code": "limit.max_tags"
+    },
+    {
+      "kind": "evaluation_limit",
+      "name": "max_input_rows_limit",
+      "limit": "input_rows",
+      "rows": 1001,
+      "expect_code": "limit.max_input_rows"
+    },
+    {
+      "kind": "evaluation_limit",
+      "name": "max_rules_limit",
+      "limit": "rules",
+      "rules": 501,
+      "expect_code": "limit.max_rules"
+    },
+    {
+      "kind": "evaluation_limit",
+      "name": "max_evaluation_steps_limit",
+      "limit": "evaluation_steps",
+      "rows": 50,
+      "rules": 21,
+      "predicates_per_rule": 100,
+      "expect_code": "limit.max_evaluation_steps"
+    },
+    {
+      "kind": "composition",
+      "name": "concrete_account_specificity_wins_absent",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "financial_account_id",
+                  "op": "eq",
+                  "value": "11111111-1111-1111-1111-111111111111"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "concrete_source_specificity_wins_absent",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "source_channel",
+                  "op": "eq",
+                  "value": "manual_csv"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "concrete_direction_specificity_wins_absent",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "direction",
+                  "op": "eq",
+                  "value": "outflow"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "exact_reference_specificity_wins_broad_token",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "reference_normalized",
+                  "op": "eq",
+                  "value": "ref abc-123"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "reference_normalized",
+                  "op": "contains_token",
+                  "value": "abc"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "contained_date_range_specificity_wins_broader",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "transaction_date",
+                  "op": "eq",
+                  "value": "2026-11-15"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "transaction_date",
+                  "op": "date_between",
+                  "value": {
+                    "start": "2026-11-01",
+                    "end": "2026-11-30"
+                  }
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "specificity_precedes_priority",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "direction",
+                  "op": "eq",
+                  "value": "outflow"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 99
+        }
+      ],
+      "expect": {
+        "assign_category": "22222222-2222-2222-2222-222222222222",
+        "assign_party": null,
+        "tags": [],
+        "route_review": null,
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "incomparable_specificity_dimensions_conflict",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "financial_account_id",
+                  "op": "eq",
+                  "value": "11111111-1111-1111-1111-111111111111"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "22222222-2222-2222-2222-222222222222"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                },
+                {
+                  "field": "direction",
+                  "op": "eq",
+                  "value": "outflow"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "assign_category",
+                "target_account_id": "33333333-3333-3333-3333-333333333333"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": null,
+        "assign_party": null,
+        "tags": [],
+        "route_review": "needs_review",
+        "conflict_families": [
+          "assign_category"
+        ]
+      }
+    },
+    {
+      "kind": "match",
+      "name": "amount_numeric20_upper_boundary_matches",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "amount",
+              "op": "eq",
+              "value": "-999999999999.99999999",
+              "currency": "PHP"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "row": "max_outflow",
+      "expect": true
+    },
+    {
+      "kind": "composition",
+      "name": "explicit_route_review_composes",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "route_review",
+                "target_review_state": "ready"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": null,
+        "assign_party": null,
+        "tags": [],
+        "route_review": "ready",
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "composition",
+      "name": "mixed_route_review_states_fail_closed",
+      "row": "base",
+      "rules": [
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "route_review",
+                "target_review_state": "ready"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "route_review",
+                "target_review_state": "unreviewed"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        },
+        {
+          "rule": {
+            "schema_version": 1,
+            "evaluator_version": 1,
+            "normalizer_version": 1,
+            "condition": {
+              "all": [
+                {
+                  "field": "description_normalized",
+                  "op": "contains_token",
+                  "value": "fuel"
+                }
+              ]
+            },
+            "actions": [
+              {
+                "family": "route_review",
+                "target_review_state": "needs_review"
+              }
+            ]
+          },
+          "origin": "workspace",
+          "priority": 0
+        }
+      ],
+      "expect": {
+        "assign_category": null,
+        "assign_party": null,
+        "tags": [],
+        "route_review": "needs_review",
+        "conflict_families": []
+      }
+    },
+    {
+      "kind": "schema_error",
+      "name": "casefold_expanded_text_limit",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "starts_with",
+              "value": "ßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßß"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "limit.max_text_length"
+    },
+    {
+      "kind": "row_error",
+      "name": "casefold_expanded_row_text_limit",
+      "row": {
+        "direction": "outflow",
+        "amount": "-125.50",
+        "currency_code": "PHP",
+        "transaction_date": "2026-11-15",
+        "description_normalized": "ßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßß",
+        "reference_normalized": "Ref ABC-123",
+        "strong_reference": "STRONG-999",
+        "source_channel": "manual_csv",
+        "target_kind": "ledger_transaction_candidate",
+        "financial_account_id": "11111111-1111-1111-1111-111111111111"
+      },
+      "expect_code": "limit.max_text_length"
+    },
+    {
+      "kind": "schema_error",
+      "name": "contains_token_rejects_multiple_tokens",
+      "rule": {
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {
+          "all": [
+            {
+              "field": "description_normalized",
+              "op": "contains_token",
+              "value": "fuel stop"
+            }
+          ]
+        },
+        "actions": [
+          {
+            "family": "add_tag",
+            "tags": [
+              "x"
+            ]
+          }
+        ]
+      },
+      "expect_code": "schema.invalid_token"
+    }
+  ]
+}
