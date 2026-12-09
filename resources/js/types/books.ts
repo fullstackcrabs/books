@@ -465,6 +465,260 @@ export interface ManualCsvUploadResult {
     normalization_version: string;
 }
 
+export type ProposalStatus =
+    | 'draft'
+    | 'pending_review'
+    | 'approved'
+    | 'rejected'
+    | 'expired'
+    | 'stale'
+    | 'applying'
+    | 'applied'
+    | 'partially_applied'
+    | 'failed'
+    | 'cancelled'
+    | 'superseded'
+    | (string & {});
+
+export type ProposalActionFamily =
+    | 'assign_category'
+    | 'assign_party'
+    | 'add_tag'
+    | 'route_review'
+    | 'journal_commit'
+    | 'statement_commit'
+    | 'reconciliation_match'
+    | (string & {});
+
+export type ProposalItemOutcome =
+    | 'applied'
+    | 'skipped_already_applied'
+    | 'validation_failed'
+    | 'stale'
+    | 'not_selected'
+    | 'rejected_by_user'
+    | 'expired'
+    | 'cancelled'
+    | 'superseded'
+    | 'failed_internal'
+    | (string & {});
+
+export interface Proposal {
+    id: string;
+    workspace_id: string;
+    proposal_type: string;
+    status: ProposalStatus;
+    active_payload_version_id: string;
+    active_payload_sha256: string;
+    base_state_sha256: string;
+    expires_at: string | null;
+    nonce: string | null;
+    nonce_consumed_at: string | null;
+    submitted_at: string | null;
+    creation_idempotency_key: string;
+    actor_type: 'user' | 'system' | 'agent' | 'job' | (string & {});
+    actor_user_id: number | null;
+    agent_provenance: {
+        agent_name?: string;
+        agent_version?: string;
+        model_version?: string | null;
+        invocation_id?: string | null;
+    } | null;
+    rule_version_id: string | null;
+    simulation_id: string | null;
+    approved_by: number | null;
+    approved_at: string | null;
+    approval_request_sha256: string | null;
+    approval_idempotency_key: string | null;
+    apply_token: string | null;
+    apply_attempts: number;
+    apply_lease_expires_at: string | null;
+    apply_worker_id: string | null;
+    apply_heartbeat_at: string | null;
+    failure_reason: string | null;
+    correlation_id: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface ProposalItemSummary {
+    proposal_id: string;
+    item_count: number;
+    open_item_count: number;
+    applied_count: number;
+    skipped_already_applied_count: number;
+    validation_failed_count: number;
+    stale_count: number;
+    not_selected_count: number;
+    failed_internal_count: number;
+    action_families: string;
+}
+
+export interface ProposalListResponse {
+    proposals: Proposal[];
+    item_summaries: ProposalItemSummary[];
+    read_window: {
+        limit: number;
+        truth: string;
+    };
+}
+
+export interface ProposalPayloadVersionSummary {
+    id: string;
+    proposal_id: string;
+    version_number: number;
+    schema_version: string;
+    payload_sha256: string;
+    base_state_sha256: string;
+    actor_type: string;
+    actor_user_id: number | null;
+    correlation_id: string;
+    sealed_at: string | null;
+    created_at: string;
+}
+
+export interface ProposalBaseStateItem {
+    ingestion_item_id?: string;
+    ingestion_state?: string;
+    review_state?: string;
+    commit_state?: string;
+    version?: number;
+    transaction_date?: string;
+    amount?: string;
+    currency_code?: string;
+    direction?: string;
+    staging_assignment?: {
+        assigned_account_id?: string | null;
+        assigned_party_id?: string | null;
+        assignment_version?: number;
+        tags?: string[];
+    } | null;
+    [key: string]: JsonValue | undefined;
+}
+
+export interface ProposalDetailItem {
+    proposal_item_id: string;
+    payload_version_id: string;
+    ingestion_item_id: string;
+    action_family: ProposalActionFamily;
+    effect: Record<string, JsonValue>;
+    base_entity_refs: Record<string, JsonValue>;
+    open_status: 'pending_review' | 'approved' | 'applying' | null;
+    outcome_status: ProposalItemOutcome | null;
+    outcome_reason: string | null;
+    envelope_id: string;
+    row_index: number;
+    transaction_date: string;
+    description: string;
+    description_normalized: string;
+    payee_name: string | null;
+    amount: string;
+    currency_code: string;
+    direction: 'inflow' | 'outflow' | (string & {});
+    ingestion_state: IngestionItemState;
+    review_state: IngestionReviewState;
+    commit_state: IngestionCommitState;
+    item_version: number;
+    envelope_source_channel: string;
+    envelope_target_kind: string;
+    envelope_filename: string | null;
+    envelope_financial_account_id: string | null;
+    envelope_version: number;
+    assigned_account_id: string | null;
+    assigned_party_id: string | null;
+    assignment_tags: string[] | null;
+    assignment_version: number | null;
+    base_state: ProposalBaseStateItem | null;
+}
+
+export interface ProposalEvent {
+    id: string;
+    workspace_id: string;
+    proposal_id: string;
+    payload_version_id: string | null;
+    proposal_item_id: string | null;
+    actor_type: string;
+    actor_user_id: number | null;
+    event_type: string;
+    previous_status: string | null;
+    next_status: string | null;
+    reason: string | null;
+    metadata: Record<string, JsonValue>;
+    correlation_id: string;
+    created_at: string;
+}
+
+export interface ProposalEffectApplication {
+    id: string;
+    proposal_item_id: string;
+    ingestion_item_id: string;
+    action_family: ProposalActionFamily;
+    effect: Record<string, JsonValue>;
+    apply_token: string;
+    attempt: number;
+    chunk_index: number;
+    outcome_status: ProposalItemOutcome;
+    outcome_reason: string | null;
+    metadata: Record<string, JsonValue>;
+    actor_type: string;
+    actor_user_id: number | null;
+    correlation_id: string;
+    created_at: string;
+}
+
+export interface ProposalAccount {
+    id: string;
+    account_number: string | null;
+    name: string;
+    account_type: string;
+    normal_balance: string;
+    currency_code: string;
+    is_active: boolean;
+}
+
+export interface ProposalParty {
+    id: string;
+    name: string;
+    party_type: string;
+    is_active: boolean;
+}
+
+export interface ProposalActor {
+    id: number;
+    name: string;
+    email: string;
+}
+
+export interface ProposalDetailResponse {
+    proposal: Proposal;
+    payload_version: ProposalPayloadVersionSummary | null;
+    items: ProposalDetailItem[];
+    events: ProposalEvent[];
+    applications: ProposalEffectApplication[];
+    accounts: ProposalAccount[];
+    parties: ProposalParty[];
+    actors: ProposalActor[];
+}
+
+export interface ProposalApprovalOutcome {
+    proposal_id: string;
+    payload_version_id: string;
+    status: ProposalStatus;
+    mode: 'synchronous' | 'asynchronous' | (string & {});
+    apply_token: string | null;
+    selected_count: number;
+    applied_count: number;
+    skipped_already_applied_count: number;
+    validation_failed_count: number;
+    stale_count: number;
+    not_selected_count: number;
+    idempotent_replay: boolean;
+}
+
+export interface ProposalApprovalResponse {
+    outcome: ProposalApprovalOutcome;
+}
+
 export interface JournalLineItem {
     id?: string;
     line_number: number;

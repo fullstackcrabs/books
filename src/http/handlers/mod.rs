@@ -12,6 +12,7 @@ pub mod invitations;
 pub mod ledger_batch;
 pub mod ledger_transfer;
 pub mod periods;
+pub mod proposals;
 pub mod reconciliations;
 pub mod reference;
 pub mod reports;

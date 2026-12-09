@@ -60,6 +60,29 @@ where
         // Explicitly restore role and clear GUCs on success so nested transactions
         // (including savepoint-wrapped tests) never leak tenant context or app_runtime.
         if result.is_ok() {
+            // Deferred constraint triggers must validate while the tenant role and GUCs
+            // are still active; teardown before commit otherwise makes RLS hide the rows they validate.
+            // Restore their initially-deferred mode afterward so nested transactions do not leak immediate checks.
+            db::query!(
+                tx,
+                "DO $$
+                 DECLARE
+                     deferred_constraint_names TEXT;
+                 BEGIN
+                     SELECT string_agg(format('%I.%I', nspname, conname), ',')
+                       INTO deferred_constraint_names
+                       FROM pg_constraint
+                       JOIN pg_namespace ON pg_namespace.oid = pg_constraint.connamespace
+                      WHERE condeferrable AND condeferred;
+                     IF deferred_constraint_names IS NOT NULL THEN
+                         EXECUTE 'SET CONSTRAINTS ' || deferred_constraint_names || ' IMMEDIATE';
+                         EXECUTE 'SET CONSTRAINTS ' || deferred_constraint_names || ' DEFERRED';
+                     END IF;
+                 END
+                 $$"
+            )
+            .statement()
+            .await?;
             db::query!(tx, "SELECT set_config('app.current_workspace_id', '', true)")
                 .statement()
                 .await?;
