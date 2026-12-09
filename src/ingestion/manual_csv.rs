@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use laravel::db;
+use laravel::http::StatusCode;
 use laravel::numeric::Decimal;
 use laravel::str::Uuid;
 use laravel::time::civil::Date;
@@ -26,6 +27,7 @@ pub const MAX_MANUAL_CSV_BYTES: i64 = 10 * 1024 * 1024;
 const MAX_MANUAL_CSV_ROWS: usize = 5_000;
 const MAX_STORED_VALIDATION_ERRORS: usize = 100;
 const MAX_RAW_PAYLOAD_JSON_BYTES: usize = 64 * 1024;
+const NUMERIC_20_8_EXCLUSIVE_MAGNITUDE: i64 = 1_000_000_000_000;
 
 #[derive(Debug, Clone)]
 pub struct ManualCsvUploadInput {
@@ -444,6 +446,14 @@ fn parse_row(
     let mut amount_direction: Option<ItemDirection> = None;
     if let Some(raw) = amount_text {
         match parse_import_decimal(raw) {
+            Ok(amount) if numeric_20_8_out_of_range(&amount) => {
+                errors.push(ManualCsvValidationError::row(
+                    row_index,
+                    Some("amount"),
+                    "amount_out_of_range",
+                    "Amount exceeds NUMERIC(20,8) storage bounds; absolute value must be below 1000000000000",
+                ));
+            }
             Ok(amount) if amount == Decimal::from(0) => {
                 errors.push(ManualCsvValidationError::row(
                     row_index,
@@ -499,6 +509,14 @@ fn parse_row(
             (Some(raw), None) | (None, Some(raw)) => {
                 let is_debit = debit_text.is_some();
                 match parse_import_decimal(raw) {
+                    Ok(amount) if numeric_20_8_out_of_range(&amount) => {
+                        errors.push(ManualCsvValidationError::row(
+                            row_index,
+                            Some(if is_debit { "debit" } else { "credit" }),
+                            "amount_out_of_range",
+                            "Amount exceeds NUMERIC(20,8) storage bounds; absolute value must be below 1000000000000",
+                        ));
+                    }
                     Ok(amount) if amount <= Decimal::from(0) => errors.push(ManualCsvValidationError::row(
                         row_index,
                         Some(if is_debit { "debit" } else { "credit" }),
@@ -633,6 +651,29 @@ fn canonical_date_format(date_format: &str) -> String {
     }
 }
 
+fn supported_date_format(date_format: &str) -> bool {
+    matches!(
+        date_format,
+        "YYYY-MM-DD"
+            | "YYYY/MM/DD"
+            | "MM/DD/YYYY"
+            | "DD/MM/YYYY"
+            | "MM-DD-YYYY"
+            | "DD-MM-YYYY"
+            | "MMM D, YYYY"
+            | "MMM DD, YYYY"
+            | "AUTO"
+    )
+}
+
+fn numeric_20_8_out_of_range(amount: &Decimal) -> bool {
+    amount.abs() >= Decimal::from(NUMERIC_20_8_EXCLUSIVE_MAGNITUDE)
+}
+
+fn input_error(message: impl Into<String>) -> laravel::Error {
+    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
 fn canonical_row_json(row: &ParsedManualCsvRow) -> Value {
     json!({
         "row_index": row.row_index,
@@ -666,47 +707,84 @@ impl ManualCsvStagingService {
             || input.ingestion_idempotency_key.len() > 255
             || input.ingestion_idempotency_key.chars().any(char::is_control)
         {
-            return Err(laravel::Error::msg(
+            return Err(input_error(
                 "ingestion_idempotency_key is required, must be at most 255 bytes, and cannot contain control characters",
             ));
         }
         if input.csv_bytes.len() as i64 > MAX_MANUAL_CSV_BYTES {
-            return Err(laravel::Error::msg("manual CSV uploads cannot exceed 10 MiB"));
+            return Err(input_error("manual CSV uploads cannot exceed 10 MiB"));
         }
         if input.filename.as_deref().is_some_and(|filename| {
             filename.trim().is_empty() || filename.len() > 255 || filename.chars().any(char::is_control)
         }) {
-            return Err(laravel::Error::msg(
+            return Err(input_error(
                 "filename must be non-empty, at most 255 bytes, and contain no control characters when provided",
             ));
         }
         if input.date_format.len() > 64 || input.date_format.chars().any(char::is_control) {
-            return Err(laravel::Error::msg(
+            return Err(input_error(
                 "date_format must be at most 64 bytes and contain no control characters",
             ));
         }
 
         let workspace_id = input.workspace_id;
         let idempotency_key = input.ingestion_idempotency_key.clone();
+        let date_format = canonical_date_format(&input.date_format);
+        if !supported_date_format(&date_format) {
+            return Err(input_error(format!(
+                "date_format '{date_format}' is unsupported; supported formats are YYYY-MM-DD, YYYY/MM/DD, MM/DD/YYYY, DD/MM/YYYY, MM-DD-YYYY, DD-MM-YYYY, MMM D, YYYY, MMM DD, YYYY, and AUTO"
+            )));
+        }
+        let payload_sha256 = hex::encode(Sha256::digest(&input.csv_bytes));
         let lock_key = format!("manual-csv-upload:{workspace_id}:{idempotency_key}");
         db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
             .statement()
             .await?;
 
-        if let Some(existing) = find_envelope_by_idempotency(workspace_id, &idempotency_key).await? {
+        if let Some(existing) = find_accepted_upload_identity(workspace_id, &idempotency_key).await? {
+            let (Some(original_date_format), Some(original_positive_is_inflow)) =
+                (existing.date_format.as_deref(), existing.positive_is_inflow)
+            else {
+                return Err(laravel::Error::msg(
+                    "accepted manual CSV upload is missing immutable parser identity metadata",
+                ));
+            };
+            let mut conflicts = Vec::new();
+            if existing.payload_sha256 != payload_sha256 {
+                conflicts.push("csv_bytes");
+            }
+            if existing.financial_account_id != input.financial_account_id {
+                conflicts.push("financial_account_id");
+            }
+            if original_date_format != date_format {
+                conflicts.push("date_format");
+            }
+            if original_positive_is_inflow != input.positive_is_inflow {
+                conflicts.push("positive_is_inflow");
+            }
+            if existing.filename != input.filename {
+                conflicts.push("filename");
+            }
+            if !conflicts.is_empty() {
+                return Err(laravel::abort_with(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "manual_csv_idempotency_conflict: ingestion_idempotency_key was already used with different upload input ({})",
+                        conflicts.join(", ")
+                    ),
+                ));
+            }
             return load_upload_result(workspace_id, existing.id, true).await;
         }
 
         let (expected_currency, bank_ledger_account_id) =
             account_currency_and_ledger_account(workspace_id, input.financial_account_id).await?;
-        let date_format = canonical_date_format(&input.date_format);
         let parsed = parse_manual_csv(
             &input.csv_bytes,
             &date_format,
             input.positive_is_inflow,
             &expected_currency,
         );
-        let payload_sha256 = hex::encode(Sha256::digest(&input.csv_bytes));
         let byte_size = input.csv_bytes.len() as i64;
         let payload_lock_key = format!("manual-csv-payload:{workspace_id}:{payload_sha256}");
         db::query!("SELECT pg_advisory_xact_lock(hashtextextended({payload_lock_key}, 0))")
@@ -918,7 +996,7 @@ async fn account_currency_and_ledger_account(
         .select_one_as()
         .await?;
         let Some(row) = row else {
-            return Err(laravel::Error::msg("Financial account not found in workspace"));
+            return Err(input_error("Financial account not found in workspace"));
         };
         return Ok((row.currency_code, Some(row.account_id)));
     }
@@ -960,15 +1038,32 @@ async fn find_payload_reuse(workspace_id: Uuid, payload_sha256: &str) -> laravel
     })
 }
 
-async fn find_envelope_by_idempotency(
+#[derive(db::FromRow)]
+struct AcceptedUploadIdentity {
+    id: Uuid,
+    payload_sha256: String,
+    financial_account_id: Option<Uuid>,
+    filename: Option<String>,
+    date_format: Option<String>,
+    positive_is_inflow: Option<bool>,
+}
+
+async fn find_accepted_upload_identity(
     workspace_id: Uuid,
     idempotency_key: &str,
-) -> laravel::Result<Option<IngestionEnvelope>> {
+) -> laravel::Result<Option<AcceptedUploadIdentity>> {
     db::query!(
-        "SELECT * FROM ingestion_envelopes
-         WHERE workspace_id = {workspace_id}
-           AND source_channel = 'manual_csv'
-           AND ingestion_idempotency_key = {idempotency_key}"
+        "SELECT e.id, e.payload_sha256, e.financial_account_id, e.filename,
+                a.normalized_transform ->> 'date_format' AS date_format,
+                CAST(a.normalized_transform ->> 'positive_is_inflow' AS boolean) AS positive_is_inflow
+         FROM ingestion_envelopes e
+         LEFT JOIN ingestion_artifacts a
+           ON a.workspace_id = e.workspace_id
+          AND a.envelope_id = e.id
+          AND a.artifact_kind = 'original_upload'
+         WHERE e.workspace_id = {workspace_id}
+           AND e.source_channel = 'manual_csv'
+           AND e.ingestion_idempotency_key = {idempotency_key}"
     )
     .select_one_as()
     .await
@@ -1002,6 +1097,7 @@ async fn load_upload_result(
            AND axis = 'envelope_ingestion'
            AND event_type = 'envelope.ingestion_state_changed'
            AND next_state IN ('normalized', 'quarantined')
+         ORDER BY created_at ASC, id ASC
          LIMIT 1"
     )
     .scalar()

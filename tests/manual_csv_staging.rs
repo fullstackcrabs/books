@@ -645,3 +645,162 @@ async fn concurrent_same_key_uploads_replay_one_accepted_envelope(app: Applicati
     assert_eq!(envelope_count, 1);
     assert_eq!(item_count, 1);
 }
+
+#[laravel::test]
+async fn same_key_conflicts_for_different_semantic_upload_input(app: Application) {
+    let owner = create_user("csv-conflict-owner@example.com", "CSV Conflict Owner").await;
+    let ws_id = create_workspace(&app, &owner, "CSV Conflict Co", "csv-conflict").await;
+    let owner_id = owner.id as i64;
+    let csv = "date,description,amount\n2026-12-01,Idempotent row,10.00\n";
+
+    let accepted = post_upload(&app, &owner, "csv-conflict", upload_payload("same-key", csv)).await;
+    accepted.assert_status(201);
+    let accepted_envelope_id = accepted.json()["upload"]["envelope_id"]
+        .as_str()
+        .expect("envelope id")
+        .to_string();
+
+    let mut different_bytes = upload_payload("same-key", "date,description,amount\n2026-12-01,Different row,10.00\n");
+    different_bytes["filename"] = json!("bank.csv");
+    let response = post_upload(&app, &owner, "csv-conflict", different_bytes).await;
+    response.assert_status(409);
+    assert_eq!(response.json()["code"], "manual_csv_idempotency_conflict");
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("csv_bytes")
+    );
+
+    let bank_financial_account_id = financial_account_id(ws_id, owner_id).await;
+    let mut different_account = upload_payload("same-key", csv);
+    different_account["financial_account_id"] = json!(bank_financial_account_id);
+    let response = post_upload(&app, &owner, "csv-conflict", different_account).await;
+    response.assert_status(409);
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("financial_account_id")
+    );
+
+    let mut different_date_format = upload_payload("same-key", csv);
+    different_date_format["date_format"] = json!("MM/DD/YYYY");
+    let response = post_upload(&app, &owner, "csv-conflict", different_date_format).await;
+    response.assert_status(409);
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("date_format")
+    );
+
+    let mut different_sign = upload_payload("same-key", csv);
+    different_sign["positive_is_inflow"] = json!(false);
+    let response = post_upload(&app, &owner, "csv-conflict", different_sign).await;
+    response.assert_status(409);
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("positive_is_inflow")
+    );
+
+    let exact_replay = post_upload(&app, &owner, "csv-conflict", upload_payload("same-key", csv)).await;
+    exact_replay.assert_status(200);
+    assert_eq!(exact_replay.json()["upload"]["envelope_id"], accepted_envelope_id);
+    assert_eq!(exact_replay.json()["upload"]["idempotent_replay"], true);
+
+    let mut unsupported_format = upload_payload("unsupported-format", csv);
+    unsupported_format["date_format"] = json!("NOT-A-FORMAT");
+    let response = post_upload(&app, &owner, "csv-conflict", unsupported_format).await;
+    response.assert_status(422);
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .expect("message")
+            .contains("unsupported")
+    );
+
+    let (envelope_count, item_count, artifact_count): (i64, i64, i64) =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let envelopes: i64 = db::query!("SELECT COUNT(*) FROM ingestion_envelopes WHERE workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            let items: i64 = db::query!("SELECT COUNT(*) FROM ingestion_items WHERE workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            let artifacts: i64 = db::query!("SELECT COUNT(*) FROM ingestion_artifacts WHERE workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            Ok((envelopes, items, artifacts))
+        })
+        .await
+        .expect("count conflict outcomes");
+    assert_eq!((envelope_count, item_count, artifact_count), (1, 1, 1));
+}
+
+#[laravel::test]
+async fn out_of_range_amount_quarantines_with_durable_evidence(app: Application) {
+    let owner = create_user("csv-overflow-owner@example.com", "CSV Overflow Owner").await;
+    let ws_id = create_workspace(&app, &owner, "CSV Overflow Co", "csv-overflow").await;
+    let owner_id = owner.id as i64;
+    let csv = concat!(
+        "date,description,amount\n",
+        "2026-12-01,Overflow amount,1000000000000\n",
+        "2026-12-02,Boundary amount,999999999999.99999999\n"
+    );
+
+    let response = post_upload(&app, &owner, "csv-overflow", upload_payload("overflow", csv)).await;
+    response.assert_status(201);
+    let upload = response.json()["upload"].clone();
+    assert_eq!(upload["ingestion_state"], "quarantined");
+    assert_eq!(upload["item_count"], 0);
+    assert_eq!(upload["validation_errors"][0]["code"], "amount_out_of_range");
+    assert!(
+        upload["validation_errors"][0]["message"]
+            .as_str()
+            .expect("message")
+            .contains("NUMERIC(20,8)")
+    );
+    let envelope_id: Uuid = upload["envelope_id"]
+        .as_str()
+        .expect("envelope id")
+        .parse()
+        .expect("uuid");
+
+    let (item_count, artifact_count, quarantine_events): (i64, i64, i64) =
+        with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, async move |_ctx| {
+            let items: i64 = db::query!(
+                "SELECT COUNT(*) FROM ingestion_items
+                 WHERE workspace_id = {ws_id} AND envelope_id = {envelope_id}"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let artifacts: i64 = db::query!(
+                "SELECT COUNT(*) FROM ingestion_artifacts
+                 WHERE workspace_id = {ws_id} AND envelope_id = {envelope_id}
+                   AND artifact_kind = 'original_upload' AND data IS NOT NULL"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let events: i64 = db::query!(
+                "SELECT COUNT(*) FROM ingestion_events
+                 WHERE workspace_id = {ws_id} AND envelope_id = {envelope_id}
+                   AND axis = 'envelope_ingestion' AND next_state = 'quarantined'
+                   AND metadata->>'partial_rows_materialized' = 'false'"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            Ok((items, artifacts, events))
+        })
+        .await
+        .expect("verify durable overflow quarantine");
+    assert_eq!((item_count, artifact_count, quarantine_events), (0, 1, 1));
+}

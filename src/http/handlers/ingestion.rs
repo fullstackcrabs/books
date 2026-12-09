@@ -119,11 +119,20 @@ pub async fn store_upload(auth: Auth<User>, request: Request) -> laravel::Result
             };
             Ok((status, Json(json!({ "upload": upload }))).into_response())
         }
-        Err(err) => Ok((
+        Err(err) if err.status() == StatusCode::CONFLICT => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "manual_csv_idempotency_conflict",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response()),
+        Err(err) if err.status() == StatusCode::UNPROCESSABLE_ENTITY => Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "message": err.to_string() })),
         )
             .into_response()),
+        Err(err) => Err(err),
     }
 }
 

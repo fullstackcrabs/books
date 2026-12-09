@@ -138,6 +138,33 @@ fn parser_enforces_row_and_raw_payload_caps() {
 }
 
 #[test]
+fn parser_enforces_numeric_20_8_magnitude_boundaries() {
+    let csv = concat!(
+        "date,description,amount\n",
+        "2026-12-01,Positive boundary,999999999999.99999999\n",
+        "2026-12-02,Negative boundary,-999999999999.99999999\n",
+        "2026-12-03,Positive overflow,1000000000000\n",
+        "2026-12-04,Negative overflow,-1000000000000\n"
+    );
+    let parsed = parse_manual_csv(csv.as_bytes(), "YYYY-MM-DD", true, "PHP");
+    assert_eq!(parsed.rows.len(), 2, "{:?}", parsed.errors);
+    assert_eq!(parsed.rows[0].amount.to_string(), "999999999999.99999999");
+    assert_eq!(parsed.rows[1].amount.to_string(), "-999999999999.99999999");
+    let overflow_errors: Vec<_> = parsed
+        .errors
+        .iter()
+        .filter(|error| error.code == "amount_out_of_range")
+        .collect();
+    assert_eq!(overflow_errors.len(), 2, "{:?}", parsed.errors);
+    assert!(parsed.normalized_payload_sha256.is_none());
+
+    let debit_overflow = "date,description,debit\n2026-12-01,Debit overflow,1000000000000\n";
+    let parsed = parse_manual_csv(debit_overflow.as_bytes(), "YYYY-MM-DD", true, "PHP");
+    assert_eq!(parsed.rows.len(), 0);
+    assert!(parsed.errors.iter().any(|error| error.code == "amount_out_of_range"));
+}
+
+#[test]
 fn parser_rejects_nul_before_durable_payload_storage() {
     let csv = b"date,description,amount\n2026-12-01,Bad\0byte,1.00\n";
     let parsed = parse_manual_csv(csv, "YYYY-MM-DD", true, "PHP");
