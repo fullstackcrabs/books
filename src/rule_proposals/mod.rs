@@ -50,7 +50,7 @@ pub struct GenerateRuleProposalsInput {
     pub idempotency_key: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedRuleProposal {
     pub ingestion_item_id: Uuid,
     pub proposal_id: Uuid,
@@ -61,7 +61,7 @@ pub struct GeneratedRuleProposal {
     pub proposal_item_ids: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleOverlapConflict {
     pub ingestion_item_id: Uuid,
     pub action_family: String,
@@ -69,7 +69,7 @@ pub struct RuleOverlapConflict {
     pub existing_proposal_item_id: Uuid,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InvalidEffectTarget {
     pub ingestion_item_id: Uuid,
     pub action_family: String,
@@ -77,7 +77,7 @@ pub struct InvalidEffectTarget {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlreadyAppliedEffect {
     pub ingestion_item_id: Uuid,
     pub action_family: String,
@@ -85,7 +85,7 @@ pub struct AlreadyAppliedEffect {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedRuleItem {
     pub ingestion_item_id: Uuid,
     pub reason: String,
@@ -190,23 +190,57 @@ impl RuleProposalService {
             .filter(|overlap| !overlap.rule_generated)
             .map(OpenOverlapFingerprintRow::canonical_json)
             .collect::<Vec<_>>();
-        // A proposal opened by the generation being replayed is an output, not a fresh overlap input.
-        // The preliminary fingerprint recognizes only that same-generation output; other rule-generated
-        // overlaps remain inputs because they can block a semantically different generation.
-        let preliminary_fingerprint_json = fingerprint_json_for(manual_overlaps.clone())?;
-        let preliminary_fingerprint = domain_hash(GENERATION_HASH_DOMAIN, &preliminary_fingerprint_json);
-        let self_created_prefix = format!("rulegen:create:{preliminary_fingerprint}:");
-        let mut fingerprint_overlaps = manual_overlaps;
-        fingerprint_overlaps.extend(
-            open_proposal_overlaps
-                .iter()
-                .filter(|overlap| {
-                    overlap.rule_generated && !overlap.creation_idempotency_key.starts_with(&self_created_prefix)
-                })
-                .map(OpenOverlapFingerprintRow::canonical_json),
+        // Self-created open proposals are outputs rather than overlap inputs. Exact-request batch
+        // history identifies candidate generations; a candidate is valid only when recomputing the
+        // fingerprint with its own outputs excluded reproduces that same fingerprint. Foreign
+        // rule-generated overlaps remain inputs because they can block a semantically different run.
+        let manual_overlap_json = manual_overlaps.clone();
+        let all_rule_overlaps_foreign = {
+            let mut overlaps = manual_overlap_json.clone();
+            overlaps.extend(
+                open_proposal_overlaps
+                    .iter()
+                    .filter(|overlap| overlap.rule_generated)
+                    .map(OpenOverlapFingerprintRow::canonical_json),
+            );
+            overlaps
+        };
+        let all_foreign_fingerprint = domain_hash(
+            GENERATION_HASH_DOMAIN,
+            &fingerprint_json_for(all_rule_overlaps_foreign)?,
         );
-        let fingerprint_json = fingerprint_json_for(fingerprint_overlaps)?;
-        let fingerprint = domain_hash(GENERATION_HASH_DOMAIN, &fingerprint_json);
+        let prior_request_fingerprints = generation_fingerprints_for_request(workspace_id, &canonical_request).await?;
+        let fingerprint = if prior_request_fingerprints.is_empty() {
+            all_foreign_fingerprint
+        } else {
+            let mut fixed_point_fingerprints = Vec::new();
+            for candidate in &prior_request_fingerprints {
+                let mut candidate_overlap_inputs = manual_overlap_json.clone();
+                candidate_overlap_inputs.extend(
+                    open_proposal_overlaps
+                        .iter()
+                        .filter(|overlap| {
+                            overlap.rule_generated
+                                && generation_create_key_fingerprint(&overlap.creation_idempotency_key)
+                                    != Some(candidate.as_str())
+                        })
+                        .map(OpenOverlapFingerprintRow::canonical_json),
+                );
+                let computed = domain_hash(GENERATION_HASH_DOMAIN, &fingerprint_json_for(candidate_overlap_inputs)?);
+                if computed == *candidate {
+                    fixed_point_fingerprints.push(computed);
+                }
+            }
+            match fixed_point_fingerprints.len() {
+                0 => all_foreign_fingerprint,
+                1 => fixed_point_fingerprints.remove(0),
+                _ => {
+                    return Err(laravel::Error::msg(
+                        "rule generation self-overlap fingerprint is ambiguous; refusing semantic replay",
+                    ));
+                }
+            }
+        };
         lock_generation_fingerprint(workspace_id, &fingerprint).await?;
         if let Some(existing) = find_generation_by_fingerprint(workspace_id, &fingerprint).await? {
             return parse_generation_outcome(&existing.result_json).map(|mut outcome| {
@@ -472,16 +506,26 @@ impl RuleProposalService {
     }
 
     /// Conservatively cancels unapproved draft/pending proposals whose rule provenance is solely
-    /// the disabled version. Mixed-provenance and explicitly approved proposals are left intact.
+    /// the disabled logical rule across any of its versions. Mixed-provenance and explicitly
+    /// approved proposals are left intact.
     pub async fn cancel_open_proposals_for_disabled_version(
         workspace_id: Uuid,
         rule_version_id: Uuid,
         actor: IngestionActor,
     ) -> laravel::Result<DisableCancellationOutcome> {
+        let disabled_rule_id: Option<Uuid> = db::query!(
+            "SELECT rule_id FROM business_rule_versions WHERE workspace_id = {workspace_id} AND id = {rule_version_id}"
+        )
+        .scalar()
+        .await?;
+        let disabled_rule_id = disabled_rule_id
+            .ok_or_else(|| laravel::Error::msg("disabled rule version not found for proposal cancellation"))?;
         let proposal_ids: Vec<Uuid> = db::query!(
-            "SELECT DISTINCT proposal_id FROM rule_proposal_items
-             WHERE workspace_id = {workspace_id} AND rule_version_id = {rule_version_id}
-             ORDER BY proposal_id"
+            "SELECT DISTINCT rpi.proposal_id FROM rule_proposal_items rpi
+             INNER JOIN business_rule_versions brv
+               ON brv.workspace_id = rpi.workspace_id AND brv.id = rpi.rule_version_id
+             WHERE rpi.workspace_id = {workspace_id} AND brv.rule_id = {disabled_rule_id}
+             ORDER BY rpi.proposal_id"
         )
         .select_as()
         .await?;
@@ -511,33 +555,35 @@ impl RuleProposalService {
             .select_as()
             .await?;
             let link_rows: Vec<(Uuid, Uuid)> = db::query!(
-                "SELECT proposal_item_id, rule_version_id FROM rule_proposal_items
-                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
-                 ORDER BY proposal_item_id, rule_version_id"
+                "SELECT rpi.proposal_item_id, brv.rule_id FROM rule_proposal_items rpi
+                 INNER JOIN business_rule_versions brv
+                   ON brv.workspace_id = rpi.workspace_id AND brv.id = rpi.rule_version_id
+                 WHERE rpi.workspace_id = {workspace_id} AND rpi.proposal_id = {proposal_id}
+                 ORDER BY rpi.proposal_item_id, brv.rule_id"
             )
             .select()
             .await?
             .into_iter()
             .map(|row| {
                 let proposal_item_id: Uuid = row.try_get("proposal_item_id")?;
-                let rule_version_id: Uuid = row.try_get("rule_version_id")?;
-                Ok((proposal_item_id, rule_version_id))
+                let rule_id: Uuid = row.try_get("rule_id")?;
+                Ok((proposal_item_id, rule_id))
             })
             .collect::<laravel::Result<Vec<_>>>()?;
-            let mut versions_by_item: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
-            for (proposal_item_id, linked_version_id) in link_rows {
-                versions_by_item
+            let mut rules_by_item: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+            for (proposal_item_id, linked_rule_id) in link_rows {
+                rules_by_item
                     .entry(proposal_item_id)
                     .or_default()
-                    .insert(linked_version_id);
+                    .insert(linked_rule_id);
             }
             let sole_items = item_rows
                 .iter()
                 .filter(|item| {
                     item.outcome_status.is_none()
-                        && versions_by_item
+                        && rules_by_item
                             .get(&item.id)
-                            .is_some_and(|versions| versions.len() == 1 && versions.contains(&rule_version_id))
+                            .is_some_and(|rule_ids| rule_ids.len() == 1 && rule_ids.contains(&disabled_rule_id))
                 })
                 .map(|item| item.id)
                 .collect::<Vec<_>>();
@@ -565,9 +611,9 @@ impl RuleProposalService {
                 if item.outcome_status.is_some() {
                     continue;
                 }
-                let sole = versions_by_item
+                let sole = rules_by_item
                     .get(&item.id)
-                    .is_some_and(|versions| versions.len() == 1 && versions.contains(&rule_version_id));
+                    .is_some_and(|rule_ids| rule_ids.len() == 1 && rule_ids.contains(&disabled_rule_id));
                 if !sole {
                     mixed_items.push(item.id);
                     continue;
@@ -587,6 +633,7 @@ impl RuleProposalService {
                 let actor_user_id = actor.user_id;
                 let correlation_id = actor.correlation_id;
                 let metadata = json!({
+                    "source_rule_id": disabled_rule_id,
                     "source_rule_version_id": rule_version_id,
                     "cancellation_scope": "proposal_item",
                 });
@@ -712,6 +759,20 @@ async fn lock_generation_fingerprint(workspace_id: Uuid, fingerprint: &str) -> l
         .statement()
         .await?;
     Ok(())
+}
+
+async fn generation_fingerprints_for_request(
+    workspace_id: Uuid,
+    canonical_request: &str,
+) -> laravel::Result<BTreeSet<String>> {
+    let fingerprints: Vec<String> = db::query!(
+        "SELECT generation_fingerprint_sha256 FROM rule_generation_batches
+         WHERE workspace_id = {workspace_id} AND canonical_request_json = {canonical_request}
+         ORDER BY generation_fingerprint_sha256"
+    )
+    .select_as()
+    .await?;
+    Ok(fingerprints.into_iter().collect())
 }
 
 async fn find_generation_by_key(workspace_id: Uuid, key: &str) -> laravel::Result<Option<GenerationBatchRow>> {
@@ -1538,6 +1599,19 @@ async fn insert_rule_proposal_links(
         }
     }
     Ok(())
+}
+
+fn generation_create_key_fingerprint(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("rulegen:create:")?;
+    let (fingerprint, item_id) = rest.split_once(':')?;
+    if fingerprint.len() == 64
+        && fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && Uuid::from_str(item_id).is_ok()
+    {
+        Some(fingerprint)
+    } else {
+        None
+    }
 }
 
 fn derivation_key(fingerprint: &str, item_id: Uuid, operation: &str) -> String {

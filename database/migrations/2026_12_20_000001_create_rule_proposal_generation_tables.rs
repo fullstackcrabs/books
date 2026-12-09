@@ -18,7 +18,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          ADD CONSTRAINT rule_evaluations_input_shape
              CHECK (evaluation_input_json IS NULL OR (jsonb_typeof(evaluation_input_json) = 'object' AND octet_length(evaluation_input_json::text) <= 131072)),
          ADD CONSTRAINT rule_evaluations_production_input_required
-             CHECK ((simulation_id IS NULL) = (evaluation_input_sha256 IS NOT NULL AND evaluation_input_json IS NOT NULL))"
+             CHECK (
+                 (evaluation_input_sha256 IS NOT NULL) = (evaluation_input_json IS NOT NULL)
+                 AND (simulation_id IS NULL) = (evaluation_input_sha256 IS NOT NULL)
+             )"
     )
     .statement()
     .await?;

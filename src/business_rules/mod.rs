@@ -581,7 +581,8 @@ impl BusinessRuleService {
             .update()
             .await?;
         }
-        let rule_proposal_cancellation = if target == BusinessRuleStatus::Disabled {
+        let logical_rule_disabled = target == BusinessRuleStatus::Disabled && revision_version_id.is_none();
+        let rule_proposal_cancellation = if logical_rule_disabled {
             let cancellation = crate::rule_proposals::RuleProposalService::cancel_open_proposals_for_disabled_version(
                 workspace_id,
                 transition_version.id,
