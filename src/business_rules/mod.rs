@@ -462,7 +462,14 @@ impl BusinessRuleService {
         }
 
         let latest = latest_version(workspace_id, input.rule_id).await?;
+        let authoritative_base_version_id = if rule.status == BusinessRuleStatus::Enabled.as_str() {
+            rule.current_enabled_version_id.or(rule.approved_version_id)
+        } else {
+            rule.approved_version_id
+        };
         let transition_version = if let Some(version_id) = revision_version_id {
+            version_by_id(workspace_id, input.rule_id, version_id).await?
+        } else if let Some(version_id) = authoritative_base_version_id {
             version_by_id(workspace_id, input.rule_id, version_id).await?
         } else {
             latest.clone()

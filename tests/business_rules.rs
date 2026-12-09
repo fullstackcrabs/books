@@ -1906,7 +1906,7 @@ async fn rejected_revision_closes_without_displacing_enabled_base(_app: Applicat
     assert_eq!(rule.revision_version_id, None);
     assert_eq!(rule.revision_status, None);
 
-    transition_rule(
+    let disabled = transition_rule(
         ws_id,
         user_id,
         created.rule_id,
@@ -1914,6 +1914,32 @@ async fn rejected_revision_closes_without_displacing_enabled_base(_app: Applicat
         "rejected-revision-disable-base",
     )
     .await?;
+    assert_eq!(disabled.version_id, enabled.version_id);
+    assert_eq!(disabled.canonical_sha256, enabled.canonical_sha256);
+    let base_disable_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_events
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+           AND event_type = 'business_rule.status_changed'
+           AND next_status = 'disabled'
+           AND rule_version_id = {enabled.version_id}
+           AND metadata->>'revision_version_id' IS NULL"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(base_disable_events, 1);
+    let closed_candidate_disable_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_events
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+           AND event_type = 'business_rule.status_changed'
+           AND next_status = 'disabled'
+           AND rule_version_id = {revision.version_id}
+           AND metadata->>'revision_version_id' IS NULL"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(closed_candidate_disable_events, 0);
     Ok(())
 }
 
@@ -1959,7 +1985,7 @@ async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_ap
         provenance_summary: json!({"source": "superseded-revision"}),
         idempotency_key: "superseded-revision-edit".into(),
     };
-    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+    let revision = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         BusinessRuleService::edit(edit, actor(user_id), WorkspaceRole::Owner).await
     })
     .await?;
@@ -2005,7 +2031,7 @@ async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_ap
     assert_eq!(rule.revision_version_id, None);
     assert_eq!(rule.revision_status, None);
 
-    transition_rule(
+    let disabled = transition_rule(
         ws_id,
         user_id,
         created.rule_id,
@@ -2013,14 +2039,57 @@ async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_ap
         "superseded-revision-disable-base",
     )
     .await?;
-    let reenabled = transition_rule(
-        ws_id,
-        user_id,
-        created.rule_id,
-        BusinessRuleStatus::Enabled,
-        "superseded-revision-reenable-base",
+    assert_eq!(disabled.version_id, enabled.version_id);
+    assert_eq!(disabled.canonical_sha256, enabled.canonical_sha256);
+    let base_disable_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_events
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+           AND event_type = 'business_rule.status_changed'
+           AND next_status = 'disabled'
+           AND rule_version_id = {enabled.version_id}
+           AND metadata->>'revision_version_id' IS NULL"
     )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(base_disable_events, 1);
+    let revision_disable_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_events
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+           AND event_type = 'business_rule.status_changed'
+           AND next_status = 'disabled'
+           AND rule_version_id = {revision.version_id}
+           AND metadata->>'revision_version_id' IS NULL"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(revision_disable_events, 0);
+    let reenable_input = TransitionBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        target_status: BusinessRuleStatus::Enabled,
+        reason: Some("base-reenable-after-superseded-revision".into()),
+        idempotency_key: "superseded-revision-reenable-base".into(),
+    };
+    let reenabled = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::transition(reenable_input, actor(user_id), WorkspaceRole::Owner).await
+    })
     .await?;
     assert_eq!(reenabled.version_id, enabled.version_id);
+    assert_eq!(reenabled.canonical_sha256, enabled.canonical_sha256);
+    let base_reenable_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_events
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+           AND event_type = 'business_rule.status_changed'
+           AND next_status = 'enabled'
+           AND rule_version_id = {enabled.version_id}
+           AND reason = 'base-reenable-after-superseded-revision'
+           AND metadata->>'revision_version_id' IS NULL"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(base_reenable_events, 1);
     Ok(())
 }

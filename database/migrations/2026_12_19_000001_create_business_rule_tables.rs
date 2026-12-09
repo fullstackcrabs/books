@@ -274,6 +274,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF NEW.current_enabled_version_id IS NOT NULL AND NEW.status <> 'enabled' THEN
                      RAISE EXCEPTION 'only enabled business rules may retain an enabled version pointer';
                  END IF;
+                 IF NEW.status = 'enabled'
+                    AND NEW.current_enabled_version_id IS DISTINCT FROM NEW.approved_version_id THEN
+                     RAISE EXCEPTION 'enabled business rules must enable their approved version';
+                 END IF;
                  IF NEW.status IN ('approved', 'enabled')
                     AND nullif(current_setting('app.current_user_id', true), '') IS NULL THEN
                      RAISE EXCEPTION 'business rule approval and enablement require an explicit user actor';
@@ -294,6 +298,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              END IF;
              IF NEW.current_enabled_version_id IS NOT NULL AND NEW.status <> 'enabled' THEN
                  RAISE EXCEPTION 'only enabled business rules may retain an enabled version pointer';
+             END IF;
+             IF NEW.status = 'enabled'
+                AND NEW.current_enabled_version_id IS DISTINCT FROM NEW.approved_version_id THEN
+                 RAISE EXCEPTION 'enabled business rules must enable their approved version';
              END IF;
              IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
                  (OLD.status = 'learned' AND NEW.status IN ('suggested', 'rejected'))
