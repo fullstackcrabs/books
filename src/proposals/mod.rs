@@ -409,8 +409,34 @@ impl ProposalService {
         if effect_rows.is_empty() {
             return Err(laravel::Error::msg("proposal requires at least one effect"));
         }
+        let unresolved_rows: Vec<(Uuid, String)> = db::query!(
+            "SELECT ingestion_item_id, action_family FROM proposal_items
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
+               AND payload_version_id = {proposal.active_payload_version_id} AND outcome_status IS NULL
+             ORDER BY ingestion_item_id, action_family"
+        )
+        .select()
+        .await?
+        .into_iter()
+        .map(|row| {
+            let ingestion_item_id: Uuid = row.try_get("ingestion_item_id")?;
+            let action_family: String = row.try_get("action_family")?;
+            Ok((ingestion_item_id, action_family))
+        })
+        .collect::<laravel::Result<Vec<_>>>()?;
+        if unresolved_rows.is_empty() {
+            return Err(laravel::Error::msg(
+                "proposal_no_unresolved_effects: all active payload items already have terminal outcomes",
+            ));
+        }
+        let unresolved_keys = unresolved_rows.into_iter().collect::<BTreeSet<_>>();
+        let submittable_effect_rows = effect_rows
+            .iter()
+            .filter(|row| unresolved_keys.contains(&(row.ingestion_item_id, row.action_family.as_str().to_owned())))
+            .cloned()
+            .collect::<Vec<_>>();
         lock_ingestion_items(workspace_id, &effect_rows).await?;
-        if let Some(conflict) = find_open_overlap(workspace_id, proposal_id, &effect_rows).await? {
+        if let Some(conflict) = find_open_overlap(workspace_id, proposal_id, &submittable_effect_rows).await? {
             return Err(laravel::Error::msg(format!(
                 "proposal_overlap_conflict: {} already has an open {} proposal",
                 conflict.ingestion_item_id, conflict.action_family
@@ -438,7 +464,8 @@ impl ProposalService {
         db::query!(
             "UPDATE proposal_items
              SET open_status = 'pending_review', updated_at = now()
-             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_version_id}"
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_version_id}
+               AND outcome_status IS NULL"
         )
         .update()
         .await?;
@@ -674,6 +701,41 @@ impl ProposalService {
             )));
         }
 
+        if let Some(terminal_selected) = item_rows
+            .iter()
+            .find(|row| row.outcome_status.is_some() && selected.contains(&row.id))
+        {
+            return Err(laravel::Error::msg(format!(
+                "approval_selected_terminal_item: proposal item {} already has terminal outcome {}",
+                terminal_selected.id,
+                terminal_selected.outcome_status.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let unresolved_rows = item_rows
+            .iter()
+            .filter(|row| row.outcome_status.is_none())
+            .cloned()
+            .collect::<Vec<_>>();
+        if unresolved_rows.is_empty() {
+            return Err(laravel::Error::msg(
+                "approval_no_unresolved_items: all active payload items already have terminal outcomes",
+            ));
+        }
+        let mut selected_rows = Vec::new();
+        let mut unselected_ids = Vec::new();
+        for row in &unresolved_rows {
+            if selected.contains(&row.id) {
+                selected_rows.push(row.clone());
+            } else {
+                unselected_ids.push(row.id);
+            }
+        }
+        if selected_rows.is_empty() {
+            return Err(laravel::Error::msg(
+                "approval_no_unresolved_items: approval selected no unresolved proposal items",
+            ));
+        }
+
         lock_application_entities(workspace_id, &item_rows).await?;
         let effect_rows = active_effect_rows(workspace_id, input.proposal_id, input.payload_version_id).await?;
         let snapshot = snapshot_base_state_for_rows(workspace_id, &effect_rows, true).await?;
@@ -704,20 +766,12 @@ impl ProposalService {
         db::query!(
             "UPDATE proposal_items
              SET open_status = 'approved', updated_at = now()
-             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}
+               AND outcome_status IS NULL"
         )
         .update()
         .await?;
 
-        let mut selected_rows = Vec::new();
-        let mut unselected_ids = Vec::new();
-        for row in &item_rows {
-            if selected.contains(&row.id) {
-                selected_rows.push(row.clone());
-            } else {
-                unselected_ids.push(row.id);
-            }
-        }
         for item_id in &unselected_ids {
             let reason = "not_selected";
             db::query!(
@@ -831,7 +885,8 @@ impl ProposalService {
             db::query!(
                 "UPDATE proposal_items
                  SET open_status = 'applying', updated_at = now()
-                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}
+                   AND open_status IS NOT NULL"
             )
             .update()
             .await?;
@@ -2814,21 +2869,22 @@ async fn transition_open_proposal_terminal(
         _ => "proposal_terminal_transition",
     };
     let outcome_reason = item_outcome_reason.unwrap_or(default_outcome_reason);
-    db::query!(
-        "UPDATE proposal_items
-         SET open_status = NULL, outcome_status = {next_status}, outcome_reason = {outcome_reason}, updated_at = now()
-         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_payload_version_id}"
-    )
-    .update()
-    .await?;
     let affected_item_count: i64 = db::query!(
         "SELECT COUNT(*) FROM proposal_items
          WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
-           AND payload_version_id = {active_payload_version_id} AND outcome_status = {next_status}"
+           AND payload_version_id = {active_payload_version_id} AND outcome_status IS NULL"
     )
     .scalar()
     .await?
     .unwrap_or(0);
+    db::query!(
+        "UPDATE proposal_items
+         SET open_status = NULL, outcome_status = {next_status}, outcome_reason = {outcome_reason}, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_payload_version_id}
+           AND outcome_status IS NULL"
+    )
+    .update()
+    .await?;
     insert_event(
         workspace_id,
         proposal_id,

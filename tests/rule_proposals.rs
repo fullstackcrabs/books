@@ -10,8 +10,8 @@ use app::ingestion::{
 };
 use app::models::WorkspaceRole;
 use app::proposals::{
-    NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalService, ReviseProposalInput,
-    SubmitProposalInput,
+    ApprovalRequestInput, NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalService,
+    ReviseProposalInput, SubmitProposalInput,
 };
 use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalGenerationOutcome, RuleProposalService};
 use app::rules::RuleOrigin;
@@ -21,6 +21,8 @@ use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 use serde_json::{Value, json};
+
+type ProposalItemOutcomeTuple = (String, Option<String>, Option<String>, Option<String>);
 
 async fn setup_workspace(slug: &str) -> laravel::Result<(Uuid, i64)> {
     let user_id: i64 = db::query!(
@@ -737,6 +739,296 @@ async fn disabling_one_rule_cancels_only_sole_generated_items_in_mixed_proposal(
     assert_eq!(regenerated.generated_proposals.len(), 1);
     assert_eq!(regenerated.overlap_conflicts.len(), 1);
     assert_eq!(regenerated.overlap_conflicts[0].action_family, "add_tag");
+    Ok(())
+}
+
+#[laravel::test]
+async fn submitting_mixed_draft_does_not_reopen_source_rule_cancelled_items(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rulegen-mixed-draft-submit").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "mixed-draft-submit-item").await?;
+    let (category_rule_id, _category_version) =
+        create_enabled_rule(ws_id, user_id, "mixed-draft-submit-category", category_ast(account_id)).await?;
+    create_enabled_rule(ws_id, user_id, "mixed-draft-submit-tag", tag_ast("survives-submit")).await?;
+    let generated = generate(ws_id, user_id, vec![item_id], false, "gen-mixed-draft-submit").await?;
+    let generated_proposal = generated.generated_proposals[0].clone();
+    assert_eq!(generated_proposal.status, "draft");
+    assert_eq!(generated_proposal.proposal_item_ids.len(), 2);
+
+    transition_rule(
+        ws_id,
+        user_id,
+        category_rule_id,
+        BusinessRuleStatus::Disabled,
+        "mixed-draft-submit-disable-category",
+    )
+    .await?;
+    let payload_sha256 = generated_proposal.payload_sha256.clone();
+    let base_state_sha256 = generated_proposal.base_state_sha256.clone();
+    let proposal_id = generated_proposal.proposal_id;
+    let submitted = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::submit(
+            SubmitProposalInput {
+                workspace_id: ws_id,
+                proposal_id,
+                expected_payload_sha256: payload_sha256,
+                expected_base_state_sha256: base_state_sha256,
+                idempotency_key: "mixed-draft-submit-submit".into(),
+            },
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+    assert_eq!(submitted.status, "pending_review");
+
+    let rows: Vec<ProposalItemOutcomeTuple> = db::query!(
+        "SELECT action_family, open_status, outcome_status, outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} ORDER BY action_family"
+    )
+    .select()
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok((
+            row.try_get("action_family")?,
+            row.try_get("open_status")?,
+            row.try_get("outcome_status")?,
+            row.try_get("outcome_reason")?,
+        ))
+    })
+    .collect::<laravel::Result<Vec<_>>>()?;
+    assert!(
+        rows.iter().any(|(family, open, outcome, reason)| {
+            family == "assign_category"
+                && open.is_none()
+                && outcome.as_deref() == Some("cancelled")
+                && reason.as_deref() == Some("source_rule_disabled")
+        }),
+        "submission must not reopen or rewrite the source-rule-cancelled category row: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(family, open, outcome, _reason)| {
+            family == "add_tag" && open.as_deref() == Some("pending_review") && outcome.is_none()
+        }),
+        "submission must still open the unresolved mixed tag row: {rows:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn cancelling_mixed_proposal_preserves_source_rule_cancellation_outcome(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rulegen-mixed-cancel-preserve").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "mixed-cancel-preserve-item").await?;
+    let (category_rule_id, _category_version) = create_enabled_rule(
+        ws_id,
+        user_id,
+        "mixed-cancel-preserve-category",
+        category_ast(account_id),
+    )
+    .await?;
+    create_enabled_rule(
+        ws_id,
+        user_id,
+        "mixed-cancel-preserve-tag",
+        tag_ast("cancel-with-proposal"),
+    )
+    .await?;
+    let generated = generate(ws_id, user_id, vec![item_id], true, "gen-mixed-cancel-preserve").await?;
+    let proposal_id = generated.generated_proposals[0].proposal_id;
+    assert_eq!(generated.generated_proposals[0].status, "pending_review");
+
+    transition_rule(
+        ws_id,
+        user_id,
+        category_rule_id,
+        BusinessRuleStatus::Disabled,
+        "mixed-cancel-preserve-disable-category",
+    )
+    .await?;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::cancel_before_approval(
+            ws_id,
+            proposal_id,
+            actor(user_id),
+            Some("manual cancellation after source-rule disablement".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let rows: Vec<ProposalItemOutcomeTuple> = db::query!(
+        "SELECT action_family, open_status, outcome_status, outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} ORDER BY action_family"
+    )
+    .select()
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok((
+            row.try_get("action_family")?,
+            row.try_get("open_status")?,
+            row.try_get("outcome_status")?,
+            row.try_get("outcome_reason")?,
+        ))
+    })
+    .collect::<laravel::Result<Vec<_>>>()?;
+    assert!(
+        rows.iter().any(|(family, open, outcome, reason)| {
+            family == "assign_category"
+                && open.is_none()
+                && outcome.as_deref() == Some("cancelled")
+                && reason.as_deref() == Some("source_rule_disabled")
+        }),
+        "whole-proposal cancellation must preserve pre-existing source-rule cancellation provenance: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(family, open, outcome, reason)| {
+            family == "add_tag"
+                && open.is_none()
+                && outcome.as_deref() == Some("cancelled")
+                && reason.as_deref() == Some("proposal_cancelled")
+        }),
+        "whole-proposal cancellation must still close unresolved rows exactly: {rows:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn approval_never_reopens_or_rewrites_source_rule_cancelled_items(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rulegen-mixed-approval-preserve").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "mixed-approval-preserve-item").await?;
+    let (category_rule_id, _category_version) = create_enabled_rule(
+        ws_id,
+        user_id,
+        "mixed-approval-preserve-category",
+        category_ast(account_id),
+    )
+    .await?;
+    create_enabled_rule(
+        ws_id,
+        user_id,
+        "mixed-approval-preserve-tag",
+        tag_ast("approval-survivor"),
+    )
+    .await?;
+    let generated = generate(ws_id, user_id, vec![item_id], true, "gen-mixed-approval-preserve").await?;
+    let generated_proposal = generated.generated_proposals[0].clone();
+    let proposal_id = generated_proposal.proposal_id;
+    transition_rule(
+        ws_id,
+        user_id,
+        category_rule_id,
+        BusinessRuleStatus::Disabled,
+        "mixed-approval-preserve-disable-category",
+    )
+    .await?;
+
+    let category_item_id: Uuid = db::query!(
+        "SELECT id FROM proposal_items WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} AND action_family = 'assign_category'"
+    )
+    .scalar()
+    .await?
+    .expect("category proposal item");
+    let tag_item_id: Uuid = db::query!(
+        "SELECT id FROM proposal_items WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} AND action_family = 'add_tag'"
+    )
+    .scalar()
+    .await?
+    .expect("tag proposal item");
+    let nonce: Uuid = db::query!("SELECT nonce FROM proposals WHERE workspace_id = {ws_id} AND id = {proposal_id}")
+        .scalar()
+        .await?
+        .expect("pending proposal nonce");
+    let payload_version_id = generated_proposal.payload_version_id;
+    let payload_sha256 = generated_proposal.payload_sha256.clone();
+    let base_state_sha256 = generated_proposal.base_state_sha256.clone();
+    let terminal_payload_sha256 = payload_sha256.clone();
+    let terminal_base_state_sha256 = base_state_sha256.clone();
+    let terminal_selection = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(
+            ws_id,
+            ApprovalRequestInput {
+                workspace_id: ws_id,
+                proposal_id,
+                payload_version_id,
+                payload_sha256: terminal_payload_sha256,
+                base_state_sha256: terminal_base_state_sha256,
+                nonce,
+                selected_proposal_item_ids: vec![category_item_id],
+                idempotency_key: "mixed-approval-select-terminal".into(),
+            },
+            actor(user_id),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        terminal_selection.is_err(),
+        "approval must reject selection of an item already terminally cancelled by source-rule disablement"
+    );
+    let still_pending: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {proposal_id}")
+            .scalar()
+            .await?
+            .expect("proposal status after rejected terminal selection");
+    assert_eq!(still_pending, "pending_review");
+
+    let approval = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(
+            ws_id,
+            ApprovalRequestInput {
+                workspace_id: ws_id,
+                proposal_id,
+                payload_version_id,
+                payload_sha256,
+                base_state_sha256,
+                nonce,
+                selected_proposal_item_ids: vec![tag_item_id],
+                idempotency_key: "mixed-approval-select-open-tag".into(),
+            },
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+    assert_eq!(approval.applied_count + approval.skipped_already_applied_count, 1);
+
+    let rows: Vec<ProposalItemOutcomeTuple> = db::query!(
+        "SELECT action_family, open_status, outcome_status, outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} ORDER BY action_family"
+    )
+    .select()
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok((
+            row.try_get("action_family")?,
+            row.try_get("open_status")?,
+            row.try_get("outcome_status")?,
+            row.try_get("outcome_reason")?,
+        ))
+    })
+    .collect::<laravel::Result<Vec<_>>>()?;
+    assert!(
+        rows.iter().any(|(family, open, outcome, reason)| {
+            family == "assign_category"
+                && open.is_none()
+                && outcome.as_deref() == Some("cancelled")
+                && reason.as_deref() == Some("source_rule_disabled")
+        }),
+        "approval must preserve the closed source-rule cancellation row exactly: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(family, open, outcome, _reason)| {
+            family == "add_tag" && open.is_none() && outcome.as_deref() == Some("applied")
+        }),
+        "approval must still apply the selected unresolved tag row: {rows:?}"
+    );
     Ok(())
 }
 
