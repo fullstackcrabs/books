@@ -467,9 +467,12 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
         return map;
     }, [detail?.rule_provenance]);
     const ruleProvenanceByApplication = useMemo(() => {
-        const map = new Map<string, ProposalRuleProvenance>();
+        const map = new Map<string, ProposalRuleProvenance[]>();
         for (const link of detail?.rule_provenance ?? []) {
-            if (link.proposal_effect_application_id) map.set(link.proposal_effect_application_id, link);
+            if (!link.proposal_effect_application_id) continue;
+            const existing = map.get(link.proposal_effect_application_id) ?? [];
+            existing.push(link);
+            map.set(link.proposal_effect_application_id, existing);
         }
         return map;
     }, [detail?.rule_provenance]);
@@ -1167,15 +1170,68 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                     {new Date(application.created_at).toLocaleString()}
                                                                 </p>
                                                                 {(() => {
-                                                                    const ruleLink = ruleProvenanceByApplication.get(
-                                                                        application.id,
-                                                                    );
+                                                                    const ruleLinks =
+                                                                        ruleProvenanceByApplication.get(
+                                                                            application.id,
+                                                                        ) ?? [];
+                                                                    if (ruleLinks.length === 0) {
+                                                                        return (
+                                                                            <p className="mt-1 text-xs wrap-anywhere text-slate-600 dark:text-slate-400">
+                                                                                Manual or unlinked effect application —
+                                                                                no rule provenance.
+                                                                            </p>
+                                                                        );
+                                                                    }
                                                                     return (
-                                                                        <p className="mt-1 text-xs wrap-anywhere text-slate-600 dark:text-slate-400">
-                                                                            {ruleLink
-                                                                                ? `Rule chain: ${ruleLink.rule_name ?? ruleLink.rule_source ?? shortHash(ruleLink.rule_id, 8)} · v${ruleLink.rule_version_number} · evaluation ${shortHash(ruleLink.rule_evaluation_id, 8)} · rule application ${shortHash(ruleLink.rule_effect_application_id, 8)}`
-                                                                                : 'Manual or unlinked effect application — no rule provenance.'}
-                                                                        </p>
+                                                                        <ul className="mt-1 space-y-1">
+                                                                            {ruleLinks.map((ruleLink, index) => (
+                                                                                <li
+                                                                                    key={
+                                                                                        ruleLink.rule_effect_application_id ??
+                                                                                        ruleLink.rule_proposal_item_id
+                                                                                    }
+                                                                                    className="text-xs wrap-anywhere text-slate-600 dark:text-slate-400"
+                                                                                >
+                                                                                    Rule chain
+                                                                                    {ruleLinks.length > 1
+                                                                                        ? ` ${index + 1}`
+                                                                                        : ''}
+                                                                                    :{' '}
+                                                                                    {ruleLink.rule_name ??
+                                                                                        ruleLink.rule_source ??
+                                                                                        shortHash(
+                                                                                            ruleLink.rule_id,
+                                                                                            8,
+                                                                                        )}{' '}
+                                                                                    · v{ruleLink.rule_version_number}{' '}
+                                                                                    hash{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_canonical_sha256,
+                                                                                        10,
+                                                                                    )}{' '}
+                                                                                    · evaluation{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_evaluation_id,
+                                                                                        8,
+                                                                                    )}{' '}
+                                                                                    input{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.evaluation_input_sha256,
+                                                                                        10,
+                                                                                    )}{' '}
+                                                                                    · rule application{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_effect_application_id,
+                                                                                        8,
+                                                                                    )}{' '}
+                                                                                    hash{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.application_canonical_provenance_sha256,
+                                                                                        10,
+                                                                                    )}
+                                                                                </li>
+                                                                            ))}
+                                                                        </ul>
                                                                     );
                                                                 })()}
                                                             </li>

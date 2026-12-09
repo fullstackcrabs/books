@@ -106,6 +106,7 @@ struct RuleGenerationBatchSummaryRow {
 #[derive(Serialize, db::FromRow)]
 struct RuleProvenanceRow {
     proposal_item_id: Uuid,
+    payload_version_id: Uuid,
     rule_proposal_item_id: Uuid,
     rule_id: Uuid,
     rule_name: Option<String>,
@@ -341,6 +342,7 @@ pub async fn show(
         let rule_provenance: Vec<RuleProvenanceRow> = db::query!(
             "SELECT rpi.id AS rule_proposal_item_id,
                     rpi.proposal_item_id,
+                    rpi.payload_version_id,
                     br.id AS rule_id,
                     br.provenance_summary->>'name' AS rule_name,
                     br.provenance_summary->>'source' AS rule_source,
@@ -380,6 +382,7 @@ pub async fn show(
               AND rea.rule_proposal_item_id = rpi.id
              WHERE rpi.workspace_id = {ws_id}
                AND rpi.proposal_id = {proposal_id}
+               AND rpi.payload_version_id = {payload_version_id}
              ORDER BY rpi.proposal_item_id ASC, brv.version_number ASC, rpi.id ASC"
         )
         .select_as()

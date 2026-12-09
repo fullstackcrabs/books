@@ -700,6 +700,7 @@ export interface ProposalRuleGenerationBatchSummary {
 
 export interface ProposalRuleProvenance {
     proposal_item_id: string;
+    payload_version_id: string;
     rule_proposal_item_id: string;
     rule_id: string;
     rule_name: string | null;
