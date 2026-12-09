@@ -63,3 +63,16 @@ export function hasRenderedPngPageContract(value: JsonValue | null | undefined):
     const record = value as Record<string, JsonValue>;
     return hasFinalNormalizedPageContract(record) && record.semantic_input_mode === 'rendered_png';
 }
+
+export type ExtractionProvenancePanelState = 'manual' | 'loading' | 'unavailable' | 'present';
+
+export function extractionProvenancePanelState(
+    hasExtractionId: boolean,
+    hasProvenance: boolean,
+    provenanceLoading: boolean,
+): ExtractionProvenancePanelState {
+    if (!hasExtractionId) return 'manual';
+    if (provenanceLoading) return 'loading';
+    if (!hasProvenance) return 'unavailable';
+    return 'present';
+}

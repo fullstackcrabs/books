@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
     bboxOverlayStyle,
     extractionLineFlags,
+    extractionProvenancePanelState,
     hasFinalNormalizedPageContract,
     hasRenderedPngPageContract,
     normalizedBBoxEvidence,
@@ -158,12 +159,14 @@ export function ExtractionEvidencePanel({
     item,
     artifacts,
     provenance,
+    provenanceLoading,
     events,
 }: {
     slug: string;
     item: IngestionItem;
     artifacts: IngestionArtifactSummary[];
     provenance: ExtractionProvenanceDetail | null;
+    provenanceLoading: boolean;
     events: IngestionEvent[];
 }) {
     const pageArtifacts = useMemo(
@@ -183,18 +186,33 @@ export function ExtractionEvidencePanel({
         setImageFailed(false);
     }, [item.id, item.page, firstArtifactPage]);
 
-    if (!item.extraction_id || !provenance) {
+    const panelState = extractionProvenancePanelState(
+        Boolean(item.extraction_id),
+        provenance !== null,
+        provenanceLoading,
+    );
+    if (panelState !== 'present') {
+        const message =
+            panelState === 'manual'
+                ? 'Manual or unlinked row — no extraction provenance or page evidence is persisted.'
+                : panelState === 'loading'
+                  ? 'Loading extraction provenance and page evidence…'
+                  : 'Extraction-linked row — extraction provenance was not returned; evidence is unavailable rather than manual.';
         return (
             <section className="border-t border-slate-200 pt-4 dark:border-slate-800">
                 <h3 className="text-xs font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                     Extraction evidence
                 </h3>
-                <p className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
-                    Manual or unlinked row — no extraction provenance or page evidence is persisted.
+                <p
+                    role={panelState === 'loading' ? 'status' : undefined}
+                    className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300"
+                >
+                    {message}
                 </p>
             </section>
         );
     }
+    if (!provenance) return null;
 
     const bboxEvidence = normalizedBBoxEvidence(item.bbox);
     const flags = extractionLineFlags(item.raw_payload);
@@ -233,6 +251,8 @@ export function ExtractionEvidencePanel({
                     {provenanceFact('Model', provenance.envelope.model_version ?? evidence?.model)}
                     {provenanceFact('Prompt version', provenance.envelope.prompt_version ?? evidence?.prompt_version)}
                     {provenanceFact('Text normalization', provenance.envelope.normalization_version)}
+                    {provenanceFact('Extraction bridge', provenance.envelope.extraction_version)}
+                    {provenanceFact('Parser version', provenance.envelope.parser_version)}
                     {provenanceFact(
                         'Extraction page',
                         item.page === null ? null : `${artifactPageLabel(item.page)} · index ${item.page}`,
@@ -263,7 +283,7 @@ export function ExtractionEvidencePanel({
                                 bboxEvidence.status === 'valid' &&
                                 flags.length === 0 && (
                                     <span className="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200">
-                                        evidence clean
+                                        no row confidence/bbox/flag issues
                                     </span>
                                 )}
                         </div>

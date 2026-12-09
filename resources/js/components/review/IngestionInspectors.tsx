@@ -299,7 +299,8 @@ export function ItemInspector({
         };
     }, [slug, item]);
 
-    const current = detail?.item ?? item;
+    const detailForCurrent = detail?.item.id === item?.id ? detail : null;
+    const current = detailForCurrent?.item ?? item;
     const duplicate = current?.duplicate_metadata;
     const existingJournalMatch = asRecord(duplicate?.existing_journal_match ?? null);
     const rawPayload = current?.raw_payload ?? null;
@@ -374,9 +375,10 @@ export function ItemInspector({
                     <ExtractionEvidencePanel
                         slug={slug}
                         item={current}
-                        artifacts={detail?.artifacts ?? []}
-                        provenance={detail?.extraction_provenance ?? null}
-                        events={detail?.events ?? []}
+                        artifacts={detailForCurrent?.artifacts ?? []}
+                        provenance={detailForCurrent?.extraction_provenance ?? null}
+                        provenanceLoading={detailForCurrent === null && !error}
+                        events={detailForCurrent?.events ?? []}
                     />
 
                     <Section title="Duplicate and source metadata">

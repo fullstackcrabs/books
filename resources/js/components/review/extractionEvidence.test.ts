@@ -4,6 +4,7 @@ import {
     extractionLineFlags,
     hasFinalNormalizedPageContract,
     hasRenderedPngPageContract,
+    extractionProvenancePanelState,
     normalizedBBoxEvidence,
 } from './extractionEvidence';
 
@@ -21,6 +22,7 @@ describe('normalizedBBoxEvidence', () => {
     it('rejects out-of-range and inverted boxes', () => {
         expect(normalizedBBoxEvidence([-1, 40, 160, 960]).status).toBe('invalid');
         expect(normalizedBBoxEvidence([120, 40, 120, 960]).status).toBe('invalid');
+        expect(normalizedBBoxEvidence([1.5, 40, 160, 960]).status).toBe('invalid');
         expect(normalizedBBoxEvidence([120, 900, 160, 800]).status).toBe('invalid');
     });
 });
@@ -92,5 +94,14 @@ describe('hasRenderedPngPageContract', () => {
                 normalization_version: 1,
             }),
         ).toBe(false);
+    });
+});
+
+describe('extractionProvenancePanelState', () => {
+    it('never treats extraction-linked unloaded provenance as manual', () => {
+        expect(extractionProvenancePanelState(true, false, true)).toBe('loading');
+        expect(extractionProvenancePanelState(true, false, false)).toBe('unavailable');
+        expect(extractionProvenancePanelState(true, true, false)).toBe('present');
+        expect(extractionProvenancePanelState(false, false, false)).toBe('manual');
     });
 });
