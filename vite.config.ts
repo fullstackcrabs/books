@@ -20,7 +20,14 @@ export default defineConfig({
         printWidth: 120,
         tabWidth: 4,
         singleQuote: true,
-        ignorePatterns: ['**/*.md', 'resources/views/**', '.agents/**', 'benchmark/**'],
+        // Large machine-generated data artifacts keep their upstream serialization rather than being rewritten.
+        ignorePatterns: [
+            '**/*.md',
+            'resources/views/**',
+            '.agents/**',
+            'benchmark/**',
+            'tests/rules/conformance-v1.json',
+        ],
     },
     plugins: lazyPlugins(() => [
         laravel({
