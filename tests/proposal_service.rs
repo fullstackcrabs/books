@@ -181,6 +181,7 @@ fn canonical_proposal_json_and_hashes_are_sorted_exact_and_float_free() -> larav
     let selected_id = str::uuid();
     let nonce = str::uuid();
     let request = ApprovalRequestInput {
+        workspace_id: str::uuid(),
         proposal_id,
         payload_version_id: version_id,
         payload_sha256: payload_hash.clone(),

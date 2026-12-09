@@ -9,4 +9,7 @@ fn schedule(schedule: &mut Schedule) {
     schedule
         .call(crate::statement_reading::StatementReading::purge_expired)
         .hourly();
+    schedule
+        .call(crate::jobs::sweep_stale_apply_proposals_task)
+        .every_minute();
 }

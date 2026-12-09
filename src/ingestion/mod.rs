@@ -166,7 +166,7 @@ impl ReviewState {
         }
     }
 
-    fn parse(value: &str) -> laravel::Result<Self> {
+    pub(crate) fn parse(value: &str) -> laravel::Result<Self> {
         match value {
             "unreviewed" => Ok(Self::Unreviewed),
             "needs_review" => Ok(Self::NeedsReview),
@@ -178,7 +178,7 @@ impl ReviewState {
         }
     }
 
-    fn can_transition_to(self, next: Self) -> bool {
+    pub(crate) fn can_transition_to(self, next: Self) -> bool {
         match self {
             Self::Unreviewed => matches!(next, Self::NeedsReview | Self::Ready | Self::Rejected),
             Self::NeedsReview => matches!(next, Self::Ready | Self::Rejected),
@@ -219,7 +219,7 @@ impl CommitState {
         }
     }
 
-    fn parse(value: &str) -> laravel::Result<Self> {
+    pub(crate) fn parse(value: &str) -> laravel::Result<Self> {
         match value {
             "not_ready" => Ok(Self::NotReady),
             "ready_to_commit" => Ok(Self::ReadyToCommit),
@@ -547,6 +547,25 @@ pub struct NewArtifact {
     pub normalized_transform: Option<Value>,
     pub retention_state: RetentionState,
     pub expires_at: Option<laravel::time::Timestamp>,
+}
+
+// Multi-item mutations share this UUID ordering; row-index order is user-controlled
+// batch ordering and can invert lock acquisition relative to proposal application.
+pub(crate) async fn lock_items_in_canonical_order(
+    workspace_id: Uuid,
+    item_ids: impl IntoIterator<Item = Uuid>,
+) -> laravel::Result<()> {
+    let item_ids = item_ids.into_iter().collect::<std::collections::BTreeSet<_>>();
+    for item_id in item_ids {
+        db::query!(
+            "SELECT id FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    Ok(())
 }
 
 pub struct IngestionService;
@@ -1394,13 +1413,20 @@ impl IngestionService {
             commit_state: String,
         }
 
+        let item_ids: Vec<Uuid> = db::query!(
+            "SELECT id FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
+             ORDER BY id"
+        )
+        .select_as()
+        .await?;
+        lock_items_in_canonical_order(workspace_id, item_ids).await?;
         let rows: Vec<ItemHashRow> = db::query!(
             "SELECT id, transaction_date, amount, currency_code, direction, description_normalized, strong_reference,
                     review_state, commit_state
              FROM ingestion_items
              WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
-             ORDER BY row_index, id
-             FOR UPDATE"
+             ORDER BY id"
         )
         .select_as()
         .await?;
@@ -1700,7 +1726,7 @@ async fn propagate_envelope_terminal_to_items(
          WHERE workspace_id = {workspace_id}
            AND envelope_id = {envelope_id}
            AND ingestion_state IN ('normalized', 'quarantined')
-         ORDER BY row_index, id"
+         ORDER BY id"
     )
     .select_as()
     .await?;
