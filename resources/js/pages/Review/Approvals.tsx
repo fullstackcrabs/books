@@ -32,6 +32,8 @@ import type {
     ProposalItemSummary,
     ProposalListResponse,
     ProposalParty,
+    ProposalRuleGenerationBatchSummary,
+    ProposalRuleProvenance,
     SharedProps,
 } from '@/types/books';
 
@@ -246,6 +248,101 @@ function sourceLabel(item: ProposalDetailItem): string {
     return `${stateLabel(item.envelope_source_channel)} row ${item.row_index + 1}${filename}`;
 }
 
+function ProvenanceFact({ label, value }: { label: string; value: string }) {
+    return (
+        <div className="min-w-0">
+            <dt className="text-[10px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
+                {label}
+            </dt>
+            <dd className="mt-0.5 text-xs wrap-anywhere text-slate-800 dark:text-slate-200">{value}</dd>
+        </div>
+    );
+}
+
+function RuleProvenancePanel({
+    links,
+    batch,
+    outcome,
+}: {
+    links: ProposalRuleProvenance[];
+    batch: ProposalRuleGenerationBatchSummary | null;
+    outcome: string | null;
+}) {
+    if (links.length === 0) {
+        return (
+            <div className="mt-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-2 dark:border-slate-700 dark:bg-slate-950/50">
+                <p className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    <Fingerprint className="h-3.5 w-3.5" /> Manual or unlinked — no rule provenance
+                </p>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                    This exact effect was not linked to a persisted business-rule generation chain.
+                </p>
+            </div>
+        );
+    }
+
+    return (
+        <div className="mt-2 overflow-hidden rounded-lg border border-sky-200 bg-sky-50/70 dark:border-sky-900/70 dark:bg-sky-950/20">
+            <div className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+                <p className="flex items-center gap-1.5 text-xs font-bold text-sky-950 dark:text-sky-100">
+                    <Fingerprint className="h-3.5 w-3.5" /> Rule-generated provenance
+                </p>
+                <span className="rounded-md border border-sky-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-sky-800 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200">
+                    explicit approval required
+                </span>
+                {batch ? (
+                    <span className="text-[10px] wrap-anywhere text-sky-800 dark:text-sky-200">
+                        generation batch {shortHash(batch.id, 8)} · fingerprint{' '}
+                        {shortHash(batch.generation_fingerprint_sha256, 12)}
+                    </span>
+                ) : (
+                    <span className="text-[10px] text-sky-800 dark:text-sky-200">generation batch unavailable</span>
+                )}
+            </div>
+            <div className="divide-y divide-sky-200/80 dark:divide-sky-900/60">
+                {links.map((link) => {
+                    const ruleLabel = link.rule_name ?? link.rule_source ?? `Rule ${shortHash(link.rule_id, 8)}`;
+                    const applicationCopy = link.rule_effect_application_id
+                        ? `Rule application ${shortHash(link.rule_effect_application_id, 8)} · proposal application ${shortHash(link.proposal_effect_application_id, 8)} · ${link.application_created_at ? new Date(link.application_created_at).toLocaleString() : 'time unavailable'}`
+                        : outcome
+                          ? `No persisted rule-effect application row is disclosed for outcome ${outcome}.`
+                          : 'No rule-effect application yet; this row remains staged until explicit approval.';
+                    return (
+                        <div key={link.rule_proposal_item_id} className="px-2.5 py-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-semibold wrap-anywhere text-slate-950 dark:text-white">
+                                    {ruleLabel}
+                                </span>
+                                <span className="rounded-md border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                                    rule {stateLabel(link.rule_status)} · {stateLabel(link.rule_origin)}
+                                </span>
+                                <span className="rounded-md border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200">
+                                    evaluation {link.evaluation_outcome}
+                                </span>
+                            </div>
+                            <dl className="mt-2 grid min-w-0 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+                                <ProvenanceFact
+                                    label="Immutable rule version"
+                                    value={`v${link.rule_version_number} · ${shortHash(link.rule_canonical_sha256, 12)}`}
+                                />
+                                <ProvenanceFact
+                                    label="Production evaluation"
+                                    value={`${shortHash(link.rule_evaluation_id, 8)} · input ${shortHash(link.evaluation_input_sha256, 12)}`}
+                                />
+                                <ProvenanceFact
+                                    label="Rule proposal link"
+                                    value={`${shortHash(link.rule_proposal_item_id, 8)} · hash ${shortHash(link.canonical_provenance_sha256, 12)}`}
+                                />
+                                <ProvenanceFact label="Application chain" value={applicationCopy} />
+                            </dl>
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+}
+
 export default function ReviewApprovals({ can_approve: canApprove = false }: ReviewApprovalsProps) {
     const { workspace } = usePage<SharedProps>().props;
     const slug = workspace?.slug ?? '';
@@ -360,6 +457,25 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
     const actors = detail?.actors ?? [];
 
     const rows = detail?.items ?? [];
+    const ruleProvenanceByItem = useMemo(() => {
+        const map = new Map<string, ProposalRuleProvenance[]>();
+        for (const link of detail?.rule_provenance ?? []) {
+            const existing = map.get(link.proposal_item_id) ?? [];
+            existing.push(link);
+            map.set(link.proposal_item_id, existing);
+        }
+        return map;
+    }, [detail?.rule_provenance]);
+    const ruleProvenanceByApplication = useMemo(() => {
+        const map = new Map<string, ProposalRuleProvenance[]>();
+        for (const link of detail?.rule_provenance ?? []) {
+            if (!link.proposal_effect_application_id) continue;
+            const existing = map.get(link.proposal_effect_application_id) ?? [];
+            existing.push(link);
+            map.set(link.proposal_effect_application_id, existing);
+        }
+        return map;
+    }, [detail?.rule_provenance]);
     const eligibleRows = useMemo(() => {
         if (!proposal) return [];
         return rows.filter((item) => rowDisabledReason(item, proposal, canApprove, expiry.expired) === null);
@@ -780,7 +896,8 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                         </div>
                                     </div>
                                     <div className="sr-only" aria-live="polite">
-                                        {selectedIds.size} proposal rows selected. {unselectedPendingCount} rows will be
+                                        {selectedIds.size} proposal {selectedIds.size === 1 ? 'row' : 'rows'} selected.{' '}
+                                        {unselectedPendingCount} {unselectedPendingCount === 1 ? 'row' : 'rows'} will be
                                         not_selected if approval is submitted.
                                     </div>
 
@@ -914,6 +1031,16 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                                     </div>
                                                                                 </div>
 
+                                                                                <RuleProvenancePanel
+                                                                                    links={
+                                                                                        ruleProvenanceByItem.get(
+                                                                                            item.proposal_item_id,
+                                                                                        ) ?? []
+                                                                                    }
+                                                                                    batch={detail.rule_generation_batch}
+                                                                                    outcome={item.outcome_status}
+                                                                                />
+
                                                                                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
                                                                                     {item.outcome_status ? (
                                                                                         <OutcomeBadge
@@ -1042,6 +1169,71 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                     token {shortHash(application.apply_token, 8)} ·{' '}
                                                                     {new Date(application.created_at).toLocaleString()}
                                                                 </p>
+                                                                {(() => {
+                                                                    const ruleLinks =
+                                                                        ruleProvenanceByApplication.get(
+                                                                            application.id,
+                                                                        ) ?? [];
+                                                                    if (ruleLinks.length === 0) {
+                                                                        return (
+                                                                            <p className="mt-1 text-xs wrap-anywhere text-slate-600 dark:text-slate-400">
+                                                                                Manual or unlinked effect application —
+                                                                                no rule provenance.
+                                                                            </p>
+                                                                        );
+                                                                    }
+                                                                    return (
+                                                                        <ul className="mt-1 space-y-1">
+                                                                            {ruleLinks.map((ruleLink, index) => (
+                                                                                <li
+                                                                                    key={
+                                                                                        ruleLink.rule_effect_application_id ??
+                                                                                        ruleLink.rule_proposal_item_id
+                                                                                    }
+                                                                                    className="text-xs wrap-anywhere text-slate-600 dark:text-slate-400"
+                                                                                >
+                                                                                    Rule chain
+                                                                                    {ruleLinks.length > 1
+                                                                                        ? ` ${index + 1}`
+                                                                                        : ''}
+                                                                                    :{' '}
+                                                                                    {ruleLink.rule_name ??
+                                                                                        ruleLink.rule_source ??
+                                                                                        shortHash(
+                                                                                            ruleLink.rule_id,
+                                                                                            8,
+                                                                                        )}{' '}
+                                                                                    · v{ruleLink.rule_version_number}{' '}
+                                                                                    hash{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_canonical_sha256,
+                                                                                        10,
+                                                                                    )}{' '}
+                                                                                    · evaluation{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_evaluation_id,
+                                                                                        8,
+                                                                                    )}{' '}
+                                                                                    input{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.evaluation_input_sha256,
+                                                                                        10,
+                                                                                    )}{' '}
+                                                                                    · rule application{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.rule_effect_application_id,
+                                                                                        8,
+                                                                                    )}{' '}
+                                                                                    hash{' '}
+                                                                                    {shortHash(
+                                                                                        ruleLink.application_canonical_provenance_sha256,
+                                                                                        10,
+                                                                                    )}
+                                                                                </li>
+                                                                            ))}
+                                                                        </ul>
+                                                                    );
+                                                                })()}
                                                             </li>
                                                         ))}
                                                     </ul>

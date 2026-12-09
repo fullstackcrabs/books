@@ -689,12 +689,53 @@ export interface ProposalActor {
     email: string;
 }
 
+export interface ProposalRuleGenerationBatchSummary {
+    id: string;
+    generation_fingerprint_sha256: string;
+    actor_type: string;
+    actor_user_id: number | null;
+    correlation_id: string;
+    created_at: string;
+}
+
+export interface ProposalRuleProvenance {
+    proposal_item_id: string;
+    payload_version_id: string;
+    rule_proposal_item_id: string;
+    rule_id: string;
+    rule_name: string | null;
+    rule_source: string | null;
+    rule_status: string;
+    rule_origin: string;
+    rule_version_id: string;
+    rule_version_number: number;
+    rule_canonical_sha256: string;
+    rule_evaluation_id: string;
+    evaluation_outcome: string;
+    evaluation_input_sha256: string | null;
+    evaluation_created_at: string;
+    canonical_provenance_sha256: string;
+    rule_proposal_actor_type: string;
+    rule_proposal_actor_user_id: number | null;
+    rule_proposal_correlation_id: string;
+    rule_proposal_created_at: string;
+    rule_effect_application_id: string | null;
+    proposal_effect_application_id: string | null;
+    application_canonical_provenance_sha256: string | null;
+    application_actor_type: string | null;
+    application_actor_user_id: number | null;
+    application_correlation_id: string | null;
+    application_created_at: string | null;
+}
+
 export interface ProposalDetailResponse {
     proposal: Proposal;
     payload_version: ProposalPayloadVersionSummary | null;
     items: ProposalDetailItem[];
     events: ProposalEvent[];
     applications: ProposalEffectApplication[];
+    rule_provenance: ProposalRuleProvenance[];
+    rule_generation_batch: ProposalRuleGenerationBatchSummary | null;
     accounts: ProposalAccount[];
     parties: ProposalParty[];
     actors: ProposalActor[];

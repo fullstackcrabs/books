@@ -1601,7 +1601,7 @@ async fn insert_rule_proposal_links(
     Ok(())
 }
 
-fn generation_create_key_fingerprint(key: &str) -> Option<&str> {
+pub(crate) fn generation_create_key_fingerprint(key: &str) -> Option<&str> {
     let rest = key.strip_prefix("rulegen:create:")?;
     let (fingerprint, item_id) = rest.split_once(':')?;
     if fingerprint.len() == 64
