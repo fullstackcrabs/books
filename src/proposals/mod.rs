@@ -588,7 +588,7 @@ impl ProposalService {
     pub async fn validate_base_state_fresh(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<()> {
         let proposal = lock_proposal(workspace_id, proposal_id).await?;
         let rows = active_effect_rows(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
-        let snapshot = snapshot_base_state_for_rows(workspace_id, &rows).await?;
+        let snapshot = snapshot_base_state_for_rows(workspace_id, &rows, true).await?;
         let live_hash = proposal_base_state_hash(&snapshot.canonical_json);
         if live_hash != proposal.base_state_sha256 {
             return Err(laravel::Error::msg(
@@ -664,7 +664,7 @@ impl ProposalService {
 
         lock_application_entities(workspace_id, &item_rows).await?;
         let effect_rows = active_effect_rows(workspace_id, input.proposal_id, input.payload_version_id).await?;
-        let snapshot = snapshot_base_state_for_rows(workspace_id, &effect_rows).await?;
+        let snapshot = snapshot_base_state_for_rows(workspace_id, &effect_rows, true).await?;
         let live_hash = proposal_base_state_hash(&snapshot.canonical_json);
         if live_hash != proposal.base_state_sha256 {
             return Err(laravel::Error::msg(
@@ -1156,7 +1156,7 @@ pub async fn snapshot_base_state_for_effects(
     effects: &[ProposalEffectInput],
 ) -> laravel::Result<BaseStateSnapshot> {
     let rows = effects.iter().map(EffectRow::from_input).collect::<Vec<_>>();
-    snapshot_base_state_for_rows(workspace_id, &rows).await
+    snapshot_base_state_for_rows(workspace_id, &rows, false).await
 }
 
 pub struct BaseStateSnapshot {
@@ -1182,7 +1182,11 @@ impl EffectRow {
     }
 }
 
-async fn snapshot_base_state_for_rows(workspace_id: Uuid, rows: &[EffectRow]) -> laravel::Result<BaseStateSnapshot> {
+async fn snapshot_base_state_for_rows(
+    workspace_id: Uuid,
+    rows: &[EffectRow],
+    allow_missing_targets: bool,
+) -> laravel::Result<BaseStateSnapshot> {
     let mut item_ids = BTreeSet::new();
     let mut account_ids = BTreeSet::new();
     let mut party_ids = BTreeSet::new();
@@ -1202,11 +1206,11 @@ async fn snapshot_base_state_for_rows(workspace_id: Uuid, rows: &[EffectRow]) ->
     }
     let mut accounts = Vec::new();
     for account_id in account_ids {
-        accounts.push(snapshot_account(workspace_id, account_id).await?);
+        accounts.push(snapshot_account_for_base_state(workspace_id, account_id, allow_missing_targets).await?);
     }
     let mut parties = Vec::new();
     for party_id in party_ids {
-        parties.push(snapshot_party(workspace_id, party_id).await?);
+        parties.push(snapshot_party_for_base_state(workspace_id, party_id, allow_missing_targets).await?);
     }
 
     canonical_json(&json!({
@@ -1322,45 +1326,71 @@ async fn snapshot_item(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<Val
     }))
 }
 
-async fn snapshot_account(workspace_id: Uuid, account_id: Uuid) -> laravel::Result<Value> {
+async fn snapshot_account_optional(workspace_id: Uuid, account_id: Uuid) -> laravel::Result<Option<Value>> {
     let account: Option<Account> =
         db::query!("SELECT * FROM accounts WHERE workspace_id = {workspace_id} AND id = {account_id}")
             .select_one_as()
             .await?;
-    let Some(account) = account else {
-        return Err(laravel::Error::msg(format!(
-            "target account {account_id} not found for proposal base state"
-        )));
-    };
-    Ok(json!({
-        "account_id": account.id,
-        "account_number": account.account_number,
-        "account_type": account.account_type,
-        "currency_code": account.currency_code,
-        "is_active": account.is_active,
-        "name": account.name,
-        "normal_balance": account.normal_balance,
-        "updated_at": account.updated_at.to_string(),
+    Ok(account.map(|account| {
+        json!({
+            "account_id": account.id,
+            "account_number": account.account_number,
+            "account_type": account.account_type,
+            "currency_code": account.currency_code,
+            "is_active": account.is_active,
+            "name": account.name,
+            "normal_balance": account.normal_balance,
+            "updated_at": account.updated_at.to_string(),
+        })
     }))
 }
 
-async fn snapshot_party(workspace_id: Uuid, party_id: Uuid) -> laravel::Result<Value> {
+async fn snapshot_account_for_base_state(
+    workspace_id: Uuid,
+    account_id: Uuid,
+    allow_missing: bool,
+) -> laravel::Result<Value> {
+    if let Some(snapshot) = snapshot_account_optional(workspace_id, account_id).await? {
+        return Ok(snapshot);
+    }
+    if allow_missing {
+        return Ok(json!({"account_id": account_id, "missing": true}));
+    }
+    Err(laravel::Error::msg(format!(
+        "target account {account_id} not found for proposal base state"
+    )))
+}
+
+async fn snapshot_party_optional(workspace_id: Uuid, party_id: Uuid) -> laravel::Result<Option<Value>> {
     let party: Option<Party> =
         db::query!("SELECT * FROM parties WHERE workspace_id = {workspace_id} AND id = {party_id}")
             .select_one_as()
             .await?;
-    let Some(party) = party else {
-        return Err(laravel::Error::msg(format!(
-            "target party {party_id} not found for proposal base state"
-        )));
-    };
-    Ok(json!({
-        "is_active": party.is_active,
-        "name": party.name,
-        "party_id": party.id,
-        "party_type": party.party_type,
-        "updated_at": party.updated_at.to_string(),
+    Ok(party.map(|party| {
+        json!({
+            "is_active": party.is_active,
+            "name": party.name,
+            "party_id": party.id,
+            "party_type": party.party_type,
+            "updated_at": party.updated_at.to_string(),
+        })
     }))
+}
+
+async fn snapshot_party_for_base_state(
+    workspace_id: Uuid,
+    party_id: Uuid,
+    allow_missing: bool,
+) -> laravel::Result<Value> {
+    if let Some(snapshot) = snapshot_party_optional(workspace_id, party_id).await? {
+        return Ok(snapshot);
+    }
+    if allow_missing {
+        return Ok(json!({"missing": true, "party_id": party_id}));
+    }
+    Err(laravel::Error::msg(format!(
+        "target party {party_id} not found for proposal base state"
+    )))
 }
 
 fn validate_effect_shapes(effects: &[ProposalEffectInput]) -> laravel::Result<()> {
@@ -1717,14 +1747,8 @@ async fn lock_application_entities(workspace_id: Uuid, rows: &[ProposalItem]) ->
         db::query!("SELECT pg_advisory_xact_lock(hashtextextended({assignment_lock_key}, 0))")
             .statement()
             .await?;
-        db::query!(
-            "SELECT id FROM ingestion_items
-             WHERE workspace_id = {workspace_id} AND id = {item_id}
-             FOR UPDATE"
-        )
-        .statement()
-        .await?;
     }
+    crate::ingestion::lock_items_in_canonical_order(workspace_id, item_ids.iter().copied()).await?;
     for account_id in account_ids {
         db::query!(
             "SELECT id FROM accounts
@@ -1792,7 +1816,9 @@ async fn frozen_target_matches(
 ) -> laravel::Result<bool> {
     match family {
         "assign_category" => {
-            let live = snapshot_account(workspace_id, target_id).await?;
+            let Some(live) = snapshot_account_optional(workspace_id, target_id).await? else {
+                return Ok(false);
+            };
             Ok(json_array_contains_exact(
                 frozen
                     .get("target_entities")
@@ -1801,7 +1827,9 @@ async fn frozen_target_matches(
             ))
         }
         "assign_party" => {
-            let live = snapshot_party(workspace_id, target_id).await?;
+            let Some(live) = snapshot_party_optional(workspace_id, target_id).await? else {
+                return Ok(false);
+            };
             Ok(json_array_contains_exact(
                 frozen
                     .get("target_entities")

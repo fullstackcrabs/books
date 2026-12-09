@@ -1399,3 +1399,243 @@ async fn approval_input_enforces_selection_shape_and_async_maximum(_app: Applica
     );
     Ok(())
 }
+
+async fn custom_account_id(workspace_id: Uuid, key: &str) -> laravel::Result<Uuid> {
+    let id = str::uuid();
+    let account_number = format!("9{:05}", key.len() + 1000);
+    db::query!(
+        "INSERT INTO accounts (id, workspace_id, account_number, name, account_type, normal_balance, currency_code)
+         VALUES ({id}, {workspace_id}, {account_number}, {key}, 'expense', 'debit', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
+async fn financial_account_id(workspace_id: Uuid) -> laravel::Result<Uuid> {
+    let cash_id: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '10100'")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing cash account"))?;
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+         VALUES ({id}, {workspace_id}, {cash_id}, 'Operating Bank', 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
+#[laravel::test]
+async fn async_deleted_target_entities_are_explicit_stale_rows_not_internal_failure(
+    _app: Application,
+) -> laravel::Result<()> {
+    for family in ["account", "party"] {
+        let slug = format!("approval-missing-{family}");
+        let (ws_id, user_id) = setup_workspace(&slug).await?;
+        let item_ids = create_bulk_items(ws_id, user_id, &format!("missing-{family}"), 101).await?;
+        let account_id = custom_account_id(ws_id, &format!("missing account {family}")).await?;
+        let party_id = party_id(ws_id, &format!("missing party {family}")).await?;
+        let effects = item_ids
+            .iter()
+            .map(|item_id| {
+                if family == "account" {
+                    category_effect(*item_id, account_id)
+                } else {
+                    party_effect(*item_id, party_id)
+                }
+            })
+            .collect::<Vec<_>>();
+        let queue = queue::fake();
+        let (_created, submitted) = create_submitted(ws_id, user_id, &format!("missing-{family}"), effects).await?;
+        let rows = proposal_items(ws_id, submitted.proposal_id).await?;
+        let selected = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+        let input = approval_input(ws_id, &submitted, selected, &format!("missing-{family}-approve"));
+        let outcome = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            ProposalService::approve(ws_id, input, actor(user_id)).await
+        })
+        .await?;
+        assert_eq!(outcome.mode, "asynchronous");
+        queue.assert_pushed::<ApplyProposalJob>();
+        let apply_token = outcome.apply_token.expect("apply token");
+
+        if family == "account" {
+            db::query!("DELETE FROM accounts WHERE workspace_id = {ws_id} AND id = {account_id}")
+                .update()
+                .await?;
+        } else {
+            db::query!("DELETE FROM parties WHERE workspace_id = {ws_id} AND id = {party_id}")
+                .update()
+                .await?;
+        }
+
+        ApplyProposalJob {
+            workspace_id: ws_id,
+            proposal_id: submitted.proposal_id,
+            apply_token,
+            attempt: 1,
+            worker_id: str::uuid(),
+        }
+        .handle()
+        .await?;
+
+        #[derive(Debug, db::FromRow)]
+        struct OutcomeCount {
+            outcome_status: String,
+            outcome_reason: Option<String>,
+            count: i64,
+        }
+        let outcomes: Vec<OutcomeCount> = db::query!(
+            "SELECT outcome_status, outcome_reason, COUNT(*) AS count
+             FROM proposal_effect_applications
+             WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}
+             GROUP BY outcome_status, outcome_reason"
+        )
+        .select_as()
+        .await?;
+        let expected_reason = if family == "account" {
+            "target_account_state_changed"
+        } else {
+            "target_party_state_changed"
+        };
+        assert_eq!(outcomes.len(), 1, "{family} outcomes: {outcomes:?}");
+        assert_eq!(outcomes[0].outcome_status, "stale");
+        assert_eq!(outcomes[0].outcome_reason.as_deref(), Some(expected_reason));
+        assert_eq!(outcomes[0].count, 101);
+        let status: String =
+            db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}")
+                .scalar()
+                .await?
+                .expect("proposal status");
+        assert_eq!(status, "partially_applied");
+        let assignments: i64 =
+            db::query!("SELECT COUNT(*) FROM ingestion_item_staging_assignments WHERE workspace_id = {ws_id}")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+        assert_eq!(assignments, 0);
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn financial_account_correction_and_approval_share_canonical_item_lock_order(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("approval-lock-order").await?;
+    let item_ids = create_bulk_items(ws_id, user_id, "lock-order", 12).await?;
+    let first_item = item_ids[0];
+    let envelope_id: Uuid =
+        db::query!("SELECT envelope_id FROM ingestion_items WHERE workspace_id = {ws_id} AND id = {first_item}")
+            .scalar()
+            .await?
+            .expect("item envelope");
+    let mut canonical_ids = item_ids.clone();
+    canonical_ids.sort();
+    for (index, item_id) in canonical_ids.iter().enumerate() {
+        let temporary_row_index = (canonical_ids.len() + index + 1) as i32;
+        db::query!(
+            "UPDATE ingestion_items SET row_index = {temporary_row_index}
+             WHERE workspace_id = {ws_id} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+    }
+    for (index, item_id) in canonical_ids.iter().enumerate() {
+        let inverted_row_index = (canonical_ids.len() - index) as i32;
+        db::query!(
+            "UPDATE ingestion_items SET row_index = {inverted_row_index}
+             WHERE workspace_id = {ws_id} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+    }
+
+    let category_id = custom_account_id(ws_id, "lock-order category").await?;
+    let financial_account_id = financial_account_id(ws_id).await?;
+    let effects = item_ids
+        .iter()
+        .map(|item_id| category_effect(*item_id, category_id))
+        .collect::<Vec<_>>();
+    let (_created, submitted) = create_submitted(ws_id, user_id, "lock-order", effects).await?;
+    let rows = proposal_items(ws_id, submitted.proposal_id).await?;
+    let selected = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    let input = approval_input(ws_id, &submitted, selected, "lock-order-approve");
+
+    let approval_future = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(ws_id, input, actor(user_id)).await
+    });
+    let correction_future = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(ws_id, envelope_id, financial_account_id, actor(user_id)).await
+    });
+    let (approval_result, correction_result) = tokio::join!(approval_future, correction_future);
+
+    if let Err(error) = &approval_result {
+        let message = error.to_string();
+        assert!(!message.contains("deadlock detected"), "approval deadlocked: {message}");
+        assert!(
+            message.contains("proposal_stale_base_state") || message.contains("proposal_stale_hash"),
+            "approval may lose the race only through explicit stale-state fencing: {message}"
+        );
+    }
+    if let Err(error) = &correction_result {
+        let message = error.to_string();
+        assert!(
+            !message.contains("deadlock detected"),
+            "financial-account correction deadlocked: {message}"
+        );
+        panic!("financial-account correction should complete or wait behind canonical locks: {message}");
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn sync_deleted_targets_recompute_as_stale_base_state_not_internal_error(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("approval-sync-missing-targets").await?;
+    let item_ids = create_bulk_items(ws_id, user_id, "sync-missing", 2).await?;
+    let account_id = custom_account_id(ws_id, "sync missing category").await?;
+    let party_id = party_id(ws_id, "sync missing party").await?;
+    let effects = vec![
+        category_effect(item_ids[0], account_id),
+        party_effect(item_ids[1], party_id),
+    ];
+    let (_created, submitted) = create_submitted(ws_id, user_id, "sync-missing", effects).await?;
+    db::query!("DELETE FROM accounts WHERE workspace_id = {ws_id} AND id = {account_id}")
+        .update()
+        .await?;
+    db::query!("DELETE FROM parties WHERE workspace_id = {ws_id} AND id = {party_id}")
+        .update()
+        .await?;
+
+    let rows = proposal_items(ws_id, submitted.proposal_id).await?;
+    let input = approval_input(
+        ws_id,
+        &submitted,
+        rows.iter().map(|row| row.id).collect(),
+        "sync-missing-approve",
+    );
+    let result = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(ws_id, input, actor(user_id)).await
+    })
+    .await;
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.contains("proposal_stale_base_state"),
+        "unexpected error: {message}"
+    );
+    assert!(
+        !message.contains("not found for proposal base state"),
+        "unexpected error: {message}"
+    );
+    let applications: i64 =
+        db::query!("SELECT COUNT(*) FROM proposal_effect_applications WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(applications, 0);
+    Ok(())
+}
