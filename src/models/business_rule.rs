@@ -16,6 +16,8 @@ pub struct BusinessRule {
     pub approved_version_id: Option<Uuid>,
     pub approved_by: Option<i64>,
     pub approved_at: Option<Timestamp>,
+    pub revision_version_id: Option<Uuid>,
+    pub revision_status: Option<String>,
     pub lifecycle_version: i32,
     pub creation_actor_type: String,
     pub creation_actor_user_id: Option<i64>,

@@ -159,7 +159,6 @@ impl BusinessRuleService {
         validate_idempotency_key(&input.idempotency_key)?;
         validate_agent_provenance(input.agent_provenance.as_ref())?;
         validate_provenance_summary(&input.provenance_summary)?;
-        validate_create_actor(&input, &actor, role)?;
         let parsed = parse_rule_ast(&input.ast, input.origin, input.priority)?;
         let canonical_request = canonical_create_request(&input, &parsed)?;
         let workspace_id = input.workspace_id;
@@ -167,6 +166,7 @@ impl BusinessRuleService {
         if let Some(existing) = find_operation(workspace_id, "create", &input.idempotency_key).await? {
             return replay_rule_or_conflict(existing, &canonical_request);
         }
+        validate_create_actor(&input, &actor, role)?;
 
         if let Some(owner_user_id) = input.owner_user_id {
             let workspace_id = input.workspace_id;
@@ -292,20 +292,32 @@ impl BusinessRuleService {
         )?;
 
         let status = BusinessRuleStatus::parse(&rule.status)?;
-        if !matches!(
+        if let Some(revision_status) = rule.revision_status.as_deref() {
+            let revision_status = BusinessRuleStatus::parse(revision_status)?;
+            if !matches!(
+                revision_status,
+                BusinessRuleStatus::Draft | BusinessRuleStatus::Rejected
+            ) {
+                return Err(laravel::Error::msg(format!(
+                    "business_rule_revision_in_flight: {} revision must be rejected, disabled, or enabled before another edit",
+                    revision_status.as_str()
+                )));
+            }
+        } else if !matches!(
             status,
-            BusinessRuleStatus::Draft | BusinessRuleStatus::Suggested | BusinessRuleStatus::Rejected
+            BusinessRuleStatus::Draft
+                | BusinessRuleStatus::Suggested
+                | BusinessRuleStatus::Rejected
+                | BusinessRuleStatus::Approved
+                | BusinessRuleStatus::Enabled
+                | BusinessRuleStatus::Disabled
         ) {
             return Err(laravel::Error::msg(format!(
                 "business_rule_not_editable: {} rules cannot be edited in place or forked directly",
                 rule.status
             )));
         }
-        let next_status = if matches!(status, BusinessRuleStatus::Suggested | BusinessRuleStatus::Rejected) {
-            BusinessRuleStatus::Draft
-        } else {
-            status
-        };
+
         let version_number: i32 = db::query!(
             "SELECT COALESCE(MAX(version_number), 0) + 1
              FROM business_rule_versions
@@ -328,8 +340,9 @@ impl BusinessRuleService {
             input.priority,
             json!({
                 "approval_capability": "can_post_journals",
-                "created_in_status": next_status.as_str(),
+                "created_in_status": "draft",
                 "human_approval_required": true,
+                "revision_of_status": status.as_str(),
             }),
             None,
             actor,
@@ -338,10 +351,23 @@ impl BusinessRuleService {
 
         let priority = input.priority;
         let provenance = input.provenance_summary.clone();
-        let next_status_raw = next_status.as_str();
+        let parallel_revision = rule.revision_version_id.is_some()
+            || matches!(
+                status,
+                BusinessRuleStatus::Approved | BusinessRuleStatus::Enabled | BusinessRuleStatus::Disabled
+            );
+        let revision_version_value = parallel_revision.then_some(version_id);
+        let revision_status_value = parallel_revision.then_some(BusinessRuleStatus::Draft.as_str());
+        let revision_status = BusinessRuleStatus::Draft.as_str();
+        let logical_status = if matches!(status, BusinessRuleStatus::Suggested | BusinessRuleStatus::Rejected) {
+            BusinessRuleStatus::Draft.as_str()
+        } else {
+            status.as_str()
+        };
         db::query!(
             "UPDATE business_rules
-             SET status = {next_status_raw}, priority = {priority}, provenance_summary = {provenance},
+             SET status = {logical_status}, revision_version_id = {revision_version_value}, revision_status = {revision_status_value},
+                 priority = {priority}, provenance_summary = {provenance},
                  lifecycle_version = lifecycle_version + 1, updated_at = now()
              WHERE workspace_id = {workspace_id} AND id = {input.rule_id}"
         )
@@ -354,17 +380,21 @@ impl BusinessRuleService {
             actor,
             "business_rule.version_created",
             Some(status.as_str()),
-            Some(next_status_raw),
+            Some(revision_status),
             None,
-            json!({"version_number": version_number, "canonical_sha256": canonical_hash}),
+            json!({
+                "version_number": version_number,
+                "canonical_sha256": canonical_hash,
+                "revision_version_id": version_id,
+                "base_status": status.as_str(),
+            }),
         )
         .await?;
-
         let outcome = BusinessRuleOutcome {
             rule_id: input.rule_id,
             version_id,
             version_number,
-            status: next_status_raw.to_owned(),
+            status: revision_status.to_owned(),
             canonical_sha256: canonical_hash,
             idempotent_replay: false,
         };
@@ -387,11 +417,6 @@ impl BusinessRuleService {
         role: WorkspaceRole,
     ) -> laravel::Result<BusinessRuleOutcome> {
         validate_idempotency_key(&input.idempotency_key)?;
-        if actor.actor_type != ActorType::User || actor.user_id.is_none() {
-            return Err(laravel::Error::msg(
-                "business_rule_transition_forbidden: lifecycle transitions require an explicit user actor",
-            ));
-        }
         validate_transition_reason(input.reason.as_deref())?;
         let canonical_request = canonical_transition_request(&input)?;
         let workspace_id = input.workspace_id;
@@ -399,9 +424,19 @@ impl BusinessRuleService {
         if let Some(existing) = find_operation(workspace_id, "transition", &input.idempotency_key).await? {
             return replay_rule_or_conflict(existing, &canonical_request);
         }
+        if actor.actor_type != ActorType::User || actor.user_id.is_none() {
+            return Err(laravel::Error::msg(
+                "business_rule_transition_forbidden: lifecycle transitions require an explicit user actor",
+            ));
+        }
 
         let rule = lock_rule(workspace_id, input.rule_id).await?;
-        let current = BusinessRuleStatus::parse(&rule.status)?;
+        let revision_version_id = rule.revision_version_id;
+        let current = if let Some(revision_status) = rule.revision_status.as_deref() {
+            BusinessRuleStatus::parse(revision_status)?
+        } else {
+            BusinessRuleStatus::parse(&rule.status)?
+        };
         let target = input.target_status;
         if !current.can_transition_to(target) {
             return Err(laravel::Error::msg(format!(
@@ -427,33 +462,103 @@ impl BusinessRuleService {
         }
 
         let latest = latest_version(workspace_id, input.rule_id).await?;
+        let transition_version = if let Some(version_id) = revision_version_id {
+            version_by_id(workspace_id, input.rule_id, version_id).await?
+        } else {
+            latest.clone()
+        };
         let mut approved_version_id = rule.approved_version_id;
         let mut approved_by = rule.approved_by;
-        let mut approved_at_sql = false;
+        let mut approved_now = false;
+        let mut approval_subject_version_id = None;
         if target == BusinessRuleStatus::Approved {
+            validate_rule_version_targets(workspace_id, transition_version.id).await?;
             let user_id = actor.user_id.expect("user actor checked");
-            approved_version_id = Some(latest.id);
-            approved_by = Some(user_id);
-            approved_at_sql = true;
-            insert_approval(workspace_id, input.rule_id, latest.id, user_id, actor.correlation_id).await?;
+            approval_subject_version_id = Some(transition_version.id);
+            if revision_version_id.is_none() {
+                approved_version_id = Some(transition_version.id);
+                approved_by = Some(user_id);
+                approved_now = true;
+            }
+            insert_approval(
+                workspace_id,
+                input.rule_id,
+                transition_version.id,
+                user_id,
+                actor.correlation_id,
+            )
+            .await?;
         }
         let enabled_version = if target == BusinessRuleStatus::Enabled {
-            Some(
+            let version_id = if revision_version_id.is_some() {
+                transition_version.id
+            } else {
                 approved_version_id
                     .or(rule.approved_version_id)
-                    .ok_or_else(|| laravel::Error::msg("business rule cannot enable without an approved version"))?,
-            )
+                    .ok_or_else(|| laravel::Error::msg("business rule cannot enable without an approved version"))?
+            };
+            validate_rule_version_targets(workspace_id, version_id).await?;
+            Some(version_id)
         } else {
             None
         };
+
         let target_raw = target.as_str();
         let reason = input.reason.clone();
-        let approval_version_for_update = approved_version_id;
-        if approved_at_sql {
+        if revision_version_id.is_some() {
+            if target == BusinessRuleStatus::Enabled {
+                let enabled_id = enabled_version.expect("enabled target computed");
+                db::query!(
+                    "UPDATE business_rules
+                     SET status = 'enabled', current_enabled_version_id = {enabled_id},
+                         approved_version_id = {enabled_id},
+                         approved_by = (
+                             SELECT approved_by FROM business_rule_version_approvals
+                             WHERE workspace_id = {workspace_id} AND rule_id = {input.rule_id}
+                               AND rule_version_id = {enabled_id}
+                         ),
+                         approved_at = (
+                             SELECT approved_at FROM business_rule_version_approvals
+                             WHERE workspace_id = {workspace_id} AND rule_id = {input.rule_id}
+                               AND rule_version_id = {enabled_id}
+                         ),
+                         revision_version_id = NULL, revision_status = NULL,
+                         lifecycle_version = lifecycle_version + 1, updated_at = now()
+                     WHERE workspace_id = {workspace_id} AND id = {input.rule_id}"
+                )
+                .update()
+                .await?;
+            } else {
+                let logical_status = if matches!(rule.status.as_str(), "approved" | "enabled" | "disabled") {
+                    rule.status.as_str()
+                } else {
+                    target_raw
+                };
+                if matches!(target, BusinessRuleStatus::Rejected | BusinessRuleStatus::Superseded) {
+                    db::query!(
+                        "UPDATE business_rules
+                         SET status = {logical_status}, revision_version_id = NULL, revision_status = NULL,
+                             lifecycle_version = lifecycle_version + 1, updated_at = now()
+                         WHERE workspace_id = {workspace_id} AND id = {input.rule_id}"
+                    )
+                    .update()
+                    .await?;
+                } else {
+                    db::query!(
+                        "UPDATE business_rules
+                         SET status = {logical_status}, revision_status = {target_raw},
+                             lifecycle_version = lifecycle_version + 1, updated_at = now()
+                         WHERE workspace_id = {workspace_id} AND id = {input.rule_id}"
+                    )
+                    .update()
+                    .await?;
+                }
+            }
+        } else if approved_now {
             db::query!(
                 "UPDATE business_rules
                  SET status = {target_raw}, current_enabled_version_id = {enabled_version},
-                     approved_version_id = {approval_version_for_update}, approved_by = {approved_by}, approved_at = now(),
+                     approved_version_id = {approved_version_id}, approved_by = {approved_by}, approved_at = now(),
                      lifecycle_version = lifecycle_version + 1, updated_at = now()
                  WHERE workspace_id = {workspace_id} AND id = {input.rule_id}"
             )
@@ -472,22 +577,48 @@ impl BusinessRuleService {
         insert_event(
             workspace_id,
             input.rule_id,
-            Some(latest.id),
+            Some(transition_version.id),
             actor,
             "business_rule.status_changed",
             Some(current.as_str()),
             Some(target_raw),
             reason.as_deref(),
-            json!({"approved_version_id": approved_version_id, "enabled_version_id": enabled_version}),
+            json!({
+                "approved_version_id": approval_subject_version_id.or(approved_version_id),
+                "enabled_version_id": enabled_version,
+                "revision_version_id": revision_version_id,
+                "previous_enabled_version_id": rule.current_enabled_version_id,
+            }),
         )
         .await?;
+        if target == BusinessRuleStatus::Enabled
+            && revision_version_id.is_some()
+            && let Some(previous_enabled_version_id) = rule.current_enabled_version_id
+            && previous_enabled_version_id != transition_version.id
+        {
+            insert_event(
+                workspace_id,
+                input.rule_id,
+                Some(previous_enabled_version_id),
+                actor,
+                "business_rule.version_superseded",
+                Some("enabled"),
+                Some("superseded"),
+                reason.as_deref(),
+                json!({
+                    "superseded_by_version_id": transition_version.id,
+                    "revision_version_id": revision_version_id,
+                }),
+            )
+            .await?;
+        }
 
         let outcome = BusinessRuleOutcome {
             rule_id: input.rule_id,
-            version_id: enabled_version.or(approved_version_id).unwrap_or(latest.id),
-            version_number: latest.version_number,
+            version_id: enabled_version.unwrap_or(transition_version.id),
+            version_number: transition_version.version_number,
             status: target_raw.to_owned(),
-            canonical_sha256: latest.canonical_sha256,
+            canonical_sha256: transition_version.canonical_sha256,
             idempotent_replay: false,
         };
         insert_operation(
@@ -853,7 +984,7 @@ async fn build_simulation_materialization(
     ingestion_item_ids: &[Uuid],
     expires_in_seconds: i64,
 ) -> laravel::Result<SimulationMaterialization> {
-    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id}")
+    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
         .select_one_as()
         .await?;
     let workspace = workspace.ok_or_else(|| laravel::Error::msg("workspace not found"))?;
@@ -886,6 +1017,36 @@ async fn build_simulation_materialization(
         versions.push(version);
     }
 
+    // Static simulation lock protocol: workspace, envelope UUIDs, item UUIDs,
+    // financial-account UUIDs, account UUIDs, then party UUIDs. This nests the
+    // envelope-before-items correction path and the proposal items-before-targets
+    // path without reversing either one.
+    let mut envelope_ids = BTreeSet::new();
+    for item_id in &item_ids {
+        let envelope_id: Option<Uuid> = db::query!(
+            "SELECT envelope_id FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}"
+        )
+        .scalar()
+        .await?;
+        let Some(envelope_id) = envelope_id else {
+            return Err(laravel::Error::msg(format!(
+                "ingestion item {item_id} not found for simulation"
+            )));
+        };
+        envelope_ids.insert(envelope_id);
+    }
+    for envelope_id in envelope_ids {
+        db::query!(
+            "SELECT id FROM ingestion_envelopes
+             WHERE workspace_id = {workspace_id} AND id = {envelope_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    crate::ingestion::lock_items_in_canonical_order(workspace_id, item_ids.iter().copied()).await?;
+
     let mut input_rows = Vec::new();
     for item_id in &item_ids {
         let Some(row) = load_simulation_item_row(workspace_id, *item_id).await? else {
@@ -911,6 +1072,15 @@ async fn build_simulation_materialization(
         }
     }
 
+    for financial_account_id in financial_account_ids.iter().copied().collect::<Vec<_>>() {
+        db::query!(
+            "SELECT id FROM financial_accounts
+             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
     let mut financial_snapshots = Vec::new();
     for financial_account_id in financial_account_ids {
         let (snapshot, underlying_account_id) =
@@ -919,6 +1089,24 @@ async fn build_simulation_materialization(
             account_ids.insert(account_id);
         }
         financial_snapshots.push(snapshot);
+    }
+    for account_id in account_ids.iter().copied().collect::<Vec<_>>() {
+        db::query!(
+            "SELECT id FROM accounts
+             WHERE workspace_id = {workspace_id} AND id = {account_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+    for party_id in party_ids.iter().copied().collect::<Vec<_>>() {
+        db::query!(
+            "SELECT id FROM parties
+             WHERE workspace_id = {workspace_id} AND id = {party_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
     }
     let mut account_snapshots = Vec::new();
     for account_id in account_ids {
@@ -993,6 +1181,50 @@ fn simulation_input_row_json(row: &SimulationItemRow) -> Value {
             "transaction_date": row.transaction_date.to_string(),
         },
     })
+}
+
+async fn validate_rule_version_targets(workspace_id: Uuid, version_id: Uuid) -> laravel::Result<()> {
+    let version: Option<BusinessRuleVersion> =
+        db::query!("SELECT * FROM business_rule_versions WHERE workspace_id = {workspace_id} AND id = {version_id}")
+            .select_one_as()
+            .await?;
+    let version =
+        version.ok_or_else(|| laravel::Error::msg("business rule version not found for target validation"))?;
+    let mut account_ids = BTreeSet::new();
+    let mut party_ids = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    collect_action_references(&version, &mut account_ids, &mut party_ids, &mut tags)?;
+    for account_id in account_ids {
+        let valid: bool = db::query!(
+            "SELECT is_active FROM accounts
+             WHERE workspace_id = {workspace_id} AND id = {account_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if !valid {
+            return Err(laravel::Error::msg(format!(
+                "business_rule_target_invalid: assign_category target account {account_id} must exist and be active/postable in the workspace"
+            )));
+        }
+    }
+    for party_id in party_ids {
+        let valid: bool = db::query!(
+            "SELECT is_active FROM parties
+             WHERE workspace_id = {workspace_id} AND id = {party_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if !valid {
+            return Err(laravel::Error::msg(format!(
+                "business_rule_target_invalid: assign_party target party {party_id} must exist and be active in the workspace"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn collect_action_references(
@@ -1349,6 +1581,16 @@ async fn lock_rule(workspace_id: Uuid, rule_id: Uuid) -> laravel::Result<Busines
     .select_one_as()
     .await?
     .ok_or_else(|| laravel::Error::msg("business rule not found"))
+}
+
+async fn version_by_id(workspace_id: Uuid, rule_id: Uuid, version_id: Uuid) -> laravel::Result<BusinessRuleVersion> {
+    db::query!(
+        "SELECT * FROM business_rule_versions
+         WHERE workspace_id = {workspace_id} AND rule_id = {rule_id} AND id = {version_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("business rule version not found"))
 }
 
 async fn latest_version(workspace_id: Uuid, rule_id: Uuid) -> laravel::Result<BusinessRuleVersion> {

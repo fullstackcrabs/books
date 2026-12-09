@@ -20,6 +20,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             approved_version_id UUID,
             approved_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
             approved_at TIMESTAMPTZ,
+            revision_version_id UUID,
+            revision_status TEXT CHECK (revision_status IN ('draft', 'pending_approval', 'approved', 'disabled', 'rejected')),
             lifecycle_version INTEGER NOT NULL DEFAULT 1 CHECK (lifecycle_version >= 1),
             creation_actor_type TEXT NOT NULL CHECK (creation_actor_type IN ('user', 'system', 'agent', 'job')),
             creation_actor_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
@@ -30,7 +32,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             UNIQUE (workspace_id, id),
-            CHECK ((status = 'enabled') = (current_enabled_version_id IS NOT NULL))
+            CHECK ((status = 'enabled') = (current_enabled_version_id IS NOT NULL)),
+            CHECK ((revision_version_id IS NULL) = (revision_status IS NULL))
         )"
     )
     .statement()
@@ -80,6 +83,17 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
+    db::query!(
+        tx,
+        "ALTER TABLE business_rules
+         ADD CONSTRAINT business_rules_revision_version_fk
+         FOREIGN KEY (workspace_id, id, revision_version_id)
+         REFERENCES business_rule_versions (workspace_id, rule_id, id)
+         ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED"
+    )
+    .statement()
+    .await?;
+
     db::query!(
         tx,
         "ALTER TABLE business_rules
@@ -244,6 +258,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         tx,
         "CREATE FUNCTION enforce_business_rule_lifecycle()
          RETURNS trigger AS $$
+         DECLARE
+             approval_row business_rule_version_approvals%ROWTYPE;
          BEGIN
              IF TG_OP = 'DELETE' THEN
                  RAISE EXCEPTION 'business rules are never deleted';
@@ -257,10 +273,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  END IF;
                  IF NEW.current_enabled_version_id IS NOT NULL AND NEW.status <> 'enabled' THEN
                      RAISE EXCEPTION 'only enabled business rules may retain an enabled version pointer';
-                 END IF;
-                 IF NEW.status = 'enabled'
-                    AND NEW.current_enabled_version_id IS DISTINCT FROM NEW.approved_version_id THEN
-                     RAISE EXCEPTION 'enabled business rules must enable their approved version';
                  END IF;
                  IF NEW.status IN ('approved', 'enabled')
                     AND nullif(current_setting('app.current_user_id', true), '') IS NULL THEN
@@ -277,21 +289,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
                  RAISE EXCEPTION 'business rule creation identity is immutable';
              END IF;
-             IF OLD.approved_version_id IS NOT NULL
-                AND (NEW.approved_version_id IS DISTINCT FROM OLD.approved_version_id
-                     OR NEW.approved_by IS DISTINCT FROM OLD.approved_by
-                     OR NEW.approved_at IS DISTINCT FROM OLD.approved_at) THEN
-                 RAISE EXCEPTION 'business rule approval identity is immutable';
-             END IF;
              IF NEW.current_enabled_version_id IS NULL AND NEW.status = 'enabled' THEN
                  RAISE EXCEPTION 'enabled business rule requires an enabled version pointer';
              END IF;
              IF NEW.current_enabled_version_id IS NOT NULL AND NEW.status <> 'enabled' THEN
                  RAISE EXCEPTION 'only enabled business rules may retain an enabled version pointer';
-             END IF;
-             IF NEW.status = 'enabled'
-                AND NEW.current_enabled_version_id IS DISTINCT FROM NEW.approved_version_id THEN
-                 RAISE EXCEPTION 'enabled business rules must enable their approved version';
              END IF;
              IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
                  (OLD.status = 'learned' AND NEW.status IN ('suggested', 'rejected'))
@@ -318,18 +320,84 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF NEW.approved_by IS NULL OR NEW.approved_at IS NULL THEN
                      RAISE EXCEPTION 'approved business rules require approval actor metadata';
                  END IF;
-                 IF NOT EXISTS(
-                     SELECT 1 FROM business_rule_version_approvals
-                     WHERE workspace_id = NEW.workspace_id
-                       AND rule_id = NEW.id
-                       AND rule_version_id = NEW.approved_version_id
-                 ) THEN
+                 SELECT * INTO approval_row
+                 FROM business_rule_version_approvals
+                 WHERE workspace_id = NEW.workspace_id
+                   AND rule_id = NEW.id
+                   AND rule_version_id = NEW.approved_version_id;
+                 IF NOT FOUND THEN
                      RAISE EXCEPTION 'approved business rule versions require an immutable approval record';
                  END IF;
+                 IF NEW.approved_by IS DISTINCT FROM approval_row.approved_by
+                    OR NEW.approved_at IS DISTINCT FROM approval_row.approved_at THEN
+                     RAISE EXCEPTION 'business rule approval metadata must match the immutable approval record';
+                 END IF;
+             END IF;
+             IF NEW.approved_version_id IS DISTINCT FROM OLD.approved_version_id
+                AND NOT (
+                    (NEW.status = 'approved' AND NEW.revision_version_id IS NULL)
+                    OR (NEW.revision_status = 'approved' AND NEW.revision_version_id = NEW.approved_version_id)
+                    OR (NEW.status = 'enabled' AND NEW.current_enabled_version_id = NEW.approved_version_id)
+                ) THEN
+                 RAISE EXCEPTION 'business rule approved pointer moves only through approval or enablement fencing';
              END IF;
              IF OLD.status = 'rejected' AND NEW.status = 'draft'
                 AND nullif(current_setting('app.current_user_id', true), '') IS NULL THEN
                  RAISE EXCEPTION 'rejected business rules return to draft only through an explicit user actor';
+             END IF;
+             IF (NEW.revision_version_id IS NULL) <> (NEW.revision_status IS NULL) THEN
+                 RAISE EXCEPTION 'business rule revision version and status must be present together';
+             END IF;
+             IF (NEW.revision_version_id IS DISTINCT FROM OLD.revision_version_id
+                 OR NEW.revision_status IS DISTINCT FROM OLD.revision_status)
+                AND nullif(current_setting('app.current_user_id', true), '') IS NULL THEN
+                 RAISE EXCEPTION 'business rule revision lifecycle requires an explicit user actor';
+             END IF;
+             IF NEW.revision_version_id IS NOT NULL
+                AND NEW.revision_version_id IS DISTINCT FROM OLD.revision_version_id
+                AND NEW.revision_status <> 'draft' THEN
+                 RAISE EXCEPTION 'new business rule revisions must start as draft';
+             END IF;
+             IF NEW.revision_version_id IS NOT NULL
+                AND OLD.revision_version_id IS NOT NULL
+                AND NEW.revision_version_id IS DISTINCT FROM OLD.revision_version_id
+                AND OLD.revision_status NOT IN ('draft', 'rejected') THEN
+                 RAISE EXCEPTION 'business rule revisions in flight cannot be replaced before closure';
+             END IF;
+             IF NEW.revision_version_id IS NOT NULL
+                AND OLD.revision_version_id IS NOT NULL
+                AND NEW.revision_version_id = OLD.revision_version_id
+                AND NEW.revision_status IS DISTINCT FROM OLD.revision_status
+                AND NOT (
+                    (OLD.revision_status = 'draft' AND NEW.revision_status IN ('pending_approval', 'rejected'))
+                    OR (OLD.revision_status = 'pending_approval' AND NEW.revision_status IN ('approved', 'rejected'))
+                    OR (OLD.revision_status = 'approved' AND NEW.revision_status = 'disabled')
+                    OR (OLD.revision_status = 'rejected' AND NEW.revision_status = 'draft')
+                ) THEN
+                 RAISE EXCEPTION 'invalid business rule revision lifecycle transition';
+             END IF;
+             IF OLD.revision_version_id IS NOT NULL AND NEW.revision_version_id IS NULL THEN
+                 IF NOT (
+                     (NEW.status = 'enabled'
+                      AND NEW.current_enabled_version_id = OLD.revision_version_id
+                      AND OLD.revision_status IN ('approved', 'disabled'))
+                     OR (OLD.revision_status IN ('draft', 'pending_approval')
+                         AND (NEW.status = 'rejected' OR NEW.status = OLD.status))
+                     OR (OLD.revision_status = 'disabled'
+                         AND (NEW.status = 'superseded' OR NEW.status = OLD.status))
+                 ) THEN
+                     RAISE EXCEPTION 'business rule revisions can close only by enablement, rejection, or supersession';
+                 END IF;
+             END IF;
+             IF NEW.revision_status = 'approved' THEN
+                 IF NOT EXISTS(
+                     SELECT 1 FROM business_rule_version_approvals
+                     WHERE workspace_id = NEW.workspace_id
+                       AND rule_id = NEW.id
+                       AND rule_version_id = NEW.revision_version_id
+                 ) THEN
+                     RAISE EXCEPTION 'approved business rule revisions require an immutable approval record';
+                 END IF;
              END IF;
              RETURN NEW;
          END;

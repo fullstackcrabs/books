@@ -89,6 +89,29 @@ async fn custom_account_id(workspace_id: Uuid, number: &str, name: &str) -> lara
     Ok(id)
 }
 
+async fn financial_account_id(workspace_id: Uuid, key: &str) -> laravel::Result<Uuid> {
+    let account_id = custom_account_id(workspace_id, &format!("5{}", key.len()), "Simulation bank").await?;
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, institution_name, account_kind, currency_code)
+         VALUES ({id}, {workspace_id}, {account_id}, 'Simulation bank', 'Test Bank', 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
+async fn party_id(workspace_id: Uuid, name: &str, is_active: bool) -> laravel::Result<Uuid> {
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO parties (id, workspace_id, name, party_type, is_active)
+         VALUES ({id}, {workspace_id}, {name}, 'vendor', {is_active})"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
 async fn create_item(workspace_id: Uuid, user_id: i64, key: &str) -> laravel::Result<Uuid> {
     let source_key = format!("manual://{key}");
     let idempotency_key = format!("idem-{key}");
@@ -438,11 +461,57 @@ async fn lifecycle_versions_replay_edit_and_enablement_are_exact(_app: Applicati
         provenance_summary: json!({}),
         idempotency_key: "edit-enabled".into(),
     };
-    let edit_enabled = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+    let revised = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         BusinessRuleService::edit(edit_enabled, actor(user_id), WorkspaceRole::Owner).await
     })
-    .await;
-    assert!(edit_enabled.unwrap_err().to_string().contains("not_editable"));
+    .await?;
+    assert_eq!(revised.version_number, 3);
+    assert_eq!(revised.status, "draft");
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("rule row after enabled revision edit");
+    assert_eq!(rule.status, "enabled");
+    assert_eq!(rule.current_enabled_version_id, Some(enabled.version_id));
+    assert_eq!(rule.revision_version_id, Some(revised.version_id));
+    assert_eq!(rule.revision_status.as_deref(), Some("draft"));
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "submit-revision",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "approve-revision",
+    )
+    .await?;
+    let revision_enabled = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "enable-revision",
+    )
+    .await?;
+    assert_eq!(revision_enabled.version_id, revised.version_id);
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("rule row after revision activation");
+    assert_eq!(rule.status, "enabled");
+    assert_eq!(rule.current_enabled_version_id, Some(revised.version_id));
+    assert_eq!(rule.approved_version_id, Some(revised.version_id));
+    assert_eq!(rule.revision_version_id, None);
+    assert_eq!(rule.revision_status, None);
 
     transition_rule(
         ws_id,
@@ -1239,5 +1308,719 @@ async fn lifecycle_authorization_matrix_is_enforced(_app: Application) -> larave
         "authz-enable-owner",
     )
     .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn enabled_and_disabled_rules_can_be_revised_reapproved_and_activated(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rules-revision").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let created = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "revision-create", category_ast(account_id)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "revision-submit-v1",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "revision-approve-v1",
+    )
+    .await?;
+    let enabled_v1 = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "revision-enable-v1",
+    )
+    .await?;
+
+    let edit_enabled = EditBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        priority: 7,
+        ast: category_ast(account_id),
+        provenance_summary: json!({"revision": "enabled"}),
+        idempotency_key: "revision-edit-enabled".into(),
+    };
+    let revision_v2 = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::edit(edit_enabled, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    assert_eq!(revision_v2.version_number, 2);
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("enabled rule revision row");
+    assert_eq!(rule.status, "enabled");
+    assert_eq!(rule.current_enabled_version_id, Some(enabled_v1.version_id));
+    assert_eq!(rule.revision_version_id, Some(revision_v2.version_id));
+    assert_eq!(rule.revision_status.as_deref(), Some("draft"));
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "revision-submit-v2",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "revision-approve-v2",
+    )
+    .await?;
+    let enabled_v2 = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "revision-enable-v2",
+    )
+    .await?;
+    assert_eq!(enabled_v2.version_id, revision_v2.version_id);
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("activated revision row");
+    assert_eq!(rule.current_enabled_version_id, Some(revision_v2.version_id));
+    assert_eq!(rule.approved_version_id, Some(revision_v2.version_id));
+    assert_eq!(rule.revision_version_id, None);
+    let matching_activation_approval_metadata: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rules br
+         INNER JOIN business_rule_version_approvals ap
+           ON ap.workspace_id = br.workspace_id
+          AND ap.rule_id = br.id
+          AND ap.rule_version_id = br.approved_version_id
+          AND ap.approved_by = br.approved_by
+          AND ap.approved_at = br.approved_at
+         WHERE br.workspace_id = {ws_id} AND br.id = {created.rule_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(matching_activation_approval_metadata, 1);
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Disabled,
+        "revision-disable-v2",
+    )
+    .await?;
+    let edit_disabled = EditBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        priority: 8,
+        ast: category_ast(account_id),
+        provenance_summary: json!({"revision": "disabled"}),
+        idempotency_key: "revision-edit-disabled".into(),
+    };
+    let revision_v3 = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::edit(edit_disabled, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    assert_eq!(revision_v3.version_number, 3);
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("disabled rule revision row");
+    assert_eq!(rule.status, "disabled");
+    assert_eq!(rule.revision_version_id, Some(revision_v3.version_id));
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "revision-submit-v3",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "revision-approve-v3",
+    )
+    .await?;
+    let enabled_v3 = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "revision-enable-v3",
+    )
+    .await?;
+    assert_eq!(enabled_v3.version_id, revision_v3.version_id);
+
+    let version_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_versions WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let approval_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM business_rule_version_approvals WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(version_count, 3);
+    assert_eq!(approval_count, 3);
+    let canonical_versions: Vec<String> = db::query!(
+        "SELECT canonical_sha256 FROM business_rule_versions
+         WHERE workspace_id = {ws_id} AND rule_id = {created.rule_id}
+         ORDER BY version_number"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(canonical_versions.len(), 3);
+    Ok(())
+}
+
+#[laravel::test]
+async fn lifecycle_exact_replay_precedes_capability_and_actor_revalidation(_app: Application) -> laravel::Result<()> {
+    let (ws_id, owner_id) = setup_workspace("rules-replay-order").await?;
+    let viewer_id: i64 = db::query!(
+        "INSERT INTO users (name, email, password, created_at, updated_at)
+         VALUES ('Rules Viewer', 'rules-replay-viewer@example.com', 'password', now(), now())
+         RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .expect("viewer user id");
+    let member_id = str::uuid();
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({member_id}, {ws_id}, {viewer_id}, 'viewer')"
+    )
+    .insert()
+    .await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let input = create_input(ws_id, owner_id, "replay-create", category_ast(account_id));
+    let created = create_rule(ws_id, owner_id, input.clone()).await?;
+
+    let viewer_create = with_workspace_context(ws_id, Some(viewer_id), WorkspaceRole::Viewer, async move |_ctx| {
+        BusinessRuleService::create(input, actor(viewer_id), WorkspaceRole::Viewer).await
+    })
+    .await?;
+    assert!(viewer_create.idempotent_replay);
+    assert_eq!(viewer_create.rule_id, created.rule_id);
+
+    let agent_create_input = create_input(ws_id, owner_id, "replay-create", category_ast(account_id));
+    let agent_create = with_workspace_context(ws_id, None, WorkspaceRole::Viewer, async move |_ctx| {
+        BusinessRuleService::create(agent_create_input, agent_actor(), WorkspaceRole::Viewer).await
+    })
+    .await?;
+    assert!(agent_create.idempotent_replay);
+
+    let edit = EditBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        priority: 2,
+        ast: category_ast(account_id),
+        provenance_summary: json!({"source": "replay-edit"}),
+        idempotency_key: "replay-edit".into(),
+    };
+    let edited = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, {
+        let edit = edit.clone();
+        async move |_ctx| BusinessRuleService::edit(edit, actor(owner_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    let viewer_edit = with_workspace_context(ws_id, Some(viewer_id), WorkspaceRole::Viewer, async move |_ctx| {
+        BusinessRuleService::edit(edit, actor(viewer_id), WorkspaceRole::Viewer).await
+    })
+    .await?;
+    assert!(viewer_edit.idempotent_replay);
+    assert_eq!(viewer_edit.version_id, edited.version_id);
+
+    let submit = TransitionBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        target_status: BusinessRuleStatus::PendingApproval,
+        reason: None,
+        idempotency_key: "replay-submit".into(),
+    };
+    let submitted = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, {
+        let submit = submit.clone();
+        async move |_ctx| BusinessRuleService::transition(submit, actor(owner_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    let agent_transition = with_workspace_context(ws_id, None, WorkspaceRole::Viewer, async move |_ctx| {
+        BusinessRuleService::transition(submit, agent_actor(), WorkspaceRole::Viewer).await
+    })
+    .await?;
+    assert!(agent_transition.idempotent_replay);
+    assert_eq!(agent_transition.version_id, submitted.version_id);
+
+    let item_id = create_item(ws_id, owner_id, "replay-simulation-item").await?;
+    let simulate = NewRuleSimulationInput {
+        workspace_id: ws_id,
+        rule_version_ids: vec![created.version_id],
+        ingestion_item_ids: vec![item_id],
+        expires_in_seconds: 60,
+        idempotency_key: "replay-simulation".into(),
+    };
+    let simulated = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Owner, {
+        let simulate = simulate.clone();
+        async move |_ctx| BusinessRuleService::simulate(simulate, actor(owner_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    let viewer_simulation = with_workspace_context(ws_id, Some(viewer_id), WorkspaceRole::Viewer, async move |_ctx| {
+        BusinessRuleService::simulate(simulate, actor(viewer_id), WorkspaceRole::Viewer).await
+    })
+    .await?;
+    assert!(viewer_simulation.idempotent_replay);
+    assert_eq!(viewer_simulation.simulation_id, simulated.simulation_id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn approval_and_enablement_reject_missing_or_inactive_targets(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rules-target-validation").await?;
+
+    let missing_account = str::uuid();
+    let missing_account_rule = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "missing-account-rule", category_ast(missing_account)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        missing_account_rule.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "missing-account-submit",
+    )
+    .await?;
+    let missing_account_approval = transition_rule(
+        ws_id,
+        user_id,
+        missing_account_rule.rule_id,
+        BusinessRuleStatus::Approved,
+        "missing-account-approve",
+    )
+    .await;
+    assert!(
+        missing_account_approval
+            .unwrap_err()
+            .to_string()
+            .contains("target account")
+    );
+
+    // Explicit explanatory simulations may materialize invalid/missing targets; the
+    // lifecycle control plane alone certifies targets before approval/enablement.
+    let simulation_item = create_item(ws_id, user_id, "missing-target-simulation-item").await?;
+    let explanatory = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::simulate(
+            NewRuleSimulationInput {
+                workspace_id: ws_id,
+                rule_version_ids: vec![missing_account_rule.version_id],
+                ingestion_item_ids: vec![simulation_item],
+                expires_in_seconds: 60,
+                idempotency_key: "missing-target-simulation".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await?;
+    assert!(!explanatory.idempotent_replay);
+
+    let inactive_account = custom_account_id(ws_id, "6999", "Inactive target").await?;
+    db::query!("UPDATE accounts SET is_active = false WHERE workspace_id = {ws_id} AND id = {inactive_account}")
+        .update()
+        .await?;
+    let inactive_account_rule = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "inactive-account-rule", category_ast(inactive_account)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        inactive_account_rule.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "inactive-account-submit",
+    )
+    .await?;
+    let inactive_account_approval = transition_rule(
+        ws_id,
+        user_id,
+        inactive_account_rule.rule_id,
+        BusinessRuleStatus::Approved,
+        "inactive-account-approve",
+    )
+    .await;
+    assert!(
+        inactive_account_approval
+            .unwrap_err()
+            .to_string()
+            .contains("active/postable")
+    );
+
+    let missing_party = str::uuid();
+    let missing_party_rule = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "missing-party-rule", party_ast(missing_party)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        missing_party_rule.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "missing-party-submit",
+    )
+    .await?;
+    let missing_party_approval = transition_rule(
+        ws_id,
+        user_id,
+        missing_party_rule.rule_id,
+        BusinessRuleStatus::Approved,
+        "missing-party-approve",
+    )
+    .await;
+    assert!(missing_party_approval.unwrap_err().to_string().contains("target party"));
+
+    let inactive_party = party_id(ws_id, "Inactive target party", false).await?;
+    let inactive_party_rule = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "inactive-party-rule", party_ast(inactive_party)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        inactive_party_rule.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "inactive-party-submit",
+    )
+    .await?;
+    let inactive_party_approval = transition_rule(
+        ws_id,
+        user_id,
+        inactive_party_rule.rule_id,
+        BusinessRuleStatus::Approved,
+        "inactive-party-approve",
+    )
+    .await;
+    assert!(
+        inactive_party_approval
+            .unwrap_err()
+            .to_string()
+            .contains("must exist and be active")
+    );
+
+    let live_account = expense_account_id(ws_id).await?;
+    let live_rule = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "deactivated-before-enable", category_ast(live_account)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        live_rule.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "deactivated-submit",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        live_rule.rule_id,
+        BusinessRuleStatus::Approved,
+        "deactivated-approve",
+    )
+    .await?;
+    db::query!("UPDATE accounts SET is_active = false WHERE workspace_id = {ws_id} AND id = {live_account}")
+        .update()
+        .await?;
+    let enable_after_deactivation = transition_rule(
+        ws_id,
+        user_id,
+        live_rule.rule_id,
+        BusinessRuleStatus::Enabled,
+        "deactivated-enable",
+    )
+    .await;
+    assert!(
+        enable_after_deactivation
+            .unwrap_err()
+            .to_string()
+            .contains("active/postable")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn simulation_materialization_lock_order_smoke_tests_correction_path(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rules-simulation-lock-order").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "simulation-lock-item").await?;
+    let envelope_id: Uuid =
+        db::query!("SELECT envelope_id FROM ingestion_items WHERE workspace_id = {ws_id} AND id = {item_id}")
+            .scalar()
+            .await?
+            .expect("simulation item envelope");
+    let financial_account_id = financial_account_id(ws_id, "simulation-lock").await?;
+    let created = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "simulation-lock-rule", category_ast(account_id)),
+    )
+    .await?;
+    let simulate_input = NewRuleSimulationInput {
+        workspace_id: ws_id,
+        rule_version_ids: vec![created.version_id],
+        ingestion_item_ids: vec![item_id],
+        expires_in_seconds: 60,
+        idempotency_key: "simulation-lock-order".into(),
+    };
+
+    // The refresh-database harness serializes most contexts, so this is a smoke
+    // regression rather than deadlock-absence proof. The static protocol is the
+    // stronger evidence: workspace -> envelope UUIDs -> item UUIDs -> financial
+    // accounts -> accounts -> parties, which nests correction envelope->items and
+    // proposal items->targets without inversion.
+    let simulation_future = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::simulate(simulate_input, actor(user_id), WorkspaceRole::Owner).await
+    });
+    let correction_future = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(ws_id, envelope_id, financial_account_id, actor(user_id)).await
+    });
+    let (simulation, correction) = tokio::join!(simulation_future, correction_future);
+    if let Err(error) = &simulation {
+        assert!(
+            !error.to_string().contains("deadlock detected"),
+            "simulation deadlocked: {error}"
+        );
+    }
+    if let Err(error) = &correction {
+        assert!(
+            !error.to_string().contains("deadlock detected"),
+            "financial-account correction deadlocked: {error}"
+        );
+    }
+    simulation?;
+    correction?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn rejected_revision_closes_without_displacing_enabled_base(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rules-rejected-revision").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let created = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "rejected-revision-create", category_ast(account_id)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "rejected-revision-submit-v1",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "rejected-revision-approve-v1",
+    )
+    .await?;
+    let enabled = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "rejected-revision-enable-v1",
+    )
+    .await?;
+    let edit = EditBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        priority: 4,
+        ast: category_ast(account_id),
+        provenance_summary: json!({"source": "rejected-revision"}),
+        idempotency_key: "rejected-revision-edit".into(),
+    };
+    let revision = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::edit(edit, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "rejected-revision-submit-v2",
+    )
+    .await?;
+    let rejected = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Rejected,
+        "rejected-revision-reject-v2",
+    )
+    .await?;
+    assert_eq!(rejected.version_id, revision.version_id);
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("rule after rejected revision");
+    assert_eq!(rule.status, "enabled");
+    assert_eq!(rule.current_enabled_version_id, Some(enabled.version_id));
+    assert_eq!(rule.revision_version_id, None);
+    assert_eq!(rule.revision_status, None);
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Disabled,
+        "rejected-revision-disable-base",
+    )
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn superseded_disabled_revision_closes_without_displacing_enabled_base(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("rules-superseded-revision").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let created = create_rule(
+        ws_id,
+        user_id,
+        create_input(ws_id, user_id, "superseded-revision-create", category_ast(account_id)),
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "superseded-revision-submit-v1",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "superseded-revision-approve-v1",
+    )
+    .await?;
+    let enabled = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "superseded-revision-enable-v1",
+    )
+    .await?;
+    let edit = EditBusinessRuleInput {
+        workspace_id: ws_id,
+        rule_id: created.rule_id,
+        priority: 5,
+        ast: category_ast(account_id),
+        provenance_summary: json!({"source": "superseded-revision"}),
+        idempotency_key: "superseded-revision-edit".into(),
+    };
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::edit(edit, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "superseded-revision-submit-v2",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Approved,
+        "superseded-revision-approve-v2",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Disabled,
+        "superseded-revision-disable-v2",
+    )
+    .await?;
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Superseded,
+        "superseded-revision-supersede-v2",
+    )
+    .await?;
+    let rule: app::models::BusinessRule =
+        db::query!("SELECT * FROM business_rules WHERE workspace_id = {ws_id} AND id = {created.rule_id}")
+            .select_one_as()
+            .await?
+            .expect("rule after superseded revision");
+    assert_eq!(rule.status, "enabled");
+    assert_eq!(rule.current_enabled_version_id, Some(enabled.version_id));
+    assert_eq!(rule.revision_version_id, None);
+    assert_eq!(rule.revision_status, None);
+
+    transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Disabled,
+        "superseded-revision-disable-base",
+    )
+    .await?;
+    let reenabled = transition_rule(
+        ws_id,
+        user_id,
+        created.rule_id,
+        BusinessRuleStatus::Enabled,
+        "superseded-revision-reenable-base",
+    )
+    .await?;
+    assert_eq!(reenabled.version_id, enabled.version_id);
     Ok(())
 }
