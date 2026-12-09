@@ -32,7 +32,6 @@ const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_AGENT_TEXT_BYTES: usize = 256;
 const PAYLOAD_HASH_DOMAIN: &str = "books.proposal.payload.v1\0";
 const BASE_STATE_HASH_DOMAIN: &str = "books.proposal.base_state.v2\0";
-const LEGACY_BASE_STATE_HASH_DOMAIN: &str = "books.proposal.base_state.v1\0";
 const APPROVAL_REQUEST_HASH_DOMAIN: &str = "books.proposal.approval_request.v1\0";
 const RULE_EFFECT_PROVENANCE_HASH_DOMAIN: &str = "books.rule_effect_application.provenance.v1\0";
 
@@ -408,6 +407,8 @@ impl ProposalService {
                 "proposal_stale_hash: active payload or base-state hash does not match submission input",
             ));
         }
+        let payload_version = lock_payload_version(workspace_id, proposal.active_payload_version_id).await?;
+        ensure_supported_base_state_schema(&payload_version)?;
 
         let effect_rows = active_effect_rows(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
         if effect_rows.is_empty() {
@@ -645,37 +646,46 @@ impl ProposalService {
     }
 }
 
+fn frozen_base_state_schema_version(payload_version: &ProposalPayloadVersion) -> laravel::Result<String> {
+    let frozen: Value =
+        serde_json::from_str(&payload_version.canonical_base_state_json).map_err(laravel::Error::from)?;
+    Ok(frozen
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
+fn ensure_supported_base_state_schema(payload_version: &ProposalPayloadVersion) -> laravel::Result<()> {
+    let schema_version = frozen_base_state_schema_version(payload_version)?;
+    if schema_version == PROPOSAL_BASE_STATE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if schema_version == LEGACY_PROPOSAL_BASE_STATE_SCHEMA_VERSION {
+        return Err(laravel::Error::msg(
+            "legacy proposal base-state schema books.proposal.base_state.v1 is not supported; cancel or expire the legacy proposal and recreate it as v2",
+        ));
+    }
+    Err(laravel::Error::msg(format!(
+        "unsupported proposal base-state schema version: {schema_version}"
+    )))
+}
+
 async fn live_base_state_matching_payload_version(
     workspace_id: Uuid,
     rows: &[EffectRow],
     payload_version: &ProposalPayloadVersion,
 ) -> laravel::Result<(BaseStateSnapshot, String)> {
-    let frozen: Value =
-        serde_json::from_str(&payload_version.canonical_base_state_json).map_err(laravel::Error::from)?;
-    let schema_version = frozen
-        .get("schema_version")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let include_review_axis = match schema_version.as_str() {
-        PROPOSAL_BASE_STATE_SCHEMA_VERSION => false,
-        LEGACY_PROPOSAL_BASE_STATE_SCHEMA_VERSION => true,
-        other => {
-            return Err(laravel::Error::msg(format!(
-                "unsupported proposal base-state schema version: {other}"
-            )));
-        }
-    };
+    ensure_supported_base_state_schema(payload_version)?;
+    let schema_version = frozen_base_state_schema_version(payload_version)?;
     let snapshot =
-        snapshot_base_state_for_rows_with_review_axis(workspace_id, rows, true, include_review_axis, &schema_version)
-            .await?;
+        snapshot_base_state_for_rows_with_review_axis(workspace_id, rows, true, false, &schema_version).await?;
     Ok((snapshot, schema_version))
 }
 
 fn versioned_base_state_hash(schema_version: &str, canonical_json: &str) -> laravel::Result<String> {
     match schema_version {
         PROPOSAL_BASE_STATE_SCHEMA_VERSION => Ok(domain_hash(BASE_STATE_HASH_DOMAIN, canonical_json)),
-        LEGACY_PROPOSAL_BASE_STATE_SCHEMA_VERSION => Ok(domain_hash(LEGACY_BASE_STATE_HASH_DOMAIN, canonical_json)),
         other => Err(laravel::Error::msg(format!(
             "unsupported proposal base-state schema version: {other}"
         ))),
@@ -2082,6 +2092,19 @@ async fn validate_effect(
             status: "validation_failed",
             reason: "commit_already_started".into(),
             metadata: json!({"commit_state": item_state.commit_state}),
+        });
+    }
+    let review_state = ReviewState::parse(&item_state.review_state)?;
+    if review_state == ReviewState::Rejected
+        && matches!(
+            row.action_family.as_str(),
+            "assign_category" | "assign_party" | "add_tag"
+        )
+    {
+        return Ok(EffectValidation::Failed {
+            status: "validation_failed",
+            reason: "review_state_rejected".into(),
+            metadata: json!({"review_state": item_state.review_state}),
         });
     }
 

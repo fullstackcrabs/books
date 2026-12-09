@@ -12,7 +12,7 @@ use app::ingestion::{
 use app::models::WorkspaceRole;
 use app::proposals::{
     ApprovalRequestInput, NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalService,
-    ReviseProposalInput, SubmitProposalInput,
+    ReviseProposalInput, SubmitProposalInput, canonical_json,
 };
 use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalGenerationOutcome, RuleProposalService};
 use app::rules::RuleOrigin;
@@ -23,6 +23,7 @@ use laravel::queue;
 use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 type ProposalItemOutcomeTuple = (String, Option<String>, Option<String>, Option<String>);
 
@@ -367,7 +368,7 @@ fn tag_effect(item_id: Uuid, tag: &str) -> ProposalEffectInput {
     }
 }
 
-async fn create_manual_submitted(
+async fn create_manual_draft(
     workspace_id: Uuid,
     user_id: i64,
     key: &str,
@@ -382,10 +383,19 @@ async fn create_manual_submitted(
         rule_version_id: None,
         simulation_id: None,
     };
-    let created = with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         ProposalService::create_draft(input, actor(user_id)).await
     })
-    .await?;
+    .await
+}
+
+async fn create_manual_submitted(
+    workspace_id: Uuid,
+    user_id: i64,
+    key: &str,
+    effects: Vec<ProposalEffectInput>,
+) -> laravel::Result<app::proposals::ProposalOperationOutcome> {
+    let created = create_manual_draft(workspace_id, user_id, key, effects).await?;
     submit_generated(
         workspace_id,
         user_id,
@@ -395,6 +405,109 @@ async fn create_manual_submitted(
         &format!("{key}-submit"),
     )
     .await
+}
+
+#[derive(db::FromRow)]
+struct LegacyPayloadSourceRow {
+    version_number: i32,
+    canonical_payload_json: String,
+    payload_sha256: String,
+    canonical_base_state_json: String,
+    actor_type: String,
+    actor_user_id: Option<i64>,
+    correlation_id: Uuid,
+}
+
+async fn materialize_legacy_v1_payload(
+    workspace_id: Uuid,
+    user_id: i64,
+    proposal_id: Uuid,
+    payload_version_id: Uuid,
+    review_state_value: &str,
+    item_version: i32,
+) -> laravel::Result<(Uuid, String, String)> {
+    let source: LegacyPayloadSourceRow = db::query!(
+        "SELECT version_number, canonical_payload_json, payload_sha256, canonical_base_state_json,
+                actor_type, actor_user_id, correlation_id
+         FROM proposal_payload_versions
+         WHERE workspace_id = {workspace_id} AND id = {payload_version_id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("source payload version");
+    let mut base: Value = serde_json::from_str(&source.canonical_base_state_json).map_err(laravel::Error::from)?;
+    base["schema_version"] = json!("books.proposal.base_state.v1");
+    let items = base
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| laravel::Error::msg("legacy fixture base state lacks items"))?;
+    for item in items {
+        let object = item
+            .as_object_mut()
+            .ok_or_else(|| laravel::Error::msg("legacy fixture item is not an object"))?;
+        object.insert("review_state".into(), json!(review_state_value));
+        object.insert("version".into(), json!(item_version));
+    }
+    let canonical_base = canonical_json(&base)?;
+    let mut hash_bytes = b"books.proposal.base_state.v1\0".to_vec();
+    hash_bytes.extend_from_slice(canonical_base.as_bytes());
+    let base_hash = hex::encode(Sha256::digest(hash_bytes));
+    let legacy_payload_version_id = str::uuid();
+    let legacy_base_for_sql = canonical_base.clone();
+    let legacy_hash_for_sql = base_hash.clone();
+    let payload_hash_for_sql = source.payload_sha256.clone();
+    let version_number = source.version_number + 1;
+    let canonical_payload = source.canonical_payload_json.clone();
+    let actor_type = source.actor_type.clone();
+    let actor_user_id = source.actor_user_id;
+    let correlation_id = source.correlation_id;
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO proposal_payload_versions (
+                 id, workspace_id, proposal_id, version_number, schema_version,
+                 canonical_payload_json, payload_sha256, canonical_base_state_json, base_state_sha256,
+                 actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {legacy_payload_version_id}, {workspace_id}, {proposal_id}, {version_number}, 'books.proposal.payload.v1',
+                 {canonical_payload}, {payload_hash_for_sql}, {legacy_base_for_sql}, {legacy_hash_for_sql},
+                 {actor_type}, {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "UPDATE proposals
+             SET active_payload_version_id = {legacy_payload_version_id},
+                 active_payload_sha256 = {payload_hash_for_sql},
+                 base_state_sha256 = {legacy_hash_for_sql},
+                 updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {proposal_id}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "INSERT INTO proposal_items (
+                 id, workspace_id, proposal_id, payload_version_id, ingestion_item_id,
+                 action_family, effect, base_entity_refs, open_status, outcome_status, outcome_reason
+             )
+             SELECT gen_random_uuid(), workspace_id, proposal_id, {legacy_payload_version_id}, ingestion_item_id,
+                    action_family, effect, base_entity_refs, open_status, outcome_status, outcome_reason
+             FROM proposal_items
+             WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "UPDATE proposal_payload_versions
+             SET sealed_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {legacy_payload_version_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok((legacy_payload_version_id, source.payload_sha256, base_hash))
 }
 
 async fn review_state(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<String> {
@@ -2694,5 +2807,261 @@ async fn partially_applied_mixed_rule_provenance_applies_only_unapplied_versions
         second_proposal_applications, 1,
         "only the previously unapplied rule version may be linked to the new physical application"
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn rejected_rows_fail_closed_without_staging_or_rule_application_records(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-rejected").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let party_id = str::uuid();
+    db::query!(
+        "INSERT INTO parties (id, workspace_id, name, party_type)
+         VALUES ({party_id}, {ws_id}, 'Rejected Vendor', 'vendor')"
+    )
+    .insert()
+    .await?;
+    let item_id = create_item(ws_id, user_id, "rejected-item").await?;
+    let combined_ast = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "direction", "op": "eq", "value": "outflow"}]},
+        "actions": [
+            {"family": "assign_category", "target_account_id": account_id},
+            {"family": "assign_party", "target_party_id": party_id},
+            {"family": "add_tag", "tags": ["rejected-tag"]}
+        ],
+    });
+    create_enabled_rule(ws_id, user_id, "rejected-combined-rule", combined_ast).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let generated = generate(ws_id, user_id, vec![item_id], false, "rejected-generation").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "rejected-submit",
+    )
+    .await?;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_review_state(
+            ws_id,
+            item_id,
+            ReviewState::Rejected,
+            actor(user_id),
+            Some("explicit user rejection".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "rejected-approve").await?;
+    assert_eq!(outcome.applied_count, 0);
+    assert_eq!(outcome.skipped_already_applied_count, 0);
+    assert_eq!(outcome.validation_failed_count, 3);
+    assert_eq!(review_state(ws_id, item_id).await?, "rejected");
+
+    let reasons: Vec<String> = db::query!(
+        "SELECT outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}
+         ORDER BY action_family"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(reasons, vec!["review_state_rejected"; 3]);
+
+    let assignment: Option<(Option<Uuid>, Option<Uuid>, Value)> = db::query!(
+        "SELECT assigned_account_id, assigned_party_id, tags
+         FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+    )
+    .select_one_as()
+    .await?;
+    assert!(
+        assignment.is_none()
+            || assignment.as_ref().is_some_and(|(account, party, tags)| {
+                account.is_none() && party.is_none() && tags.as_array().is_some_and(Vec::is_empty)
+            }),
+        "rejected rows must receive no category, party, or tag effect"
+    );
+    let rule_applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(rule_applications, 0);
+    let applied_rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id} AND outcome_status = 'applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(applied_rows, 0);
+    Ok(())
+}
+
+async fn item_review_and_version(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<(String, i32)> {
+    db::query!(
+        "SELECT review_state, version FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("missing ingestion item review fixture"))
+}
+
+#[laravel::test]
+async fn legacy_v1_draft_submission_fails_closed_without_review_or_item_mutation(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("legacy-v1-draft").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "legacy-draft-item").await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let (pre_review_state, pre_version) = item_review_and_version(ws_id, item_id).await?;
+    let created = create_manual_draft(
+        ws_id,
+        user_id,
+        "legacy-draft-proposal",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    let (_legacy_payload_version_id, payload_hash, base_hash) = materialize_legacy_v1_payload(
+        ws_id,
+        user_id,
+        created.proposal_id,
+        created.payload_version_id,
+        &pre_review_state,
+        pre_version,
+    )
+    .await?;
+
+    let result = submit_generated(
+        ws_id,
+        user_id,
+        created.proposal_id,
+        payload_hash,
+        base_hash,
+        "legacy-draft-submit",
+    )
+    .await;
+    let Err(error) = result else {
+        return Err(laravel::Error::msg("legacy v1 draft submission unexpectedly succeeded"));
+    };
+    assert!(
+        error.to_string().contains("books.proposal.base_state.v1"),
+        "unexpected error: {error}"
+    );
+    let (current_review_state, current_version) = item_review_and_version(ws_id, item_id).await?;
+    assert_eq!(current_review_state, pre_review_state);
+    assert_eq!(current_version, pre_version);
+    let open_items: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {created.proposal_id} AND open_status IS NOT NULL"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(open_items, 0);
+    let status: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {created.proposal_id}")
+            .scalar()
+            .await?
+            .expect("proposal status");
+    assert_eq!(status, "draft");
+    Ok(())
+}
+
+#[laravel::test]
+async fn already_pending_legacy_v1_proposal_approval_fails_closed_without_application(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("legacy-v1-pending").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "legacy-pending-item").await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let (pre_review_state, pre_version) = item_review_and_version(ws_id, item_id).await?;
+    let mut pending = create_manual_draft(
+        ws_id,
+        user_id,
+        "legacy-pending-proposal",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    let (legacy_payload_version_id, payload_hash, base_hash) = materialize_legacy_v1_payload(
+        ws_id,
+        user_id,
+        pending.proposal_id,
+        pending.payload_version_id,
+        &pre_review_state,
+        pre_version,
+    )
+    .await?;
+    let nonce = str::uuid();
+    let proposal_id = pending.proposal_id;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE proposals
+             SET status = 'pending_review', nonce = {nonce}, expires_at = now() + interval '1 hour',
+                 submitted_at = now(), updated_at = now()
+             WHERE workspace_id = {ws_id} AND id = {proposal_id}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE proposal_items
+             SET open_status = 'pending_review', updated_at = now()
+             WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} AND payload_version_id = {legacy_payload_version_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    pending.payload_version_id = legacy_payload_version_id;
+    pending.payload_sha256 = payload_hash;
+    pending.base_state_sha256 = base_hash;
+    pending.nonce = Some(nonce);
+
+    let result = approve_submitted(ws_id, user_id, &pending, "legacy-pending-approve").await;
+    let Err(error) = result else {
+        return Err(laravel::Error::msg("legacy v1 approval unexpectedly succeeded"));
+    };
+    assert!(
+        error.to_string().contains("books.proposal.base_state.v1"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(review_state(ws_id, item_id).await?, "ready");
+    let assignment_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(assignment_count, 0);
+    let applied_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id} AND outcome_status = 'applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(applied_count, 0);
+    let status: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {pending.proposal_id}")
+            .scalar()
+            .await?
+            .expect("proposal status");
+    assert_eq!(status, "pending_review");
     Ok(())
 }
