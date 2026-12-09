@@ -1639,3 +1639,133 @@ async fn sync_deleted_targets_recompute_as_stale_base_state_not_internal_error(
     assert_eq!(applications, 0);
     Ok(())
 }
+
+#[laravel::test]
+async fn stale_terminal_failure_revalidates_generation_and_refreshed_lease_after_lock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("approval-sweeper-lease-race").await?;
+    let item_ids = create_bulk_items(ws_id, user_id, "lease-race", 101).await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let effects = item_ids
+        .iter()
+        .map(|item_id| category_effect(*item_id, account_id))
+        .collect::<Vec<_>>();
+    let queue = queue::fake();
+    let (_created, submitted) = create_submitted(ws_id, user_id, "lease-race", effects).await?;
+    let rows = proposal_items(ws_id, submitted.proposal_id).await?;
+    let input = approval_input(
+        ws_id,
+        &submitted,
+        rows.iter().map(|row| row.id).collect(),
+        "lease-race-approve",
+    );
+    let outcome = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(ws_id, input, actor(user_id)).await
+    })
+    .await?;
+    let apply_token = outcome.apply_token.expect("apply token");
+    assert_eq!(outcome.mode, "asynchronous");
+    queue.assert_pushed::<ApplyProposalJob>();
+
+    db::query!(
+        "UPDATE proposals
+         SET apply_attempts = 3, apply_lease_expires_at = now() - INTERVAL '1 second', updated_at = now()
+         WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}"
+    )
+    .update()
+    .await?;
+    let scanned_attempts: i32 = db::query!(
+        "SELECT apply_attempts FROM proposals WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .expect("scanned attempts");
+    assert_eq!(scanned_attempts, 3);
+
+    // This is the locked-invariant equivalent of the race: the sweeper scanned an expired
+    // generation, then the healthy worker committed a chunk and refreshed its lease before
+    // the sweeper acquired the proposal row lock. Failure must become a no-op.
+    db::query!(
+        "UPDATE proposals
+         SET apply_heartbeat_at = now(), apply_lease_expires_at = now() + INTERVAL '120 seconds', updated_at = now()
+         WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}"
+    )
+    .update()
+    .await?;
+    let failed = with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::fail_stale_apply_attempt_generation(
+            ws_id,
+            submitted.proposal_id,
+            apply_token,
+            scanned_attempts,
+            "apply_attempt_exhausted: maximum 3 attempts reached".into(),
+        )
+        .await
+    })
+    .await?;
+    assert!(!failed);
+    let status: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}")
+            .scalar()
+            .await?
+            .expect("proposal status");
+    assert_eq!(status, "applying");
+    let failed_rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}
+           AND outcome_status = 'failed_internal'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(failed_rows, 0);
+
+    db::query!(
+        "UPDATE proposals
+         SET apply_lease_expires_at = now() - INTERVAL '1 second', updated_at = now()
+         WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}"
+    )
+    .update()
+    .await?;
+    let wrong_generation_failed = with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::fail_stale_apply_attempt_generation(
+            ws_id,
+            submitted.proposal_id,
+            apply_token,
+            scanned_attempts - 1,
+            "apply_attempt_exhausted: maximum 3 attempts reached".into(),
+        )
+        .await
+    })
+    .await?;
+    assert!(!wrong_generation_failed);
+    let failed = with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::fail_stale_apply_attempt_generation(
+            ws_id,
+            submitted.proposal_id,
+            apply_token,
+            scanned_attempts,
+            "apply_attempt_exhausted: maximum 3 attempts reached".into(),
+        )
+        .await
+    })
+    .await?;
+    assert!(failed);
+    let status: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {submitted.proposal_id}")
+            .scalar()
+            .await?
+            .expect("proposal status");
+    assert_eq!(status, "failed");
+    let failed_rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}
+           AND outcome_status = 'failed_internal'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(failed_rows, 101);
+    Ok(())
+}

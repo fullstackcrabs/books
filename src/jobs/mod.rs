@@ -310,9 +310,13 @@ impl ApplyProposalJob {
         }
         let workspace_id = self.workspace_id;
         let proposal_id = self.proposal_id;
+        let apply_token = self.apply_token;
+        let attempt = self.attempt;
         let reason = format!("apply_attempt_exhausted: {error}");
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
-            ProposalService::fail_apply_attempt(workspace_id, proposal_id, reason).await
+            ProposalService::fail_apply_attempt(workspace_id, proposal_id, apply_token, attempt, reason)
+                .await
+                .map(|_| ())
         })
         .await
     }
@@ -349,22 +353,26 @@ pub async fn sweep_stale_apply_proposals() -> laravel::Result<usize> {
     for row in rows {
         let workspace_id = row.workspace_id;
         let proposal_id = row.id;
+        let Some(apply_token) = row.apply_token else {
+            continue;
+        };
         if row.apply_attempts >= MAX_APPLY_ATTEMPTS {
-            with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
-                ProposalService::fail_apply_attempt(
+            let failed = with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+                ProposalService::fail_stale_apply_attempt_generation(
                     workspace_id,
                     proposal_id,
+                    apply_token,
+                    row.apply_attempts,
                     "apply_attempt_exhausted: maximum 3 attempts reached".into(),
                 )
                 .await
             })
             .await?;
-            handled += 1;
+            if failed {
+                handled += 1;
+            }
             continue;
         }
-        let Some(apply_token) = row.apply_token else {
-            continue;
-        };
         let next_attempt = row.apply_attempts + 1;
         let claimed: Option<Uuid> =
             with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {

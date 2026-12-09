@@ -1034,11 +1034,59 @@ impl ProposalService {
         })
     }
 
-    /// Marks a terminal apply failure after the configured attempt budget. Must run inside workspace context.
-    pub async fn fail_apply_attempt(workspace_id: Uuid, proposal_id: Uuid, reason: String) -> laravel::Result<()> {
+    /// Terminally fails the current apply generation after a job-level error.
+    /// Must run inside workspace context.
+    /// The token/attempt generation must still match after the proposal row lock is acquired.
+    pub async fn fail_apply_attempt(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        apply_token: Uuid,
+        apply_attempt: i32,
+        reason: String,
+    ) -> laravel::Result<bool> {
+        Self::fail_apply_attempt_inner(workspace_id, proposal_id, (apply_token, apply_attempt), false, reason).await
+    }
+
+    /// Terminally fails a stale scanned apply generation only if its lease is still expired
+    /// after the proposal row lock is acquired. A healthy worker that refreshed its lease while
+    /// the sweeper waited for the lock therefore leaves the generation untouched.
+    pub async fn fail_stale_apply_attempt_generation(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        apply_token: Uuid,
+        apply_attempts: i32,
+        reason: String,
+    ) -> laravel::Result<bool> {
+        Self::fail_apply_attempt_inner(workspace_id, proposal_id, (apply_token, apply_attempts), true, reason).await
+    }
+
+    async fn fail_apply_attempt_inner(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        expected_generation: (Uuid, i32),
+        require_expired_lease: bool,
+        reason: String,
+    ) -> laravel::Result<bool> {
         let proposal = lock_proposal(workspace_id, proposal_id).await?;
         if proposal.status != "applying" {
-            return Ok(());
+            return Ok(false);
+        }
+        let (apply_token, apply_attempts) = expected_generation;
+        if proposal.apply_token != Some(apply_token) || proposal.apply_attempts != apply_attempts {
+            return Ok(false);
+        }
+        if require_expired_lease {
+            let lease_still_expired: bool = db::query!(
+                "SELECT (apply_lease_expires_at IS NULL OR apply_lease_expires_at <= now())
+                 FROM proposals
+                 WHERE workspace_id = {workspace_id} AND id = {proposal_id}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("applying proposal missing for lease revalidation"))?;
+            if !lease_still_expired {
+                return Ok(false);
+            }
         }
         let rows = active_proposal_items(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
         let apply_token = proposal
@@ -1106,7 +1154,8 @@ impl ProposalService {
             Some(reason),
             json!({"apply_token": proposal.apply_token, "apply_attempts": proposal.apply_attempts}),
         )
-        .await
+        .await?;
+        Ok(true)
     }
 }
 
