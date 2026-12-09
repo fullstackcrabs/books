@@ -733,7 +733,10 @@ function EvaluationCard({
     const effects = arrayValue(output?.effects);
     const conflicts = arrayValue(output?.conflicts);
     const inputRows = arrayValue(simulation.input_rows_json);
-    const snapshot = objectValue(inputRows[evaluation.row_index]);
+    const snapshotEnvelope = inputRows
+        .map((row) => objectValue(row))
+        .find((row) => stringValue(row?.ingestion_item_id) === evaluation.ingestion_item_id);
+    const snapshot = objectValue(snapshotEnvelope?.row);
 
     return (
         <article className="min-w-0 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
@@ -758,14 +761,23 @@ function EvaluationCard({
                     <p className="text-[10px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
                         Immutable input snapshot
                     </p>
-                    <p className="mt-1 text-sm wrap-anywhere text-slate-800 dark:text-slate-100">
-                        {stringValue(snapshot?.description_normalized) ?? evaluation.description}
-                    </p>
-                    <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {stringValue(snapshot?.transaction_date) ?? evaluation.transaction_date} ·{' '}
-                        {stringValue(snapshot?.amount) ?? evaluation.amount}{' '}
-                        {stringValue(snapshot?.currency_code) ?? evaluation.currency_code}
-                    </p>
+                    {snapshot ? (
+                        <>
+                            <p className="mt-1 text-sm wrap-anywhere text-slate-800 dark:text-slate-100">
+                                {stringValue(snapshot.description_normalized) ?? 'Description unavailable in snapshot'}
+                            </p>
+                            <p className="mt-1 font-mono text-xs text-slate-500 dark:text-slate-400">
+                                {stringValue(snapshot.transaction_date) ?? 'date unavailable'} ·{' '}
+                                {stringValue(snapshot.amount) ?? 'amount unavailable'}{' '}
+                                {stringValue(snapshot.currency_code) ?? ''}
+                            </p>
+                        </>
+                    ) : (
+                        <p className="mt-1 text-sm text-amber-800 dark:text-amber-100">
+                            Immutable snapshot row unavailable for this ingestion item; live row values are not
+                            substituted here.
+                        </p>
+                    )}
                 </div>
                 <div className="rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950/60">
                     <p className="text-[10px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
@@ -831,7 +843,7 @@ function EvaluationCard({
             )}
             {evaluation.outcome === 'no_match' && (
                 <p className="mt-3 rounded-md bg-slate-50 px-2.5 py-2 text-sm text-slate-600 dark:bg-slate-950/60 dark:text-slate-300">
-                    No match: at least one all-of predicate was false for this immutable row snapshot.
+                    No match: this rule version’s structured conditions did not match the immutable row snapshot.
                 </p>
             )}
         </article>
@@ -1172,6 +1184,7 @@ export default function RulesIndex() {
             setMutationMessage(
                 `${outcome.idempotent_replay ? 'Replayed stored simulation' : 'Created simulation'} with ${outcome.evaluation_count} exact evaluations; no effects were applied.`,
             );
+            setSimulationKey(`rule-simulation-${crypto.randomUUID()}`);
             await loadSimulation(outcome.simulation_id);
             await loadIndex();
             if (selectedRuleId) await loadDetail(selectedRuleId);
@@ -1206,7 +1219,16 @@ export default function RulesIndex() {
                         </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                        <button type="button" onClick={() => void loadIndex()} className={secondaryButton()}>
+                        <button
+                            type="button"
+                            onClick={() => {
+                                void (async () => {
+                                    await loadIndex();
+                                    if (selectedRuleId) await loadDetail(selectedRuleId);
+                                })();
+                            }}
+                            className={secondaryButton()}
+                        >
                             <RefreshCw className="h-4 w-4" /> Refresh
                         </button>
                         {canDraft && (
