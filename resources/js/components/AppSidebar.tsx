@@ -8,6 +8,7 @@ import {
     FileJson,
     FileSpreadsheet,
     FolderTree,
+    Inbox,
     LayoutDashboard,
     LogOut,
     Menu,
@@ -54,6 +55,13 @@ export function AppSidebar() {
                   label: 'Overview',
                   href: workspacePath(slug, ''),
                   icon: LayoutDashboard,
+              },
+              {
+                  key: 'review-transactions',
+                  label: 'Review',
+                  href: workspacePath(slug, '/review/transactions'),
+                  icon: Inbox,
+                  matchPrefix: workspacePath(slug, '/review/transactions'),
               },
               {
                   key: 'transactions',

@@ -102,6 +102,7 @@ pub fn routes(route: &mut Router) {
             route.delete("/members/{member_id}", workspaces::members_destroy);
             route.post("/invitations", invitations::store);
 
+            route.get("/review/transactions", ingestion::review_transactions_page);
             route
                 .post("/ingestion/uploads", ingestion::store_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));

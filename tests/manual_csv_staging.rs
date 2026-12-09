@@ -8,7 +8,7 @@ use laravel::hash::Password;
 use laravel::model::create;
 use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
-use laravel::testing::MakesHttpRequests;
+use laravel::testing::prelude::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -414,6 +414,9 @@ async fn manual_csv_authz_cross_workspace_and_caps_are_enforced(app: Application
     add_member(ws_id, viewer.id as i64, WorkspaceRole::Viewer).await;
     add_member(ws_id, bookkeeper.id as i64, WorkspaceRole::Bookkeeper).await;
 
+    let unauthenticated_review_page = app.get("/w/csv-auth/review/transactions").await;
+    unauthenticated_review_page.assert_status(401);
+
     let csv = "date,description,amount\n2026-12-01,Auth row,10.00\n";
     let viewer_post = post_upload(&app, &viewer, "csv-auth", upload_payload("viewer-denied", csv)).await;
     viewer_post.assert_status(403);
@@ -436,6 +439,27 @@ async fn manual_csv_authz_cross_workspace_and_caps_are_enforced(app: Application
         .acting_as(&viewer)
         .await;
     viewer_get.assert_status(200);
+
+    let viewer_review_page = app
+        .get("/w/csv-auth/review/transactions")
+        .acting_as(&viewer)
+        .header("Accept", "text/html")
+        .await;
+    viewer_review_page
+        .assert_inertia()
+        .component("Review/Transactions")
+        .equals("workspace.slug", "csv-auth")
+        .equals("can_upload", false);
+
+    let bookkeeper_review_page = app
+        .get("/w/csv-auth/review/transactions")
+        .acting_as(&bookkeeper)
+        .header("Accept", "text/html")
+        .await;
+    bookkeeper_review_page
+        .assert_inertia()
+        .component("Review/Transactions")
+        .equals("can_upload", true);
 
     let cross_get = app
         .get(format!("/w/csv-other/ingestion/envelopes/{envelope_id}"))

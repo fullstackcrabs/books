@@ -271,6 +271,200 @@ export interface FinancialAccountOption {
     currency_code: string;
 }
 
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+
+export type IngestionEnvelopeState =
+    | 'received'
+    | 'normalizing'
+    | 'normalized'
+    | 'failed'
+    | 'quarantined'
+    | 'superseded'
+    | 'removed'
+    | (string & {});
+
+export type IngestionItemState = 'normalized' | 'quarantined' | 'superseded' | 'removed' | (string & {});
+
+export type IngestionReviewState =
+    | 'unreviewed'
+    | 'needs_review'
+    | 'ready'
+    | 'proposal_open'
+    | 'staging_effect_applied'
+    | 'rejected'
+    | (string & {});
+
+export type IngestionCommitState =
+    | 'not_ready'
+    | 'ready_to_commit'
+    | 'commit_in_progress'
+    | 'journal_draft_committed'
+    | 'journal_post_committed'
+    | 'statement_line_committed'
+    | 'commit_failed'
+    | 'commit_not_applicable'
+    | (string & {});
+
+export interface IngestionEnvelope {
+    id: string;
+    workspace_id: string;
+    source_channel: string;
+    target_kind: string;
+    financial_account_id: string | null;
+    source_connection_id: string | null;
+    source_key: string;
+    source_extraction_id: string | null;
+    external_event_id: string | null;
+    external_object_id: string | null;
+    ingestion_idempotency_key: string;
+    payload_sha256: string;
+    normalized_payload_sha256: string | null;
+    filename: string | null;
+    content_type: string | null;
+    byte_size: number | null;
+    parser_version: string | null;
+    extraction_version: string | null;
+    model_version: string | null;
+    normalization_version: string | null;
+    envelope_version: number;
+    ingestion_state: IngestionEnvelopeState;
+    quarantine_reason: string | null;
+    superseded_by: string | null;
+    removed_reason: string | null;
+    created_by: number | null;
+    correlation_id: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface IngestionArtifactSummary {
+    id: string;
+    artifact_kind: string;
+    storage_backend: string;
+    sha256: string;
+    content_type: string;
+    byte_size: number;
+    page_index: number | null;
+    renderer_name: string | null;
+    renderer_version: string | null;
+    normalized_transform: JsonValue | null;
+    retention_state: string;
+    expires_at: string | null;
+    purged_at: string | null;
+    created_at: string;
+}
+
+export interface IngestionEvent {
+    id: string;
+    workspace_id: string;
+    envelope_id: string;
+    item_id: string | null;
+    artifact_id: string | null;
+    actor_type: string;
+    actor_user_id: number | null;
+    axis: string;
+    event_type: string;
+    previous_state: string | null;
+    next_state: string | null;
+    reason: string | null;
+    metadata: JsonValue;
+    correlation_id: string;
+    created_at: string;
+}
+
+export interface IngestionDuplicateMetadata {
+    schema?: string;
+    duplicate_detected?: boolean;
+    dedupe_hash?: string;
+    strong_reference_normalized?: string | null;
+    within_upload?: {
+        dedupe_row_indexes?: number[];
+        strong_reference_row_indexes?: number[];
+    };
+    existing_staging_matches?: Array<{
+        item_id?: string;
+        envelope_id?: string;
+        match_type?: string;
+    }>;
+    existing_journal_match?: JsonValue;
+}
+
+export interface IngestionItem {
+    id: string;
+    workspace_id: string;
+    envelope_id: string;
+    row_index: number;
+    external_line_id: string | null;
+    transaction_date: string;
+    description: string;
+    description_normalized: string;
+    reference: string | null;
+    reference_normalized: string | null;
+    strong_reference: string | null;
+    amount: string;
+    currency_code: string;
+    direction: 'inflow' | 'outflow' | (string & {});
+    payee_name: string | null;
+    payee_normalized: string | null;
+    confidence: string | null;
+    extraction_id: string | null;
+    page: number | null;
+    bbox: JsonValue | null;
+    dedupe_hash: string;
+    duplicate_metadata: IngestionDuplicateMetadata;
+    raw_payload: Record<string, JsonValue> | null;
+    ingestion_state: IngestionItemState;
+    review_state: IngestionReviewState;
+    commit_state: IngestionCommitState;
+    version: number;
+    committed_journal_id: string | null;
+    committed_journal_status: string | null;
+    committed_entry_number: string | null;
+    committed_statement_line_id: string | null;
+    committed_reconciliation_id: string | null;
+    commit_idempotency_key: string | null;
+    commit_applied_at: string | null;
+    commit_failure_reason: string | null;
+    commit_source: string | null;
+    created_by: number | null;
+    correlation_id: string;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface IngestionEnvelopeDetail {
+    envelope: IngestionEnvelope;
+    artifacts: IngestionArtifactSummary[];
+    events: IngestionEvent[];
+    item_count: number;
+}
+
+export interface IngestionItemDetail {
+    item: IngestionItem;
+    events: IngestionEvent[];
+}
+
+export interface ManualCsvValidationError {
+    row_index: number | null;
+    field: string | null;
+    code: string;
+    message: string;
+}
+
+export interface ManualCsvUploadResult {
+    envelope_id: string;
+    ingestion_state: IngestionEnvelopeState;
+    idempotent_replay: boolean;
+    item_count: number;
+    validation_errors: ManualCsvValidationError[];
+    payload_reuse_envelope_ids: string[];
+    payload_reuse_truncated: boolean;
+    payload_sha256: string;
+    normalized_payload_sha256: string | null;
+    parser_version: string;
+    normalization_version: string;
+}
+
 export interface JournalLineItem {
     id?: string;
     line_number: number;
