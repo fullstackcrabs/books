@@ -1,4 +1,8 @@
-use app::ingestion::{IngestionTargetKind, SourceChannel};
+use app::accounting::reconciliation::{
+    ExtractedStatementLineDisposition, ExtractedStatementLineInput, ReconciliationService, StatementDocumentInput,
+};
+use app::ingestion::compatibility::CompatibilityService;
+use app::ingestion::{CommitState, IngestionActor, IngestionService, IngestionTargetKind, SourceChannel};
 use app::jobs::{NormalizeStatementExtractionJob, recover_completed_extraction_bridges};
 use app::models::{User, WorkspaceRole};
 use app::statement_reading::extraction::{
@@ -1919,5 +1923,316 @@ async fn zero_line_and_quarantined_envelopes_expose_truthful_read_only_states(ap
         quarantine_json["extraction_provenance"]["envelope"]["semantic_input_mode"],
         json!("rendered_png")
     );
+    Ok(())
+}
+
+fn extracted_input(extraction_id: Uuid, index: usize, amount: &str) -> ExtractedStatementLineInput {
+    ExtractedStatementLineInput {
+        transaction_date: "2025-11-03".parse().unwrap(),
+        description: format!("Extracted line {index}"),
+        reference: Some(format!("REF{index}")),
+        amount: amount.parse::<Decimal>().unwrap(),
+        external_id: Some(format!("extraction:{extraction_id}:line:{index}")),
+        bbox: Some([100, 50, 112, 950]),
+        page: Some(0),
+        confidence: "0.910".parse::<Decimal>().unwrap(),
+    }
+}
+
+#[laravel::test]
+async fn staged_shaped_external_id_is_recognized_without_duplicate_insert(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-external-id-recognition").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    let input = extracted_input(extraction, 0, "10.00");
+
+    let first = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let input = input.clone();
+        async move |_ctx| {
+            ReconciliationService::add_extracted_statement_lines_with_outcomes(
+                ws,
+                reconciliation_id,
+                extraction,
+                vec![input],
+            )
+            .await
+        }
+    })
+    .await?;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].disposition, ExtractedStatementLineDisposition::Inserted);
+
+    let second = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let input = input.clone();
+        async move |_ctx| {
+            ReconciliationService::add_extracted_statement_lines_with_outcomes(
+                ws,
+                reconciliation_id,
+                extraction,
+                vec![input],
+            )
+            .await
+        }
+    })
+    .await?;
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].disposition, ExtractedStatementLineDisposition::Existing);
+    assert_eq!(second[0].line.id, first[0].line.id);
+
+    let line_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM statement_lines
+         WHERE workspace_id = {ws} AND reconciliation_id = {reconciliation_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        line_count, 1,
+        "external-ID recognition must not duplicate the existing row"
+    );
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::upsert_statement_document(
+            ws,
+            user_id,
+            StatementDocumentInput::new(
+                reconciliation_id,
+                "statement.pdf".into(),
+                "application/pdf".into(),
+                b"pdf-bytes".to_vec(),
+                vec![("image/png".into(), b"png-bytes".to_vec())],
+            )
+            .preserving_extraction(extraction),
+        )
+        .await
+    })
+    .await?;
+    let first_line_id = first[0].line.id;
+    let preserved_bbox: Option<Value> =
+        db::query!("SELECT bbox FROM statement_lines WHERE workspace_id = {ws} AND id = {first_line_id}")
+            .scalar()
+            .await?;
+    assert!(
+        preserved_bbox.is_some(),
+        "same-extraction evidence coordinates must survive document refresh"
+    );
+
+    let mut conflicting = input;
+    conflicting.amount = "11.00".parse::<Decimal>().unwrap();
+    let conflict = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::add_extracted_statement_lines_with_outcomes(
+            ws,
+            reconciliation_id,
+            extraction,
+            vec![conflicting],
+        )
+        .await
+    })
+    .await;
+    assert!(
+        conflict
+            .unwrap_err()
+            .to_string()
+            .contains("statement_line_external_id_conflict"),
+        "same external ID with conflicting economics must fail closed"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn concurrent_direct_extraction_commits_recognize_same_external_id_once(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-external-id-race").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    let input = extracted_input(extraction, 0, "10.00");
+
+    let first_input = input.clone();
+    let first = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::add_extracted_statement_lines_with_outcomes(
+            ws,
+            reconciliation_id,
+            extraction,
+            vec![first_input],
+        )
+        .await
+    });
+    let second = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::add_extracted_statement_lines_with_outcomes(
+            ws,
+            reconciliation_id,
+            extraction,
+            vec![input],
+        )
+        .await
+    });
+    let (first, second) = tokio::join!(first, second);
+    let first = first?;
+    let second = second?;
+    let dispositions = [first[0].disposition, second[0].disposition];
+    assert!(dispositions.contains(&ExtractedStatementLineDisposition::Inserted));
+    assert!(dispositions.contains(&ExtractedStatementLineDisposition::Existing));
+    assert_eq!(first[0].line.id, second[0].line.id);
+
+    let line_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM statement_lines
+         WHERE workspace_id = {ws} AND reconciliation_id = {reconciliation_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        line_count, 1,
+        "reconciliation lock plus recognition must serialize cross-path races"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_rendered_evidence_blocks_commit_readiness_after_truthful_evidence_passes(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-evidence-readiness").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0), line(1, "20.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct ItemRow {
+        id: Uuid,
+    }
+    let items: Vec<ItemRow> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} ORDER BY row_index")
+            .select_as()
+            .await
+    })
+    .await?;
+    assert_eq!(items.len(), 2);
+    let first_item = items[0].id;
+    let second_item = items[1].id;
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            first_item,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("complete evidence positive control".into()),
+        )
+        .await
+    })
+    .await?;
+
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'rendered_page'"
+        )
+        .delete()
+        .await
+    })
+    .await?;
+    let blocked = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            second_item,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("missing evidence probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        blocked
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete_rendered_page_evidence"),
+        "missing rendered normalized evidence must block readiness"
+    );
+    let state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {second_item}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing item commit state"))?;
+    assert_eq!(state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_bridge_backfill_preflight_counts_unprovenanced_history_and_fail_closed_quarantine(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-backfill-preflight").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let clean_result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let clean_extraction = seed_extraction(ws, user_id, "application/pdf", clean_result, 1).await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    result.model = None;
+    result.prompt_version.clear();
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+
+    let before = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        CompatibilityService::extraction_bridge_backfill_preflight(ws).await
+    })
+    .await?;
+    assert_eq!(before.completed_supported, 2);
+    assert_eq!(before.already_bridged, 0);
+    assert_eq!(before.unbridged_provenance_complete, 1);
+    assert_eq!(before.unbridged_legacy_unprovenanced, 1);
+
+    let dispatched = recover_completed_extraction_bridges().await?;
+    assert!(
+        dispatched >= 2,
+        "historical completed extractions must be visible to recovery redispatch"
+    );
+    bridge(ws, extraction).await?;
+    #[derive(db::FromRow)]
+    struct QuarantineRow {
+        ingestion_state: String,
+        quarantine_reason: Option<String>,
+    }
+    let quarantined: QuarantineRow = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT ingestion_state, quarantine_reason FROM ingestion_envelopes
+             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("unprovenanced backfill envelope missing"))
+    })
+    .await?;
+    assert_eq!(quarantined.ingestion_state, "quarantined");
+    assert!(
+        quarantined
+            .quarantine_reason
+            .unwrap_or_default()
+            .contains("missing_result_model_provenance")
+    );
+    let unprovenanced_items: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_items
+         WHERE workspace_id = {ws} AND extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(unprovenanced_items, 0);
+    bridge(ws, clean_extraction).await?;
+
+    let after = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        CompatibilityService::extraction_bridge_backfill_preflight(ws).await
+    })
+    .await?;
+    assert_eq!(after.completed_supported, 2);
+    assert_eq!(after.already_bridged, 2);
+    assert_eq!(after.unbridged_provenance_complete, 0);
+    assert_eq!(after.unbridged_legacy_unprovenanced, 0);
     Ok(())
 }

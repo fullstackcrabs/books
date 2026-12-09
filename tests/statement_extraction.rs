@@ -1413,6 +1413,107 @@ async fn extraction_commit_locks_the_reconciliation_before_rejecting_existing_st
 }
 
 #[laravel::test]
+async fn extraction_commit_recognizes_staged_shaped_external_ids_without_duplicates(
+    app: Application,
+) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-cross-path").await?;
+    let owner = owner_id(ws_id).await?;
+    let owner_user = User::find_or_fail(owner as u64).await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let _queue = queue::fake();
+    let _http = client::fake().prevent_stray_requests();
+    let fa_id = create_financial_account(ws_id, owner).await?;
+    let extraction_id = completed_contract_extraction(ws_id, owner, fa_id).await?;
+    let rec = with_workspace_context(ws_id, Some(owner), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::create(
+            ws_id,
+            CreateReconciliationInput {
+                financial_account_id: fa_id,
+                statement_start_date: Date::new(2026, 11, 1).unwrap(),
+                statement_end_date: Date::new(2026, 11, 30).unwrap(),
+                beginning_balance: Some(dec("100000.00")),
+                statement_ending_balance: dec("103749.50"),
+            },
+        )
+        .await
+    })
+    .await?;
+    let rec_id = rec.id;
+
+    let first_id = str::uuid();
+    let second_id = str::uuid();
+    let first_external_id = format!("extraction:{extraction_id}:line:0");
+    let second_external_id = format!("extraction:{extraction_id}:line:1");
+    let first_bbox = json!([300, 40, 330, 960]);
+    let second_bbox = json!([340, 40, 370, 960]);
+    let first_date = Date::new(2026, 11, 3).unwrap();
+    let second_date = Date::new(2026, 11, 12).unwrap();
+    let first_amount = dec("5000.00");
+    let second_amount = dec("-1250.50");
+    let confidence = dec("0.950");
+    with_workspace_context(ws_id, Some(owner), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO statement_lines (
+                 id, workspace_id, reconciliation_id, transaction_date, description,
+                 reference, amount, external_id, is_ignored, bbox, page, confidence, extraction_id
+             )
+             VALUES
+                 ({first_id}, {ws_id}, {rec_id}, {first_date}, 'Client deposit',
+                  NULL, {first_amount}, {first_external_id}, FALSE, {first_bbox}, 0, {confidence}, {extraction_id}),
+                 ({second_id}, {ws_id}, {rec_id}, {second_date}, 'MERALCO BILLS PAYMENT',
+                  NULL, {second_amount}, {second_external_id}, FALSE, {second_bbox}, 0, {confidence}, {extraction_id})"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let commit = app
+        .post("/w/statement-cross-path/reconciliations/smart-upload")
+        .acting_as(&owner_user)
+        .json(json!({
+            "extraction_id": extraction_id,
+            "commit": true,
+            "auto_match": false,
+        }))
+        .await;
+    assert_eq!(commit.status(), 200, "body: {}", commit.text());
+    let body: Value = commit.json();
+    assert_eq!(body["reconciliation_id"], rec_id.to_string());
+    assert_eq!(body["created"], false);
+
+    #[derive(db::FromRow)]
+    struct CrossPathLineCount {
+        count: i64,
+        missing_evidence: i64,
+    }
+    let counts: CrossPathLineCount = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint AS count,
+                    COUNT(*) FILTER (WHERE bbox IS NULL OR page IS NULL)::bigint AS missing_evidence
+             FROM statement_lines
+             WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing cross-path line counts"))
+    })
+    .await?;
+    assert_eq!(
+        counts.count, 2,
+        "exact external-ID recognition must not duplicate cross-path rows"
+    );
+    assert_eq!(
+        counts.missing_evidence, 0,
+        "same-extraction bbox/page evidence must survive document refresh"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn rejected_and_failed_extractions_cannot_commit(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-terminal-commit").await?;
     let owner = owner_id(ws_id).await?;

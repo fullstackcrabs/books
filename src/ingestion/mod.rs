@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
+pub mod compatibility;
 pub mod manual_csv;
 
 const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
@@ -814,6 +815,12 @@ impl IngestionService {
     pub async fn create_artifact(input: NewArtifact, actor: IngestionActor) -> laravel::Result<IngestionArtifact> {
         validate_sha256(&input.sha256, "artifact sha256")?;
         validate_required_text(&input.content_type, "content_type")?;
+        if let Some(renderer_name) = input.renderer_name.as_deref() {
+            validate_required_text(renderer_name, "renderer_name")?;
+        }
+        if let Some(renderer_version) = input.renderer_version.as_deref() {
+            validate_required_text(renderer_version, "renderer_version")?;
+        }
         if input.byte_size < 0 {
             return Err(laravel::Error::msg("artifact byte_size must be non-negative"));
         }
@@ -1683,6 +1690,106 @@ async fn transition_review_state_inner(
     .await
 }
 
+async fn ensure_statement_evidence_complete(workspace_id: Uuid, envelope_id: Uuid) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct EnvelopeEvidenceShape {
+        source_channel: String,
+        source_extraction_id: Option<Uuid>,
+    }
+
+    let envelope: Option<EnvelopeEvidenceShape> = db::query!(
+        "SELECT source_channel, source_extraction_id
+         FROM ingestion_envelopes
+         WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+    )
+    .select_one_as()
+    .await?;
+    let Some(envelope) = envelope else {
+        return Err(laravel::Error::msg("Ingestion envelope not found"));
+    };
+    let statement_source = matches!(
+        envelope.source_channel.as_str(),
+        x if x == SourceChannel::PdfStatement.as_str() || x == SourceChannel::ImageStatement.as_str()
+    );
+    if !statement_source && envelope.source_extraction_id.is_none() {
+        return Ok(());
+    }
+
+    let Some(extraction_id) = envelope.source_extraction_id else {
+        return Err(laravel::Error::msg("missing_extraction_evidence_provenance"));
+    };
+    let page_count: Option<i32> = db::query!(
+        "SELECT page_count FROM statement_extractions
+         WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
+    )
+    .scalar()
+    .await?;
+    let Some(page_count) = page_count.filter(|count| *count > 0) else {
+        return Err(laravel::Error::msg("missing_extraction_evidence_provenance"));
+    };
+
+    let original_pages: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM ingestion_artifacts
+         WHERE workspace_id = {workspace_id}
+           AND envelope_id = {envelope_id}
+           AND artifact_kind = 'original_upload'
+           AND data IS NOT NULL
+           AND byte_size > 0"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if original_pages == 0 {
+        return Err(laravel::Error::msg("missing_original_evidence"));
+    }
+
+    let rendered_pages: i64 = db::query!(
+        "SELECT COUNT(DISTINCT page_index)::bigint
+         FROM ingestion_artifacts
+         WHERE workspace_id = {workspace_id}
+           AND envelope_id = {envelope_id}
+           AND artifact_kind = 'rendered_page'
+           AND page_index >= 0
+           AND page_index < {page_count}
+           AND data IS NOT NULL
+           AND byte_size > 0
+           AND content_type = 'image/png'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if rendered_pages != i64::from(page_count) {
+        return Err(laravel::Error::msg("incomplete_rendered_page_evidence"));
+    }
+
+    let truthful_rendered_pages: i64 = db::query!(
+        "SELECT COUNT(DISTINCT page_index)::bigint
+         FROM ingestion_artifacts
+         WHERE workspace_id = {workspace_id}
+           AND envelope_id = {envelope_id}
+           AND artifact_kind = 'rendered_page'
+           AND page_index >= 0
+           AND page_index < {page_count}
+           AND data IS NOT NULL
+           AND byte_size > 0
+           AND content_type = 'image/png'
+           AND BTRIM(renderer_name) <> ''
+           AND BTRIM(renderer_version) <> ''
+           AND normalized_transform->>'coordinate_space' = 'final_normalized_page_1000'
+           AND normalized_transform->>'normalization_version' = '1'
+           AND normalized_transform->>'semantic_input_mode' = 'rendered_png'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if truthful_rendered_pages != i64::from(page_count) {
+        return Err(laravel::Error::msg("untruthful_rendered_page_provenance"));
+    }
+
+    Ok(())
+}
+
 async fn transition_commit_state_inner(
     workspace_id: Uuid,
     item_id: Uuid,
@@ -1713,6 +1820,7 @@ async fn transition_commit_state_inner(
                 "only normalized ingestion rows can become ready to commit or enter commit",
             ));
         }
+        ensure_statement_evidence_complete(workspace_id, envelope_id).await?;
     }
     let current_str = current.as_str();
     let next_str = next.as_str();

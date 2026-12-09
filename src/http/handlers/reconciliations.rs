@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::{
     CreateFinancialAccountInput, CreateReconciliationInput, ExtractedStatementLineInput, FinancialAccountService,
-    LedgerCandidate, ReconciliationService, ReconfigureReconciliationInput, StatementLineInput,
+    LedgerCandidate, ReconciliationService, ReconfigureReconciliationInput, StatementDocumentInput, StatementLineInput,
     UpdateFinancialAccountInput, compute_exceptions, compute_match_suggestions, date_in_timezone,
     detect_statement_metadata, parse_strict_decimal,
 };
@@ -1080,11 +1080,7 @@ pub async fn upload_statement_document(
         let meta = ReconciliationService::upsert_statement_document(
             ws_id,
             actor_id,
-            id,
-            safe_filename,
-            detected_ct.to_string(),
-            bytes,
-            rendered_pages,
+            StatementDocumentInput::new(id, safe_filename, detected_ct.to_string(), bytes, rendered_pages),
         )
         .await?;
         let pages = ReconciliationService::list_statement_pages(ws_id, id).await?;
@@ -1886,14 +1882,28 @@ async fn commit_extraction_upload(input: ExtractionCommitInput) -> laravel::Resu
             return Err(laravel::Error::msg("Reconciliation not found"));
         }
 
-        let existing_line_count: i64 = db::query!(
-            "SELECT COUNT(*)::bigint FROM statement_lines
+        #[derive(db::FromRow)]
+        struct ExistingExternalIdRow {
+            external_id: Option<String>,
+        }
+        let expected_external_ids: HashSet<String> = extraction
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("extraction:{extraction_id}:line:{index}"))
+            .collect();
+        let existing_external_ids: Vec<ExistingExternalIdRow> = db::query!(
+            "SELECT external_id FROM statement_lines
              WHERE workspace_id = {ws_id} AND reconciliation_id = {rec_id}"
         )
-        .scalar()
-        .await?
-        .unwrap_or(0);
-        if existing_line_count > 0 {
+        .select_as()
+        .await?;
+        let has_unrelated_lines = existing_external_ids.iter().any(|row| {
+            row.external_id
+                .as_ref()
+                .is_none_or(|external_id| !expected_external_ids.contains(external_id))
+        });
+        if has_unrelated_lines {
             return Ok(Err(ExtractionCommitRejection::Invalid(
                 "This reconciliation already has statement lines; remove them before committing an extraction".to_string(),
             )));
@@ -1919,11 +1929,8 @@ async fn commit_extraction_upload(input: ExtractionCommitInput) -> laravel::Resu
         ReconciliationService::upsert_statement_document(
             ws_id,
             actor_id,
-            rec_id,
-            filename,
-            content_type,
-            file_data,
-            rendered_pages,
+            StatementDocumentInput::new(rec_id, filename, content_type, file_data, rendered_pages)
+                .preserving_extraction(extraction_id),
         )
         .await?;
 
@@ -2354,11 +2361,7 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
         ReconciliationService::upsert_statement_document(
             ws_id,
             actor_id,
-            rec_id,
-            safe_filename,
-            content_type.to_string(),
-            bytes,
-            rendered_pages,
+            StatementDocumentInput::new(rec_id, safe_filename, content_type.to_string(), bytes, rendered_pages),
         )
         .await?;
 

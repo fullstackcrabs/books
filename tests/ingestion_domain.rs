@@ -976,7 +976,7 @@ async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application
     .await?;
 
     let mut reconciliation_envelope_input = envelope_input(ws_id, user_id, "reconciliation-linkage");
-    reconciliation_envelope_input.source_channel = SourceChannel::PdfStatement;
+    reconciliation_envelope_input.source_channel = SourceChannel::Api;
     reconciliation_envelope_input.target_kind = IngestionTargetKind::ReconciliationStatementCandidate;
     let reconciliation_envelope =
         with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
@@ -1099,6 +1099,33 @@ async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application
     assert!(
         mixed_linkage.is_err(),
         "mixed journal and statement linkage must be rejected"
+    );
+
+    let (other_ws, other_user) = setup_workspace("ingestion-linkage-other", "PHP").await?;
+    let other_journal_id = draft_journal_id(other_ws, other_user, "JE-TARGET-OTHER").await?;
+    let (other_reconciliation_id, other_statement_line_id) = statement_line_ids(other_ws).await?;
+    let cross_workspace_journal = db::query!(
+        "UPDATE ingestion_items
+         SET committed_journal_id = {other_journal_id}
+         WHERE workspace_id = {ws_id} AND id = {ledger_item.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        cross_workspace_journal.is_err(),
+        "journal linkage must use a tenant-aware composite foreign key"
+    );
+    let cross_workspace_statement = db::query!(
+        "UPDATE ingestion_items
+         SET committed_statement_line_id = {other_statement_line_id},
+             committed_reconciliation_id = {other_reconciliation_id}
+         WHERE workspace_id = {ws_id} AND id = {reconciliation_item.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        cross_workspace_statement.is_err(),
+        "statement linkage must use tenant-aware composite foreign keys"
     );
 
     Ok(())

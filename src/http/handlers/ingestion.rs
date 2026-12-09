@@ -12,9 +12,17 @@ use sha2::{Digest, Sha256};
 
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::http::json::parse_json;
+use crate::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use crate::ingestion::manual_csv::{ManualCsvStagingService, ManualCsvUploadInput};
 use crate::models::{IngestionEnvelope, IngestionEvent, IngestionItem, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
+
+#[derive(Deserialize)]
+pub struct UpdateCompatibilityModePayload {
+    pub mode: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
 
 #[derive(Deserialize)]
 pub struct UploadManualCsvPayload {
@@ -545,4 +553,73 @@ pub async fn artifact_bytes(
         .with_header("content-type", artifact.content_type.as_str())
         .with_header("cache-control", "private, no-store")
         .with_header("x-content-type-options", "nosniff"))
+}
+
+async fn compatibility_state_json(
+    workspace_id: Uuid,
+    user_id: i64,
+    role: crate::models::WorkspaceRole,
+) -> laravel::Result<Value> {
+    with_workspace_context(workspace_id, Some(user_id), role, async move |_ctx| {
+        let mode = CompatibilityService::current_mode(workspace_id).await?;
+        let capabilities = CompatibilityService::capabilities(mode);
+        let statement_line_external_id =
+            CompatibilityService::statement_line_external_id_preflight(workspace_id).await?;
+        let extraction_bridge_backfill =
+            CompatibilityService::extraction_bridge_backfill_preflight(workspace_id).await?;
+        Ok(json!({
+            "mode": mode.as_str(),
+            "capabilities": capabilities,
+            "preflight": {
+                "statement_line_external_id": statement_line_external_id,
+                "extraction_bridge_backfill": extraction_bridge_backfill,
+            }
+        }))
+    })
+    .await
+}
+
+pub async fn compatibility_show(auth: Auth<User>, request: Request) -> laravel::Result<Json<Value>> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+    let state = compatibility_state_json(current.workspace.id, user.id as i64, current.role).await?;
+    Ok(Json(state))
+}
+
+pub async fn compatibility_update_mode(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_settings, &current.workspace)
+        .await?;
+    let payload: UpdateCompatibilityModePayload = parse_json(&request)?;
+    let Ok(next) = CompatibilityMode::parse(&payload.mode) else {
+        laravel::abort!(422, "Unknown ingestion compatibility mode");
+    };
+
+    let ws_id = current.workspace.id;
+    let user_id = user.id as i64;
+    let role = current.role;
+    let actor = crate::ingestion::IngestionActor::user(user_id, str::uuid());
+    let updated = with_workspace_context(ws_id, Some(user_id), role, async move |_ctx| {
+        CompatibilityService::set_mode(ws_id, role, next, actor, payload.reason).await
+    })
+    .await;
+    if let Err(err) = updated {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "code": "ingestion_compatibility_mode_rejected",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response());
+    }
+
+    let state = compatibility_state_json(ws_id, user_id, role).await?;
+    Ok(Json(state).into_response())
 }
