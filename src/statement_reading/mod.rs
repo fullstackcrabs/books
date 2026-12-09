@@ -181,6 +181,20 @@ struct PageRow {
     height: i32,
     status: String,
     result: Option<Json<PageReading>>,
+    model: Option<String>,
+}
+
+fn consistent_completed_page_model(pages: &[PageRow]) -> Option<String> {
+    let mut models = pages
+        .iter()
+        .filter(|page| page.status == "completed")
+        .map(|page| page.model.as_deref());
+    let first = models.next()??;
+    if models.all(|model| model == Some(first)) {
+        Some(first.to_string())
+    } else {
+        None
+    }
 }
 
 #[derive(db::FromRow)]
@@ -376,7 +390,6 @@ impl StatementReading {
         }
         let ai = Ai::for_workspace(workspace_id, extraction.uploaded_by);
         let mut pages = Self::pages(workspace_id, extraction_id).await?;
-        let mut model = None;
 
         for page in pages.iter_mut().filter(|page| page.status == "pending") {
             let image = NormalizedImage {
@@ -387,7 +400,7 @@ impl StatementReading {
             let request = page_request(&image, page.page_index, extraction.page_count);
             match ai.json::<PageReading>(STATEMENT_EXTRACTION, &request).await? {
                 Ok(outcome) => {
-                    model = Some(outcome.model_label);
+                    let outcome_model = outcome.model_label;
                     let not_statement = !outcome.value.is_statement;
                     Self::store_page(
                         workspace_id,
@@ -395,10 +408,12 @@ impl StatementReading {
                         page.page_index,
                         "completed",
                         Some(&outcome.value),
+                        Some(&outcome_model),
                     )
                     .await?;
                     page.status = "completed".to_string();
                     page.result = Some(Json(outcome.value));
+                    page.model = Some(outcome_model);
                     if page.page_index == 0 && not_statement {
                         break;
                     }
@@ -412,12 +427,13 @@ impl StatementReading {
                     return Err(laravel::Error::new(500, TransientProviderError(error)));
                 }
                 Err(error) => {
-                    Self::store_page(workspace_id, extraction_id, page.page_index, "failed", None).await?;
+                    Self::store_page(workspace_id, extraction_id, page.page_index, "failed", None, None).await?;
                     page.status = format!("failed:{}", error.class());
                 }
             }
         }
 
+        let completed_page_model = consistent_completed_page_model(&pages);
         let first_page_rejected = pages
             .first()
             .and_then(|page| page.result.as_ref())
@@ -449,7 +465,7 @@ impl StatementReading {
         let closings = Self::previous_closings(workspace_id).await?;
         let accounts: Vec<AccountCandidate> = accounts.iter().map(AccountCandidate::from).collect();
         let mut result = assemble_with_text_lines(&inputs, &accounts, |id| closings.get(&id).cloned(), &text_lines);
-        result.model = model;
+        result.model = completed_page_model;
         Self::finish(workspace_id, extraction_id, &result, None).await?;
         Ok(result)
     }
@@ -624,7 +640,7 @@ impl StatementReading {
     async fn pages(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<Vec<PageRow>> {
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
-                "SELECT page_index, png, width, height, status, result
+                "SELECT page_index, png, width, height, status, result, model
                  FROM statement_extraction_pages
                  WHERE workspace_id = {workspace_id} AND extraction_id = {extraction_id}
                  ORDER BY page_index ASC"
@@ -641,13 +657,15 @@ impl StatementReading {
         page_index: i32,
         status: &str,
         reading: Option<&PageReading>,
+        model: Option<&str>,
     ) -> laravel::Result<()> {
         let status = status.to_string();
         let result = reading.map(|reading| Json(reading.clone()));
+        let model = model.map(str::to_string);
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
                 "UPDATE statement_extraction_pages
-                 SET status = {status}, result = {result}, updated_at = now()
+                 SET status = {status}, result = {result}, model = {model}, updated_at = now()
                  WHERE workspace_id = {workspace_id} AND extraction_id = {extraction_id} AND page_index = {page_index}"
             )
             .update()

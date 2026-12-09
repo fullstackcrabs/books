@@ -51,6 +51,17 @@ pub enum ExtractionSource {
     Seeded,
 }
 
+impl ExtractionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vision => "vision",
+            Self::TextLayer => "text_layer",
+            Self::Csv => "csv",
+            Self::Seeded => "seeded",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {

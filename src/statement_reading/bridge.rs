@@ -10,7 +10,9 @@ use crate::ingestion::{
     ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, NewArtifact,
     NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend,
 };
-use crate::statement_reading::extraction::{ExtractionStatus, Severity, StatementExtraction, parse_money, valid_bbox};
+use crate::statement_reading::extraction::{
+    ExtractionSource, ExtractionStatus, Severity, StatementExtraction, parse_money, valid_bbox,
+};
 
 pub const EXTRACTION_BRIDGE_VERSION: &str = "statement-extraction-bridge.v1";
 pub const SEMANTIC_INPUT_MODE: &str = "rendered_png";
@@ -41,6 +43,8 @@ struct ExtractionBridgeRow {
     content_type: String,
     file_sha256: String,
     file_data: Option<Vec<u8>>,
+    source: String,
+    model: Option<String>,
     result: Option<db::Json<Value>>,
 }
 
@@ -52,6 +56,7 @@ struct ExtractionPageBridgeRow {
     height: i32,
     status: String,
     result: Option<db::Json<Value>>,
+    model: Option<String>,
 }
 
 #[derive(db::FromRow)]
@@ -87,7 +92,7 @@ impl StatementExtractionBridge {
         .await?;
 
         let extraction: Option<ExtractionBridgeRow> = db::query!(
-            "SELECT status, page_count, filename, content_type, file_sha256, file_data, result
+            "SELECT status, page_count, filename, content_type, file_sha256, file_data, source, model, result
              FROM statement_extractions
              WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
         )
@@ -108,15 +113,6 @@ impl StatementExtractionBridge {
             .map(|db::Json(result)| result)
             .unwrap_or(Value::Null);
         let parsed_result = serde_json::from_value::<StatementExtraction>(result_json.clone());
-        if let Ok(result) = &parsed_result
-            && result.status != ExtractionStatus::Completed
-        {
-            return Ok(BridgeOutcome {
-                disposition: BridgeDisposition::NotApplicable,
-                envelope_id: None,
-            });
-        }
-
         let content_type = extraction.content_type.to_ascii_lowercase();
         let source_channel = match content_type.as_str() {
             "application/pdf" => Some(SourceChannel::PdfStatement),
@@ -128,7 +124,7 @@ impl StatementExtractionBridge {
         let payload_sha256 = extraction.file_sha256.clone();
 
         let pages: Vec<ExtractionPageBridgeRow> = db::query!(
-            "SELECT page_index, png, width, height, status, result
+            "SELECT page_index, png, width, height, status, result, model
              FROM statement_extraction_pages
              WHERE workspace_id = {workspace_id} AND extraction_id = {extraction_id}
              ORDER BY page_index ASC"
@@ -139,6 +135,13 @@ impl StatementExtractionBridge {
         let normalized_payload_sha256 = match &parsed_result {
             Ok(result) => normalized_payload_hash(result, &extraction.file_sha256),
             Err(_) => malformed_normalized_payload_hash(&result_json, &extraction.file_sha256),
+        };
+
+        let semantic_input_mode = match &parsed_result {
+            Ok(result) if extraction.source == "vision" && result.source == ExtractionSource::Vision => {
+                Some(SEMANTIC_INPUT_MODE)
+            }
+            _ => None,
         };
 
         let existing: Option<ExistingEnvelopeRow> = db::query!(
@@ -156,7 +159,7 @@ impl StatementExtractionBridge {
                 && existing.ingestion_idempotency_key == idempotency_key
                 && existing.payload_sha256 == payload_sha256
                 && existing.normalized_payload_sha256.as_deref() == Some(normalized_payload_sha256.as_str())
-                && existing.semantic_input_mode.as_deref() == Some(SEMANTIC_INPUT_MODE);
+                && existing.semantic_input_mode.as_deref() == semantic_input_mode;
             if !coherent {
                 return Err(laravel::Error::msg(format!(
                     "bridge_identity_conflict for extraction {extraction_id}"
@@ -191,6 +194,21 @@ impl StatementExtractionBridge {
         };
 
         let mut hard_errors = Vec::new();
+        if result.status != ExtractionStatus::Completed {
+            hard_errors.push(format!(
+                "extraction_result_status_inconsistency:row=completed:result={}",
+                result.status.as_str()
+            ));
+        }
+        if extraction.source != "vision" {
+            hard_errors.push(format!("unsupported_extraction_source:row={}", extraction.source));
+        }
+        if result.source != ExtractionSource::Vision {
+            hard_errors.push(format!(
+                "unsupported_extraction_source:result={}",
+                result.source.as_str()
+            ));
+        }
         if source_channel.is_none() {
             hard_errors.push(format!("unsupported_statement_content_type:{content_type}"));
         }
@@ -219,6 +237,51 @@ impl StatementExtractionBridge {
             if page.width <= 0 || page.height <= 0 {
                 hard_errors.push(format!("invalid_rendered_page_geometry:{}", page.page_index));
             }
+        }
+        let extraction_row_model = extraction
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let result_model = result.model.as_deref().map(str::trim).filter(|model| !model.is_empty());
+        if extraction_row_model.is_none() {
+            hard_errors.push("missing_extraction_row_model_provenance".to_string());
+        }
+        if result_model.is_none() {
+            hard_errors.push("missing_result_model_provenance".to_string());
+        }
+        let mut page_models = std::collections::BTreeSet::new();
+        for page in pages
+            .iter()
+            .filter(|page| page.status == "completed" && page.result.is_some())
+        {
+            if let Some(model) = page.model.as_deref().map(str::trim).filter(|model| !model.is_empty()) {
+                page_models.insert(model.to_string());
+            } else {
+                hard_errors.push(format!("missing_page_model_provenance:{}", page.page_index));
+            }
+        }
+        if page_models.len() > 1 {
+            hard_errors.push("inconsistent_page_model_provenance".to_string());
+        }
+        if let Some(page_model) = page_models.iter().next()
+            && page_models.len() == 1
+        {
+            if result_model.is_some_and(|model| model != page_model)
+                || extraction_row_model.is_some_and(|model| model != page_model)
+            {
+                hard_errors.push(format!(
+                    "model_provenance_mismatch:row={}:result={}:page={page_model}",
+                    extraction_row_model.unwrap_or("missing"),
+                    result_model.unwrap_or("missing"),
+                ));
+            }
+        } else if extraction_row_model.is_some() && result_model.is_some() && extraction_row_model != result_model {
+            hard_errors.push(format!(
+                "model_provenance_mismatch:row={}:result={}",
+                extraction_row_model.unwrap_or("missing"),
+                result_model.unwrap_or("missing"),
+            ));
         }
         if result.pages.len() != extraction.page_count as usize {
             hard_errors.push(format!(
@@ -367,7 +430,7 @@ impl StatementExtractionBridge {
         envelope_input.extraction_version = Some(EXTRACTION_BRIDGE_VERSION.to_string());
         envelope_input.model_version = result.model.clone();
         envelope_input.normalization_version = Some(EXTRACTION_TEXT_NORMALIZER_VERSION.to_string());
-        envelope_input.semantic_input_mode = Some(SEMANTIC_INPUT_MODE.to_string());
+        envelope_input.semantic_input_mode = semantic_input_mode.map(str::to_string);
         envelope_input.prompt_version = Some(result.prompt_version.clone());
 
         let envelope = IngestionService::create_envelope(envelope_input, actor).await?;
@@ -382,10 +445,18 @@ impl StatementExtractionBridge {
             pages: &pages,
             actor,
             hard_errors: &mut hard_errors,
+            semantic_input_mode,
         })
         .await?;
 
-        let evidence = bounded_extraction_evidence_json(&result, &pages, &hard_errors);
+        let evidence = bounded_extraction_evidence_json(
+            &result,
+            &pages,
+            &hard_errors,
+            extraction.model.as_deref(),
+            extraction.source.as_str(),
+            semantic_input_mode,
+        );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
         if evidence_bytes.len() <= MAX_EVIDENCE_JSON_BYTES {
             IngestionService::create_artifact(
@@ -405,7 +476,7 @@ impl StatementExtractionBridge {
                     normalized_transform: Some(json!({
                         "coordinate_space": "final_normalized_page_1000",
                         "normalization_version": 1,
-                        "semantic_input_mode": SEMANTIC_INPUT_MODE,
+                        "semantic_input_mode": semantic_input_mode,
                         "redaction": "provider_prompts_replies_and_secrets_never_included",
                     })),
                     retention_state: RetentionState::Retained,
@@ -497,6 +568,7 @@ struct ArtifactCopyInput<'a> {
     pages: &'a [ExtractionPageBridgeRow],
     actor: IngestionActor,
     hard_errors: &'a mut Vec<String>,
+    semantic_input_mode: Option<&'a str>,
 }
 
 async fn copy_original_and_page_artifacts(input: ArtifactCopyInput<'_>) -> laravel::Result<()> {
@@ -521,7 +593,7 @@ async fn copy_original_and_page_artifacts(input: ArtifactCopyInput<'_>) -> larav
                     renderer_version: None,
                     normalized_transform: Some(json!({
                         "evidence_role": "original_upload",
-                        "semantic_input_mode": SEMANTIC_INPUT_MODE,
+                        "semantic_input_mode": input.semantic_input_mode,
                         "declared_extraction_file_sha256": input.declared_file_sha256,
                         "sha256_mismatch": input.original_upload_sha256 != Some(input.declared_file_sha256),
                     })),
@@ -563,7 +635,7 @@ async fn copy_original_and_page_artifacts(input: ArtifactCopyInput<'_>) -> larav
                         normalized_transform: Some(json!({
                             "coordinate_space": "final_normalized_page_1000",
                             "normalization_version": 1,
-                            "semantic_input_mode": SEMANTIC_INPUT_MODE,
+                            "semantic_input_mode": input.semantic_input_mode,
                             "pipeline": pipeline,
                             "width": page.width,
                             "height": page.height,
@@ -650,7 +722,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
     envelope_input.extraction_version = Some(EXTRACTION_BRIDGE_VERSION.to_string());
     envelope_input.model_version = None;
     envelope_input.normalization_version = Some(EXTRACTION_TEXT_NORMALIZER_VERSION.to_string());
-    envelope_input.semantic_input_mode = Some(SEMANTIC_INPUT_MODE.to_string());
+    envelope_input.semantic_input_mode = None;
     envelope_input.prompt_version = None;
 
     let envelope = IngestionService::create_envelope(envelope_input, actor).await?;
@@ -665,6 +737,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
         pages,
         actor,
         hard_errors: &mut hard_errors,
+        semantic_input_mode: None,
     })
     .await?;
 
@@ -673,7 +746,8 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
     let evidence = json!({
         "schema_version": "books.ingestion.extraction_evidence.v1",
         "status": "malformed",
-        "semantic_input_mode": SEMANTIC_INPUT_MODE,
+        "extraction_row_source": extraction.source,
+        "semantic_input_mode": Option::<&str>::None,
         "text_normalization": {
             "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
             "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",
@@ -706,6 +780,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
             "has_png": page.png.as_ref().is_some_and(|png| !png.is_empty()),
             "png_sha256": page.png.as_ref().map(|png| hex::encode(Sha256::digest(png))),
             "has_page_result": page.result.is_some(),
+            "model": page.model,
         })).collect::<Vec<_>>(),
         "hard_validation_errors": hard_errors,
         "omitted": ["malformed_result_json", "provider_prompts", "provider_replies", "secrets"],
@@ -729,7 +804,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
                 normalized_transform: Some(json!({
                     "coordinate_space": "final_normalized_page_1000",
                     "normalization_version": 1,
-                    "semantic_input_mode": SEMANTIC_INPUT_MODE,
+                    "semantic_input_mode": Option::<&str>::None,
                     "redaction": "malformed_result_provider_prompts_replies_and_secrets_never_included",
                 })),
                 retention_state: RetentionState::Retained,
@@ -881,8 +956,18 @@ fn bounded_extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
+    extraction_row_model: Option<&str>,
+    extraction_row_source: &str,
+    semantic_input_mode: Option<&str>,
 ) -> Value {
-    let mut evidence = extraction_evidence_json(result, pages, hard_errors);
+    let mut evidence = extraction_evidence_json(
+        result,
+        pages,
+        hard_errors,
+        extraction_row_model,
+        extraction_row_source,
+        semantic_input_mode,
+    );
     let mut omissions = Vec::new();
     if serde_json::to_vec(&evidence)
         .map(|bytes| bytes.len())
@@ -939,6 +1024,9 @@ fn extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
+    extraction_row_model: Option<&str>,
+    extraction_row_source: &str,
+    semantic_input_mode: Option<&str>,
 ) -> Value {
     let truncated = result.lines.len() > MAX_LINE_PROVENANCE;
     let line_provenance: Vec<Value> = result
@@ -975,8 +1063,11 @@ fn extraction_evidence_json(
         "period": result.period,
         "balances": result.balances,
         "model": result.model,
+        "extraction_row_model": extraction_row_model,
+        "extraction_row_source": extraction_row_source,
+        "source": result.source,
         "prompt_version": result.prompt_version,
-        "semantic_input_mode": SEMANTIC_INPUT_MODE,
+        "semantic_input_mode": semantic_input_mode,
         "text_normalization": {
             "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
             "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",

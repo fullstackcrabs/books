@@ -718,6 +718,45 @@ async fn a_transient_provider_timeout_is_retried_and_resumes_completed_pages(app
 }
 
 #[laravel::test]
+async fn completed_pages_preserve_model_provenance_across_finish_retry(app: Application) -> laravel::Result<()> {
+    let ws_id = workspace(&app, "statement-model-retry").await?;
+    let conn = connection(ws_id, "openai", None, true).await?;
+    let vision = model(ws_id, conn, "gpt-4.1-mini", json!(["vision"])).await?;
+    set_default(ws_id, "vision", &[vision]).await?;
+    let owner = owner_id(ws_id).await?;
+    let _q = queue::fake();
+    let http = client::fake().prevent_stray_requests();
+
+    let id = StatementReading::start(
+        ws_id,
+        owner,
+        "one-page.png",
+        "image/png",
+        vec![normalize_image(&png(800, 600))?],
+    )
+    .await?
+    .unwrap();
+    let page_result = db::Json(november_page());
+    let page_model = "openai · gpt-4.1-mini";
+    with_workspace_context(ws_id, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE statement_extraction_pages
+             SET status = 'completed', result = {page_result}, model = {page_model}, updated_at = now()
+             WHERE workspace_id = {ws_id} AND extraction_id = {id} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let result = StatementReading::run(ws_id, id).await?;
+    assert_eq!(result.status, ExtractionStatus::Completed);
+    assert_eq!(result.model.as_deref(), Some(page_model));
+    http.assert_sent_count(0);
+    Ok(())
+}
+
+#[laravel::test]
 async fn a_transient_provider_5xx_is_retried_after_internal_retries(app: Application) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-5xx-retry").await?;
     let conn = connection(ws_id, "openai", None, true).await?;
