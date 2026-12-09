@@ -11,6 +11,7 @@ import {
     FolderTree,
     Inbox,
     LayoutDashboard,
+    ListFilter,
     LogOut,
     Menu,
     Monitor,
@@ -69,6 +70,13 @@ export function AppSidebar() {
                   href: workspacePath(slug, '/review/transactions'),
                   icon: Inbox,
                   matchPrefix: workspacePath(slug, '/review/transactions'),
+              },
+              {
+                  key: 'rules',
+                  label: 'Rules',
+                  href: workspacePath(slug, '/rules'),
+                  icon: ListFilter,
+                  matchPrefix: workspacePath(slug, '/rules'),
               },
               {
                   key: 'transactions',
