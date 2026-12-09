@@ -12,11 +12,13 @@ use crate::ingestion::{
     ActorType, CommitState, IngestionActor, IngestionService, ReviewState, manual_csv::normalize_manual_csv_text,
 };
 use crate::models::{
-    Account, IngestionItemStagingAssignment, Party, Proposal, ProposalItem, ProposalPayloadVersion, WorkspaceRole,
+    Account, IngestionItemStagingAssignment, Party, Proposal, ProposalItem, ProposalPayloadVersion, RuleProposalItem,
+    WorkspaceRole,
 };
 
 pub const PROPOSAL_PAYLOAD_SCHEMA_VERSION: &str = "books.proposal.payload.v1";
-pub const PROPOSAL_BASE_STATE_SCHEMA_VERSION: &str = "books.proposal.base_state.v1";
+pub const PROPOSAL_BASE_STATE_SCHEMA_VERSION: &str = "books.proposal.base_state.v2";
+const LEGACY_PROPOSAL_BASE_STATE_SCHEMA_VERSION: &str = "books.proposal.base_state.v1";
 pub const PROPOSAL_EVALUATOR_VERSION: &str = "books.staged-effects-evaluator.v1";
 pub const PROPOSAL_NORMALIZER_VERSION: &str = "books.proposal-normalizer.v1";
 pub const DEFAULT_PENDING_REVIEW_EXPIRY_MINUTES: i64 = 30;
@@ -29,8 +31,9 @@ pub const APPLY_LEASE_SECONDS: i64 = 120;
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_AGENT_TEXT_BYTES: usize = 256;
 const PAYLOAD_HASH_DOMAIN: &str = "books.proposal.payload.v1\0";
-const BASE_STATE_HASH_DOMAIN: &str = "books.proposal.base_state.v1\0";
+const BASE_STATE_HASH_DOMAIN: &str = "books.proposal.base_state.v2\0";
 const APPROVAL_REQUEST_HASH_DOMAIN: &str = "books.proposal.approval_request.v1\0";
+const RULE_EFFECT_PROVENANCE_HASH_DOMAIN: &str = "books.rule_effect_application.provenance.v1\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProposalActionFamily {
@@ -404,6 +407,8 @@ impl ProposalService {
                 "proposal_stale_hash: active payload or base-state hash does not match submission input",
             ));
         }
+        let payload_version = lock_payload_version(workspace_id, proposal.active_payload_version_id).await?;
+        ensure_supported_base_state_schema(&payload_version)?;
 
         let effect_rows = active_effect_rows(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
         if effect_rows.is_empty() {
@@ -469,6 +474,7 @@ impl ProposalService {
         )
         .update()
         .await?;
+        move_submitted_rows_to_proposal_open(workspace_id, &submittable_effect_rows, actor).await?;
 
         insert_event(
             workspace_id,
@@ -627,14 +633,62 @@ impl ProposalService {
     pub async fn validate_base_state_fresh(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<()> {
         let proposal = lock_proposal(workspace_id, proposal_id).await?;
         let rows = active_effect_rows(workspace_id, proposal_id, proposal.active_payload_version_id).await?;
-        let snapshot = snapshot_base_state_for_rows(workspace_id, &rows, true).await?;
-        let live_hash = proposal_base_state_hash(&snapshot.canonical_json);
+        let payload_version = lock_payload_version(workspace_id, proposal.active_payload_version_id).await?;
+        let (snapshot, schema_version) =
+            live_base_state_matching_payload_version(workspace_id, &rows, &payload_version).await?;
+        let live_hash = versioned_base_state_hash(&schema_version, &snapshot.canonical_json)?;
         if live_hash != proposal.base_state_sha256 {
             return Err(laravel::Error::msg(
                 "proposal_stale_base_state: live base-state hash differs from frozen proposal hash",
             ));
         }
         Ok(())
+    }
+}
+
+fn frozen_base_state_schema_version(payload_version: &ProposalPayloadVersion) -> laravel::Result<String> {
+    let frozen: Value =
+        serde_json::from_str(&payload_version.canonical_base_state_json).map_err(laravel::Error::from)?;
+    Ok(frozen
+        .get("schema_version")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned())
+}
+
+fn ensure_supported_base_state_schema(payload_version: &ProposalPayloadVersion) -> laravel::Result<()> {
+    let schema_version = frozen_base_state_schema_version(payload_version)?;
+    if schema_version == PROPOSAL_BASE_STATE_SCHEMA_VERSION {
+        return Ok(());
+    }
+    if schema_version == LEGACY_PROPOSAL_BASE_STATE_SCHEMA_VERSION {
+        return Err(laravel::Error::msg(
+            "legacy proposal base-state schema books.proposal.base_state.v1 is not supported; cancel or expire the legacy proposal and recreate it as v2",
+        ));
+    }
+    Err(laravel::Error::msg(format!(
+        "unsupported proposal base-state schema version: {schema_version}"
+    )))
+}
+
+async fn live_base_state_matching_payload_version(
+    workspace_id: Uuid,
+    rows: &[EffectRow],
+    payload_version: &ProposalPayloadVersion,
+) -> laravel::Result<(BaseStateSnapshot, String)> {
+    ensure_supported_base_state_schema(payload_version)?;
+    let schema_version = frozen_base_state_schema_version(payload_version)?;
+    let snapshot =
+        snapshot_base_state_for_rows_with_review_axis(workspace_id, rows, true, false, &schema_version).await?;
+    Ok((snapshot, schema_version))
+}
+
+fn versioned_base_state_hash(schema_version: &str, canonical_json: &str) -> laravel::Result<String> {
+    match schema_version {
+        PROPOSAL_BASE_STATE_SCHEMA_VERSION => Ok(domain_hash(BASE_STATE_HASH_DOMAIN, canonical_json)),
+        other => Err(laravel::Error::msg(format!(
+            "unsupported proposal base-state schema version: {other}"
+        ))),
     }
 }
 
@@ -738,8 +792,9 @@ impl ProposalService {
 
         lock_application_entities(workspace_id, &item_rows).await?;
         let effect_rows = active_effect_rows(workspace_id, input.proposal_id, input.payload_version_id).await?;
-        let snapshot = snapshot_base_state_for_rows(workspace_id, &effect_rows, true).await?;
-        let live_hash = proposal_base_state_hash(&snapshot.canonical_json);
+        let (snapshot, schema_version) =
+            live_base_state_matching_payload_version(workspace_id, &effect_rows, &payload_version).await?;
+        let live_hash = versioned_base_state_hash(&schema_version, &snapshot.canonical_json)?;
         if live_hash != proposal.base_state_sha256 {
             return Err(laravel::Error::msg(
                 "proposal_stale_base_state: live base-state hash differs from frozen proposal hash",
@@ -860,6 +915,7 @@ impl ProposalService {
                 }),
             )
             .await?;
+            recompute_review_states_after_proposal_close(workspace_id, proposal_id, payload_version_id, actor).await?;
             ApprovalOutcome {
                 proposal_id,
                 payload_version_id,
@@ -1222,6 +1278,13 @@ impl ProposalService {
             json!({"apply_token": proposal.apply_token, "apply_attempts": proposal.apply_attempts}),
         )
         .await?;
+        recompute_review_states_after_proposal_close(
+            workspace_id,
+            proposal_id,
+            proposal.active_payload_version_id,
+            actor,
+        )
+        .await?;
         Ok(true)
     }
 }
@@ -1303,6 +1366,23 @@ async fn snapshot_base_state_for_rows(
     rows: &[EffectRow],
     allow_missing_targets: bool,
 ) -> laravel::Result<BaseStateSnapshot> {
+    snapshot_base_state_for_rows_with_review_axis(
+        workspace_id,
+        rows,
+        allow_missing_targets,
+        false,
+        PROPOSAL_BASE_STATE_SCHEMA_VERSION,
+    )
+    .await
+}
+
+async fn snapshot_base_state_for_rows_with_review_axis(
+    workspace_id: Uuid,
+    rows: &[EffectRow],
+    allow_missing_targets: bool,
+    include_review_axis: bool,
+    schema_version: &str,
+) -> laravel::Result<BaseStateSnapshot> {
     let mut item_ids = BTreeSet::new();
     let mut account_ids = BTreeSet::new();
     let mut party_ids = BTreeSet::new();
@@ -1318,7 +1398,7 @@ async fn snapshot_base_state_for_rows(
 
     let mut items = Vec::new();
     for item_id in item_ids {
-        items.push(snapshot_item(workspace_id, item_id).await?);
+        items.push(snapshot_item(workspace_id, item_id, include_review_axis).await?);
     }
     let mut accounts = Vec::new();
     for account_id in account_ids {
@@ -1332,7 +1412,7 @@ async fn snapshot_base_state_for_rows(
     canonical_json(&json!({
         "items": items,
         "normalizer_version": PROPOSAL_NORMALIZER_VERSION,
-        "schema_version": PROPOSAL_BASE_STATE_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "target_entities": {
             "accounts": accounts,
             "parties": parties,
@@ -1364,7 +1444,7 @@ struct ItemBaseRow {
     financial_account_id: Option<Uuid>,
 }
 
-async fn snapshot_item(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<Value> {
+async fn snapshot_item(workspace_id: Uuid, item_id: Uuid, include_review_axis: bool) -> laravel::Result<Value> {
     let item: Option<ItemBaseRow> = db::query!(
         "SELECT i.id, i.envelope_id, i.ingestion_state, i.review_state, i.commit_state, i.version,
                 i.transaction_date, i.description_normalized, i.reference_normalized, i.strong_reference,
@@ -1411,7 +1491,7 @@ async fn snapshot_item(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<Val
         })
         .transpose()?;
 
-    Ok(json!({
+    let mut snapshot = json!({
         "amount": item.amount.normalized().to_string(),
         "commit_state": item.commit_state,
         "currency_code": item.currency_code,
@@ -1434,12 +1514,15 @@ async fn snapshot_item(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<Val
         },
         "payee_normalized": item.payee_normalized,
         "reference_normalized": item.reference_normalized,
-        "review_state": item.review_state,
         "staging_assignment": assignment_json,
         "strong_reference": item.strong_reference,
         "transaction_date": item.transaction_date.to_string(),
-        "version": item.version,
-    }))
+    });
+    if include_review_axis {
+        snapshot["review_state"] = json!(item.review_state);
+        snapshot["version"] = json!(item.version);
+    }
+    Ok(snapshot)
 }
 
 async fn snapshot_account_optional(workspace_id: Uuid, account_id: Uuid) -> laravel::Result<Option<Value>> {
@@ -1932,7 +2015,13 @@ fn json_array_contains_exact(array: Option<&Value>, expected: &Value) -> bool {
 }
 
 async fn frozen_item_matches(workspace_id: Uuid, item_id: Uuid, frozen: &Value) -> laravel::Result<bool> {
-    let live = snapshot_item(workspace_id, item_id).await?;
+    let include_review_axis = frozen.get("items").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("ingestion_item_id").and_then(Value::as_str) == Some(item_id.to_string().as_str())
+                && item.get("review_state").is_some()
+        })
+    });
+    let live = snapshot_item(workspace_id, item_id, include_review_axis).await?;
     Ok(json_array_contains_exact(frozen.get("items"), &live))
 }
 
@@ -2003,6 +2092,19 @@ async fn validate_effect(
             status: "validation_failed",
             reason: "commit_already_started".into(),
             metadata: json!({"commit_state": item_state.commit_state}),
+        });
+    }
+    let review_state = ReviewState::parse(&item_state.review_state)?;
+    if review_state == ReviewState::Rejected
+        && matches!(
+            row.action_family.as_str(),
+            "assign_category" | "assign_party" | "add_tag"
+        )
+    {
+        return Ok(EffectValidation::Failed {
+            status: "validation_failed",
+            reason: "review_state_rejected".into(),
+            metadata: json!({"review_state": item_state.review_state}),
         });
     }
 
@@ -2276,7 +2378,45 @@ async fn apply_item_rows(
             )
             .await?
             {
-                EffectValidation::Valid(plan) => executable.push((row, plan)),
+                EffectValidation::Valid(plan) => match rule_application_gate(workspace_id, &row, &plan).await? {
+                    RuleApplicationGate::Apply => executable.push((row, plan)),
+                    RuleApplicationGate::SkipAlreadyApplied { metadata } => {
+                        let outcome = record_item_outcome(
+                            workspace_id,
+                            proposal,
+                            &row,
+                            "skipped_already_applied",
+                            Some("rule_effect_already_applied".to_owned()),
+                            metadata,
+                            apply_token,
+                            attempt,
+                            chunk_index,
+                            event_from_status,
+                            actor,
+                            approval_idempotency_key,
+                        )
+                        .await?;
+                        outcomes.push(outcome);
+                    }
+                    RuleApplicationGate::ReapplicationForbidden { metadata } => {
+                        let outcome = record_item_outcome(
+                            workspace_id,
+                            proposal,
+                            &row,
+                            "validation_failed",
+                            Some("rule_effect_reapplication_forbidden".to_owned()),
+                            metadata,
+                            apply_token,
+                            attempt,
+                            chunk_index,
+                            event_from_status,
+                            actor,
+                            approval_idempotency_key,
+                        )
+                        .await?;
+                        outcomes.push(outcome);
+                    }
+                },
                 EffectValidation::Failed {
                     status,
                     reason,
@@ -2301,8 +2441,17 @@ async fn apply_item_rows(
                 }
             }
         }
+        let mut applied_staging_effect = false;
+        let mut has_route_review_effect = false;
         for (row, plan) in executable {
+            let is_route_review = matches!(plan, EffectPlan::RouteReview(_));
+            let is_staging_effect = matches!(
+                plan,
+                EffectPlan::AssignCategory(_) | EffectPlan::AssignParty(_) | EffectPlan::AddTags(_)
+            );
             let status = execute_effect_plan(workspace_id, row.ingestion_item_id, &plan, actor).await?;
+            has_route_review_effect |= is_route_review;
+            applied_staging_effect |= is_staging_effect && status == "applied";
             let reason = (status == "skipped_already_applied").then(|| "exact_effect_already_present".to_owned());
             let outcome = record_item_outcome(
                 workspace_id,
@@ -2320,6 +2469,9 @@ async fn apply_item_rows(
             )
             .await?;
             outcomes.push(outcome);
+        }
+        if applied_staging_effect && !has_route_review_effect {
+            transition_applied_staging_review_state(workspace_id, item_id, proposal.id, actor).await?;
         }
     }
     outcomes.sort_by_key(|outcome| outcome.proposal_item_id);
@@ -2378,6 +2530,10 @@ async fn record_item_outcome(
     .insert()
     .await?;
 
+    if status == "applied" {
+        record_rule_effect_applications(workspace_id, row, application_id, actor).await?;
+    }
+
     insert_event(
         workspace_id,
         proposal.id,
@@ -2400,6 +2556,353 @@ async fn record_item_outcome(
         proposal_item_id: row.id,
         status,
     })
+}
+
+enum RuleApplicationGate {
+    Apply,
+    SkipAlreadyApplied { metadata: Value },
+    ReapplicationForbidden { metadata: Value },
+}
+
+async fn rule_application_gate(
+    workspace_id: Uuid,
+    row: &ProposalItem,
+    plan: &EffectPlan,
+) -> laravel::Result<RuleApplicationGate> {
+    let proposal_item_id = row.id;
+    let linked_versions: Vec<Uuid> = db::query!(
+        "SELECT rule_version_id FROM rule_proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_item_id = {proposal_item_id}
+         ORDER BY rule_version_id"
+    )
+    .select_as()
+    .await?;
+    if linked_versions.is_empty() {
+        return Ok(RuleApplicationGate::Apply);
+    }
+    let ingestion_item_id = row.ingestion_item_id;
+    let action_family = row.action_family.as_str();
+    let applied_versions: Vec<Uuid> = db::query!(
+        "SELECT rule_version_id FROM rule_effect_applications
+         WHERE workspace_id = {workspace_id} AND ingestion_item_id = {ingestion_item_id} AND action_family = {action_family}
+         ORDER BY rule_version_id"
+    )
+    .select_as()
+    .await?;
+    let linked = linked_versions.iter().copied().collect::<BTreeSet<_>>();
+    let applied = applied_versions
+        .iter()
+        .copied()
+        .filter(|version| linked.contains(version))
+        .collect::<BTreeSet<_>>();
+    if applied.is_empty() {
+        return Ok(RuleApplicationGate::Apply);
+    }
+    if applied != linked {
+        return Ok(RuleApplicationGate::Apply);
+    }
+    let exact_effect_present = effect_exactly_present(workspace_id, row.ingestion_item_id, plan).await?;
+    let metadata = json!({
+        "applied_rule_version_ids": applied.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "exact_effect_present": exact_effect_present,
+        "linked_rule_version_ids": linked.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    });
+    if exact_effect_present {
+        Ok(RuleApplicationGate::SkipAlreadyApplied { metadata })
+    } else {
+        Ok(RuleApplicationGate::ReapplicationForbidden { metadata })
+    }
+}
+
+async fn effect_exactly_present(workspace_id: Uuid, item_id: Uuid, plan: &EffectPlan) -> laravel::Result<bool> {
+    match plan {
+        EffectPlan::AssignCategory(target) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            Ok(assignment.as_ref().and_then(|row| row.assigned_account_id) == Some(*target))
+        }
+        EffectPlan::AssignParty(target) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            Ok(assignment.as_ref().and_then(|row| row.assigned_party_id) == Some(*target))
+        }
+        EffectPlan::AddTags(tags) => {
+            let assignment = current_assignment(workspace_id, item_id).await?;
+            let existing = assignment_tags(assignment.as_ref())?;
+            let existing = existing.iter().cloned().collect::<BTreeSet<_>>();
+            Ok(tags.iter().all(|tag| existing.contains(tag)))
+        }
+        EffectPlan::RouteReview(target) => {
+            let current: Option<String> = db::query!(
+                "SELECT review_state FROM ingestion_items
+                 WHERE workspace_id = {workspace_id} AND id = {item_id}"
+            )
+            .scalar()
+            .await?;
+            Ok(current.as_deref() == Some(target.as_str()))
+        }
+    }
+}
+
+async fn move_submitted_rows_to_proposal_open(
+    workspace_id: Uuid,
+    rows: &[EffectRow],
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    let item_ids = rows.iter().map(|row| row.ingestion_item_id).collect::<BTreeSet<_>>();
+    for item_id in item_ids {
+        let current: Option<String> = db::query!(
+            "SELECT review_state FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}"
+        )
+        .scalar()
+        .await?;
+        let Some(current) = current else {
+            continue;
+        };
+        let current = ReviewState::parse(&current)?;
+        if matches!(current, ReviewState::Ready | ReviewState::StagingEffectApplied) {
+            IngestionService::transition_review_state(
+                workspace_id,
+                item_id,
+                ReviewState::ProposalOpen,
+                actor,
+                Some("proposal submitted for review".to_string()),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn transition_applied_staging_review_state(
+    workspace_id: Uuid,
+    item_id: Uuid,
+    proposal_id: Uuid,
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    let has_other_open_proposal: bool = db::query!(
+        "SELECT EXISTS(
+             SELECT 1 FROM proposal_items
+             WHERE workspace_id = {workspace_id} AND ingestion_item_id = {item_id}
+               AND proposal_id <> {proposal_id} AND open_status IS NOT NULL
+         )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    if has_other_open_proposal {
+        return Ok(());
+    }
+    let current: Option<String> = db::query!(
+        "SELECT review_state FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+    )
+    .scalar()
+    .await?;
+    if current.as_deref() == Some(ReviewState::ProposalOpen.as_str()) {
+        IngestionService::transition_review_state(
+            workspace_id,
+            item_id,
+            ReviewState::StagingEffectApplied,
+            actor,
+            Some("approved staging effect applied".to_string()),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn recompute_review_states_after_proposal_close(
+    workspace_id: Uuid,
+    proposal_id: Uuid,
+    payload_version_id: Uuid,
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    let item_ids: Vec<Uuid> = db::query!(
+        "SELECT DISTINCT ingestion_item_id FROM proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}
+         ORDER BY ingestion_item_id"
+    )
+    .select_as()
+    .await?;
+    for item_id in item_ids {
+        #[derive(db::FromRow)]
+        struct ReviewRecomputeRow {
+            review_state: String,
+            commit_state: String,
+        }
+        let state: Option<ReviewRecomputeRow> = db::query!(
+            "SELECT review_state, commit_state FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(state) = state else {
+            continue;
+        };
+        let commit_state = CommitState::parse(&state.commit_state)?;
+        if matches!(
+            commit_state,
+            CommitState::CommitInProgress
+                | CommitState::JournalDraftCommitted
+                | CommitState::JournalPostCommitted
+                | CommitState::StatementLineCommitted
+        ) {
+            continue;
+        }
+        let current = ReviewState::parse(&state.review_state)?;
+        if matches!(
+            current,
+            ReviewState::Rejected | ReviewState::Unreviewed | ReviewState::NeedsReview
+        ) {
+            continue;
+        }
+
+        let has_open_proposal: bool = db::query!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM proposal_items
+                 WHERE workspace_id = {workspace_id} AND ingestion_item_id = {item_id} AND open_status IS NOT NULL
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if has_open_proposal {
+            if matches!(current, ReviewState::Ready | ReviewState::StagingEffectApplied) {
+                IngestionService::transition_review_state(
+                    workspace_id,
+                    item_id,
+                    ReviewState::ProposalOpen,
+                    actor,
+                    Some("remaining open proposal recomputed".to_string()),
+                )
+                .await?;
+            }
+            continue;
+        }
+
+        let has_applied_staging_effect: bool = db::query!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM proposal_effect_applications
+                 WHERE workspace_id = {workspace_id} AND ingestion_item_id = {item_id}
+                   AND outcome_status = 'applied'
+                   AND action_family IN ('assign_category', 'assign_party', 'add_tag')
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if has_applied_staging_effect {
+            if current == ReviewState::ProposalOpen {
+                IngestionService::transition_review_state(
+                    workspace_id,
+                    item_id,
+                    ReviewState::StagingEffectApplied,
+                    actor,
+                    Some("applied staging effect recomputed".to_string()),
+                )
+                .await?;
+            }
+            continue;
+        }
+
+        let has_attention_failure: bool = db::query!(
+            "SELECT EXISTS(
+                 SELECT 1 FROM proposal_effect_applications
+                 WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND ingestion_item_id = {item_id}
+                   AND outcome_status IN ('validation_failed', 'stale', 'failed_internal')
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if current == ReviewState::ProposalOpen {
+            let next = if has_attention_failure {
+                ReviewState::NeedsReview
+            } else {
+                ReviewState::Ready
+            };
+            IngestionService::transition_review_state(
+                workspace_id,
+                item_id,
+                next,
+                actor,
+                Some("open proposal state recomputed after terminal outcome".to_string()),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn record_rule_effect_applications(
+    workspace_id: Uuid,
+    row: &ProposalItem,
+    proposal_effect_application_id: Uuid,
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    let proposal_item_id = row.id;
+    let links: Vec<RuleProposalItem> = db::query!(
+        "SELECT * FROM rule_proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_item_id = {proposal_item_id}
+         ORDER BY rule_version_id, rule_evaluation_id, id"
+    )
+    .select_as()
+    .await?;
+    let ingestion_item_id = row.ingestion_item_id;
+    let action_family = row.action_family.as_str();
+    let already_applied_versions: Vec<Uuid> = db::query!(
+        "SELECT rule_version_id FROM rule_effect_applications
+         WHERE workspace_id = {workspace_id} AND ingestion_item_id = {ingestion_item_id} AND action_family = {action_family}
+         ORDER BY rule_version_id"
+    )
+    .select_as()
+    .await?;
+    let already_applied_versions = already_applied_versions.into_iter().collect::<BTreeSet<_>>();
+    for link in links {
+        if already_applied_versions.contains(&link.rule_version_id) {
+            continue;
+        }
+        let provenance_canonical = canonical_json(&json!({
+            "action_family": link.action_family,
+            "ingestion_item_id": link.ingestion_item_id,
+            "payload_version_id": link.payload_version_id,
+            "proposal_effect_application_id": proposal_effect_application_id,
+            "proposal_id": link.proposal_id,
+            "proposal_item_id": link.proposal_item_id,
+            "rule_evaluation_id": link.rule_evaluation_id,
+            "rule_proposal_item_id": link.id,
+            "rule_version_id": link.rule_version_id,
+            "schema_version": "books.rule_effect_application.provenance.v1",
+        }))?;
+        let provenance_hash = domain_hash(RULE_EFFECT_PROVENANCE_HASH_DOMAIN, &provenance_canonical);
+        let id = str::uuid();
+        let rule_proposal_item_id = link.id;
+        let rule_evaluation_id = link.rule_evaluation_id;
+        let rule_version_id = link.rule_version_id;
+        let proposal_id = link.proposal_id;
+        let payload_version_id = link.payload_version_id;
+        let ingestion_item_id = link.ingestion_item_id;
+        let action_family = link.action_family.as_str();
+        let actor_type = actor.actor_type.as_str();
+        let actor_user_id = actor.user_id;
+        let correlation_id = actor.correlation_id;
+        db::query!(
+            "INSERT INTO rule_effect_applications (
+                 id, workspace_id, rule_proposal_item_id, rule_evaluation_id, rule_version_id,
+                 proposal_id, proposal_item_id, payload_version_id, proposal_effect_application_id,
+                 ingestion_item_id, action_family, canonical_provenance_sha256,
+                 actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {id}, {workspace_id}, {rule_proposal_item_id}, {rule_evaluation_id}, {rule_version_id},
+                 {proposal_id}, {proposal_item_id}, {payload_version_id}, {proposal_effect_application_id},
+                 {ingestion_item_id}, {action_family}, {provenance_hash},
+                 {actor_type}, {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+    }
+    Ok(())
 }
 
 async fn finalize_application(
@@ -2457,7 +2960,9 @@ async fn finalize_application(
             "successful_count": successful,
         }),
     )
-    .await
+    .await?;
+    recompute_review_states_after_proposal_close(workspace_id, proposal.id, proposal.active_payload_version_id, actor)
+        .await
 }
 
 fn approval_outcome_json(outcome: &ApprovalOutcome) -> Value {
@@ -2905,7 +3410,8 @@ async fn transition_open_proposal_terminal(
             "terminal_outcome_status": next_status,
         }),
     )
-    .await
+    .await?;
+    recompute_review_states_after_proposal_close(workspace_id, proposal_id, active_payload_version_id, actor).await
 }
 
 #[derive(db::FromRow)]

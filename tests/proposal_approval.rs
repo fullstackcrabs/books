@@ -4,7 +4,8 @@ use std::str::FromStr;
 
 use app::accounting::{CoaPreset, apply_coa_preset};
 use app::ingestion::{
-    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, SourceChannel,
+    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, ReviewState,
+    SourceChannel,
 };
 use app::jobs::{ApplyProposalJob, sweep_stale_apply_proposals};
 use app::models::WorkspaceRole;
@@ -1185,6 +1186,13 @@ async fn stale_apply_crash_requeues_same_token_and_exhausts_after_three_attempts
         .iter()
         .map(|item_id| category_effect(*item_id, account_id))
         .collect::<Vec<_>>();
+    for item_id in &item_ids {
+        let item_id = *item_id;
+        with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            IngestionService::transition_review_state(ws_id, item_id, ReviewState::Ready, actor(user_id), None).await
+        })
+        .await?;
+    }
     let queue = queue::fake();
     let (_created, submitted) = create_submitted(ws_id, user_id, "crash", effects).await?;
     let rows = proposal_items(ws_id, submitted.proposal_id).await?;
@@ -1263,6 +1271,17 @@ async fn stale_apply_crash_requeues_same_token_and_exhausts_after_three_attempts
     .await?
     .unwrap_or(0);
     assert_eq!(failure_records, 101);
+    let needs_review_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_items
+         WHERE workspace_id = {ws_id} AND review_state = 'needs_review'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        needs_review_count, 101,
+        "terminal asynchronous application failure must recompute open rows back to attention"
+    );
     queue.assert_pushed::<ApplyProposalJob>();
     Ok(())
 }

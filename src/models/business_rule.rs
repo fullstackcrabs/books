@@ -160,3 +160,23 @@ pub struct RuleProposalItem {
     pub correlation_id: Uuid,
     pub created_at: Timestamp,
 }
+
+#[model]
+pub struct RuleEffectApplication {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub rule_proposal_item_id: Uuid,
+    pub rule_evaluation_id: Uuid,
+    pub rule_version_id: Uuid,
+    pub proposal_id: Uuid,
+    pub proposal_item_id: Uuid,
+    pub payload_version_id: Uuid,
+    pub proposal_effect_application_id: Uuid,
+    pub ingestion_item_id: Uuid,
+    pub action_family: String,
+    pub canonical_provenance_sha256: String,
+    pub actor_type: String,
+    pub actor_user_id: Option<i64>,
+    pub correlation_id: Uuid,
+    pub created_at: Timestamp,
+}
