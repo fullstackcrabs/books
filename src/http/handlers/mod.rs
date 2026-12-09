@@ -7,6 +7,7 @@ pub mod ai_model_verifications;
 pub mod ai_models;
 pub mod ai_settings;
 pub mod auth;
+pub mod business_rules;
 pub mod ingestion;
 pub mod invitations;
 pub mod ledger_batch;

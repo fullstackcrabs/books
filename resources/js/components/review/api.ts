@@ -27,7 +27,12 @@ export async function fetchWorkspaceJson<T>(slug: string, path: string): Promise
     return (await response.json()) as T;
 }
 
-export async function postWorkspaceJson<T>(slug: string, path: string, body: unknown): Promise<T> {
+export async function postWorkspaceJson<T>(
+    slug: string,
+    path: string,
+    body: unknown,
+    forbiddenMessage = 'Your current workspace role cannot approve proposal effects.',
+): Promise<T> {
     const response = await fetch(workspacePath(slug, path), {
         method: 'POST',
         credentials: 'same-origin',
@@ -39,7 +44,7 @@ export async function postWorkspaceJson<T>(slug: string, path: string, body: unk
         const body = (await response.json().catch(() => null)) as { message?: unknown } | null;
         if (typeof body?.message === 'string' && body.message.trim()) message = body.message;
         if (response.status === 403) {
-            message = 'Your current workspace role cannot approve proposal effects.';
+            message = forbiddenMessage;
         }
         throw new ApiRequestError(response.status, message);
     }
