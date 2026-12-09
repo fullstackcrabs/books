@@ -26,6 +26,8 @@ pub struct IngestionEnvelope {
     pub extraction_version: Option<String>,
     pub model_version: Option<String>,
     pub normalization_version: Option<String>,
+    pub semantic_input_mode: Option<String>,
+    pub prompt_version: Option<String>,
     pub envelope_version: i32,
     pub ingestion_state: String,
     pub quarantine_reason: Option<String>,

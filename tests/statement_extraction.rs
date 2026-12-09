@@ -1,5 +1,5 @@
 use app::accounting::{CreateReconciliationInput, ReconciliationService};
-use app::jobs::ExtractStatementJob;
+use app::jobs::{ExtractStatementJob, NormalizeStatementExtractionJob};
 use app::models::{User, WorkspaceRole, encrypt_api_key, mask_api_key};
 use app::statement_reading::extraction::{
     AccountCandidate, Confidence, ExtractionStatus, PROMPT_VERSION, PageInput, PageReading, StatementExtraction,
@@ -493,6 +493,7 @@ async fn reading_a_statement_image_stores_a_validated_extraction(app: Applicatio
     );
     assert_eq!(result.lines.len(), 2);
     assert_eq!(result.model.as_deref(), Some("openai · gpt-4.1-mini"));
+    q.assert_pushed::<NormalizeStatementExtractionJob>();
     http.assert_sent(|request: &Request| {
         let body = request.data();
         body["response_format"]["json_schema"]["name"] == "statement_page"

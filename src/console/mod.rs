@@ -12,4 +12,7 @@ fn schedule(schedule: &mut Schedule) {
     schedule
         .call(crate::jobs::sweep_stale_apply_proposals_task)
         .every_minute();
+    schedule
+        .call(crate::jobs::recover_completed_extraction_bridges_task)
+        .every_minute();
 }

@@ -25,7 +25,9 @@ use self::pdf::{PdfText, normalized_bbox, read_text_layer};
 use crate::accounting::reconciliation::FinancialAccountService;
 use crate::ai::{Ai, AiError, AiRequest, AiTask};
 use crate::events::{StatementExtractionUpdated, now_iso8601};
-use crate::jobs::ExtractStatementJob;
+pub mod bridge;
+
+use crate::jobs::{ExtractStatementJob, NormalizeStatementExtractionJob};
 use crate::models::{AiCapabilities, AiCapability, WorkspaceRole};
 use crate::tenancy::{with_admin_context, with_workspace_context};
 
@@ -460,22 +462,46 @@ impl StatementReading {
             db::query!(
                 "DELETE FROM statement_extraction_pages
                  WHERE (workspace_id, extraction_id) IN (
-                     SELECT workspace_id, id FROM statement_extractions
-                     WHERE expires_at <= now() AND reconciliation_id IS NOT NULL
+                     SELECT workspace_id, id FROM statement_extractions e
+                     WHERE expires_at <= now()
+                       AND (
+                           reconciliation_id IS NOT NULL
+                           OR EXISTS (
+                               SELECT 1 FROM ingestion_envelopes i
+                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                 AND i.ingestion_state = 'normalized'
+                           )
+                       )
                  )"
             )
             .delete()
             .await?;
             db::query!(
-                "UPDATE statement_extractions
+                "UPDATE statement_extractions e
                  SET file_data = NULL, updated_at = now()
-                 WHERE expires_at <= now() AND reconciliation_id IS NOT NULL AND file_data IS NOT NULL"
+                 WHERE expires_at <= now() AND file_data IS NOT NULL
+                   AND (
+                       reconciliation_id IS NOT NULL
+                       OR EXISTS (
+                           SELECT 1 FROM ingestion_envelopes i
+                           WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                             AND i.ingestion_state = 'normalized'
+                       )
+                   )"
             )
             .update()
             .await?;
-            db::query!("DELETE FROM statement_extractions WHERE expires_at <= now() AND reconciliation_id IS NULL")
-                .delete()
-                .await?;
+            db::query!(
+                "DELETE FROM statement_extractions e
+                 WHERE expires_at <= now() AND reconciliation_id IS NULL
+                   AND status <> 'completed'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM ingestion_envelopes i
+                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                   )"
+            )
+            .delete()
+            .await?;
             Ok(())
         })
         .await
@@ -610,6 +636,14 @@ impl StatementReading {
         }
         .dispatch()
         .await?;
+        if result.status == ExtractionStatus::Completed {
+            NormalizeStatementExtractionJob {
+                workspace_id,
+                extraction_id,
+            }
+            .dispatch()
+            .await?;
+        }
         Ok(())
     }
 
