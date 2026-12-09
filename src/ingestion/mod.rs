@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
+pub mod manual_csv;
+
 const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
 const MAX_RAW_PAYLOAD_JSON_BYTES: usize = 64 * 1024;
 const MAX_CSV_ARTIFACT_BYTES: i64 = 10 * 1024 * 1024;
@@ -929,6 +931,28 @@ impl IngestionService {
         actor: IngestionActor,
         reason: Option<String>,
     ) -> laravel::Result<()> {
+        Self::transition_envelope_ingestion_state_with_metadata(
+            workspace_id,
+            envelope_id,
+            next,
+            actor,
+            reason,
+            json!({}),
+        )
+        .await
+    }
+
+    pub async fn transition_envelope_ingestion_state_with_metadata(
+        workspace_id: Uuid,
+        envelope_id: Uuid,
+        next: EnvelopeIngestionState,
+        actor: IngestionActor,
+        reason: Option<String>,
+        metadata: Value,
+    ) -> laravel::Result<()> {
+        if !metadata.is_object() {
+            return Err(laravel::Error::msg("ingestion transition metadata must be an object"));
+        }
         #[derive(db::FromRow)]
         struct StateRow {
             ingestion_state: String,
@@ -988,7 +1012,7 @@ impl IngestionService {
             previous_state: Some(current_str),
             next_state: Some(next_str),
             reason: reason.clone(),
-            metadata: json!({}),
+            metadata,
         })
         .await?;
 
