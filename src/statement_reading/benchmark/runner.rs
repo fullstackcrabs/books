@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
+use laravel::time::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -967,7 +969,7 @@ async fn call_structured(provider: &BenchmarkProvider, request: AiRequest) -> Re
         tokens_out += tokens;
         saw_out = true;
     }
-    if let Some(output) = crate::ai::parse_json::<ProviderDocumentOutput>(&first.text) {
+    if let Some(output) = parse_provider_document(&first.text) {
         return Ok(StructuredCall {
             output: Some(output),
             tokens_in: saw_in.then_some(tokens_in),
@@ -991,12 +993,122 @@ async fn call_structured(provider: &BenchmarkProvider, request: AiRequest) -> Re
         saw_out = true;
     }
     Ok(StructuredCall {
-        output: crate::ai::parse_json::<ProviderDocumentOutput>(&second.text),
+        output: parse_provider_document(&second.text),
         tokens_in: saw_in.then_some(tokens_in),
         tokens_out: saw_out.then_some(tokens_out),
         attempts: 2,
         truncated: first.truncated || second.truncated,
     })
+}
+
+fn parse_provider_document(text: &str) -> Option<ProviderDocumentOutput> {
+    let value = parse_json_value(text)?;
+    provider_document_keys_valid(&value)
+        .then(|| serde_json::from_value::<ProviderDocumentOutput>(value).ok())?
+        .filter(provider_document_schema_valid)
+}
+
+fn parse_json_value(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Some(value);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    serde_json::from_str(trimmed.get(start..=end)?).ok()
+}
+
+fn provider_document_keys_valid(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if !["document_class", "disposition", "statement", "rows"]
+        .iter()
+        .all(|key| object.contains_key(*key))
+    {
+        return false;
+    }
+    if let Some(statement) = object.get("statement").and_then(|value| value.as_object()) {
+        let required = [
+            "institution_name",
+            "account_name",
+            "account_mask_last4",
+            "currency_code",
+            "period_start",
+            "period_end",
+            "opening_balance",
+            "closing_balance",
+            "total_credits",
+            "total_debits",
+        ];
+        if !required.iter().all(|key| statement.contains_key(*key)) {
+            return false;
+        }
+    }
+    object.get("rows").and_then(Value::as_array).is_some_and(|rows| {
+        rows.iter().all(|row| {
+            row.as_object().is_some_and(|row| {
+                [
+                    "page",
+                    "transaction_date",
+                    "description",
+                    "reference",
+                    "signed_amount",
+                    "running_balance",
+                    "bbox",
+                ]
+                .iter()
+                .all(|key| row.contains_key(*key))
+            })
+        })
+    })
+}
+
+fn provider_document_schema_valid(document: &ProviderDocumentOutput) -> bool {
+    document.statement.as_ref().is_none_or(|statement| {
+        [&statement.period_start, &statement.period_end]
+            .iter()
+            .all(|value| valid_nullable_date(value))
+            && [
+                &statement.opening_balance,
+                &statement.closing_balance,
+                &statement.total_credits,
+                &statement.total_debits,
+            ]
+            .iter()
+            .all(|value| valid_nullable_decimal(value))
+    }) && document.rows.iter().all(|row| {
+        row.page.is_none_or(|page| page > 0)
+            && valid_nullable_date(&row.transaction_date)
+            && valid_nullable_decimal(&row.signed_amount)
+            && valid_nullable_decimal(&row.running_balance)
+            && row.bbox.is_none_or(|bbox| {
+                bbox.iter().all(|coordinate| (0..=1000).contains(coordinate))
+                    && bbox[0] <= bbox[2]
+                    && bbox[1] <= bbox[3]
+            })
+    })
+}
+
+fn valid_nullable_date(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_none_or(|raw| raw.len() == 10 && Date::from_str(raw).is_ok())
+}
+
+fn valid_nullable_decimal(value: &Option<String>) -> bool {
+    value.as_deref().is_none_or(valid_plain_decimal)
+}
+
+fn valid_plain_decimal(raw: &str) -> bool {
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let mut parts = unsigned.split('.');
+    let integer = parts.next().unwrap_or_default();
+    let fraction = parts.next();
+    if parts.next().is_some() || integer.is_empty() || !integer.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    fraction.is_none_or(|fraction| !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 impl Default for ProviderDocumentOutput {
@@ -1131,7 +1243,7 @@ fn benchmark_output_schema() -> Value {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "page": { "type": ["integer", "null"] },
+                        "page": { "type": ["integer", "null"], "minimum": 1 },
                         "transaction_date": nullable_date,
                         "description": nullable_string,
                         "reference": nullable_string,

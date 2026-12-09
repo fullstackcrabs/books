@@ -437,3 +437,32 @@ fn committed_example_benchmark_config_is_valid() {
     assert_eq!(file_config.concurrency, 1);
     assert_eq!(file_config.providers.len(), 2);
 }
+
+#[laravel::test]
+async fn schema_range_invalid_output_is_repaired_rather_than_scored_valid(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-001").await;
+    let mut invalid = provider_output(&truth);
+    invalid["rows"][0]["bbox"] = json!([0, 0, 1200, 1000]);
+    invalid["rows"][1].as_object_mut().unwrap().remove("bbox");
+    let valid = provider_output(&truth).to_string();
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&invalid.to_string()))
+                .push(openai_reply(&valid)),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config("PDF-BD-001", provider(BenchmarkInputMode::DirectPdf), 1, 10.0)).await?;
+    let record = &report.telemetry[0];
+    assert_eq!(
+        record.status,
+        app::statement_reading::benchmark::runner::BenchmarkAttemptStatus::Success
+    );
+    assert_eq!(record.attempt, 2);
+    assert_eq!(record.metrics.as_ref().unwrap().line_recall, Some(1.0));
+    http.assert_sent_count(2);
+    Ok(())
+}
