@@ -75,6 +75,23 @@ async fn financial_account(workspace_id: Uuid, user_id: i64, currency: &str) -> 
     id
 }
 
+async fn reconciliation(workspace_id: Uuid, user_id: i64, financial_account_id: Uuid) -> Uuid {
+    let id = str::uuid();
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO reconciliations
+             (id, workspace_id, financial_account_id, statement_start_date, statement_end_date, statement_ending_balance)
+             VALUES ({id}, {workspace_id}, {financial_account_id}, '2025-11-01', '2025-11-30', 0)"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect("reconciliation");
+    id
+}
+
 fn line(index: i32, amount: &str, page: i32) -> ExtractedLine {
     ExtractedLine {
         page,
@@ -220,6 +237,19 @@ async fn bridge(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<()> 
     .await
 }
 
+async fn assert_direct_envelope_update_rejected(workspace_id: Uuid, extraction_id: Uuid, field: &str, mutation: &str) {
+    let sql = format!(
+        "UPDATE ingestion_envelopes SET {field} = {mutation} \
+         WHERE workspace_id = '{workspace_id}' AND source_extraction_id = '{extraction_id}'"
+    );
+    let updated = with_admin_context(async move || {
+        let connection = db::default_connection().expect("default database connection");
+        connection.query(db::sqlx::AssertSqlSafe(sql)).update().await
+    })
+    .await;
+    assert!(updated.is_err(), "direct SQL mutated immutable envelope field {field}");
+}
+
 async fn counts(workspace_id: Uuid) -> (i64, i64, i64, i64) {
     with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
         let envelopes: i64 =
@@ -294,7 +324,7 @@ async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Appli
     assert_eq!(envelope.ingestion_state, "normalized");
     assert_eq!(
         envelope.normalization_version.as_deref(),
-        Some("final_normalized_page_1000.v1")
+        Some("books.extraction-text-normalizer.v1")
     );
     assert_eq!(envelope.model_version.as_deref(), Some("claude-sonnet-5-5"));
 
@@ -303,7 +333,9 @@ async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Appli
         row_index: i32,
         external_line_id: Option<String>,
         description: String,
+        description_normalized: String,
         reference: Option<String>,
+        reference_normalized: Option<String>,
         amount: Decimal,
         currency_code: String,
         direction: String,
@@ -318,8 +350,8 @@ async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Appli
     let envelope_id = envelope.id;
     let rows: Vec<ItemRow> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
-            "SELECT row_index, external_line_id, description, reference, amount, currency_code, direction,
-                    confidence, extraction_id, page, bbox, review_state, commit_state, raw_payload
+            "SELECT row_index, external_line_id, description, description_normalized, reference, reference_normalized,
+                    amount, currency_code, direction, confidence, extraction_id, page, bbox, review_state, commit_state, raw_payload
              FROM ingestion_items WHERE workspace_id = {ws} AND envelope_id = {envelope_id}
              ORDER BY row_index"
         )
@@ -335,7 +367,9 @@ async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Appli
         Some(format!("extraction:{extraction}:line:0").as_str())
     );
     assert_eq!(rows[0].description, "Café  deposit");
+    assert_eq!(rows[0].description_normalized, "café deposit");
     assert_eq!(rows[0].reference.as_deref(), Some("réf-001"));
+    assert_eq!(rows[0].reference_normalized.as_deref(), Some("réf-001"));
     assert_eq!(rows[0].amount, "1250.75".parse::<Decimal>().unwrap());
     assert_eq!(rows[0].direction, "inflow");
     assert_eq!(rows[1].amount, "-40.25".parse::<Decimal>().unwrap());
@@ -353,6 +387,14 @@ async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Appli
             .unwrap()
             .to_string()
             .contains("final_normalized_page_1000")
+    );
+    assert!(
+        rows[0]
+            .raw_payload
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("books.extraction-text-normalizer.v1")
     );
 
     let (envelopes, items, artifacts, events) = counts(ws).await;
@@ -571,6 +613,24 @@ async fn malformed_extraction_evidence_quarantines_without_candidate_rows(app: A
             1,
             "page_out_of_range",
         ),
+        (
+            "short-bbox",
+            Some("PHP"),
+            "10.00",
+            0,
+            Some([100, 50, 101, 950]),
+            1,
+            "malformed_bbox",
+        ),
+        (
+            "tall-bbox",
+            Some("PHP"),
+            "10.00",
+            0,
+            Some([100, 50, 251, 950]),
+            1,
+            "malformed_bbox",
+        ),
     ];
     for (slug, currency, amount, page, bbox, page_count, needle) in cases {
         let (ws, user) = workspace(&app, slug).await;
@@ -581,6 +641,24 @@ async fn malformed_extraction_evidence_quarantines_without_candidate_rows(app: A
         let extraction = seed_extraction(ws, user.id as i64, "image/png", result, page_count).await;
         bridge(ws, extraction).await?;
         assert_quarantined_reason(ws, needle).await;
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_bbox_height_boundaries_are_accepted(app: Application) -> laravel::Result<()> {
+    for (slug, bbox) in [
+        ("bbox-min-height", [100, 50, 104, 950]),
+        ("bbox-max-height", [100, 50, 250, 950]),
+    ] {
+        let (ws, user) = workspace(&app, slug).await;
+        let fa = financial_account(ws, user.id as i64, "PHP").await;
+        let mut extracted = line(0, "10.00", 0);
+        extracted.bbox = Some(bbox);
+        let result = completed_result(vec![extracted], 1, Some("PHP"), Some(fa));
+        let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+        bridge(ws, extraction).await?;
+        assert_eq!(counts(ws).await.1, 1);
     }
     Ok(())
 }
@@ -745,6 +823,9 @@ async fn artifact_integrity_and_bounded_evidence_have_no_prompt_reply_or_secret_
     assert!(!evidence_text.contains("api_key"));
     assert!(!evidence_text.contains("provider_reply"));
     assert!(evidence_text.contains("rendered_png"));
+    assert!(evidence_text.contains("books.extraction-text-normalizer.v1"));
+    assert!(evidence_text.contains("evidence_normalization"));
+    assert!(evidence_text.contains("final_normalized_page_1000"));
     let rendered = rows
         .iter()
         .find(|row| row.artifact_kind == "rendered_page")
@@ -762,7 +843,7 @@ async fn artifact_integrity_and_bounded_evidence_have_no_prompt_reply_or_secret_
 }
 
 #[laravel::test]
-async fn rls_isolation_and_direct_sql_semantic_input_immutability_hold(app: Application) -> laravel::Result<()> {
+async fn rls_isolation_and_direct_sql_provenance_immutability_hold(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-rls-one").await;
     let (other_ws, _other_user) = workspace(&app, "bridge-rls-two").await;
     let fa = financial_account(ws, user.id as i64, "PHP").await;
@@ -773,26 +854,29 @@ async fn rls_isolation_and_direct_sql_semantic_input_immutability_hold(app: Appl
     assert_eq!(counts(other_ws).await, (0, 0, 0, 0));
 
     bridge(ws, extraction).await?;
-    let updated = with_admin_context(async move || {
-        db::query!(
-            "UPDATE ingestion_envelopes SET semantic_input_mode = NULL
-             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
-        )
-        .update()
-        .await
-    })
-    .await;
-    assert!(updated.is_err());
-    let prompt_updated = with_admin_context(async move || {
-        db::query!(
-            "UPDATE ingestion_envelopes SET prompt_version = 'mutated'
-             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
-        )
-        .update()
-        .await
-    })
-    .await;
-    assert!(prompt_updated.is_err());
+    for (field, mutation) in [
+        ("source_channel", "'manual_csv'"),
+        ("target_kind", "'ledger_transaction_candidate'"),
+        ("source_connection_id", "gen_random_uuid()"),
+        ("source_key", "'mutated'"),
+        ("source_extraction_id", "NULL"),
+        ("external_event_id", "'mutated'"),
+        ("external_object_id", "'mutated'"),
+        ("ingestion_idempotency_key", "'mutated'"),
+        ("payload_sha256", "repeat('f', 64)"),
+        ("normalized_payload_sha256", "NULL"),
+        ("filename", "'mutated'"),
+        ("content_type", "'text/csv'"),
+        ("byte_size", "0"),
+        ("parser_version", "'mutated'"),
+        ("extraction_version", "'mutated'"),
+        ("model_version", "'mutated'"),
+        ("normalization_version", "'mutated'"),
+        ("semantic_input_mode", "NULL"),
+        ("prompt_version", "'mutated'"),
+    ] {
+        assert_direct_envelope_update_rejected(ws, extraction, field, mutation).await;
+    }
     Ok(())
 }
 
@@ -951,6 +1035,42 @@ async fn unsupported_content_fails_closed_and_nonstatement_completed_result_quar
             .contains("unsupported_statement_content_type")
     );
     assert_eq!(counts(ws).await, (0, 0, 0, 0));
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    #[derive(db::FromRow)]
+    struct UnsupportedRetentionRow {
+        extraction_rows: i64,
+        file_bytes: i64,
+        page_rows: i64,
+    }
+    let retention: UnsupportedRetentionRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT
+                 COUNT(*)::bigint AS extraction_rows,
+                 COUNT(*) FILTER (WHERE file_data IS NOT NULL)::bigint AS file_bytes,
+                 (SELECT COUNT(*)::bigint FROM statement_extraction_pages WHERE workspace_id = {ws} AND extraction_id = {extraction}) AS page_rows
+             FROM statement_extractions WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("unsupported retention aggregate missing"))
+    })
+    .await?;
+    assert_eq!(
+        (retention.extraction_rows, retention.file_bytes, retention.page_rows),
+        (1, 0, 0)
+    );
+    let queue = queue::fake();
+    assert_eq!(recover_completed_extraction_bridges().await?, 0);
+    queue.assert_not_pushed::<NormalizeStatementExtractionJob>();
 
     let (ws2, user2) = workspace(&app, "bridge-nonstatement").await;
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
@@ -963,24 +1083,34 @@ async fn unsupported_content_fails_closed_and_nonstatement_completed_result_quar
 }
 
 #[laravel::test]
-async fn replay_with_conflicting_normalized_identity_fails_closed(app: Application) -> laravel::Result<()> {
+async fn preexisting_conflicting_bridge_identity_fails_closed(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-identity-conflict").await;
     let fa = financial_account(ws, user.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
-    bridge(ws, extraction).await?;
-    with_admin_context(async move || {
-        db::query!(
-            "UPDATE ingestion_envelopes
-             SET normalized_payload_sha256 = repeat('f', 64)
-             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
-        )
-        .update()
-        .await
+    with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        let mut input = app::ingestion::NewEnvelope::manual(
+            ws,
+            SourceChannel::ImageStatement,
+            IngestionTargetKind::ReconciliationStatementCandidate,
+            format!("statement-extraction:{extraction}"),
+            format!("normalize-statement-extraction:{extraction}"),
+            "e".repeat(64),
+            None,
+        );
+        input.source_extraction_id = Some(extraction);
+        input.external_object_id = Some(extraction.to_string());
+        input.normalized_payload_sha256 = Some("f".repeat(64));
+        input.semantic_input_mode = Some("rendered_png".to_string());
+        app::ingestion::IngestionService::create_envelope(input, app::ingestion::IngestionActor::job(str::uuid()))
+            .await?;
+        Ok(())
     })
     .await?;
+
     let replay = bridge(ws, extraction).await;
     assert!(replay.unwrap_err().to_string().contains("bridge_identity_conflict"));
+    assert_eq!(counts(ws).await, (1, 0, 0, 1));
     Ok(())
 }
 
@@ -1055,6 +1185,46 @@ async fn transient_extraction_purge_preserves_bridged_provenance_and_retained_ar
     })
     .await?;
     assert_eq!(remaining_bytes, 1);
+
+    let (ws3, user3) = workspace(&app, "bridge-committed-quarantined-retention").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 8)], 1, Some("PHP"), Some(fa3));
+    let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    bridge(ws3, extraction3).await?;
+    assert_quarantined_reason(ws3, "page_out_of_range:8").await;
+    let reconciliation3 = reconciliation(ws3, user3.id as i64, fa3).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET expires_at = now() - interval '1 minute', reconciliation_id = {reconciliation3}
+             WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    #[derive(db::FromRow)]
+    struct CommittedQuarantinedRow {
+        file_bytes: i64,
+        page_rows: i64,
+    }
+    let committed_quarantined: CommittedQuarantinedRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT
+                 COUNT(*) FILTER (WHERE file_data IS NOT NULL)::bigint AS file_bytes,
+                 (SELECT COUNT(*)::bigint FROM statement_extraction_pages WHERE workspace_id = {ws3} AND extraction_id = {extraction3}) AS page_rows
+             FROM statement_extractions WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("committed quarantined aggregate missing"))
+    })
+    .await?;
+    assert_eq!(
+        (committed_quarantined.file_bytes, committed_quarantined.page_rows),
+        (1, 1)
+    );
     Ok(())
 }
 

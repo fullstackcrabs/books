@@ -1473,7 +1473,9 @@ async fn extraction_contract_enforces_input_and_authentication_boundaries(app: A
 }
 
 #[laravel::test]
-async fn committed_extraction_provenance_survives_purge(app: Application) -> laravel::Result<()> {
+async fn committed_unbridged_extraction_evidence_survives_purge_for_bridge_recovery(
+    app: Application,
+) -> laravel::Result<()> {
     let ws_id = workspace(&app, "statement-committed-purge").await?;
     let owner = owner_id(ws_id).await?;
     let owner_user = User::find_or_fail(owner as u64).await?;
@@ -1536,8 +1538,8 @@ async fn committed_extraction_provenance_survives_purge(app: Application) -> lar
     })
     .await?;
     assert_eq!(
-        artifact_count, 0,
-        "committed heavyweight extraction pages are transient"
+        artifact_count, 1,
+        "completed unbridged extraction pages are retained for bridge recovery"
     );
     let original_retained: bool = with_admin_context(async move || {
         db::query!(
@@ -1550,8 +1552,8 @@ async fn committed_extraction_provenance_survives_purge(app: Application) -> lar
     })
     .await?;
     assert!(
-        !original_retained,
-        "committed original upload bytes are transient after expiry"
+        original_retained,
+        "completed unbridged original upload bytes are retained for bridge recovery"
     );
 
     Ok(())

@@ -3,18 +3,18 @@ use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::accounting::money::normalize_currency;
-use crate::ingestion::manual_csv::normalize_manual_csv_text;
 use crate::ingestion::{
     ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, NewArtifact,
     NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend,
 };
-use crate::statement_reading::extraction::{ExtractionStatus, Severity, StatementExtraction, parse_money};
+use crate::statement_reading::extraction::{ExtractionStatus, Severity, StatementExtraction, parse_money, valid_bbox};
 
 pub const EXTRACTION_BRIDGE_VERSION: &str = "statement-extraction-bridge.v1";
 pub const SEMANTIC_INPUT_MODE: &str = "rendered_png";
-pub const NORMALIZATION_VERSION: &str = "final_normalized_page_1000.v1";
+pub const EXTRACTION_TEXT_NORMALIZER_VERSION: &str = "books.extraction-text-normalizer.v1";
 const MAX_EVIDENCE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LINE_PROVENANCE: usize = 500;
 const MAX_TEXT_CHARS: usize = 1024;
@@ -366,7 +366,7 @@ impl StatementExtractionBridge {
         envelope_input.byte_size = original_bytes.as_ref().map(|bytes| bytes.len() as i64);
         envelope_input.extraction_version = Some(EXTRACTION_BRIDGE_VERSION.to_string());
         envelope_input.model_version = result.model.clone();
-        envelope_input.normalization_version = Some(NORMALIZATION_VERSION.to_string());
+        envelope_input.normalization_version = Some(EXTRACTION_TEXT_NORMALIZER_VERSION.to_string());
         envelope_input.semantic_input_mode = Some(SEMANTIC_INPUT_MODE.to_string());
         envelope_input.prompt_version = Some(result.prompt_version.clone());
 
@@ -649,7 +649,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
     envelope_input.byte_size = original_bytes.as_ref().map(|bytes| bytes.len() as i64);
     envelope_input.extraction_version = Some(EXTRACTION_BRIDGE_VERSION.to_string());
     envelope_input.model_version = None;
-    envelope_input.normalization_version = Some(NORMALIZATION_VERSION.to_string());
+    envelope_input.normalization_version = Some(EXTRACTION_TEXT_NORMALIZER_VERSION.to_string());
     envelope_input.semantic_input_mode = Some(SEMANTIC_INPUT_MODE.to_string());
     envelope_input.prompt_version = None;
 
@@ -674,7 +674,11 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
         "schema_version": "books.ingestion.extraction_evidence.v1",
         "status": "malformed",
         "semantic_input_mode": SEMANTIC_INPUT_MODE,
-        "normalization": {
+        "text_normalization": {
+            "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
+            "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",
+        },
+        "evidence_normalization": {
             "coordinate_space": "final_normalized_page_1000",
             "normalization_version": 1,
         },
@@ -792,21 +796,12 @@ fn plan_line(
     if description.trim().is_empty() {
         return Err("empty_description".to_string());
     }
-    let description_normalized = normalize_manual_csv_text(&description);
+    let description_normalized = normalize_extraction_text(&description);
     if description_normalized.is_empty() {
         return Err("empty_normalized_description".to_string());
     }
     let bbox = match line.bbox {
-        Some([ymin, xmin, ymax, xmax])
-            if (0..=1000).contains(&ymin)
-                && (0..=1000).contains(&xmin)
-                && (0..=1000).contains(&ymax)
-                && (0..=1000).contains(&xmax)
-                && ymin < ymax
-                && xmin < xmax =>
-        {
-            Some(json!([ymin, xmin, ymax, xmax]))
-        }
+        Some(raw) if valid_bbox(&raw).is_some() => Some(json!(raw)),
         Some(_) => return Err("malformed_bbox".to_string()),
         None => None,
     };
@@ -823,7 +818,7 @@ fn plan_line(
     }
 
     let reference = line.reference.clone();
-    let reference_normalized = reference.as_deref().map(normalize_manual_csv_text);
+    let reference_normalized = reference.as_deref().map(normalize_extraction_text);
     let confidence = format!("{:.3}", line.confidence)
         .parse::<Decimal>()
         .map_err(|_| "invalid_confidence_scale".to_string())?;
@@ -843,6 +838,7 @@ fn plan_line(
         "bbox": line.bbox,
         "flags": line.flags,
         "coordinate_space": "final_normalized_page_1000",
+        "text_normalization_version": EXTRACTION_TEXT_NORMALIZER_VERSION,
         "semantic_input_mode": SEMANTIC_INPUT_MODE,
     });
     if serde_json::to_vec(&raw_payload)
@@ -981,7 +977,11 @@ fn extraction_evidence_json(
         "model": result.model,
         "prompt_version": result.prompt_version,
         "semantic_input_mode": SEMANTIC_INPUT_MODE,
-        "normalization": {
+        "text_normalization": {
+            "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
+            "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",
+        },
+        "evidence_normalization": {
             "coordinate_space": "final_normalized_page_1000",
             "normalization_version": 1,
         },
@@ -1018,10 +1018,23 @@ fn extraction_evidence_json(
     })
 }
 
+fn normalize_extraction_text(raw: &str) -> String {
+    raw.nfkc()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .nfkc()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn malformed_normalized_payload_hash(result_json: &Value, file_sha256: &str) -> String {
     let manifest = json!({
         "schema_version": "books.ingestion.extraction_bridge_payload.v1",
         "file_sha256": file_sha256,
+        "text_normalization_version": EXTRACTION_TEXT_NORMALIZER_VERSION,
         "malformed_result_json": result_json,
     });
     hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap_or_default()))
@@ -1033,6 +1046,7 @@ fn normalized_payload_hash(result: &StatementExtraction, file_sha256: &str) -> S
     let manifest = json!({
         "schema_version": "books.ingestion.extraction_bridge_payload.v1",
         "file_sha256": file_sha256,
+        "text_normalization_version": EXTRACTION_TEXT_NORMALIZER_VERSION,
         "result": result,
     });
     hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap_or_default()))

@@ -454,9 +454,11 @@ impl StatementReading {
         Ok(result)
     }
 
-    /// Removes expired transient artifacts. Uncommitted extractions are deleted;
-    /// committed rows remain for line provenance, while their heavyweight original
-    /// and normalized page bytes are removed because commit copied them to the reconciliation.
+    /// Removes expired transient artifacts. Uncommitted noncompleted extractions are deleted;
+    /// committed or fully bridged rows remain for metadata provenance while their heavyweight
+    /// bytes are removed only after no unresolved bridge needs them. Impossible completed rows
+    /// with unsupported content keep metadata but lose heavyweight bytes because they can never
+    /// enter the supported bridge recovery lane.
     pub async fn purge_expired() -> laravel::Result<()> {
         with_admin_context(|| async {
             db::query!(
@@ -465,11 +467,35 @@ impl StatementReading {
                      SELECT workspace_id, id FROM statement_extractions e
                      WHERE expires_at <= now()
                        AND (
-                           reconciliation_id IS NOT NULL
-                           OR EXISTS (
-                               SELECT 1 FROM ingestion_envelopes i
-                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
-                                 AND i.ingestion_state = 'normalized'
+                           (
+                               (
+                                   reconciliation_id IS NOT NULL
+                                   OR EXISTS (
+                                       SELECT 1 FROM ingestion_envelopes i
+                                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                   )
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                     AND i.ingestion_state IN ('received', 'normalizing', 'failed', 'quarantined')
+                               )
+                               AND NOT (
+                                   e.status = 'completed'
+                                   AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM ingestion_envelopes i
+                                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                   )
+                               )
+                           )
+                           OR (
+                               e.status = 'completed'
+                               AND lower(e.content_type) NOT IN ('application/pdf', 'image/png', 'image/jpeg')
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
                            )
                        )
                  )"
@@ -481,11 +507,35 @@ impl StatementReading {
                  SET file_data = NULL, updated_at = now()
                  WHERE expires_at <= now() AND file_data IS NOT NULL
                    AND (
-                       reconciliation_id IS NOT NULL
-                       OR EXISTS (
-                           SELECT 1 FROM ingestion_envelopes i
-                           WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
-                             AND i.ingestion_state = 'normalized'
+                       (
+                           (
+                               reconciliation_id IS NOT NULL
+                               OR EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM ingestion_envelopes i
+                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                 AND i.ingestion_state IN ('received', 'normalizing', 'failed', 'quarantined')
+                           )
+                           AND NOT (
+                               e.status = 'completed'
+                               AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
+                           )
+                       )
+                       OR (
+                           e.status = 'completed'
+                           AND lower(e.content_type) NOT IN ('application/pdf', 'image/png', 'image/jpeg')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM ingestion_envelopes i
+                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                           )
                        )
                    )"
             )
