@@ -11,6 +11,7 @@ const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
 const MAX_RAW_PAYLOAD_JSON_BYTES: usize = 64 * 1024;
 const MAX_CSV_ARTIFACT_BYTES: i64 = 10 * 1024 * 1024;
 const MAX_DOCUMENT_ARTIFACT_BYTES: i64 = 15 * 1024 * 1024;
+const MAX_JSON_ARTIFACT_BYTES: i64 = 1024 * 1024;
 const BBOX_SCALE: i64 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,7 +578,7 @@ impl IngestionService {
         let payload_sha256 = input.payload_sha256;
         let normalized_payload_sha256 = input.normalized_payload_sha256;
         let filename = input.filename;
-        let content_type = input.content_type;
+        let content_type = input.content_type.map(|value| value.to_ascii_lowercase());
         let byte_size = input.byte_size;
         let parser_version = input.parser_version;
         let extraction_version = input.extraction_version;
@@ -633,12 +634,13 @@ impl IngestionService {
             target_kind: String,
             financial_account_id: Option<Uuid>,
             ingestion_state: String,
+            source_extraction_id: Option<Uuid>,
         }
 
         let workspace_id = input.workspace_id;
         let envelope_id = input.envelope_id;
         let envelope: Option<EnvelopeShape> = db::query!(
-            "SELECT target_kind, financial_account_id, ingestion_state
+            "SELECT target_kind, financial_account_id, ingestion_state, source_extraction_id
              FROM ingestion_envelopes
              WHERE workspace_id = {workspace_id} AND id = {envelope_id}
              FOR UPDATE"
@@ -658,6 +660,17 @@ impl IngestionService {
         ) {
             return Err(laravel::Error::msg(
                 "cannot materialize items for failed, quarantined, superseded, or removed envelopes",
+            ));
+        }
+
+        if envelope.source_extraction_id.is_some() && input.extraction_id != envelope.source_extraction_id {
+            return Err(laravel::Error::msg(
+                "item extraction_id must exactly match the extraction-origin envelope source_extraction_id",
+            ));
+        }
+        if envelope.source_extraction_id.is_none() && input.extraction_id.is_some() {
+            return Err(laravel::Error::msg(
+                "item extraction provenance is unsupported for non-extraction envelopes in v1",
             ));
         }
 
@@ -766,6 +779,11 @@ impl IngestionService {
         if input.retention_state == RetentionState::Purged {
             return Err(laravel::Error::msg("artifacts cannot be created already purged"));
         }
+        if input.storage_backend == StorageBackend::ExternalKey {
+            return Err(laravel::Error::msg(
+                "external_key artifacts are not supported in v1; use hash-verified postgres_bytea storage",
+            ));
+        }
         match input.storage_backend {
             StorageBackend::PostgresBytea => {
                 let Some(data) = input.data.as_ref() else {
@@ -807,7 +825,7 @@ impl IngestionService {
         let storage_key = input.storage_key;
         let data = input.data;
         let sha256 = input.sha256;
-        let content_type = input.content_type;
+        let content_type = input.content_type.to_ascii_lowercase();
         let byte_size = input.byte_size;
         let page_index = input.page_index;
         let renderer_name = input.renderer_name;
@@ -1023,6 +1041,32 @@ impl IngestionService {
         actor: IngestionActor,
         reason: Option<String>,
     ) -> laravel::Result<()> {
+        #[derive(db::FromRow)]
+        struct ItemCommitRow {
+            commit_state: String,
+            target_kind: String,
+            envelope_id: Uuid,
+        }
+
+        let row: Option<ItemCommitRow> = db::query!(
+            "SELECT i.commit_state, e.target_kind, i.envelope_id
+             FROM ingestion_items i
+             INNER JOIN ingestion_envelopes e
+                 ON e.workspace_id = i.workspace_id AND e.id = i.envelope_id
+             WHERE i.workspace_id = {workspace_id} AND i.id = {item_id}
+             FOR UPDATE OF i"
+        )
+        .select_one_as()
+        .await?;
+        let Some(row) = row else {
+            return Err(laravel::Error::msg("Ingestion item not found"));
+        };
+        let current = CommitState::parse(&row.commit_state)?;
+        if !current.can_transition_to(next) {
+            return Err(invalid_transition("commit", current.as_str(), next.as_str()));
+        }
+        let next_str = next.as_str();
+
         match linkage {
             CommitLinkage::Journal {
                 journal_id,
@@ -1038,6 +1082,11 @@ impl IngestionService {
                 if next != expected_state {
                     return Err(laravel::Error::msg(
                         "journal linkage does not match the requested commit state",
+                    ));
+                }
+                if row.target_kind != IngestionTargetKind::LedgerTransactionCandidate.as_str() {
+                    return Err(laravel::Error::msg(
+                        "journal commit linkage requires a ledger transaction candidate envelope",
                     ));
                 }
                 validate_required_text(&entry_number, "committed_entry_number")?;
@@ -1063,13 +1112,17 @@ impl IngestionService {
                 let source_str = source.as_str();
                 db::query!(
                     "UPDATE ingestion_items
-                     SET committed_journal_id = {journal_id},
+                     SET commit_state = {next_str},
+                         committed_journal_id = {journal_id},
                          committed_journal_status = {status_str},
                          committed_entry_number = {entry_number},
+                         committed_statement_line_id = NULL,
+                         committed_reconciliation_id = NULL,
                          commit_idempotency_key = {idempotency_key},
                          commit_applied_at = now(),
                          commit_failure_reason = NULL,
                          commit_source = {source_str},
+                         version = version + 1,
                          updated_at = now()
                      WHERE workspace_id = {workspace_id} AND id = {item_id}"
                 )
@@ -1087,6 +1140,11 @@ impl IngestionService {
                         "statement-line linkage does not match the requested commit state",
                     ));
                 }
+                if row.target_kind != IngestionTargetKind::ReconciliationStatementCandidate.as_str() {
+                    return Err(laravel::Error::msg(
+                        "statement-line commit linkage requires a reconciliation statement candidate envelope",
+                    ));
+                }
                 let actual_reconciliation_id: Option<Uuid> = db::query!(
                     "SELECT reconciliation_id FROM statement_lines
                      WHERE workspace_id = {workspace_id} AND id = {statement_line_id}"
@@ -1101,12 +1159,17 @@ impl IngestionService {
                 let source_str = source.as_str();
                 db::query!(
                     "UPDATE ingestion_items
-                     SET committed_statement_line_id = {statement_line_id},
+                     SET commit_state = {next_str},
+                         committed_journal_id = NULL,
+                         committed_journal_status = NULL,
+                         committed_entry_number = NULL,
+                         committed_statement_line_id = {statement_line_id},
                          committed_reconciliation_id = {reconciliation_id},
                          commit_idempotency_key = {idempotency_key},
                          commit_applied_at = now(),
                          commit_failure_reason = NULL,
                          commit_source = {source_str},
+                         version = version + 1,
                          updated_at = now()
                      WHERE workspace_id = {workspace_id} AND id = {item_id}"
                 )
@@ -1120,7 +1183,10 @@ impl IngestionService {
                 validate_required_text(&failure_reason, "commit_failure_reason")?;
                 db::query!(
                     "UPDATE ingestion_items
-                     SET commit_failure_reason = {failure_reason}, updated_at = now()
+                     SET commit_state = {next_str},
+                         commit_failure_reason = {failure_reason},
+                         version = version + 1,
+                         updated_at = now()
                      WHERE workspace_id = {workspace_id} AND id = {item_id}"
                 )
                 .update()
@@ -1128,7 +1194,21 @@ impl IngestionService {
             }
         }
 
-        transition_commit_state_inner(workspace_id, item_id, next, actor, reason, false).await
+        let current_str = current.as_str();
+        insert_event(EventInput {
+            workspace_id,
+            envelope_id: row.envelope_id,
+            item_id: Some(item_id),
+            artifact_id: None,
+            actor,
+            axis: EventAxis::Commit,
+            event_type: "item.commit_state_changed",
+            previous_state: Some(current_str),
+            next_state: Some(next_str),
+            reason,
+            metadata: json!({}),
+        })
+        .await
     }
 
     pub async fn reopen_rejected_item(
@@ -1224,36 +1304,45 @@ impl IngestionService {
             return Err(laravel::Error::msg("Financial account not found in workspace"));
         };
 
-        let blocking_count: i64 = db::query!(
-            "SELECT COUNT(*) FROM ingestion_items
-             WHERE workspace_id = {workspace_id}
-               AND envelope_id = {envelope_id}
-               AND (
-                   review_state = 'proposal_open'
-                   OR commit_state IN (
-                       'commit_in_progress', 'journal_draft_committed', 'journal_post_committed', 'statement_line_committed'
-                   )
-               )"
+        #[derive(db::FromRow)]
+        struct ItemHashRow {
+            id: Uuid,
+            transaction_date: Date,
+            amount: Decimal,
+            currency_code: String,
+            direction: String,
+            description_normalized: String,
+            strong_reference: Option<String>,
+            review_state: String,
+            commit_state: String,
+        }
+
+        let rows: Vec<ItemHashRow> = db::query!(
+            "SELECT id, transaction_date, amount, currency_code, direction, description_normalized, strong_reference,
+                    review_state, commit_state
+             FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
+             ORDER BY row_index, id
+             FOR UPDATE"
         )
-        .scalar()
-        .await?
-        .unwrap_or(0);
-        if blocking_count > 0 {
+        .select_as()
+        .await?;
+
+        if rows.iter().any(|row| {
+            row.review_state == ReviewState::ProposalOpen.as_str()
+                || matches!(
+                    row.commit_state.as_str(),
+                    "commit_in_progress"
+                        | "journal_draft_committed"
+                        | "journal_post_committed"
+                        | "statement_line_committed"
+                )
+        }) {
             return Err(laravel::Error::msg(
                 "financial_account_id cannot change while proposals are open or rows are committed/in progress",
             ));
         }
-
-        let currency_mismatch_count: i64 = db::query!(
-            "SELECT COUNT(*) FROM ingestion_items
-             WHERE workspace_id = {workspace_id}
-               AND envelope_id = {envelope_id}
-               AND currency_code <> {account_currency}"
-        )
-        .scalar()
-        .await?
-        .unwrap_or(0);
-        if currency_mismatch_count > 0 {
+        if rows.iter().any(|row| row.currency_code != account_currency) {
             return Err(laravel::Error::msg(
                 "financial account currency differs from staged row currency; implicit FX conversion is not supported",
             ));
@@ -1265,26 +1354,6 @@ impl IngestionService {
              WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
         )
         .update()
-        .await?;
-
-        #[derive(db::FromRow)]
-        struct ItemHashRow {
-            id: Uuid,
-            transaction_date: Date,
-            amount: Decimal,
-            direction: String,
-            description_normalized: String,
-            strong_reference: Option<String>,
-        }
-
-        let rows: Vec<ItemHashRow> = db::query!(
-            "SELECT id, transaction_date, amount, direction, description_normalized, strong_reference
-             FROM ingestion_items
-             WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
-             ORDER BY row_index, id
-             FOR UPDATE"
-        )
-        .select_as()
         .await?;
 
         for row in rows {
@@ -1306,6 +1375,17 @@ impl IngestionService {
             )
             .update()
             .await?;
+            if row.commit_state == CommitState::ReadyToCommit.as_str() {
+                transition_commit_state_inner(
+                    workspace_id,
+                    item_id,
+                    CommitState::NotReady,
+                    actor,
+                    Some("financial account change invalidated commit readiness".into()),
+                    false,
+                )
+                .await?;
+            }
         }
 
         insert_event(EventInput {
@@ -1698,12 +1778,24 @@ fn validate_artifact_size_cap(input: &NewArtifact) -> laravel::Result<()> {
 fn validate_upload_size_cap(content_type: &str, byte_size: i64) -> laravel::Result<()> {
     let content_type = content_type.to_ascii_lowercase();
     let is_csv = content_type == "text/csv" || content_type == "application/csv" || content_type == "text/plain";
-    let is_document = content_type == "application/pdf" || content_type.starts_with("image/");
+    let is_document = matches!(
+        content_type.as_str(),
+        "application/pdf" | "image/png" | "image/jpeg" | "image/webp"
+    );
+    let is_json = content_type == "application/json";
+    if !is_csv && !is_document && !is_json {
+        return Err(laravel::Error::msg(format!(
+            "unsupported ingestion artifact content type {content_type}; supported types are CSV text/csv/application/csv/text/plain, application/pdf, image/png, image/jpeg, image/webp, and application/json"
+        )));
+    }
     if is_csv && byte_size > MAX_CSV_ARTIFACT_BYTES {
         return Err(laravel::Error::msg("CSV artifacts cannot exceed 10 MiB"));
     }
     if is_document && byte_size > MAX_DOCUMENT_ARTIFACT_BYTES {
         return Err(laravel::Error::msg("PDF/image artifacts cannot exceed 15 MiB"));
+    }
+    if is_json && byte_size > MAX_JSON_ARTIFACT_BYTES {
+        return Err(laravel::Error::msg("JSON artifacts cannot exceed 1 MiB"));
     }
     Ok(())
 }

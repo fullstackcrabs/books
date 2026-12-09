@@ -106,6 +106,31 @@ async fn draft_journal_id(workspace_id: Uuid, user_id: i64, entry_number: &str) 
     Ok(header_id)
 }
 
+async fn statement_line_ids(workspace_id: Uuid) -> laravel::Result<(Uuid, Uuid)> {
+    let financial_account_id = financial_account_id(workspace_id, "PHP").await?;
+    let reconciliation_id = str::uuid();
+    let statement_line_id = str::uuid();
+    db::query!(
+        "INSERT INTO reconciliations (
+             id, workspace_id, financial_account_id, statement_start_date, statement_end_date, statement_ending_balance
+         )
+         VALUES (
+             {reconciliation_id}, {workspace_id}, {financial_account_id}, DATE '2026-11-01', DATE '2026-11-30', 0
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO statement_lines (
+             id, workspace_id, reconciliation_id, transaction_date, description, amount
+         )
+         VALUES ({statement_line_id}, {workspace_id}, {reconciliation_id}, DATE '2026-11-03', 'statement row', 100)"
+    )
+    .insert()
+    .await?;
+    Ok((reconciliation_id, statement_line_id))
+}
+
 async fn statement_extraction_id(workspace_id: Uuid, user_id: i64) -> laravel::Result<Uuid> {
     let id = str::uuid();
     let file_hash = sha(42);
@@ -541,6 +566,49 @@ async fn ingestion_item_validation_rejects_bad_amount_currency_bbox_and_payload(
     .await;
     assert!(result.is_err());
 
+    let extraction_id = statement_extraction_id(ws_id, user_id).await?;
+    let mut extraction_envelope_input = envelope_input(ws_id, user_id, "validation-extraction");
+    extraction_envelope_input.source_channel = SourceChannel::PdfStatement;
+    extraction_envelope_input.target_kind = IngestionTargetKind::ReconciliationStatementCandidate;
+    extraction_envelope_input.source_extraction_id = Some(extraction_id);
+    let extraction_envelope = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_envelope(extraction_envelope_input, actor(user_id)).await
+    })
+    .await?;
+
+    let omitted = item_input(ws_id, extraction_envelope.id);
+    let result = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(omitted, actor(user_id)).await
+    })
+    .await;
+    assert!(result.is_err(), "extraction-origin item omission must be rejected");
+
+    let mut mismatched = item_input(ws_id, extraction_envelope.id);
+    mismatched.extraction_id = Some(str::uuid());
+    let result = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(mismatched, actor(user_id)).await
+    })
+    .await;
+    assert!(result.is_err(), "extraction mismatch must be rejected");
+
+    let mut correct = item_input(ws_id, extraction_envelope.id);
+    correct.row_index = 20;
+    correct.extraction_id = Some(extraction_id);
+    let correct = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(correct, actor(user_id)).await
+    })
+    .await?;
+    assert_eq!(correct.extraction_id, Some(extraction_id));
+
+    let mut unsupported = item_input(ws_id, envelope.id);
+    unsupported.row_index = 21;
+    unsupported.extraction_id = Some(extraction_id);
+    let result = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(unsupported, actor(user_id)).await
+    })
+    .await;
+    assert!(result.is_err(), "non-extraction extraction provenance must be rejected");
+
     Ok(())
 }
 
@@ -561,13 +629,54 @@ async fn ingestion_schema_enforces_uniqueness_composite_fks_and_append_only_even
     })
     .await?;
 
-    for (privilege, expected) in [("SELECT", true), ("INSERT", true), ("UPDATE", false), ("DELETE", false)] {
-        let actual: bool =
-            db::query!("SELECT has_table_privilege('app_runtime', 'public.ingestion_events', {privilege})")
+    let item_a = with_workspace_context(ws_a, Some(user_a), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(item_input(ws_a, envelope_a.id), actor(user_a)).await
+    })
+    .await?;
+
+    let duplicate_row = with_workspace_context(ws_a, Some(user_a), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(item_input(ws_a, envelope_a.id), actor(user_a)).await
+    })
+    .await;
+    assert!(duplicate_row.is_err(), "row_index must be unique within an envelope");
+
+    let move_envelope = db::query!(
+        "UPDATE ingestion_items
+         SET envelope_id = {envelope_b.id}
+         WHERE workspace_id = {ws_a} AND id = {item_a.id}"
+    )
+    .update()
+    .await;
+    assert!(move_envelope.is_err(), "item envelope_id must be immutable");
+
+    let move_workspace = db::query!(
+        "UPDATE ingestion_items
+         SET workspace_id = {ws_b}
+         WHERE workspace_id = {ws_a} AND id = {item_a.id}"
+    )
+    .update()
+    .await;
+    assert!(move_workspace.is_err(), "item workspace_id must be immutable");
+
+    for table in [
+        "ingestion_envelopes",
+        "ingestion_items",
+        "ingestion_artifacts",
+        "ingestion_events",
+    ] {
+        for (privilege, expected) in [
+            ("SELECT", true),
+            ("INSERT", true),
+            ("UPDATE", table != "ingestion_events"),
+            ("DELETE", false),
+        ] {
+            let relation = format!("public.{table}");
+            let actual: bool = db::query!("SELECT has_table_privilege('app_runtime', {relation}, {privilege})")
                 .scalar()
                 .await?
                 .expect("privilege result");
-        assert_eq!(actual, expected, "unexpected ingestion_events {privilege} grant");
+            assert_eq!(actual, expected, "unexpected {table} {privilege} grant");
+        }
     }
 
     let duplicate_envelope_id = str::uuid();
@@ -679,6 +788,67 @@ async fn ingestion_schema_enforces_uniqueness_composite_fks_and_append_only_even
     .unwrap_or(0);
     assert_eq!(duplicate_extraction_count, 1);
 
+    let omitted_item_id = str::uuid();
+    let omitted_item_hash = sha(6);
+    let omitted_item_correlation = str::uuid();
+    let omitted_extraction = db::query!(
+        "INSERT INTO ingestion_items (
+             id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+             amount, currency_code, direction, dedupe_hash, correlation_id
+         )
+         VALUES (
+             {omitted_item_id}, {ws_a}, {first_extraction_envelope}, 10, DATE '2026-11-03', 'x', 'x',
+             1, 'PHP', 'inflow', {omitted_item_hash}, {omitted_item_correlation}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        omitted_extraction.is_err(),
+        "extraction-origin items cannot omit extraction_id"
+    );
+
+    let other_extraction_id = statement_extraction_id(ws_a, user_a).await?;
+    let mismatched_item_id = str::uuid();
+    let mismatched_item_hash = sha(7);
+    let mismatched_item_correlation = str::uuid();
+    let mismatched_extraction = db::query!(
+        "INSERT INTO ingestion_items (
+             id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+             amount, currency_code, direction, extraction_id, dedupe_hash, correlation_id
+         )
+         VALUES (
+             {mismatched_item_id}, {ws_a}, {first_extraction_envelope}, 11, DATE '2026-11-03', 'x', 'x',
+             1, 'PHP', 'inflow', {other_extraction_id}, {mismatched_item_hash}, {mismatched_item_correlation}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        mismatched_extraction.is_err(),
+        "item extraction_id must match the envelope extraction"
+    );
+
+    let non_extraction_item_id = str::uuid();
+    let non_extraction_item_hash = sha(8);
+    let non_extraction_item_correlation = str::uuid();
+    let non_extraction_reference = db::query!(
+        "INSERT INTO ingestion_items (
+             id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+             amount, currency_code, direction, extraction_id, dedupe_hash, correlation_id
+         )
+         VALUES (
+             {non_extraction_item_id}, {ws_a}, {envelope_a.id}, 12, DATE '2026-11-03', 'x', 'x',
+             1, 'PHP', 'inflow', {other_extraction_id}, {non_extraction_item_hash}, {non_extraction_item_correlation}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        non_extraction_reference.is_err(),
+        "non-extraction envelopes must reject extraction provenance in v1"
+    );
+
     let cross_workspace_item = with_workspace_context(ws_b, Some(user_b), WorkspaceRole::Owner, async move |_ctx| {
         IngestionService::create_item(item_input(ws_b, envelope_a.id), actor(user_b)).await
     })
@@ -716,6 +886,194 @@ async fn ingestion_schema_enforces_uniqueness_composite_fks_and_append_only_even
     assert!(
         delete_result.is_err(),
         "ingestion_events must reject DELETE for app_runtime"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn financial_account_change_resets_stale_ready_to_commit(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ingestion-account-invalidation", "PHP").await?;
+    let fin_account_id = financial_account_id(ws_id, "PHP").await?;
+    let envelope = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_envelope(envelope_input(ws_id, user_id, "account-invalidation"), actor(user_id)).await
+    })
+    .await?;
+    let item = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(item_input(ws_id, envelope.id), actor(user_id)).await
+    })
+    .await?;
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let actor = actor(user_id);
+        IngestionService::transition_commit_state(ws_id, item.id, CommitState::ReadyToCommit, actor, None).await?;
+        IngestionService::set_financial_account(ws_id, envelope.id, fin_account_id, actor).await
+    })
+    .await?;
+
+    let states: ItemStateRow = db::query!(
+        "SELECT review_state, commit_state FROM ingestion_items
+         WHERE workspace_id = {ws_id} AND id = {item.id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("item states");
+    assert_eq!(states.commit_state, "not_ready");
+
+    let invalidation_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws_id}
+           AND item_id = {item.id}
+           AND axis = 'commit'
+           AND next_state = 'not_ready'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(invalidation_events, 1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ingestion-linkage", "PHP").await?;
+    let journal_id = draft_journal_id(ws_id, user_id, "JE-TARGET-1").await?;
+    let (reconciliation_id, statement_line_id) = statement_line_ids(ws_id).await?;
+
+    let ledger_envelope = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_envelope(envelope_input(ws_id, user_id, "ledger-linkage"), actor(user_id)).await
+    })
+    .await?;
+    let ledger_item = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(item_input(ws_id, ledger_envelope.id), actor(user_id)).await
+    })
+    .await?;
+
+    let mut reconciliation_envelope_input = envelope_input(ws_id, user_id, "reconciliation-linkage");
+    reconciliation_envelope_input.source_channel = SourceChannel::PdfStatement;
+    reconciliation_envelope_input.target_kind = IngestionTargetKind::ReconciliationStatementCandidate;
+    let reconciliation_envelope =
+        with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            IngestionService::create_envelope(reconciliation_envelope_input, actor(user_id)).await
+        })
+        .await?;
+    let mut reconciliation_item_input = item_input(ws_id, reconciliation_envelope.id);
+    reconciliation_item_input.row_index = 1;
+    let reconciliation_item = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_item(reconciliation_item_input, actor(user_id)).await
+    })
+    .await?;
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let actor = actor(user_id);
+        IngestionService::transition_commit_state(
+            ws_id,
+            reconciliation_item.id,
+            CommitState::ReadyToCommit,
+            actor,
+            None,
+        )
+        .await?;
+        IngestionService::transition_commit_state(
+            ws_id,
+            reconciliation_item.id,
+            CommitState::CommitInProgress,
+            actor,
+            None,
+        )
+        .await?;
+        let wrong_family = IngestionService::record_commit_transition(
+            ws_id,
+            reconciliation_item.id,
+            CommitState::JournalDraftCommitted,
+            CommitLinkage::Journal {
+                journal_id,
+                status: JournalCommitStatus::Draft,
+                entry_number: "JE-TARGET-1".into(),
+                idempotency_key: None,
+                source: CommitSource::StagedBridge,
+            },
+            actor,
+            None,
+        )
+        .await;
+        assert!(
+            wrong_family.is_err(),
+            "journal linkage must reject reconciliation targets"
+        );
+        IngestionService::record_commit_transition(
+            ws_id,
+            reconciliation_item.id,
+            CommitState::StatementLineCommitted,
+            CommitLinkage::StatementLine {
+                statement_line_id,
+                reconciliation_id,
+                idempotency_key: None,
+                source: CommitSource::StagedBridge,
+            },
+            actor,
+            None,
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let actor = actor(user_id);
+        IngestionService::transition_commit_state(ws_id, ledger_item.id, CommitState::ReadyToCommit, actor, None)
+            .await?;
+        IngestionService::transition_commit_state(ws_id, ledger_item.id, CommitState::CommitInProgress, actor, None)
+            .await?;
+        let wrong_family = IngestionService::record_commit_transition(
+            ws_id,
+            ledger_item.id,
+            CommitState::StatementLineCommitted,
+            CommitLinkage::StatementLine {
+                statement_line_id,
+                reconciliation_id,
+                idempotency_key: None,
+                source: CommitSource::StagedBridge,
+            },
+            actor,
+            None,
+        )
+        .await;
+        assert!(wrong_family.is_err(), "statement linkage must reject ledger targets");
+        IngestionService::record_commit_transition(
+            ws_id,
+            ledger_item.id,
+            CommitState::JournalDraftCommitted,
+            CommitLinkage::Journal {
+                journal_id,
+                status: JournalCommitStatus::Draft,
+                entry_number: "JE-TARGET-1".into(),
+                idempotency_key: None,
+                source: CommitSource::StagedBridge,
+            },
+            actor,
+            None,
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+
+    let mixed_linkage = db::query!(
+        "UPDATE ingestion_items
+         SET committed_journal_id = {journal_id},
+             committed_journal_status = 'draft',
+             committed_entry_number = 'JE-TARGET-1',
+             committed_statement_line_id = {statement_line_id},
+             committed_reconciliation_id = {reconciliation_id}
+         WHERE workspace_id = {ws_id} AND id = {reconciliation_item.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        mixed_linkage.is_err(),
+        "mixed journal and statement linkage must be rejected"
     );
 
     Ok(())
@@ -784,12 +1142,61 @@ async fn ingestion_artifacts_validate_storage_shape_and_record_provenance(_app: 
     invalid.data = None;
     invalid.byte_size = 0;
     invalid.storage_key = Some("r2/rendered/page.png".into());
+    let external_attempt = invalid.clone();
     let external = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
-        IngestionService::create_artifact(invalid, actor(user_id)).await
+        IngestionService::create_artifact(external_attempt, actor(user_id)).await
     })
-    .await?;
-    assert_eq!(external.storage_backend, "external_key");
-    assert_eq!(external.storage_key.as_deref(), Some("r2/rendered/page.png"));
+    .await;
+    assert!(external.is_err(), "external_key artifacts must be rejected in v1");
+
+    invalid.storage_backend = StorageBackend::PostgresBytea;
+    invalid.storage_key = None;
+    invalid.data = Some(vec![1]);
+    invalid.content_type = "application/octet-stream".into();
+    invalid.byte_size = (16 * 1024 * 1024) + 1;
+    let unknown_attempt = invalid.clone();
+    let unknown = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::create_artifact(unknown_attempt, actor(user_id)).await
+    })
+    .await;
+    assert!(unknown.is_err(), "oversize unknown content types must be rejected");
+
+    let unsupported_db_id = str::uuid();
+    let unsupported_db_hash = sha(11);
+    let unsupported_db_data = vec![1_u8];
+    let unsupported_db = db::query!(
+        "INSERT INTO ingestion_artifacts (
+             id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256, content_type, byte_size
+         )
+         VALUES (
+             {unsupported_db_id}, {ws_id}, {envelope.id}, 'original_upload', 'postgres_bytea', {unsupported_db_data},
+             {unsupported_db_hash}, 'application/octet-stream', 1
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        unsupported_db.is_err(),
+        "database must reject unsupported artifact content types"
+    );
+
+    let external_db_id = str::uuid();
+    let external_db_hash = sha(12);
+    let external_db = db::query!(
+        "INSERT INTO ingestion_artifacts (
+             id, workspace_id, envelope_id, artifact_kind, storage_backend, storage_key, sha256, content_type, byte_size
+         )
+         VALUES (
+             {external_db_id}, {ws_id}, {envelope.id}, 'original_upload', 'external_key', 'r2/object',
+             {external_db_hash}, 'application/pdf', 1
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        external_db.is_err(),
+        "database must reject external_key artifacts in v1"
+    );
 
     let event_count: i64 = db::query!(
         "SELECT COUNT(*) FROM ingestion_events
@@ -798,7 +1205,7 @@ async fn ingestion_artifacts_validate_storage_shape_and_record_provenance(_app: 
     .scalar()
     .await?
     .unwrap_or(0);
-    assert_eq!(event_count, 2);
+    assert_eq!(event_count, 1);
 
     Ok(())
 }

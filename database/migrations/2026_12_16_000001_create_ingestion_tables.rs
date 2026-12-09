@@ -183,6 +183,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 OR (committed_statement_line_id IS NOT NULL AND committed_reconciliation_id IS NOT NULL)
             ),
             CHECK (commit_state <> 'commit_failed' OR commit_failure_reason IS NOT NULL),
+            CHECK (NOT (
+                (committed_journal_id IS NOT NULL OR committed_journal_status IS NOT NULL OR committed_entry_number IS NOT NULL)
+                AND (committed_statement_line_id IS NOT NULL OR committed_reconciliation_id IS NOT NULL)
+            )),
             FOREIGN KEY (workspace_id, envelope_id)
                 REFERENCES ingestion_envelopes (workspace_id, id) ON DELETE CASCADE,
             FOREIGN KEY (workspace_id, extraction_id)
@@ -204,7 +208,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "CREATE INDEX idx_ingestion_items_envelope
+        "CREATE UNIQUE INDEX idx_ingestion_items_envelope
          ON ingestion_items (workspace_id, envelope_id, row_index)"
     )
     .statement()
@@ -297,6 +301,85 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION enforce_ingestion_item_immutable_identity()
+         RETURNS trigger AS $$
+         BEGIN
+             IF NEW.workspace_id IS DISTINCT FROM OLD.workspace_id THEN
+                 RAISE EXCEPTION 'ingestion item workspace_id is immutable';
+             END IF;
+             IF NEW.envelope_id IS DISTINCT FROM OLD.envelope_id THEN
+                 RAISE EXCEPTION 'ingestion item envelope_id is immutable';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_items_immutable_identity
+         BEFORE UPDATE ON ingestion_items
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_item_immutable_identity()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_ingestion_item_envelope_invariants()
+         RETURNS trigger AS $$
+         DECLARE
+             envelope_target TEXT;
+             envelope_extraction UUID;
+         BEGIN
+             SELECT target_kind, source_extraction_id
+               INTO envelope_target, envelope_extraction
+               FROM ingestion_envelopes
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.envelope_id;
+
+             IF envelope_extraction IS NOT NULL AND NEW.extraction_id IS DISTINCT FROM envelope_extraction THEN
+                 RAISE EXCEPTION 'ingestion item extraction_id must match the envelope source_extraction_id';
+             END IF;
+             IF envelope_extraction IS NULL AND NEW.extraction_id IS NOT NULL THEN
+                 RAISE EXCEPTION 'ingestion item extraction provenance requires an extraction-origin envelope';
+             END IF;
+
+             IF (
+                 NEW.committed_journal_id IS NOT NULL
+                 OR NEW.committed_journal_status IS NOT NULL
+                 OR NEW.committed_entry_number IS NOT NULL
+                 OR NEW.commit_state IN ('journal_draft_committed', 'journal_post_committed')
+             ) AND envelope_target <> 'ledger_transaction_candidate' THEN
+                 RAISE EXCEPTION 'journal commit linkage requires a ledger transaction candidate envelope';
+             END IF;
+
+             IF (
+                 NEW.committed_statement_line_id IS NOT NULL
+                 OR NEW.committed_reconciliation_id IS NOT NULL
+                 OR NEW.commit_state = 'statement_line_committed'
+             ) AND envelope_target <> 'reconciliation_statement_candidate' THEN
+                 RAISE EXCEPTION 'statement-line commit linkage requires a reconciliation statement candidate envelope';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_items_envelope_invariants
+         BEFORE INSERT OR UPDATE ON ingestion_items
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_item_envelope_invariants()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE TABLE ingestion_artifacts (
             id UUID PRIMARY KEY,
             workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -305,7 +388,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 'original_upload', 'rendered_page', 'extraction_evidence', 'normalized_snapshot'
             )),
             storage_backend TEXT NOT NULL DEFAULT 'postgres_bytea'
-                CHECK (storage_backend IN ('postgres_bytea', 'external_key')),
+                CHECK (storage_backend = 'postgres_bytea'),
             storage_key TEXT,
             data BYTEA,
             sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{{64}}$'),
@@ -326,17 +409,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             UNIQUE (workspace_id, id),
             UNIQUE (workspace_id, envelope_id, id),
-            CHECK (
-                (storage_backend = 'postgres_bytea' AND storage_key IS NULL AND (data IS NOT NULL OR retention_state = 'purged'))
-                OR (storage_backend = 'external_key' AND storage_key IS NOT NULL AND data IS NULL)
-            ),
+            CHECK (storage_key IS NULL AND (data IS NOT NULL OR retention_state = 'purged')),
             CHECK (
                 (content_type IN ('text/csv', 'application/csv', 'text/plain') AND byte_size <= 10485760)
-                OR ((content_type = 'application/pdf' OR content_type LIKE 'image/%') AND byte_size <= 15728640)
-                OR (
-                    content_type NOT IN ('text/csv', 'application/csv', 'text/plain', 'application/pdf')
-                    AND content_type NOT LIKE 'image/%'
-                )
+                OR (content_type IN ('application/pdf', 'image/png', 'image/jpeg', 'image/webp') AND byte_size <= 15728640)
+                OR (content_type = 'application/json' AND byte_size <= 1048576)
             ),
             FOREIGN KEY (workspace_id, envelope_id)
                 REFERENCES ingestion_envelopes (workspace_id, id) ON DELETE CASCADE
@@ -404,8 +481,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "GRANT SELECT, INSERT, UPDATE, DELETE
+        "GRANT SELECT, INSERT, UPDATE
          ON ingestion_envelopes, ingestion_items, ingestion_artifacts TO app_runtime"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "REVOKE DELETE ON ingestion_envelopes, ingestion_items, ingestion_artifacts FROM app_runtime"
     )
     .statement()
     .await?;
