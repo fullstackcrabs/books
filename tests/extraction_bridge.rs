@@ -1379,6 +1379,23 @@ async fn transient_extraction_purge_preserves_bridged_provenance_and_retained_ar
     assert_eq!(row.extraction_pages, 0);
     assert_eq!(row.retained_artifact_bytes, 3);
 
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("purged bridge item missing"))?;
+    with_workspace_context(ws, Some(user.id as i64), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user.id as i64, str::uuid()),
+            Some("post-purge durable evidence readiness".into()),
+        )
+        .await
+    })
+    .await?;
+
     let (ws2, user2) = workspace(&app, "bridge-quarantined-retention").await;
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "0.00", 0)], 1, Some("PHP"), Some(fa2));
@@ -2094,6 +2111,252 @@ async fn concurrent_direct_extraction_commits_recognize_same_external_id_once(ap
 }
 
 #[laravel::test]
+async fn direct_sql_cannot_bypass_rendered_evidence_commit_readiness(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-evidence-direct-sql").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'rendered_page'"
+        )
+        .delete()
+        .await
+    })
+    .await?;
+
+    let direct_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'ready_to_commit'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        direct_update
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete_rendered_page_evidence"),
+        "database layer must reject direct-SQL readiness without complete rendered evidence"
+    );
+
+    let envelope_id: Uuid =
+        db::query!("SELECT envelope_id FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged envelope missing"))?;
+    let inserted_id = str::uuid();
+    let inserted_hash = format!("{:064x}", 9919);
+    let inserted_correlation = str::uuid();
+    let direct_insert = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, extraction_id, dedupe_hash, commit_state, correlation_id
+             ) VALUES (
+                 {inserted_id}, {ws}, {envelope_id}, 99, DATE '2025-11-03', 'direct', 'direct',
+                 10, 'PHP', 'inflow', {extraction}, {inserted_hash}, 'ready_to_commit', {inserted_correlation}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        direct_insert.is_err(),
+        "database layer must also reject direct-SQL insertion of pre-ready rows"
+    );
+    let inserted_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_items WHERE workspace_id = {ws} AND id = {inserted_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(inserted_count, 0);
+
+    let state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
+    assert_eq!(state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
+async fn readiness_revalidates_current_extraction_provenance(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-provenance-readiness").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET model = NULL, source = 'seeded'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated provenance probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must revalidate current row/result/page extraction provenance"
+    );
+    let state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
+    assert_eq!(state, "not_ready");
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET model = 'claude-sonnet-5-5', source = 'vision', file_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let hash_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated evidence identity probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        hash_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must revalidate extraction file-hash identity against immutable envelope payload identity"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_bridge_backfill_preflight_distinguishes_purged_original_evidence(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-backfill-purged-original").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET file_data = NULL
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let report = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        CompatibilityService::extraction_bridge_backfill_preflight(ws).await
+    })
+    .await?;
+    assert_eq!(report.completed_supported, 1);
+    assert_eq!(report.already_bridged, 0);
+    assert_eq!(report.unbridged_provenance_present, 1);
+    assert_eq!(report.unbridged_detected_not_bridgeable, 1);
+    assert_eq!(report.unbridged_evidence_incomplete, 1);
+    assert_eq!(report.unbridged_legacy_unprovenanced, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_bridge_backfill_preflight_marks_row_source_and_rendered_evidence_not_bridgeable(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-backfill-hard-evidence").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let source_result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let seeded_source_extraction = seed_extraction(ws, user_id, "application/pdf", source_result, 1).await;
+    let png_result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let missing_png_extraction = seed_extraction(ws, user_id, "application/pdf", png_result, 1).await;
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET source = 'seeded'
+             WHERE workspace_id = {ws} AND id = {seeded_source_extraction}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE statement_extraction_pages
+             SET png = NULL
+             WHERE workspace_id = {ws} AND extraction_id = {missing_png_extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let report = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        CompatibilityService::extraction_bridge_backfill_preflight(ws).await
+    })
+    .await?;
+    assert_eq!(report.completed_supported, 2);
+    assert_eq!(report.unbridged_provenance_present, 2);
+    assert_eq!(
+        report.unbridged_detected_not_bridgeable, 2,
+        "row-source mismatch and missing rendered PNG evidence are known bridge blockers"
+    );
+    assert_eq!(report.unbridged_evidence_incomplete, 1);
+    assert_eq!(report.unbridged_legacy_unprovenanced, 0);
+    Ok(())
+}
+
+#[laravel::test]
 async fn missing_rendered_evidence_blocks_commit_readiness_after_truthful_evidence_passes(
     app: Application,
 ) -> laravel::Result<()> {
@@ -2185,7 +2448,9 @@ async fn extraction_bridge_backfill_preflight_counts_unprovenanced_history_and_f
     .await?;
     assert_eq!(before.completed_supported, 2);
     assert_eq!(before.already_bridged, 0);
-    assert_eq!(before.unbridged_provenance_complete, 1);
+    assert_eq!(before.unbridged_provenance_present, 1);
+    assert_eq!(before.unbridged_detected_not_bridgeable, 0);
+    assert_eq!(before.unbridged_evidence_incomplete, 0);
     assert_eq!(before.unbridged_legacy_unprovenanced, 1);
 
     let dispatched = recover_completed_extraction_bridges().await?;
@@ -2232,7 +2497,9 @@ async fn extraction_bridge_backfill_preflight_counts_unprovenanced_history_and_f
     .await?;
     assert_eq!(after.completed_supported, 2);
     assert_eq!(after.already_bridged, 2);
-    assert_eq!(after.unbridged_provenance_complete, 0);
+    assert_eq!(after.unbridged_provenance_present, 0);
+    assert_eq!(after.unbridged_detected_not_bridgeable, 0);
+    assert_eq!(after.unbridged_evidence_incomplete, 0);
     assert_eq!(after.unbridged_legacy_unprovenanced, 0);
     Ok(())
 }

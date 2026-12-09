@@ -76,6 +76,8 @@ pub struct StatementLineExternalIdPreflight {
     pub external_id_rows: i64,
     pub duplicate_groups: i64,
     pub duplicate_rows: i64,
+    pub global_duplicate_groups: i64,
+    pub global_duplicate_rows: i64,
     pub unique_index_enforced: bool,
     pub enforcement_possible: bool,
     pub duplicate_examples_truncated_at: i64,
@@ -87,7 +89,10 @@ pub struct StatementLineExternalIdPreflight {
 pub struct ExtractionBridgeBackfillPreflight {
     pub completed_supported: i64,
     pub already_bridged: i64,
-    pub unbridged_provenance_complete: i64,
+    // Presence is diagnostic only; it is not a positive bridgeability claim.
+    pub unbridged_provenance_present: i64,
+    pub unbridged_detected_not_bridgeable: i64,
+    pub unbridged_evidence_incomplete: i64,
     pub unbridged_legacy_unprovenanced: i64,
 }
 
@@ -258,13 +263,28 @@ impl CompatibilityService {
                 .scalar()
                 .await?
                 .ok_or_else(|| laravel::Error::msg("statement-line unique index probe missing"))?;
+        #[derive(db::FromRow)]
+        struct GlobalCountRow {
+            global_duplicate_groups: i64,
+            global_duplicate_rows: i64,
+        }
+        let global_counts: Option<GlobalCountRow> = db::query!(
+            "SELECT global_duplicate_groups, global_duplicate_rows
+             FROM statement_line_external_id_global_duplicate_counts()"
+        )
+        .select_one_as()
+        .await?;
+        let global_counts =
+            global_counts.ok_or_else(|| laravel::Error::msg("statement-line global uniqueness count missing"))?;
 
         Ok(StatementLineExternalIdPreflight {
             external_id_rows: counts.external_id_rows,
             duplicate_groups: counts.duplicate_groups,
             duplicate_rows: counts.duplicate_rows,
+            global_duplicate_groups: global_counts.global_duplicate_groups,
+            global_duplicate_rows: global_counts.global_duplicate_rows,
             unique_index_enforced,
-            enforcement_possible: counts.duplicate_groups == 0,
+            enforcement_possible: global_counts.global_duplicate_groups == 0,
             duplicate_examples_truncated_at: 100,
             duplicate_external_ids_truncated_at_chars: 256,
             duplicate_examples: duplicate_rows
@@ -287,12 +307,14 @@ impl CompatibilityService {
         struct CountRow {
             completed_supported: i64,
             already_bridged: i64,
-            unbridged_provenance_complete: i64,
+            unbridged_provenance_present: i64,
+            unbridged_detected_not_bridgeable: i64,
+            unbridged_evidence_incomplete: i64,
             unbridged_legacy_unprovenanced: i64,
         }
 
         let counts: Option<CountRow> = db::query!(
-            "WITH extraction_rows AS (
+            "WITH extraction_base AS (
                  SELECT e.id,
                         EXISTS(
                             SELECT 1 FROM ingestion_envelopes env
@@ -330,16 +352,100 @@ impl CompatibilityService {
                                 SELECT MIN(BTRIM(p.model)) FROM statement_extraction_pages p
                                 WHERE p.workspace_id = e.workspace_id AND p.extraction_id = e.id
                             ) = BTRIM(e.model)
-                        ) AS provenance_complete
+                        ) AS provenance_complete,
+                        (
+                            e.file_data IS NULL
+                            OR octet_length(e.file_data) = 0
+                            OR COALESCE(encode(sha256(e.file_data), 'hex') <> e.file_sha256, true)
+                            OR (
+                                SELECT COUNT(*) FROM statement_extraction_pages p
+                                WHERE p.workspace_id = e.workspace_id AND p.extraction_id = e.id
+                            ) <> e.page_count
+                            OR EXISTS(
+                                SELECT 1 FROM statement_extraction_pages p
+                                WHERE p.workspace_id = e.workspace_id AND p.extraction_id = e.id
+                                  AND (
+                                      p.page_index < 0
+                                      OR p.page_index >= e.page_count
+                                      OR p.png IS NULL
+                                      OR octet_length(p.png) = 0
+                                      OR p.status <> 'completed'
+                                      OR p.result IS NULL
+                                      OR p.width <= 0
+                                      OR p.height <= 0
+                                  )
+                            )
+                        ) AS evidence_incomplete,
+                        (
+                            e.source <> 'vision'
+                            OR COALESCE(e.result->'classification'->>'is_statement', '') <> 'true'
+                            OR jsonb_typeof(e.result->'pages') IS DISTINCT FROM 'array'
+                            OR jsonb_array_length(e.result->'pages') <> e.page_count
+                            OR EXISTS(
+                                SELECT 1
+                                  FROM jsonb_array_elements(e.result->'pages') AS result_page(page)
+                                 WHERE COALESCE(result_page.page->>'read', '') <> 'true'
+                                    OR CASE
+                                        WHEN COALESCE(result_page.page->>'index', '') ~ '^[0-9]+$'
+                                        THEN (result_page.page->>'index')::integer
+                                        ELSE -1
+                                       END NOT BETWEEN 0 AND e.page_count - 1
+                            )
+                            OR EXISTS(
+                                SELECT 1
+                                  FROM (
+                                    SELECT CASE
+                                        WHEN COALESCE(result_page.page->>'index', '') ~ '^[0-9]+$'
+                                        THEN (result_page.page->>'index')::integer
+                                        ELSE -1
+                                       END AS page_index
+                                      FROM jsonb_array_elements(e.result->'pages') AS result_page(page)
+                                  ) indexes
+                                 GROUP BY page_index
+                                HAVING COUNT(*) > 1
+                            )
+                            OR EXISTS(
+                                SELECT 1
+                                  FROM (
+                                    SELECT CASE
+                                        WHEN COALESCE(result_page.page->>'index', '') ~ '^[0-9]+$'
+                                        THEN (result_page.page->>'index')::integer
+                                        ELSE -1
+                                       END AS page_index,
+                                       CASE
+                                        WHEN COALESCE(result_page.page->>'width', '') ~ '^[0-9]+$'
+                                        THEN (result_page.page->>'width')::integer
+                                        ELSE -1
+                                       END AS width,
+                                       CASE
+                                        WHEN COALESCE(result_page.page->>'height', '') ~ '^[0-9]+$'
+                                        THEN (result_page.page->>'height')::integer
+                                        ELSE -1
+                                       END AS height
+                                      FROM jsonb_array_elements(e.result->'pages') AS result_page(page)
+                                  ) result_pages
+                                  INNER JOIN statement_extraction_pages stored_page
+                                      ON stored_page.workspace_id = e.workspace_id
+                                     AND stored_page.extraction_id = e.id
+                                     AND stored_page.page_index = result_pages.page_index
+                                 WHERE stored_page.width <> result_pages.width
+                                    OR stored_page.height <> result_pages.height
+                            )
+                        ) AS validation_incomplete
                  FROM statement_extractions e
                  WHERE e.workspace_id = {workspace_id}
                    AND e.status = 'completed'
                    AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+             ), extraction_rows AS (
+                 SELECT *, evidence_incomplete OR validation_incomplete AS detected_not_bridgeable
+                 FROM extraction_base
              )
              SELECT
                  COUNT(*)::bigint AS completed_supported,
                  COUNT(*) FILTER (WHERE bridged) AS already_bridged,
-                 COUNT(*) FILTER (WHERE NOT bridged AND provenance_complete) AS unbridged_provenance_complete,
+                 COUNT(*) FILTER (WHERE NOT bridged AND provenance_complete) AS unbridged_provenance_present,
+                 COUNT(*) FILTER (WHERE NOT bridged AND provenance_complete AND detected_not_bridgeable) AS unbridged_detected_not_bridgeable,
+                 COUNT(*) FILTER (WHERE NOT bridged AND provenance_complete AND evidence_incomplete) AS unbridged_evidence_incomplete,
                  COUNT(*) FILTER (WHERE NOT bridged AND NOT provenance_complete) AS unbridged_legacy_unprovenanced
              FROM extraction_rows"
         )
@@ -350,7 +456,9 @@ impl CompatibilityService {
         Ok(ExtractionBridgeBackfillPreflight {
             completed_supported: counts.completed_supported,
             already_bridged: counts.already_bridged,
-            unbridged_provenance_complete: counts.unbridged_provenance_complete,
+            unbridged_provenance_present: counts.unbridged_provenance_present,
+            unbridged_detected_not_bridgeable: counts.unbridged_detected_not_bridgeable,
+            unbridged_evidence_incomplete: counts.unbridged_evidence_incomplete,
             unbridged_legacy_unprovenanced: counts.unbridged_legacy_unprovenanced,
         })
     }

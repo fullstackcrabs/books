@@ -422,3 +422,76 @@ async fn statement_line_external_id_preflight_enforces_clean_index_and_reports_d
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn statement_line_external_id_preflight_reports_global_index_enforceability_across_workspaces(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws_a, user_a) = workspace(&app, "compat-global-a").await;
+    let (ws_b, user_b) = workspace(&app, "compat-global-b").await;
+    let user_a_id = user_a.id as i64;
+    let user_b_id = user_b.id as i64;
+    let reconciliation_a = reconciliation(ws_a, user_a_id).await?;
+    let external_id = "extraction:00000000-0000-0000-0000-000000000099:line:0".to_string();
+
+    let probe = db::transaction(async move |_tx| {
+        db::query!("DROP INDEX idx_statement_lines_external_id_unique")
+            .statement()
+            .await?;
+        for description in ["workspace-a-a", "workspace-a-b"] {
+            let line_id = str::uuid();
+            db::query!(
+                "INSERT INTO statement_lines (id, workspace_id, reconciliation_id, transaction_date, description, amount, external_id)
+                 VALUES ({line_id}, {ws_a}, {reconciliation_a}, DATE '2025-11-03', {description}, 100, {external_id})"
+            )
+            .insert()
+            .await?;
+        }
+
+        let clean_workspace_report =
+            with_workspace_context(ws_b, Some(user_b_id), WorkspaceRole::Owner, async move |_ctx| {
+                CompatibilityService::statement_line_external_id_preflight(ws_b).await
+            })
+            .await?;
+        assert_eq!(clean_workspace_report.external_id_rows, 0);
+        assert_eq!(clean_workspace_report.duplicate_groups, 0);
+        assert_eq!(clean_workspace_report.duplicate_rows, 0);
+        assert_eq!(clean_workspace_report.global_duplicate_groups, 1);
+        assert_eq!(clean_workspace_report.global_duplicate_rows, 2);
+        assert!(
+            !clean_workspace_report.enforcement_possible,
+            "duplicates in another workspace must block truthful global index enforceability"
+        );
+
+        Err::<(), laravel::Error>(laravel::Error::msg("rollback_cross_workspace_preflight_probe"))
+    })
+    .await;
+    assert!(
+        probe
+            .unwrap_err()
+            .to_string()
+            .contains("rollback_cross_workspace_preflight_probe"),
+        "cross-workspace duplicate probe must roll back its schema/data fixture"
+    );
+
+    let restored = with_workspace_context(ws_b, Some(user_b_id), WorkspaceRole::Owner, async move |_ctx| {
+        CompatibilityService::statement_line_external_id_preflight(ws_b).await
+    })
+    .await?;
+    assert!(restored.unique_index_enforced);
+    assert_eq!(restored.global_duplicate_groups, 0);
+    assert_eq!(restored.global_duplicate_rows, 0);
+    assert!(restored.enforcement_possible);
+
+    let direct_shadow_read = with_workspace_context(ws_b, Some(user_b_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_statement_line_external_id_rows")
+            .scalar::<i64>()
+            .await
+    })
+    .await;
+    assert!(
+        direct_shadow_read.is_err(),
+        "internal cross-workspace external-ID shadow rows must not be directly readable by app_runtime"
+    );
+    Ok(())
+}

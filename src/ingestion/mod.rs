@@ -1715,78 +1715,12 @@ async fn ensure_statement_evidence_complete(workspace_id: Uuid, envelope_id: Uui
         return Ok(());
     }
 
-    let Some(extraction_id) = envelope.source_extraction_id else {
+    if envelope.source_extraction_id.is_none() {
         return Err(laravel::Error::msg("missing_extraction_evidence_provenance"));
-    };
-    let page_count: Option<i32> = db::query!(
-        "SELECT page_count FROM statement_extractions
-         WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
-    )
-    .scalar()
-    .await?;
-    let Some(page_count) = page_count.filter(|count| *count > 0) else {
-        return Err(laravel::Error::msg("missing_extraction_evidence_provenance"));
-    };
-
-    let original_pages: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM ingestion_artifacts
-         WHERE workspace_id = {workspace_id}
-           AND envelope_id = {envelope_id}
-           AND artifact_kind = 'original_upload'
-           AND data IS NOT NULL
-           AND byte_size > 0"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if original_pages == 0 {
-        return Err(laravel::Error::msg("missing_original_evidence"));
     }
-
-    let rendered_pages: i64 = db::query!(
-        "SELECT COUNT(DISTINCT page_index)::bigint
-         FROM ingestion_artifacts
-         WHERE workspace_id = {workspace_id}
-           AND envelope_id = {envelope_id}
-           AND artifact_kind = 'rendered_page'
-           AND page_index >= 0
-           AND page_index < {page_count}
-           AND data IS NOT NULL
-           AND byte_size > 0
-           AND content_type = 'image/png'"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if rendered_pages != i64::from(page_count) {
-        return Err(laravel::Error::msg("incomplete_rendered_page_evidence"));
-    }
-
-    let truthful_rendered_pages: i64 = db::query!(
-        "SELECT COUNT(DISTINCT page_index)::bigint
-         FROM ingestion_artifacts
-         WHERE workspace_id = {workspace_id}
-           AND envelope_id = {envelope_id}
-           AND artifact_kind = 'rendered_page'
-           AND page_index >= 0
-           AND page_index < {page_count}
-           AND data IS NOT NULL
-           AND byte_size > 0
-           AND content_type = 'image/png'
-           AND BTRIM(renderer_name) <> ''
-           AND BTRIM(renderer_version) <> ''
-           AND normalized_transform->>'coordinate_space' = 'final_normalized_page_1000'
-           AND normalized_transform->>'normalization_version' = '1'
-           AND normalized_transform->>'semantic_input_mode' = 'rendered_png'"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if truthful_rendered_pages != i64::from(page_count) {
-        return Err(laravel::Error::msg("untruthful_rendered_page_provenance"));
-    }
-
+    db::query!("SELECT assert_ingestion_statement_evidence_complete({workspace_id}, {envelope_id})")
+        .statement()
+        .await?;
     Ok(())
 }
 

@@ -666,6 +666,12 @@ async fn validation_failures_are_explicit_per_row_without_hidden_partial_effects
         .update()
         .await?;
         db::query!(
+            "UPDATE ingestion_items SET commit_state = 'ready_to_commit', updated_at = now()
+             WHERE workspace_id = {ws_id} AND id = {commit_item}"
+        )
+        .update()
+        .await?;
+        db::query!(
             "UPDATE ingestion_items SET commit_state = 'commit_in_progress', updated_at = now()
              WHERE workspace_id = {ws_id} AND id = {commit_item}"
         )
