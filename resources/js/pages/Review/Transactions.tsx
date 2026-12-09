@@ -411,37 +411,37 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                             <tr>
                                                 <th
                                                     scope="col"
-                                                    className="px-3 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
+                                                    className="px-2 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
                                                 >
                                                     Date
                                                 </th>
                                                 <th
                                                     scope="col"
-                                                    className="px-3 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
+                                                    className="px-2 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
                                                 >
                                                     Description
                                                 </th>
                                                 <th
                                                     scope="col"
-                                                    className="px-3 py-2 text-right text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
+                                                    className="px-2 py-2 text-right text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
                                                 >
                                                     Amount
                                                 </th>
                                                 <th
                                                     scope="col"
-                                                    className="px-3 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
+                                                    className="px-2 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
                                                 >
                                                     Lifecycle axes
                                                 </th>
                                                 <th
                                                     scope="col"
-                                                    className="hidden px-3 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase 2xl:table-cell dark:text-slate-400"
+                                                    className="hidden px-2 py-2 text-left text-[11px] font-semibold text-slate-500 uppercase 2xl:table-cell dark:text-slate-400"
                                                 >
                                                     Source
                                                 </th>
                                                 <th
                                                     scope="col"
-                                                    className="px-3 py-2 text-right text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
+                                                    className="px-2 py-2 text-right text-[11px] font-semibold text-slate-500 uppercase dark:text-slate-400"
                                                 >
                                                     Detail
                                                 </th>
@@ -457,10 +457,10 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                         key={item.id}
                                                         className="align-top transition-colors hover:bg-slate-50/80 dark:hover:bg-slate-800/40"
                                                     >
-                                                        <td className="px-3 py-2.5 whitespace-nowrap text-slate-700 dark:text-slate-300">
+                                                        <td className="px-2 py-2.5 whitespace-nowrap text-slate-700 dark:text-slate-300">
                                                             {item.transaction_date}
                                                         </td>
-                                                        <td className="max-w-[360px] px-3 py-2.5">
+                                                        <td className="max-w-[360px] px-2 py-2.5">
                                                             <div className="flex min-w-0 items-start gap-2">
                                                                 <DirectionIcon
                                                                     className={`mt-0.5 h-4 w-4 shrink-0 ${isOutflow ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-600 dark:text-emerald-300'}`}
@@ -478,7 +478,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                             </div>
                                                         </td>
                                                         <td
-                                                            className={`px-3 py-2.5 text-right font-semibold whitespace-nowrap tabular-nums ${
+                                                            className={`px-2 py-2.5 text-right font-semibold whitespace-nowrap tabular-nums ${
                                                                 isOutflow
                                                                     ? 'text-rose-700 dark:text-rose-300'
                                                                     : 'text-emerald-700 dark:text-emerald-300'
@@ -488,7 +488,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                                 showCode: true,
                                                             })}
                                                         </td>
-                                                        <td className="px-3 py-2.5">
+                                                        <td className="px-2 py-2.5">
                                                             <div className="flex max-w-[290px] flex-wrap gap-1">
                                                                 <StateBadge
                                                                     axis="ingestion"
@@ -498,13 +498,13 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                                                 <StateBadge axis="commit" value={item.commit_state} />
                                                             </div>
                                                         </td>
-                                                        <td className="hidden max-w-[170px] px-3 py-2.5 text-xs text-slate-500 2xl:table-cell dark:text-slate-400">
+                                                        <td className="hidden max-w-[170px] px-2 py-2.5 text-xs text-slate-500 2xl:table-cell dark:text-slate-400">
                                                             <p className="truncate">
                                                                 {envelope?.filename ?? 'Upload unavailable'}
                                                             </p>
                                                             <p className="mt-0.5">row index {item.row_index}</p>
                                                         </td>
-                                                        <td className="px-3 py-2.5 text-right">
+                                                        <td className="px-2 py-2.5 text-right">
                                                             <button
                                                                 type="button"
                                                                 onClick={() => setInspectedItem(item)}
