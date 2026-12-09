@@ -2,13 +2,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use laravel::auth::{Auth, Authorizable};
 use laravel::db;
 use laravel::http::{IntoResponse, Json, Request, Response, StatusCode};
+use laravel::inertia::{Inertia, props};
 use laravel::prelude::{Params, Query};
 use laravel::str::{self, Uuid};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::http::handlers::workspaces::current_workspace;
+use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::http::json::parse_json;
 use crate::ingestion::manual_csv::{ManualCsvStagingService, ManualCsvUploadInput};
 use crate::models::{IngestionEnvelope, IngestionEvent, IngestionItem, User, WorkspacePolicy};
@@ -66,6 +67,31 @@ struct ArtifactSummary {
     expires_at: Option<Timestamp>,
     purged_at: Option<Timestamp>,
     created_at: Timestamp,
+}
+
+pub async fn review_transactions_page(
+    auth: Auth<User>,
+    inertia: Inertia,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+
+    let (workspace, realtime) = shared_workspace_props(&current);
+
+    Ok(inertia
+        .render(
+            "Review/Transactions",
+            props! {
+                workspace => workspace,
+                realtime => realtime,
+                can_upload => current.role.can_draft_journals(),
+            },
+        )
+        .into_response())
 }
 
 pub async fn store_upload(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
