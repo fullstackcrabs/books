@@ -191,6 +191,25 @@ fn actor(user_id: i64) -> IngestionActor {
     IngestionActor::user(user_id, str::uuid())
 }
 
+async fn normalize_envelope(workspace_id: Uuid, envelope_id: Uuid, actor: IngestionActor) -> laravel::Result<()> {
+    IngestionService::transition_envelope_ingestion_state(
+        workspace_id,
+        envelope_id,
+        EnvelopeIngestionState::Normalizing,
+        actor,
+        None,
+    )
+    .await?;
+    IngestionService::transition_envelope_ingestion_state(
+        workspace_id,
+        envelope_id,
+        EnvelopeIngestionState::Normalized,
+        actor,
+        None,
+    )
+    .await
+}
+
 #[derive(db::FromRow)]
 struct ItemVersionRow {
     dedupe_hash: String,
@@ -442,6 +461,7 @@ async fn commit_not_applicable_reopen_requires_explicit_rejected_row_reopen(_app
 
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         let actor = actor(user_id);
+        normalize_envelope(ws_id, envelope.id, actor).await?;
         IngestionService::transition_commit_state(ws_id, item.id, CommitState::ReadyToCommit, actor, None).await?;
         IngestionService::transition_commit_state(ws_id, item.id, CommitState::CommitInProgress, actor, None).await?;
         let unlinked_outcome =
@@ -931,6 +951,7 @@ async fn financial_account_change_resets_stale_ready_to_commit(_app: Application
 
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         let actor = actor(user_id);
+        normalize_envelope(ws_id, envelope.id, actor).await?;
         IngestionService::transition_commit_state(ws_id, item.id, CommitState::ReadyToCommit, actor, None).await?;
         IngestionService::set_financial_account(ws_id, envelope.id, fin_account_id, actor).await
     })
@@ -992,6 +1013,7 @@ async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application
 
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         let actor = actor(user_id);
+        normalize_envelope(ws_id, reconciliation_envelope.id, actor).await?;
         IngestionService::transition_commit_state(
             ws_id,
             reconciliation_item.id,
@@ -1047,6 +1069,7 @@ async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application
 
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         let actor = actor(user_id);
+        normalize_envelope(ws_id, ledger_envelope.id, actor).await?;
         IngestionService::transition_commit_state(ws_id, ledger_item.id, CommitState::ReadyToCommit, actor, None)
             .await?;
         IngestionService::transition_commit_state(ws_id, ledger_item.id, CommitState::CommitInProgress, actor, None)

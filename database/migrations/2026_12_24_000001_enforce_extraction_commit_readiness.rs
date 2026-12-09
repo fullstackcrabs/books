@@ -17,13 +17,17 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             evidence_json JSONB;
         BEGIN
             SELECT source_channel, source_extraction_id, content_type, semantic_input_mode,
-                   model_version, prompt_version, extraction_version, payload_sha256
+                   model_version, prompt_version, extraction_version, payload_sha256, ingestion_state
               INTO envelope_record
               FROM ingestion_envelopes
              WHERE workspace_id = p_workspace_id AND id = p_envelope_id;
 
             IF NOT FOUND THEN
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
+            END IF;
+
+            IF envelope_record.ingestion_state <> 'normalized' THEN
+                RAISE EXCEPTION 'ingestion envelope must be normalized before commit readiness';
             END IF;
 
             IF envelope_record.source_channel NOT IN ('pdf_statement', 'image_statement')
@@ -120,6 +124,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                     SELECT 1 FROM statement_extraction_pages page
                      WHERE page.workspace_id = p_workspace_id
                        AND page.extraction_id = envelope_record.source_extraction_id
+                     GROUP BY page_index
+                    HAVING COUNT(*) > 1
+                   )
+                   OR EXISTS(
+                    SELECT 1 FROM statement_extraction_pages page
+                     WHERE page.workspace_id = p_workspace_id
+                       AND page.extraction_id = envelope_record.source_extraction_id
                        AND (
                            page.page_index < 0
                            OR page.page_index >= extraction_record.page_count
@@ -184,7 +195,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                OR evidence_json->>'model' <> extraction_record.result->>'model'
                OR evidence_json->>'extraction_row_model' <> extraction_record.model
                OR evidence_json->>'prompt_version' <> extraction_record.prompt_version
-               OR evidence_json->>'extraction_row_prompt_version' <> extraction_record.prompt_version THEN
+               OR evidence_json->>'extraction_row_prompt_version' <> extraction_record.prompt_version
+               OR evidence_json->'result_pages' IS DISTINCT FROM extraction_record.result->'pages' THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
@@ -198,12 +210,33 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                         OR COALESCE(evidence_page.page->>'has_png', '') <> 'true'
                         OR NULLIF(BTRIM(COALESCE(evidence_page.page->>'model', '')), '') IS NULL
                         OR BTRIM(evidence_page.page->>'model') <> BTRIM(extraction_record.model)
+                        OR (evidence_page.page->>'width')::integer <= 0
+                        OR (evidence_page.page->>'height')::integer <= 0
                         OR CASE
                             WHEN COALESCE(evidence_page.page->>'page_index', '') ~ '^[0-9]+$'
                             THEN (evidence_page.page->>'page_index')::integer
                             ELSE -1
                            END NOT BETWEEN 0 AND extraction_record.page_count - 1
                ) THEN
+                RAISE EXCEPTION 'untruthful_extraction_provenance';
+            END IF;
+
+            IF EXISTS(
+                SELECT 1 FROM statement_extraction_pages page
+                 WHERE page.workspace_id = p_workspace_id
+                   AND page.extraction_id = envelope_record.source_extraction_id
+            ) AND EXISTS(
+                SELECT 1
+                  FROM jsonb_array_elements(evidence_json->'pages') AS evidence_page(page)
+                  JOIN statement_extraction_pages page
+                    ON page.workspace_id = p_workspace_id
+                   AND page.extraction_id = envelope_record.source_extraction_id
+                   AND page.page_index = (evidence_page.page->>'page_index')::integer
+                 WHERE page.width IS DISTINCT FROM (evidence_page.page->>'width')::integer
+                    OR page.height IS DISTINCT FROM (evidence_page.page->>'height')::integer
+                    OR page.status <> evidence_page.page->>'status'
+                    OR encode(sha256(page.png), 'hex') IS DISTINCT FROM evidence_page.page->>'png_sha256'
+            ) THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 

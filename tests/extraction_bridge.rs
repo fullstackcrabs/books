@@ -2196,12 +2196,68 @@ async fn direct_sql_cannot_bypass_rendered_evidence_commit_readiness(app: Applic
 }
 
 #[laravel::test]
+async fn direct_sql_cannot_ready_items_inserted_into_quarantined_envelopes(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-quarantine-direct-sql").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "0.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "zero_amount").await;
+
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("quarantined envelope missing"))?;
+    let item_id = str::uuid();
+    let dedupe_hash = format!("{:064x}", 9929);
+    let correlation_id = str::uuid();
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, extraction_id, dedupe_hash, correlation_id
+             ) VALUES (
+                 {item_id}, {ws}, {envelope_id}, 0, DATE '2025-11-03', 'direct', 'direct',
+                 10, 'PHP', 'inflow', {extraction}, {dedupe_hash}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+
+    let direct_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'ready_to_commit'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        direct_update
+            .unwrap_err()
+            .to_string()
+            .contains("ingestion envelope must be normalized"),
+        "rows inserted into quarantined envelopes must not become commit-ready through direct SQL"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn readiness_revalidates_current_extraction_provenance(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-provenance-readiness").await;
     let user_id = user.id as i64;
     let fa = financial_account(ws, user_id, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let original_result = result.clone();
     let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    let correct_file_sha256 = hex::encode(Sha256::digest(format!("original-bytes-{extraction}").as_bytes()));
     bridge(ws, extraction).await?;
 
     let item_id: Uuid =
@@ -2273,6 +2329,73 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
             .to_string()
             .contains("untruthful_extraction_provenance"),
         "readiness must revalidate extraction file-hash identity against immutable envelope payload identity"
+    );
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET file_sha256 = {correct_file_sha256},
+                 result = jsonb_set(result, '{{pages,0,width}}', '999'::jsonb, false)
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let result_page_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated result page geometry probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        result_page_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must compare current result page provenance with immutable extraction evidence"
+    );
+
+    let restored_result = db::Json(original_result);
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET result = {restored_result}
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE statement_extraction_pages
+             SET width = width + 1
+             WHERE workspace_id = {ws} AND extraction_id = {extraction} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let stored_page_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated stored page geometry probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        stored_page_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must compare current page rows with immutable extraction evidence identity"
     );
     Ok(())
 }
