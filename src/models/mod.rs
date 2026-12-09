@@ -2,6 +2,7 @@ pub mod accounting;
 pub mod ai;
 pub mod ingestion;
 pub mod otp;
+pub mod proposal;
 mod user;
 pub mod webhook;
 pub mod workspace;
@@ -16,6 +17,10 @@ pub use ai::{
 };
 pub use ingestion::{IngestionArtifact, IngestionEnvelope, IngestionEvent, IngestionItem};
 pub use otp::EmailOtpCode;
+pub use proposal::{
+    IngestionItemStagingAssignment, Proposal, ProposalEvent, ProposalItem, ProposalOperationIdempotency,
+    ProposalPayloadVersion,
+};
 pub use user::{User, UserFactory};
 pub use webhook::{WebhookDelivery, WebhookEndpoint};
 pub use workspace::{Workspace, WorkspaceInvitation, WorkspaceMember, WorkspacePolicy, WorkspaceRole, WorkspaceSecret};
