@@ -1,6 +1,7 @@
 pub mod accounting;
 pub mod ai;
 mod app;
+pub mod business_rules;
 pub mod config;
 mod console;
 pub mod events;
