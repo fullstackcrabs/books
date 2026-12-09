@@ -6,7 +6,8 @@ use app::business_rules::{
     BusinessRuleService, BusinessRuleStatus, EditBusinessRuleInput, NewBusinessRuleInput, TransitionBusinessRuleInput,
 };
 use app::ingestion::{
-    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, SourceChannel,
+    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, ReviewState,
+    SourceChannel,
 };
 use app::models::WorkspaceRole;
 use app::proposals::{
@@ -18,6 +19,7 @@ use app::rules::RuleOrigin;
 use app::tenancy::with_workspace_context;
 use laravel::db;
 use laravel::numeric::Decimal;
+use laravel::queue;
 use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 use serde_json::{Value, json};
@@ -275,6 +277,131 @@ async fn generate(
         RuleProposalService::generate(input, actor(user_id), WorkspaceRole::Owner).await
     })
     .await
+}
+
+async fn transition_review_ready(workspace_id: Uuid, user_id: i64, item_id: Uuid) -> laravel::Result<()> {
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_review_state(
+            workspace_id,
+            item_id,
+            ReviewState::Ready,
+            actor(user_id),
+            Some("test fixture marks row ready".into()),
+        )
+        .await
+    })
+    .await
+}
+
+async fn submit_generated(
+    workspace_id: Uuid,
+    user_id: i64,
+    proposal_id: Uuid,
+    payload_sha256: String,
+    base_state_sha256: String,
+    key: &str,
+) -> laravel::Result<app::proposals::ProposalOperationOutcome> {
+    let input = SubmitProposalInput {
+        workspace_id,
+        proposal_id,
+        expected_payload_sha256: payload_sha256,
+        expected_base_state_sha256: base_state_sha256,
+        idempotency_key: key.into(),
+    };
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::submit(input, actor(user_id)).await
+    })
+    .await
+}
+
+async fn approve_submitted(
+    workspace_id: Uuid,
+    user_id: i64,
+    submitted: &app::proposals::ProposalOperationOutcome,
+    key: &str,
+) -> laravel::Result<app::proposals::ApprovalOutcome> {
+    let proposal_id = submitted.proposal_id;
+    let payload_version_id = submitted.payload_version_id;
+    let selected: Vec<Uuid> = db::query!(
+        "SELECT id FROM proposal_items
+         WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {payload_version_id}
+         ORDER BY ingestion_item_id, action_family, id"
+    )
+    .select_as()
+    .await?;
+    let input = ApprovalRequestInput {
+        workspace_id,
+        proposal_id,
+        payload_version_id,
+        payload_sha256: submitted.payload_sha256.clone(),
+        base_state_sha256: submitted.base_state_sha256.clone(),
+        nonce: submitted.nonce.expect("submitted proposal nonce"),
+        selected_proposal_item_ids: selected,
+        idempotency_key: key.into(),
+    };
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(workspace_id, input, actor(user_id)).await
+    })
+    .await
+}
+
+fn category_effect(item_id: Uuid, account_id: Uuid) -> ProposalEffectInput {
+    ProposalEffectInput {
+        ingestion_item_id: item_id,
+        action_family: ProposalActionFamily::AssignCategory,
+        target_account_id: Some(account_id),
+        target_party_id: None,
+        tags: Vec::new(),
+        review_route: None,
+    }
+}
+
+fn tag_effect(item_id: Uuid, tag: &str) -> ProposalEffectInput {
+    ProposalEffectInput {
+        ingestion_item_id: item_id,
+        action_family: ProposalActionFamily::AddTag,
+        target_account_id: None,
+        target_party_id: None,
+        tags: vec![tag.into()],
+        review_route: None,
+    }
+}
+
+async fn create_manual_submitted(
+    workspace_id: Uuid,
+    user_id: i64,
+    key: &str,
+    effects: Vec<ProposalEffectInput>,
+) -> laravel::Result<app::proposals::ProposalOperationOutcome> {
+    let input = NewProposalInput {
+        workspace_id,
+        proposal_type: "staged_row_effects".into(),
+        idempotency_key: format!("{key}-create"),
+        effects,
+        agent_provenance: None,
+        rule_version_id: None,
+        simulation_id: None,
+    };
+    let created = with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::create_draft(input, actor(user_id)).await
+    })
+    .await?;
+    submit_generated(
+        workspace_id,
+        user_id,
+        created.proposal_id,
+        created.payload_sha256,
+        created.base_state_sha256,
+        &format!("{key}-submit"),
+    )
+    .await
+}
+
+async fn review_state(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<String> {
+    db::query!("SELECT review_state FROM ingestion_items WHERE workspace_id = {workspace_id} AND id = {item_id}")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("missing review state"))
 }
 
 async fn count_table(table: &str, workspace_id: Uuid) -> laravel::Result<i64> {
@@ -1703,5 +1830,869 @@ async fn revising_generated_draft_invalidates_fingerprint_replay(_app: Applicati
     );
     assert_eq!(second.generated_proposals.len(), 1);
     assert_ne!(second.generated_proposals[0].proposal_id, proposal_id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn rule_application_writes_exact_provenance_and_replays_without_duplicate(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-basic").await?;
+    let (other_ws, other_user) = setup_workspace("ruleapply-other").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item_with_description(
+        ws_id,
+        user_id,
+        "ruleapply-item",
+        "Café RENÉ Fuel",
+        "café rené fuel",
+        "-54.20000000",
+    )
+    .await?;
+    let (_rule_id, version_id) =
+        create_enabled_rule(ws_id, user_id, "ruleapply-rule", exact_unicode_amount_ast(account_id)).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let generated = generate(ws_id, user_id, vec![item_id], false, "ruleapply-generate").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "ruleapply-submit",
+    )
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "ruleapply-approve").await?;
+    assert_eq!(outcome.mode, "synchronous");
+    assert_eq!(outcome.status, "applied");
+    assert_eq!(outcome.applied_count, 1);
+    assert_eq!(review_state(ws_id, item_id).await?, "staging_effect_applied");
+
+    let exact_rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications rea
+         JOIN rule_proposal_items rpi
+           ON rpi.workspace_id = rea.workspace_id AND rpi.id = rea.rule_proposal_item_id
+         JOIN rule_evaluations re
+           ON re.workspace_id = rea.workspace_id AND re.id = rea.rule_evaluation_id
+         JOIN proposal_effect_applications pea
+           ON pea.workspace_id = rea.workspace_id AND pea.id = rea.proposal_effect_application_id
+         WHERE rea.workspace_id = {ws_id}
+           AND rea.rule_version_id = {version_id}
+           AND rea.ingestion_item_id = {item_id}
+           AND rea.action_family = 'assign_category'
+           AND rea.proposal_id = {submitted.proposal_id}
+           AND rpi.rule_evaluation_id = rea.rule_evaluation_id
+           AND pea.proposal_item_id = rea.proposal_item_id
+           AND pea.outcome_status = 'applied'
+           AND length(rea.canonical_provenance_sha256) = 64"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        exact_rows, 1,
+        "rule application must join exact rule/evaluation/proposal/application provenance"
+    );
+    let assigned: Option<Uuid> = db::query!(
+        "SELECT assigned_account_id FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(assigned, Some(account_id));
+
+    let replay = approve_submitted(ws_id, user_id, &submitted, "ruleapply-approve").await?;
+    assert!(replay.idempotent_replay);
+    let application_count: i64 =
+        db::query!("SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(
+        application_count, 1,
+        "idempotent approval replay must not duplicate rule applications"
+    );
+
+    #[derive(db::FromRow)]
+    struct RuleApplicationFixtureRow {
+        rule_proposal_item_id: Uuid,
+        rule_evaluation_id: Uuid,
+        rule_version_id: Uuid,
+        proposal_id: Uuid,
+        proposal_item_id: Uuid,
+        payload_version_id: Uuid,
+        proposal_effect_application_id: Uuid,
+    }
+    let fixture = db::query!(
+        "SELECT rule_proposal_item_id, rule_evaluation_id, rule_version_id, proposal_id, proposal_item_id,
+                payload_version_id, proposal_effect_application_id
+         FROM rule_effect_applications WHERE workspace_id = {ws_id} LIMIT 1"
+    )
+    .select_one_as::<RuleApplicationFixtureRow>()
+    .await?
+    .expect("rule application fixture");
+    let bad_application_id = str::uuid();
+    let bad_correlation_id = str::uuid();
+    let bad_hash = "f".repeat(64);
+    let bad_actor_type = "user";
+    let mismatched_insert = db::query!(
+        "INSERT INTO rule_effect_applications (
+             id, workspace_id, rule_proposal_item_id, rule_evaluation_id, rule_version_id,
+             proposal_id, proposal_item_id, payload_version_id, proposal_effect_application_id,
+             ingestion_item_id, action_family, canonical_provenance_sha256,
+             actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {bad_application_id}, {ws_id}, {fixture.rule_proposal_item_id}, {fixture.rule_evaluation_id},
+             {fixture.rule_version_id}, {fixture.proposal_id}, {fixture.proposal_item_id}, {fixture.payload_version_id},
+             {fixture.proposal_effect_application_id}, {item_id}, 'add_tag', {bad_hash},
+             {bad_actor_type}, {user_id}, {bad_correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        mismatched_insert
+            .unwrap_err()
+            .to_string()
+            .contains("provenance does not match"),
+        "direct SQL must reject application provenance inconsistent with its rule proposal item"
+    );
+
+    let direct_update = db::query!("UPDATE rule_effect_applications SET action_family = 'add_tag'")
+        .update()
+        .await;
+    assert!(
+        direct_update.is_err(),
+        "rule effect applications must be immutable to direct SQL update"
+    );
+    let direct_delete = db::query!("DELETE FROM rule_effect_applications").update().await;
+    assert!(
+        direct_delete.is_err(),
+        "rule effect applications must be immutable to direct SQL delete"
+    );
+    let visible_elsewhere: i64 =
+        with_workspace_context(other_ws, Some(other_user), WorkspaceRole::Owner, async move |_ctx| {
+            db::query!("SELECT COUNT(*) FROM rule_effect_applications")
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("missing cross-workspace rule application count"))
+        })
+        .await?;
+    assert_eq!(visible_elsewhere, 0, "rule effect applications must be tenant isolated");
+    let journal_count: i64 = db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws_id}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    let statement_line_count: i64 = db::query!("SELECT COUNT(*) FROM statement_lines WHERE workspace_id = {ws_id}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    assert_eq!(journal_count, 0);
+    assert_eq!(statement_line_count, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn multiple_rules_same_family_each_write_exact_application_provenance(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-multiple").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "multiple-item").await?;
+    let first = category_ast(account_id);
+    let second = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "amount", "op": "lt", "value": "0", "currency": "PHP"}]},
+        "actions": [{"family": "assign_category", "target_account_id": account_id}],
+    });
+    let (_first_rule, first_version) = create_enabled_rule(ws_id, user_id, "multiple-first", first).await?;
+    let (_second_rule, second_version) = create_enabled_rule(ws_id, user_id, "multiple-second", second).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let generated = generate(ws_id, user_id, vec![item_id], false, "multiple-generate").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "multiple-submit",
+    )
+    .await?;
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "multiple-approve").await?;
+    assert_eq!(outcome.applied_count, 1);
+    let rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id} AND action_family = 'assign_category'
+           AND rule_version_id IN ({first_version}, {second_version})"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        rows, 2,
+        "each contributing rule version must have one immutable application record"
+    );
+    let distinct_applications: i64 = db::query!(
+        "SELECT COUNT(DISTINCT proposal_effect_application_id) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(distinct_applications, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn route_review_application_honors_exact_target_and_records_rule_application(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-route").await?;
+    let item_id = create_item(ws_id, user_id, "route-item").await?;
+    let ast = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "direction", "op": "eq", "value": "outflow"}]},
+        "actions": [{"family": "route_review", "target_review_state": "needs_review"}],
+    });
+    create_enabled_rule(ws_id, user_id, "route-rule", ast).await?;
+
+    let generated = generate(ws_id, user_id, vec![item_id], false, "route-generate").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "route-submit",
+    )
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "unreviewed");
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "route-approve").await?;
+    assert_eq!(outcome.applied_count, 1);
+    assert_eq!(review_state(ws_id, item_id).await?, "needs_review");
+    let count: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id} AND action_family = 'route_review'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn invalid_route_review_validation_failure_writes_no_rule_application_and_recomputes_attention(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-invalid-route").await?;
+    let item_id = create_item(ws_id, user_id, "invalid-route-item").await?;
+    let ast = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "direction", "op": "eq", "value": "outflow"}]},
+        "actions": [{"family": "route_review", "target_review_state": "unreviewed"}],
+    });
+    create_enabled_rule(ws_id, user_id, "invalid-route-rule", ast).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let generated = generate(ws_id, user_id, vec![item_id], false, "invalid-route-generate").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "invalid-route-submit",
+    )
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "invalid-route-approve").await?;
+    assert_eq!(outcome.applied_count, 0);
+    assert_eq!(outcome.validation_failed_count, 1);
+    assert_eq!(review_state(ws_id, item_id).await?, "needs_review");
+    let reason: String = db::query!(
+        "SELECT outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .expect("invalid route outcome reason");
+    assert_eq!(reason, "invalid_review_transition");
+    let count: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(count, 0, "validation failure must not write a rule effect application");
+    Ok(())
+}
+
+#[laravel::test]
+async fn manual_proposals_do_not_write_rule_applications_but_use_same_review_recompute(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-manual").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "manual-item").await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let submitted = create_manual_submitted(
+        ws_id,
+        user_id,
+        "manual-ruleapply",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "manual-approve").await?;
+    assert_eq!(outcome.applied_count, 1);
+    assert_eq!(review_state(ws_id, item_id).await?, "staging_effect_applied");
+    let count: i64 = db::query!("SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    assert_eq!(
+        count, 0,
+        "manual unlinked proposals must not write rule application provenance"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn overlapping_open_proposals_recompute_review_state_without_duplicate_transitions(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-recompute").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "recompute-item").await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let category = create_manual_submitted(
+        ws_id,
+        user_id,
+        "recompute-category",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    let tag = create_manual_submitted(ws_id, user_id, "recompute-tag", vec![tag_effect(item_id, "review-me")]).await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::cancel_before_approval(ws_id, category.proposal_id, actor(user_id), None).await
+    })
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::cancel_before_approval(ws_id, tag.proposal_id, actor(user_id), None).await
+    })
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "ready");
+
+    let proposal_open_entries: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}
+           AND event_type = 'item.review_state_changed' AND next_state = 'proposal_open'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        proposal_open_entries, 1,
+        "overlapping submissions must not spam duplicate proposal_open transitions"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn overlapping_open_proposals_do_not_bounce_review_state_during_application(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-overlap-apply").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "overlap-apply-item").await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let category = create_manual_submitted(
+        ws_id,
+        user_id,
+        "overlap-apply-category",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    let tag = create_manual_submitted(
+        ws_id,
+        user_id,
+        "overlap-apply-tag",
+        vec![tag_effect(item_id, "overlap-tag")],
+    )
+    .await?;
+
+    let category_outcome = approve_submitted(ws_id, user_id, &category, "overlap-apply-category-approve").await?;
+    assert_eq!(category_outcome.applied_count, 1);
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    let staging_entries_after_first: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}
+           AND event_type = 'item.review_state_changed' AND next_state = 'staging_effect_applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        staging_entries_after_first, 0,
+        "an overlapping open proposal must keep the row proposal_open"
+    );
+
+    let tag_approval = approve_submitted(ws_id, user_id, &tag, "overlap-apply-tag-approve").await;
+    assert!(
+        tag_approval
+            .unwrap_err()
+            .to_string()
+            .contains("proposal_stale_base_state"),
+        "the overlapping proposal must fail closed after the independent staging assignment changed"
+    );
+    assert_eq!(review_state(ws_id, item_id).await?, "proposal_open");
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::cancel_before_approval(ws_id, tag.proposal_id, actor(user_id), None).await
+    })
+    .await?;
+    assert_eq!(review_state(ws_id, item_id).await?, "staging_effect_applied");
+    let proposal_open_entries: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}
+           AND event_type = 'item.review_state_changed' AND next_state = 'proposal_open'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let staging_entries: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}
+           AND event_type = 'item.review_state_changed' AND next_state = 'staging_effect_applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(proposal_open_entries, 1);
+    assert_eq!(
+        staging_entries, 1,
+        "the row must transition exactly once after the final open proposal closes"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn async_rule_linked_application_writes_records_across_resumable_chunks(
+    _app: Application,
+) -> laravel::Result<()> {
+    let _queue = queue::fake();
+    let (ws_id, user_id) = setup_workspace("ruleapply-async").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let (rule_id, version_id) = create_enabled_rule(ws_id, user_id, "async-rule", category_ast(account_id)).await?;
+    let mut item_ids = Vec::new();
+    for index in 0..101 {
+        item_ids.push(create_item(ws_id, user_id, &format!("async-item-{index}")).await?);
+    }
+    for item_id in &item_ids {
+        transition_review_ready(ws_id, user_id, *item_id).await?;
+    }
+
+    let mut evaluation_ids = Vec::new();
+    for (index, item_id) in item_ids.iter().copied().enumerate() {
+        let evaluation_id = str::uuid();
+        let input_json = json!({"fixture_index": index, "schema_version": 1});
+        let input_hash = format!("{:064x}", index + 1);
+        let output_json = json!({"matched": true});
+        db::query!(
+            "INSERT INTO rule_evaluations (
+                 id, workspace_id, simulation_id, rule_version_id, ingestion_item_id,
+                 outcome, output_json, schema_version, evaluator_version, normalizer_version,
+                 evaluation_input_json, evaluation_input_sha256
+             ) VALUES (
+                 {evaluation_id}, {ws_id}, NULL, {version_id}, {item_id},
+                 'match', {output_json}, 1, 1, 1, {input_json}, {input_hash}
+             )"
+        )
+        .insert()
+        .await?;
+        evaluation_ids.push((item_id, evaluation_id));
+    }
+
+    let effects = item_ids
+        .iter()
+        .copied()
+        .map(|item_id| category_effect(item_id, account_id))
+        .collect::<Vec<_>>();
+    let submitted = create_manual_submitted(ws_id, user_id, "async-rule-linked", effects).await?;
+    let proposal_id = submitted.proposal_id;
+    let payload_version_id = submitted.payload_version_id;
+    for (item_id, evaluation_id) in evaluation_ids {
+        let proposal_item_id: Uuid = db::query!(
+            "SELECT id FROM proposal_items
+             WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} AND ingestion_item_id = {item_id}
+               AND action_family = 'assign_category'"
+        )
+        .scalar()
+        .await?
+        .expect("manual proposal item for async link");
+        let link_id = str::uuid();
+        let intended_diff = json!({"target_account_id": account_id});
+        let provenance_hash = format!("{:064x}", 1000 + item_ids.iter().position(|id| *id == item_id).unwrap());
+        let actor_type = "user";
+        let correlation_id = str::uuid();
+        db::query!(
+            "INSERT INTO rule_proposal_items (
+                 id, workspace_id, rule_evaluation_id, rule_version_id, proposal_id, proposal_item_id,
+                 payload_version_id, ingestion_item_id, action_family, intended_diff_json,
+                 canonical_provenance_sha256, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {link_id}, {ws_id}, {evaluation_id}, {version_id}, {proposal_id}, {proposal_item_id},
+                 {payload_version_id}, {item_id}, 'assign_category', {intended_diff},
+                 {provenance_hash}, {actor_type}, {user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+    }
+
+    let outcome = approve_submitted(ws_id, user_id, &submitted, "async-rule-approve").await?;
+    assert_eq!(outcome.mode, "asynchronous");
+    assert_eq!(outcome.status, "applying");
+    transition_rule(
+        ws_id,
+        user_id,
+        rule_id,
+        BusinessRuleStatus::Disabled,
+        "async-rule-disable",
+    )
+    .await?;
+    let apply_token = outcome.apply_token.expect("async apply token");
+    let worker_id = str::uuid();
+    let mut iterations = 0;
+    loop {
+        iterations += 1;
+        let chunk = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            ProposalService::apply_next_chunk(ws_id, proposal_id, apply_token, worker_id, 1).await
+        })
+        .await?;
+        if chunk.complete {
+            break;
+        }
+        assert!(iterations < 10, "async application did not converge");
+    }
+    assert!(iterations >= 2, "101 rows must require multiple deterministic chunks");
+
+    let rule_applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND rule_version_id = {version_id} AND action_family = 'assign_category'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(rule_applications, 101);
+    let applied_pea: i64 = db::query!(
+        "SELECT COUNT(*) FROM proposal_effect_applications
+         WHERE workspace_id = {ws_id} AND proposal_id = {proposal_id} AND outcome_status = 'applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(applied_pea, 101);
+    let staging_rows: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_items
+         WHERE workspace_id = {ws_id} AND review_state = 'staging_effect_applied'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(staging_rows, 101);
+    let proposal_status: String =
+        db::query!("SELECT status FROM proposals WHERE workspace_id = {ws_id} AND id = {proposal_id}")
+            .scalar()
+            .await?
+            .expect("async proposal status");
+    assert_eq!(proposal_status, "applied");
+    Ok(())
+}
+
+#[laravel::test]
+async fn unselected_rule_items_do_not_write_rule_effect_applications(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-unselected").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let item_id = create_item(ws_id, user_id, "unselected-item").await?;
+    let ast = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "direction", "op": "eq", "value": "outflow"}]},
+        "actions": [
+            {"family": "assign_category", "target_account_id": account_id},
+            {"family": "add_tag", "tags": ["unselected-tag"]}
+        ],
+    });
+    create_enabled_rule(ws_id, user_id, "unselected-rule", ast).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+    let generated = generate(ws_id, user_id, vec![item_id], false, "unselected-generate").await?;
+    let generated = &generated.generated_proposals[0];
+    let submitted = submit_generated(
+        ws_id,
+        user_id,
+        generated.proposal_id,
+        generated.payload_sha256.clone(),
+        generated.base_state_sha256.clone(),
+        "unselected-submit",
+    )
+    .await?;
+    let rows: Vec<(Uuid, String)> = db::query!(
+        "SELECT id, action_family FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {submitted.proposal_id}
+         ORDER BY action_family"
+    )
+    .select()
+    .await?
+    .into_iter()
+    .map(|row| {
+        let id: Uuid = row.try_get("id")?;
+        let action_family: String = row.try_get("action_family")?;
+        Ok((id, action_family))
+    })
+    .collect::<laravel::Result<Vec<_>>>()?;
+    let selected = rows
+        .iter()
+        .filter(|(_, family)| family == "assign_category")
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    let input = ApprovalRequestInput {
+        workspace_id: ws_id,
+        proposal_id: submitted.proposal_id,
+        payload_version_id: submitted.payload_version_id,
+        payload_sha256: submitted.payload_sha256.clone(),
+        base_state_sha256: submitted.base_state_sha256.clone(),
+        nonce: submitted.nonce.expect("submitted nonce"),
+        selected_proposal_item_ids: selected,
+        idempotency_key: "unselected-approve".into(),
+    };
+    let outcome = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::approve(ws_id, input, actor(user_id)).await
+    })
+    .await?;
+    assert_eq!(outcome.applied_count, 1);
+    assert_eq!(outcome.not_selected_count, 1);
+    let families: Vec<String> = db::query!(
+        "SELECT action_family FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} ORDER BY action_family"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(families, vec!["assign_category"]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn prior_rule_application_is_not_reapplied_after_later_manual_assignment_change(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-no-reapply").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let replacement_account_id = custom_account_id(ws_id, "6299", "Manual replacement").await?;
+    let item_id = create_item(ws_id, user_id, "no-reapply-item").await?;
+    create_enabled_rule(ws_id, user_id, "no-reapply-rule", category_ast(account_id)).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let first = generate(ws_id, user_id, vec![item_id], false, "no-reapply-first-generation").await?;
+    let first = &first.generated_proposals[0];
+    let first_submitted = submit_generated(
+        ws_id,
+        user_id,
+        first.proposal_id,
+        first.payload_sha256.clone(),
+        first.base_state_sha256.clone(),
+        "no-reapply-first-submit",
+    )
+    .await?;
+    let first_outcome = approve_submitted(ws_id, user_id, &first_submitted, "no-reapply-first-approve").await?;
+    assert_eq!(first_outcome.applied_count, 1);
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_item_staging_assignments
+             SET assigned_account_id = {replacement_account_id}, assignment_version = assignment_version + 1, updated_at = now()
+             WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let second = generate(ws_id, user_id, vec![item_id], false, "no-reapply-second-generation").await?;
+    assert_eq!(
+        second.generated_proposals.len(),
+        1,
+        "changed manual state should generate a new proposal"
+    );
+    let second = &second.generated_proposals[0];
+    let second_submitted = submit_generated(
+        ws_id,
+        user_id,
+        second.proposal_id,
+        second.payload_sha256.clone(),
+        second.base_state_sha256.clone(),
+        "no-reapply-second-submit",
+    )
+    .await?;
+    let second_outcome = approve_submitted(ws_id, user_id, &second_submitted, "no-reapply-second-approve").await?;
+    assert_eq!(second_outcome.applied_count, 0);
+    assert_eq!(second_outcome.skipped_already_applied_count, 0);
+    assert_eq!(second_outcome.validation_failed_count, 1);
+
+    let assigned: Option<Uuid> = db::query!(
+        "SELECT assigned_account_id FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(
+        assigned,
+        Some(replacement_account_id),
+        "the prior rule application must not physically reapply"
+    );
+    let rule_applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(rule_applications, 1);
+    let reason: String = db::query!(
+        "SELECT outcome_reason FROM proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {second_submitted.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .expect("second proposal outcome reason");
+    assert_eq!(reason, "rule_effect_reapplication_forbidden");
+    Ok(())
+}
+
+#[laravel::test]
+async fn partially_applied_mixed_rule_provenance_applies_only_unapplied_versions(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("ruleapply-mixed-partial").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let replacement_account_id = custom_account_id(ws_id, "6298", "Mixed manual replacement").await?;
+    let item_id = create_item(ws_id, user_id, "mixed-partial-item").await?;
+    create_enabled_rule(ws_id, user_id, "mixed-partial-first", category_ast(account_id)).await?;
+    transition_review_ready(ws_id, user_id, item_id).await?;
+
+    let first = generate(ws_id, user_id, vec![item_id], false, "mixed-partial-first-generation").await?;
+    let first = &first.generated_proposals[0];
+    let first_submitted = submit_generated(
+        ws_id,
+        user_id,
+        first.proposal_id,
+        first.payload_sha256.clone(),
+        first.base_state_sha256.clone(),
+        "mixed-partial-first-submit",
+    )
+    .await?;
+    approve_submitted(ws_id, user_id, &first_submitted, "mixed-partial-first-approve").await?;
+
+    let second_ast = json!({
+        "schema_version": 1,
+        "evaluator_version": 1,
+        "normalizer_version": 1,
+        "condition": {"all": [{"field": "amount", "op": "lt", "value": "0", "currency": "PHP"}]},
+        "actions": [{"family": "assign_category", "target_account_id": account_id}],
+    });
+    create_enabled_rule(ws_id, user_id, "mixed-partial-second", second_ast).await?;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_item_staging_assignments
+             SET assigned_account_id = {replacement_account_id}, assignment_version = assignment_version + 1, updated_at = now()
+             WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let second = generate(ws_id, user_id, vec![item_id], false, "mixed-partial-second-generation").await?;
+    assert_eq!(second.generated_proposals.len(), 1);
+    let second = &second.generated_proposals[0];
+    let linked_versions: i64 = db::query!(
+        "SELECT COUNT(DISTINCT rule_version_id) FROM rule_proposal_items
+         WHERE workspace_id = {ws_id} AND proposal_id = {second.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        linked_versions, 2,
+        "fixture must link both the previously applied and new rule versions"
+    );
+    let second_submitted = submit_generated(
+        ws_id,
+        user_id,
+        second.proposal_id,
+        second.payload_sha256.clone(),
+        second.base_state_sha256.clone(),
+        "mixed-partial-second-submit",
+    )
+    .await?;
+    let outcome = approve_submitted(ws_id, user_id, &second_submitted, "mixed-partial-second-approve").await?;
+    assert_eq!(outcome.applied_count, 1);
+    assert_eq!(outcome.validation_failed_count, 0);
+    let assigned: Option<Uuid> = db::query!(
+        "SELECT assigned_account_id FROM ingestion_item_staging_assignments
+         WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(
+        assigned,
+        Some(account_id),
+        "the unapplied compatible rule may refine the staged assignment"
+    );
+    let applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        applications, 2,
+        "the new rule version is recorded without duplicating the prior version"
+    );
+    let first_proposal_applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}
+           AND proposal_id = {first_submitted.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(first_proposal_applications, 1);
+    let second_proposal_applications: i64 = db::query!(
+        "SELECT COUNT(*) FROM rule_effect_applications
+         WHERE workspace_id = {ws_id} AND ingestion_item_id = {item_id}
+           AND proposal_id = {second_submitted.proposal_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        second_proposal_applications, 1,
+        "only the previously unapplied rule version may be linked to the new physical application"
+    );
     Ok(())
 }
