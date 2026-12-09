@@ -154,19 +154,38 @@ pub async fn index(
         .select_as()
         .await?;
         let summaries: Vec<ProposalItemSummaryRow> = db::query!(
-            "SELECT proposal_id,
+            "WITH visible_proposals AS (
+                 SELECT id, active_payload_version_id
+                 FROM proposals
+                 WHERE workspace_id = {ws_id}
+                 ORDER BY CASE status
+                     WHEN 'pending_review' THEN 0
+                     WHEN 'applying' THEN 1
+                     WHEN 'approved' THEN 2
+                     WHEN 'partially_applied' THEN 3
+                     WHEN 'failed' THEN 4
+                     WHEN 'stale' THEN 5
+                     WHEN 'expired' THEN 6
+                     ELSE 7
+                 END, created_at DESC, id DESC
+                 LIMIT {limit}
+             )
+             SELECT pi.proposal_id,
                     COUNT(*) AS item_count,
-                    COUNT(*) FILTER (WHERE open_status IS NOT NULL) AS open_item_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'applied') AS applied_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'skipped_already_applied') AS skipped_already_applied_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'validation_failed') AS validation_failed_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'stale') AS stale_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'not_selected') AS not_selected_count,
-                    COUNT(*) FILTER (WHERE outcome_status = 'failed_internal') AS failed_internal_count,
-                    COALESCE(STRING_AGG(DISTINCT action_family, ',' ORDER BY action_family), '') AS action_families
-             FROM proposal_items
-             WHERE workspace_id = {ws_id}
-             GROUP BY proposal_id"
+                    COUNT(*) FILTER (WHERE pi.open_status IS NOT NULL) AS open_item_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'applied') AS applied_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'skipped_already_applied') AS skipped_already_applied_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'validation_failed') AS validation_failed_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'stale') AS stale_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'not_selected') AS not_selected_count,
+                    COUNT(*) FILTER (WHERE pi.outcome_status = 'failed_internal') AS failed_internal_count,
+                    COALESCE(STRING_AGG(DISTINCT pi.action_family, ',' ORDER BY pi.action_family), '') AS action_families
+             FROM proposal_items pi
+             JOIN visible_proposals vp
+               ON vp.id = pi.proposal_id
+              AND vp.active_payload_version_id = pi.payload_version_id
+             WHERE pi.workspace_id = {ws_id}
+             GROUP BY pi.proposal_id"
         )
         .select_as()
         .await?;

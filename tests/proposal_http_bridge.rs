@@ -2,7 +2,7 @@ use app::ingestion::IngestionActor;
 use app::models::{User, WorkspaceRole};
 use app::proposals::{
     NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalOperationOutcome, ProposalService,
-    SubmitProposalInput,
+    ReviseProposalInput, SubmitProposalInput,
 };
 use app::tenancy::with_workspace_context;
 use laravel::db;
@@ -111,6 +111,17 @@ fn category_effect(item_id: Uuid, account_id: Uuid) -> ProposalEffectInput {
         target_account_id: Some(account_id),
         target_party_id: None,
         tags: Vec::new(),
+        review_route: None,
+    }
+}
+
+fn tag_effect(item_id: Uuid, tag: &str) -> ProposalEffectInput {
+    ProposalEffectInput {
+        ingestion_item_id: item_id,
+        action_family: ProposalActionFamily::AddTag,
+        target_account_id: None,
+        target_party_id: None,
+        tags: vec![tag.to_string()],
         review_route: None,
     }
 }
@@ -245,6 +256,103 @@ async fn approval_center_reads_enforce_authz_and_workspace_scope(app: Applicatio
         .acting_as(&owner)
         .await;
     cross.assert_status(404);
+}
+
+#[laravel::test]
+async fn proposal_list_summaries_use_only_active_revised_payload_version(app: Application) {
+    let owner = create_user("proposal-revise-owner@example.com", "Revise Owner").await;
+    let ws_id = create_workspace(&app, &owner, "Proposal Revision Co", "proposal-revision").await;
+    let items = stage_two_items(&app, &owner, "proposal-revision", "revision-upload").await;
+    let account_id = expense_account_id(ws_id, owner.id as i64).await;
+    let first_item: Uuid = items[0]["id"].as_str().expect("first item").parse().expect("uuid");
+    let second_item: Uuid = items[1]["id"].as_str().expect("second item").parse().expect("uuid");
+
+    let created_input = NewProposalInput {
+        workspace_id: ws_id,
+        proposal_type: "staged_row_effects".into(),
+        idempotency_key: "revision-create".into(),
+        effects: vec![category_effect(first_item, account_id)],
+        agent_provenance: None,
+        rule_version_id: None,
+        simulation_id: None,
+    };
+    let created = with_workspace_context(ws_id, Some(owner.id as i64), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::create_draft(created_input, actor(owner.id as i64)).await
+    })
+    .await
+    .expect("create draft");
+
+    let revised_input = ReviseProposalInput {
+        workspace_id: ws_id,
+        proposal_id: created.proposal_id,
+        idempotency_key: "revision-v2".into(),
+        effects: vec![
+            category_effect(first_item, account_id),
+            tag_effect(second_item, "active-v2"),
+        ],
+    };
+    let revised = with_workspace_context(ws_id, Some(owner.id as i64), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::revise_draft(revised_input, actor(owner.id as i64)).await
+    })
+    .await
+    .expect("revise draft");
+    assert_eq!(revised.version_number, 2);
+
+    let submit_input = SubmitProposalInput {
+        workspace_id: ws_id,
+        proposal_id: created.proposal_id,
+        expected_payload_sha256: revised.payload_sha256.clone(),
+        expected_base_state_sha256: revised.base_state_sha256.clone(),
+        idempotency_key: "revision-submit".into(),
+    };
+    let submitted = with_workspace_context(ws_id, Some(owner.id as i64), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::submit(submit_input, actor(owner.id as i64)).await
+    })
+    .await
+    .expect("submit revision");
+
+    let list = app.get("/w/proposal-revision/proposals").acting_as(&owner).await;
+    list.assert_status(200);
+    let summaries = list.json()["item_summaries"].as_array().expect("summaries").clone();
+    assert_eq!(summaries.len(), 1);
+    let summary = summaries[0].clone();
+    assert_eq!(summary["proposal_id"], submitted.proposal_id.to_string());
+    assert_eq!(summary["item_count"], 2);
+    assert_eq!(summary["action_families"], "add_tag,assign_category");
+    assert_eq!(summary["open_item_count"], 2);
+    assert_eq!(summary["applied_count"], 0);
+    assert_eq!(summary["not_selected_count"], 0);
+    assert_eq!(summary["stale_count"], 0);
+    assert_eq!(summary["validation_failed_count"], 0);
+
+    let detail = app
+        .get(format!("/w/proposal-revision/proposals/{}", submitted.proposal_id))
+        .acting_as(&owner)
+        .await;
+    detail.assert_status(200);
+    let rows = detail.json()["items"].as_array().expect("items").clone();
+    assert_eq!(rows.len(), 2);
+    let selected = vec![rows[0]["proposal_item_id"].as_str().expect("selected").to_string()];
+    let approve = app
+        .post(format!(
+            "/w/proposal-revision/proposals/{}/approve",
+            submitted.proposal_id
+        ))
+        .acting_as(&owner)
+        .json(approval_payload(&submitted, selected, "revision-approve"))
+        .await;
+    approve.assert_status(200);
+
+    let after = app.get("/w/proposal-revision/proposals").acting_as(&owner).await;
+    after.assert_status(200);
+    let after_summary = after.json()["item_summaries"][0].clone();
+    assert_eq!(after_summary["item_count"], 2);
+    assert_eq!(after_summary["action_families"], "add_tag,assign_category");
+    assert_eq!(after_summary["open_item_count"], 0);
+    assert_eq!(after_summary["applied_count"], 1);
+    assert_eq!(after_summary["not_selected_count"], 1);
+    assert_eq!(after_summary["stale_count"], 0);
+    assert_eq!(after_summary["validation_failed_count"], 0);
 }
 
 #[laravel::test]
