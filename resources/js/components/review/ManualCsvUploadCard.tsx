@@ -73,12 +73,16 @@ export default function ManualCsvUploadCard({
     const [error, setError] = useState<string | null>(null);
     const [conflict, setConflict] = useState<string | null>(null);
 
-    const pickFile = (picked: File | null) => {
-        setFile(picked);
+    const resetOutcomeForInputChange = () => {
         setResult(null);
         setError(null);
         setConflict(null);
         setIdempotencyKey(newIdempotencyKey());
+    };
+
+    const pickFile = (picked: File | null) => {
+        setFile(picked);
+        resetOutcomeForInputChange();
     };
 
     const upload = async () => {
@@ -215,7 +219,7 @@ export default function ManualCsvUploadCard({
                             value={financialAccountId}
                             onChange={(event) => {
                                 setFinancialAccountId(event.target.value);
-                                setIdempotencyKey(newIdempotencyKey());
+                                resetOutcomeForInputChange();
                             }}
                             className={inputClass}
                             disabled={financialAccounts === null}
@@ -246,7 +250,7 @@ export default function ManualCsvUploadCard({
                             value={dateFormat}
                             onChange={(event) => {
                                 setDateFormat(event.target.value as (typeof DATE_FORMATS)[number]);
-                                setIdempotencyKey(newIdempotencyKey());
+                                resetOutcomeForInputChange();
                             }}
                             className={inputClass}
                         >
@@ -267,7 +271,7 @@ export default function ManualCsvUploadCard({
                             value={positiveMeaning}
                             onChange={(event) => {
                                 setPositiveMeaning(event.target.value as 'inflow' | 'outflow');
-                                setIdempotencyKey(newIdempotencyKey());
+                                resetOutcomeForInputChange();
                             }}
                             className={inputClass}
                         >

@@ -11,7 +11,7 @@ import {
     Rows3,
     ShieldAlert,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchWorkspaceJson } from '@/components/review/api';
 import { EnvelopeInspector, ItemInspector } from '@/components/review/IngestionInspectors';
 import {
@@ -52,6 +52,13 @@ function settledError<T>(result: PromiseSettledResult<T>): string | null {
         : null;
 }
 
+function settle<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
+    return promise.then(
+        (value) => ({ status: 'fulfilled' as const, value }),
+        (reason) => ({ status: 'rejected' as const, reason }),
+    );
+}
+
 export default function ReviewTransactions({ can_upload: canUpload = false }: ReviewTransactionsProps) {
     const { workspace } = usePage<SharedProps>().props;
     const slug = workspace?.slug ?? '';
@@ -60,25 +67,38 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
     const [accountsError, setAccountsError] = useState<string | null>(null);
     const [envelopes, setEnvelopes] = useState<IngestionEnvelope[] | null>(null);
     const [items, setItems] = useState<IngestionItem[] | null>(null);
+    const [selectedItems, setSelectedItems] = useState<IngestionItem[] | null>(null);
+    const [selectedItemsScope, setSelectedItemsScope] = useState<string | null>(null);
     const [queueError, setQueueError] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [selectedEnvelopeId, setSelectedEnvelopeId] = useState<string>('all');
     const [inspectedEnvelope, setInspectedEnvelope] = useState<IngestionEnvelope | null>(null);
     const [inspectedItem, setInspectedItem] = useState<IngestionItem | null>(null);
+    const loadSequenceRef = useRef(0);
 
     const load = useCallback(
-        async (initial = false) => {
+        async (initial = false, envelopeScope = 'all') => {
             if (!slug) return;
+            const sequence = ++loadSequenceRef.current;
             if (initial) setLoading(true);
             setRefreshing(true);
             setQueueError(null);
             setAccountsError(null);
-            const [accountsResult, envelopesResult, itemsResult] = await Promise.allSettled([
-                fetchWorkspaceJson<FinancialAccountsResponse>(slug, '/financial-accounts'),
-                fetchWorkspaceJson<EnvelopesResponse>(slug, '/ingestion/envelopes?limit=100'),
-                fetchWorkspaceJson<ItemsResponse>(slug, '/ingestion/items?limit=500'),
+            const scopedItemsPath =
+                envelopeScope === 'all'
+                    ? null
+                    : `/ingestion/items?envelope_id=${encodeURIComponent(envelopeScope)}&limit=500`;
+            const [accountsResult, envelopesResult, itemsResult, scopedItemsResult] = await Promise.all([
+                settle(fetchWorkspaceJson<FinancialAccountsResponse>(slug, '/financial-accounts')),
+                settle(fetchWorkspaceJson<EnvelopesResponse>(slug, '/ingestion/envelopes?limit=100')),
+                settle(fetchWorkspaceJson<ItemsResponse>(slug, '/ingestion/items?limit=500')),
+                scopedItemsPath
+                    ? settle(fetchWorkspaceJson<ItemsResponse>(slug, scopedItemsPath))
+                    : Promise.resolve(null),
             ]);
+
+            if (sequence !== loadSequenceRef.current) return;
 
             const accountsFailure = settledError(accountsResult);
             if (accountsResult.status === 'fulfilled') {
@@ -88,9 +108,11 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                 setAccountsError(accountsFailure);
             }
 
-            const queueFailures = [settledError(envelopesResult), settledError(itemsResult)].filter(
-                (message): message is string => Boolean(message),
-            );
+            const queueFailures = [
+                settledError(envelopesResult),
+                settledError(itemsResult),
+                scopedItemsResult ? settledError(scopedItemsResult) : null,
+            ].filter((message): message is string => Boolean(message));
             if (envelopesResult.status === 'fulfilled') {
                 setEnvelopes(envelopesResult.value.envelopes);
             } else {
@@ -100,6 +122,16 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                 setItems(itemsResult.value.items);
             } else {
                 setItems([]);
+            }
+            if (scopedItemsResult?.status === 'fulfilled') {
+                setSelectedItems(scopedItemsResult.value.items);
+                setSelectedItemsScope(envelopeScope);
+            } else if (scopedItemsResult) {
+                setSelectedItems([]);
+                setSelectedItemsScope(envelopeScope);
+            } else {
+                setSelectedItems(null);
+                setSelectedItemsScope(null);
             }
             if (queueFailures.length > 0) {
                 setQueueError(queueFailures.join(' '));
@@ -126,11 +158,27 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
         }
     }, [envelopes, envelopeById, refreshing, selectedEnvelopeId]);
 
+    useEffect(() => {
+        if (selectedEnvelopeId === 'all') {
+            setSelectedItems(null);
+            setSelectedItemsScope(null);
+            return;
+        }
+        if (!loading && selectedItemsScope !== selectedEnvelopeId) {
+            void load(false, selectedEnvelopeId);
+        }
+    }, [load, loading, selectedEnvelopeId, selectedItemsScope]);
+
+    const selectedRowsLoading = selectedEnvelopeId !== 'all' && selectedItemsScope !== selectedEnvelopeId;
+    const rowsLoading = loading || selectedRowsLoading;
+
     const visibleItems = useMemo(() => {
-        const all = items ?? [];
-        if (selectedEnvelopeId === 'all') return all;
-        return all.filter((item) => item.envelope_id === selectedEnvelopeId).sort((a, b) => a.row_index - b.row_index);
-    }, [items, selectedEnvelopeId]);
+        if (selectedEnvelopeId === 'all') return items ?? [];
+        if (selectedRowsLoading) return [];
+        return (selectedItems ?? [])
+            .filter((item) => item.envelope_id === selectedEnvelopeId)
+            .sort((a, b) => a.row_index - b.row_index);
+    }, [items, selectedItems, selectedEnvelopeId, selectedRowsLoading]);
 
     const stats = useMemo(() => {
         const rows = items ?? [];
@@ -146,13 +194,9 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
         };
     }, [items, envelopes]);
 
-    const handleUploaded = useCallback(
-        (envelopeId: string) => {
-            setSelectedEnvelopeId(envelopeId);
-            void load(false);
-        },
-        [load],
-    );
+    const handleUploaded = useCallback((envelopeId: string) => {
+        setSelectedEnvelopeId(envelopeId);
+    }, []);
 
     const inspectedItemEnvelope = inspectedItem ? (envelopeById.get(inspectedItem.envelope_id) ?? null) : null;
 
@@ -172,7 +216,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                     </div>
                     <button
                         type="button"
-                        onClick={() => void load(false)}
+                        onClick={() => void load(false, selectedEnvelopeId)}
                         disabled={refreshing}
                         className="inline-flex min-h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus:ring-2 focus:ring-[#2a9d8f] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
@@ -348,7 +392,11 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                         : 'All staged rows'}
                                 </h2>
                                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                                    Read window: up to 500 rows and 100 uploads returned by the current APIs.
+                                    {selectedEnvelope
+                                        ? visibleItems.length >= 500
+                                            ? 'Showing the first 500 rows for this upload; additional rows may exist beyond this read window.'
+                                            : 'Rows for this upload are fetched directly by envelope.'
+                                        : 'Read window: up to 500 rows and 100 uploads returned by the current APIs.'}
                                 </p>
                             </div>
                             {selectedEnvelope && (
@@ -363,7 +411,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                             )}
                         </div>
 
-                        {loading ? (
+                        {rowsLoading ? (
                             <div className="p-3">
                                 <p role="status" className="sr-only">
                                     Loading staged rows…
