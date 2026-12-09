@@ -1,0 +1,1601 @@
+use app::ingestion::{IngestionTargetKind, SourceChannel};
+use app::jobs::{NormalizeStatementExtractionJob, recover_completed_extraction_bridges};
+use app::models::{User, WorkspaceRole};
+use app::statement_reading::extraction::{
+    AccountInfo, Balances, Check, Classification, Confidence, DocumentType, ExtractedLine, ExtractionPage,
+    ExtractionSource, ExtractionStatus, Period, Severity, StatementExtraction,
+};
+use app::tenancy::{with_admin_context, with_workspace_context};
+use laravel::db;
+use laravel::foundation::Application;
+use laravel::hash::Password;
+use laravel::model::create;
+use laravel::numeric::Decimal;
+use laravel::queue;
+use laravel::str::{self, Uuid};
+use laravel::testing::prelude::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+async fn create_user(email: &str) -> User {
+    let password = Password::from("ExtractionBridge!2026");
+    create!(User {
+        name: "Extraction Bridge Owner",
+        email,
+        password: &password,
+    })
+    .await
+    .expect("create user")
+}
+
+async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
+    let user = create_user(&format!("{slug}@example.com")).await;
+    let response = app
+        .post("/workspaces")
+        .acting_as(&user)
+        .json(json!({
+            "name": slug,
+            "slug": slug,
+            "functional_currency": "PHP",
+            "timezone": "Asia/Manila",
+            "coa_preset": "philippines_smb",
+        }))
+        .await;
+    response.assert_status(201);
+    let workspace_id = response.json()["workspace"]["id"].as_str().unwrap().parse().unwrap();
+    (workspace_id, user)
+}
+
+async fn financial_account(workspace_id: Uuid, user_id: i64, currency: &str) -> Uuid {
+    let account_number = "10200".to_string();
+    let ledger_account: Uuid =
+        with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            db::query!(
+                "SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = {account_number}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("ledger account missing"))
+        })
+        .await
+        .expect("ledger account");
+    let id = str::uuid();
+    let currency = currency.to_string();
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+             VALUES ({id}, {workspace_id}, {ledger_account}, 'Bridge Bank', 'bank', {currency})"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect("financial account");
+    id
+}
+
+async fn reconciliation(workspace_id: Uuid, user_id: i64, financial_account_id: Uuid) -> Uuid {
+    let id = str::uuid();
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO reconciliations
+             (id, workspace_id, financial_account_id, statement_start_date, statement_end_date, statement_ending_balance)
+             VALUES ({id}, {workspace_id}, {financial_account_id}, '2025-11-01', '2025-11-30', 0)"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await
+    .expect("reconciliation");
+    id
+}
+
+fn line(index: i32, amount: &str, page: i32) -> ExtractedLine {
+    ExtractedLine {
+        page,
+        bbox: Some([100 + index * 20, 50, 112 + index * 20, 950]),
+        transaction_date: "2025-11-03".parse().unwrap(),
+        description: format!("Line {index}"),
+        reference: Some(format!("REF{index}")),
+        amount: amount.to_string(),
+        running_balance: None,
+        confidence: 0.91,
+        flags: Vec::new(),
+    }
+}
+
+fn completed_result(
+    lines: Vec<ExtractedLine>,
+    pages: usize,
+    currency: Option<&str>,
+    account_id: Option<Uuid>,
+) -> StatementExtraction {
+    StatementExtraction {
+        status: ExtractionStatus::Completed,
+        source: ExtractionSource::Vision,
+        model: Some("claude-sonnet-5-5".to_string()),
+        prompt_version: "statement-v1".to_string(),
+        confidence: Confidence::High,
+        classification: Classification {
+            is_statement: true,
+            document_type: Some(DocumentType::BankStatement),
+            score: 0.98,
+        },
+        account: AccountInfo {
+            currency_code: currency.map(str::to_string),
+            financial_account_id: account_id,
+            financial_account_name: account_id.map(|_| "Bridge Bank".to_string()),
+            ..AccountInfo::default()
+        },
+        period: Period::default(),
+        balances: Balances::default(),
+        pages: (0..pages)
+            .map(|index| ExtractionPage {
+                index: index as i32,
+                width: 1000,
+                height: 1400,
+                read: true,
+            })
+            .collect(),
+        lines,
+        checks: Vec::new(),
+        reasons: Vec::new(),
+    }
+}
+
+async fn seed_extraction(
+    workspace_id: Uuid,
+    user_id: i64,
+    content_type: &str,
+    result: StatementExtraction,
+    page_count: usize,
+) -> Uuid {
+    seed_extraction_with_status(
+        workspace_id,
+        user_id,
+        content_type,
+        result,
+        page_count,
+        "completed",
+        "completed",
+    )
+    .await
+}
+
+async fn seed_extraction_with_status(
+    workspace_id: Uuid,
+    user_id: i64,
+    content_type: &str,
+    result: StatementExtraction,
+    page_count: usize,
+    extraction_status: &str,
+    page_status: &str,
+) -> Uuid {
+    seed_extraction_with_status_and_second_page_model(
+        workspace_id,
+        user_id,
+        content_type,
+        result,
+        page_count,
+        (extraction_status, page_status),
+        None,
+    )
+    .await
+}
+
+async fn seed_extraction_with_status_and_second_page_model(
+    workspace_id: Uuid,
+    user_id: i64,
+    content_type: &str,
+    result: StatementExtraction,
+    page_count: usize,
+    statuses: (&str, &str),
+    second_page_model: Option<String>,
+) -> Uuid {
+    let extraction_id = str::uuid();
+    let original = format!("original-bytes-{extraction_id}").into_bytes();
+    let file_sha256 = hex::encode(Sha256::digest(&original));
+    let filename = format!("bridge-{extraction_id}.bin");
+    let content_type = content_type.to_string();
+    let result_model = result.model.clone();
+    let result_prompt_version = result.prompt_version.clone();
+    let stored_result = db::Json(result.clone());
+    let stored_page_result = db::Json(app::statement_reading::extraction::PageReading {
+        document_type: DocumentType::BankStatement,
+        is_statement: true,
+        statement_score: 0.98,
+        institution_name: None,
+        account_name: None,
+        account_mask_last4: None,
+        currency_code: result.account.currency_code.clone(),
+        period_start: None,
+        period_end: None,
+        opening_balance: None,
+        closing_balance: None,
+        total_credits: None,
+        total_debits: None,
+        lines: Vec::new(),
+    });
+    let extraction_status = statuses.0.to_string();
+    let page_status = statuses.1.to_string();
+    let count = page_count as i32;
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO statement_extractions
+             (id, workspace_id, uploaded_by, file_sha256, filename, content_type, file_data, page_count, status, model, prompt_version, result)
+             VALUES ({extraction_id}, {workspace_id}, {user_id}, {file_sha256}, {filename}, {content_type}, {original}, {count}, {extraction_status}, {result_model}, {result_prompt_version}, {stored_result})"
+        )
+        .insert()
+        .await?;
+        for index in 0..page_count as i32 {
+            let page_id = str::uuid();
+            let png = format!("png-{extraction_id}-{index}").into_bytes();
+            let width = 1000_i32;
+            let height = 1400_i32;
+            let page_result = stored_page_result.clone();
+            let status = page_status.clone();
+            let model = if index == 1 {
+                second_page_model.clone().or_else(|| result_model.clone())
+            } else {
+                result_model.clone()
+            };
+            db::query!(
+                "INSERT INTO statement_extraction_pages
+                 (id, workspace_id, extraction_id, page_index, png, width, height, status, result, model)
+                 VALUES ({page_id}, {workspace_id}, {extraction_id}, {index}, {png}, {width}, {height}, {status}, {page_result}, {model})"
+            )
+            .insert()
+            .await?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("seed extraction");
+    extraction_id
+}
+
+async fn bridge(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<()> {
+    NormalizeStatementExtractionJob {
+        workspace_id,
+        extraction_id,
+    }
+    .handle()
+    .await
+}
+
+async fn assert_direct_envelope_update_rejected(workspace_id: Uuid, extraction_id: Uuid, field: &str, mutation: &str) {
+    let sql = format!(
+        "UPDATE ingestion_envelopes SET {field} = {mutation} \
+         WHERE workspace_id = '{workspace_id}' AND source_extraction_id = '{extraction_id}'"
+    );
+    let updated = with_admin_context(async move || {
+        let connection = db::default_connection().expect("default database connection");
+        connection.query(db::sqlx::AssertSqlSafe(sql)).update().await
+    })
+    .await;
+    assert!(updated.is_err(), "direct SQL mutated immutable envelope field {field}");
+}
+
+async fn counts(workspace_id: Uuid) -> (i64, i64, i64, i64) {
+    with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+        let envelopes: i64 =
+            db::query!("SELECT COUNT(*)::bigint FROM ingestion_envelopes WHERE workspace_id = {workspace_id}")
+                .scalar()
+                .await?
+                .unwrap();
+        let items: i64 = db::query!("SELECT COUNT(*)::bigint FROM ingestion_items WHERE workspace_id = {workspace_id}")
+            .scalar()
+            .await?
+            .unwrap();
+        let artifacts: i64 =
+            db::query!("SELECT COUNT(*)::bigint FROM ingestion_artifacts WHERE workspace_id = {workspace_id}")
+                .scalar()
+                .await?
+                .unwrap();
+        let events: i64 =
+            db::query!("SELECT COUNT(*)::bigint FROM ingestion_events WHERE workspace_id = {workspace_id}")
+                .scalar()
+                .await?
+                .unwrap();
+        Ok((envelopes, items, artifacts, events))
+    })
+    .await
+    .expect("counts")
+}
+
+#[laravel::test]
+async fn completed_multipage_pdf_bridges_once_with_ordered_provenance(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-pdf").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut first = line(0, "1250.75", 0);
+    first.description = "Café  deposit".into();
+    first.reference = Some("réf-001".into());
+    let second = line(1, "40.25 DR", 1);
+    let result = completed_result(vec![first, second], 2, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "application/pdf", result, 2).await;
+
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct EnvelopeRow {
+        id: Uuid,
+        source_channel: String,
+        target_kind: String,
+        financial_account_id: Option<Uuid>,
+        semantic_input_mode: Option<String>,
+        prompt_version: Option<String>,
+        ingestion_state: String,
+        normalization_version: Option<String>,
+        model_version: Option<String>,
+    }
+    let envelope: EnvelopeRow = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT id, source_channel, target_kind, financial_account_id, semantic_input_mode,
+                    prompt_version, ingestion_state, normalization_version, model_version
+             FROM ingestion_envelopes WHERE workspace_id = {ws}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("envelope missing"))
+    })
+    .await?;
+    assert_eq!(envelope.source_channel, SourceChannel::PdfStatement.as_str());
+    assert_eq!(
+        envelope.target_kind,
+        IngestionTargetKind::ReconciliationStatementCandidate.as_str()
+    );
+    assert_eq!(envelope.financial_account_id, Some(fa));
+    assert_eq!(envelope.semantic_input_mode.as_deref(), Some("rendered_png"));
+    assert_eq!(envelope.prompt_version.as_deref(), Some("statement-v1"));
+    assert_eq!(envelope.ingestion_state, "normalized");
+    assert_eq!(
+        envelope.normalization_version.as_deref(),
+        Some("books.extraction-text-normalizer.v1")
+    );
+    assert_eq!(envelope.model_version.as_deref(), Some("claude-sonnet-5-5"));
+
+    #[derive(db::FromRow)]
+    struct ItemRow {
+        row_index: i32,
+        external_line_id: Option<String>,
+        description: String,
+        description_normalized: String,
+        reference: Option<String>,
+        reference_normalized: Option<String>,
+        amount: Decimal,
+        currency_code: String,
+        direction: String,
+        confidence: Option<Decimal>,
+        extraction_id: Option<Uuid>,
+        page: Option<i32>,
+        bbox: Option<Value>,
+        review_state: String,
+        commit_state: String,
+        raw_payload: Option<Value>,
+    }
+    let envelope_id = envelope.id;
+    let rows: Vec<ItemRow> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT row_index, external_line_id, description, description_normalized, reference, reference_normalized,
+                    amount, currency_code, direction, confidence, extraction_id, page, bbox, review_state, commit_state, raw_payload
+             FROM ingestion_items WHERE workspace_id = {ws} AND envelope_id = {envelope_id}
+             ORDER BY row_index"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].row_index, 0);
+    assert_eq!(rows[0].currency_code, "PHP");
+    assert_eq!(
+        rows[0].external_line_id.as_deref(),
+        Some(format!("extraction:{extraction}:line:0").as_str())
+    );
+    assert_eq!(rows[0].description, "Café  deposit");
+    assert_eq!(rows[0].description_normalized, "café deposit");
+    assert_eq!(rows[0].reference.as_deref(), Some("réf-001"));
+    assert_eq!(rows[0].reference_normalized.as_deref(), Some("réf-001"));
+    assert_eq!(rows[0].amount, "1250.75".parse::<Decimal>().unwrap());
+    assert_eq!(rows[0].direction, "inflow");
+    assert_eq!(rows[1].amount, "-40.25".parse::<Decimal>().unwrap());
+    assert_eq!(rows[1].direction, "outflow");
+    assert_eq!(rows[1].page, Some(1));
+    assert_eq!(rows[0].extraction_id, Some(extraction));
+    assert!(rows.iter().all(|row| row.commit_state == "not_ready"));
+    assert!(rows.iter().all(|row| row.review_state == "needs_review"));
+    assert!(rows.iter().all(|row| row.confidence.is_some()));
+    assert!(rows.iter().all(|row| row.bbox.is_some()));
+    assert!(
+        rows[0]
+            .raw_payload
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("final_normalized_page_1000")
+    );
+    assert!(
+        rows[0]
+            .raw_payload
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("books.extraction-text-normalizer.v1")
+    );
+
+    let (envelopes, items, artifacts, events) = counts(ws).await;
+    assert_eq!((envelopes, items, artifacts), (1, 2, 4));
+    assert!(events >= 8);
+    let job_events: i64 = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_events WHERE workspace_id = {ws} AND actor_type = 'job'")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("job event count missing"))
+    })
+    .await?;
+    assert_eq!(job_events, events);
+    Ok(())
+}
+
+#[laravel::test]
+async fn image_extraction_bridges_image_source_and_clean_rows_stay_uncommitted(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-image").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "99.99", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/jpeg", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct Row {
+        source_channel: String,
+        review_state: String,
+        commit_state: String,
+    }
+    let row: Row = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT e.source_channel, i.review_state, i.commit_state
+             FROM ingestion_envelopes e JOIN ingestion_items i
+               ON i.workspace_id = e.workspace_id AND i.envelope_id = e.id
+             WHERE e.workspace_id = {ws}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("bridge row missing"))
+    })
+    .await?;
+    assert_eq!(row.source_channel, "image_statement");
+    assert_eq!(row.review_state, "unreviewed");
+    assert_eq!(row.commit_state, "not_ready");
+    let (_, items, artifacts, _) = counts(ws).await;
+    assert_eq!((items, artifacts), (1, 3));
+    Ok(())
+}
+
+#[laravel::test]
+async fn replayed_job_and_recovery_are_exactly_once_noops(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-replay").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let before = counts(ws).await;
+    bridge(ws, extraction).await?;
+    let after = counts(ws).await;
+    assert_eq!(before, after);
+
+    let dispatched = recover_completed_extraction_bridges().await?;
+    assert_eq!(dispatched, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_or_inconsistent_model_provenance_quarantines(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-missing-model").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    result.model = None;
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "missing_result_model_provenance").await;
+
+    let (ws2, user2) = workspace(&app, "bridge-inconsistent-page-models").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 2, Some("PHP"), Some(fa2));
+    let extraction2 = seed_extraction_with_status_and_second_page_model(
+        ws2,
+        user2.id as i64,
+        "image/png",
+        result,
+        2,
+        ("completed", "completed"),
+        Some("other-model".to_string()),
+    )
+    .await;
+    bridge(ws2, extraction2).await?;
+    assert_quarantined_reason(ws2, "inconsistent_page_model_provenance").await;
+
+    let (ws3, user3) = workspace(&app, "bridge-mismatched-row-model").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
+    let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET model = 'other-model'
+             WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate extraction model");
+    bridge(ws3, extraction3).await?;
+    assert_quarantined_reason(ws3, "model_provenance_mismatch").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_or_mismatched_prompt_provenance_quarantines(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-prompt-mismatch").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = 'statement-v0'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate row prompt version");
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "prompt_provenance_mismatch:row=statement-v0:result=statement-v1").await;
+
+    let (ws2, user2) = workspace(&app, "bridge-empty-result-prompt").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    result.prompt_version = "  ".to_string();
+    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    bridge(ws2, extraction2).await?;
+    assert_quarantined_reason(ws2, "missing_result_prompt_provenance").await;
+
+    let (ws3, user3) = workspace(&app, "bridge-missing-row-prompt").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
+    let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = NULL
+             WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("clear row prompt version");
+    bridge(ws3, extraction3).await?;
+    assert_quarantined_reason(ws3, "missing_extraction_row_prompt_provenance").await;
+
+    let (ws4, user4) = workspace(&app, "bridge-prompt-whitespace-mismatch").await;
+    let fa4 = financial_account(ws4, user4.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa4));
+    let extraction4 = seed_extraction(ws4, user4.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = 'statement-v1 '
+             WHERE workspace_id = {ws4} AND id = {extraction4}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate row prompt whitespace");
+    bridge(ws4, extraction4).await?;
+    assert_quarantined_reason(ws4, "prompt_provenance_mismatch").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn non_vision_or_inconsistent_extraction_source_quarantines(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-seeded-result-source").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    result.source = ExtractionSource::Seeded;
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "unsupported_extraction_source:result=seeded").await;
+    let semantic_mode_null: bool = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT semantic_input_mode IS NULL FROM ingestion_envelopes WHERE workspace_id = {ws}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("semantic input mode missing"))
+    })
+    .await?;
+    assert!(semantic_mode_null);
+
+    let (ws2, user2) = workspace(&app, "bridge-seeded-row-source").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET source = 'seeded'
+             WHERE workspace_id = {ws2} AND id = {extraction2}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate row source");
+    bridge(ws2, extraction2).await?;
+    assert_quarantined_reason(ws2, "unsupported_extraction_source:row=seeded").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn outer_completed_result_processing_quarantines_and_stops_recovery_loop(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-result-processing").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    result.status = ExtractionStatus::Processing;
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(
+        ws,
+        "extraction_result_status_inconsistency:row=completed:result=processing",
+    )
+    .await;
+    let queue = queue::fake();
+    assert_eq!(recover_completed_extraction_bridges().await?, 0);
+    queue.assert_not_pushed::<NormalizeStatementExtractionJob>();
+    Ok(())
+}
+
+#[laravel::test]
+async fn source_extraction_unique_index_rejects_duplicate_identity(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-unique").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let duplicate = with_admin_context(async move || {
+        db::query!(
+            "INSERT INTO ingestion_envelopes (
+                 id, workspace_id, source_channel, target_kind, source_key, source_extraction_id,
+                 ingestion_idempotency_key, payload_sha256, correlation_id
+             ) VALUES (
+                 gen_random_uuid(), {ws}, 'image_statement', 'reconciliation_statement_candidate',
+                 'duplicate', {extraction}, 'duplicate', repeat('0', 64), gen_random_uuid()
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    let duplicate_error = duplicate
+        .expect_err("duplicate extraction identity must fail")
+        .to_string();
+    assert!(
+        duplicate_error.contains("idx_ingestion_envelopes_source_extraction")
+            || duplicate_error.contains("duplicate key"),
+        "unexpected duplicate identity error: {duplicate_error}"
+    );
+    Ok(())
+}
+
+async fn assert_quarantined_reason(ws: Uuid, needle: &str) {
+    #[derive(db::FromRow)]
+    struct Row {
+        ingestion_state: String,
+        quarantine_reason: Option<String>,
+    }
+    let row: Row = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT ingestion_state, quarantine_reason FROM ingestion_envelopes WHERE workspace_id = {ws}")
+            .select_one_as()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("quarantined envelope missing"))
+    })
+    .await
+    .expect("quarantine row");
+    assert_eq!(
+        row.ingestion_state, "quarantined",
+        "state for {needle}; reason {:?}",
+        row.quarantine_reason
+    );
+    assert!(row.quarantine_reason.unwrap().contains(needle), "missing {needle}");
+    let (_, items, _, _) = counts(ws).await;
+    assert_eq!(items, 0);
+}
+
+#[laravel::test]
+async fn malformed_extraction_evidence_quarantines_without_candidate_rows(app: Application) -> laravel::Result<()> {
+    let cases = [
+        (
+            "missing-currency",
+            None,
+            "10.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "missing_or_unusable_currency",
+        ),
+        (
+            "no-currency-xxx",
+            Some("XXX"),
+            "10.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "missing_or_unusable_currency",
+        ),
+        (
+            "unknown-currency",
+            Some("ZZZ"),
+            "10.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "missing_or_unusable_currency",
+        ),
+        (
+            "currency-mismatch",
+            Some("USD"),
+            "10.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "currency_mismatch",
+        ),
+        (
+            "zero-amount",
+            Some("PHP"),
+            "0.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "zero_amount",
+        ),
+        (
+            "scale-amount",
+            Some("PHP"),
+            "1.000000001",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "amount_exceeds_scale_8",
+        ),
+        (
+            "precision-amount",
+            Some("PHP"),
+            "1000000000000.00",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "amount_exceeds_precision_20_8",
+        ),
+        (
+            "bad-amount",
+            Some("PHP"),
+            "not-money",
+            0,
+            Some([100, 50, 120, 900]),
+            1,
+            "invalid_amount",
+        ),
+        (
+            "bad-bbox",
+            Some("PHP"),
+            "10.00",
+            0,
+            Some([900, 50, 100, 900]),
+            1,
+            "malformed_bbox",
+        ),
+        (
+            "bad-page",
+            Some("PHP"),
+            "10.00",
+            8,
+            Some([100, 50, 120, 900]),
+            1,
+            "page_out_of_range",
+        ),
+        (
+            "short-bbox",
+            Some("PHP"),
+            "10.00",
+            0,
+            Some([100, 50, 101, 950]),
+            1,
+            "malformed_bbox",
+        ),
+        (
+            "tall-bbox",
+            Some("PHP"),
+            "10.00",
+            0,
+            Some([100, 50, 251, 950]),
+            1,
+            "malformed_bbox",
+        ),
+    ];
+    for (slug, currency, amount, page, bbox, page_count, needle) in cases {
+        let (ws, user) = workspace(&app, slug).await;
+        let fa = financial_account(ws, user.id as i64, "PHP").await;
+        let mut extracted = line(0, amount, page);
+        extracted.bbox = bbox;
+        let result = completed_result(vec![extracted], page_count, currency, Some(fa));
+        let extraction = seed_extraction(ws, user.id as i64, "image/png", result, page_count).await;
+        bridge(ws, extraction).await?;
+        assert_quarantined_reason(ws, needle).await;
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_bbox_height_boundaries_are_accepted(app: Application) -> laravel::Result<()> {
+    for (slug, bbox) in [
+        ("bbox-min-height", [100, 50, 104, 950]),
+        ("bbox-max-height", [100, 50, 250, 950]),
+    ] {
+        let (ws, user) = workspace(&app, slug).await;
+        let fa = financial_account(ws, user.id as i64, "PHP").await;
+        let mut extracted = line(0, "10.00", 0);
+        extracted.bbox = Some(bbox);
+        let result = completed_result(vec![extracted], 1, Some("PHP"), Some(fa));
+        let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+        bridge(ws, extraction).await?;
+        assert_eq!(counts(ws).await.1, 1);
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_unread_and_inconsistent_page_evidence_quarantines(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-bad-pages").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction =
+        seed_extraction_with_status(ws, user.id as i64, "image/png", result, 1, "completed", "pending").await;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "unread_or_missing_page_result:0").await;
+
+    let (ws2, user2) = workspace(&app, "bridge-inconsistent-pages").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 2, Some("PHP"), Some(fa2));
+    result.pages.pop();
+    let extraction = seed_extraction(ws2, user2.id as i64, "image/png", result, 2).await;
+    bridge(ws2, extraction).await?;
+    assert_quarantined_reason(ws2, "inconsistent_result_page_count").await;
+
+    let (ws3, user3) = workspace(&app, "bridge-page-geometry-mismatch").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
+    result.pages[0].width = 999;
+    let extraction = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    bridge(ws3, extraction).await?;
+    assert_quarantined_reason(ws3, "result_page_geometry_mismatch:0").await;
+
+    let (ws4, user4) = workspace(&app, "bridge-malformed-page-result").await;
+    let fa4 = financial_account(ws4, user4.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa4));
+    let extraction = seed_extraction(ws4, user4.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extraction_pages SET result = '{{}}'::jsonb
+             WHERE workspace_id = {ws4} AND extraction_id = {extraction} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    bridge(ws4, extraction).await?;
+    assert_quarantined_reason(ws4, "malformed_page_result:0").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn low_confidence_flags_and_warnings_create_exact_needs_review_reasons(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-review-reasons").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut extracted = line(0, "10.00", 0);
+    extracted.confidence = 0.25;
+    extracted.flags = vec!["bbox_invalid".to_string(), "overlap".to_string()];
+    extracted.bbox = None;
+    let mut result = completed_result(vec![extracted], 1, Some("PHP"), Some(fa));
+    result.checks.push(Check {
+        name: "running_balance".to_string(),
+        passed: false,
+        severity: Severity::Warning,
+        detail: Some("continuity uncertain".to_string()),
+    });
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    let reason: Option<String> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT reason FROM ingestion_events
+             WHERE workspace_id = {ws} AND axis = 'review' AND event_type = 'item.review_state_changed'"
+        )
+        .scalar()
+        .await
+    })
+    .await?;
+    let reason = reason.expect("review reason");
+    assert!(reason.contains("low_confidence"));
+    assert!(reason.contains("line_flags:bbox_invalid,overlap"));
+    assert!(reason.contains("missing_bbox_evidence"));
+    assert!(reason.contains("extraction_check_warning:running_balance"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn noncompleted_extractions_do_not_bridge_and_zero_line_completed_is_explicit(
+    app: Application,
+) -> laravel::Result<()> {
+    for (slug, status) in [
+        ("bridge-processing", "processing"),
+        ("bridge-failed", "failed"),
+        ("bridge-rejected", "rejected"),
+    ] {
+        let (ws, user) = workspace(&app, slug).await;
+        let fa = financial_account(ws, user.id as i64, "PHP").await;
+        let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+        let extraction =
+            seed_extraction_with_status(ws, user.id as i64, "image/png", result, 1, status, "completed").await;
+        bridge(ws, extraction).await?;
+        assert_eq!(counts(ws).await, (0, 0, 0, 0));
+    }
+
+    let (ws, user) = workspace(&app, "bridge-zero-lines").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(Vec::new(), 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let state: Option<String> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT ingestion_state FROM ingestion_envelopes WHERE workspace_id = {ws}")
+            .scalar()
+            .await
+    })
+    .await?;
+    assert_eq!(state.as_deref(), Some("normalized"));
+    assert_eq!(counts(ws).await.1, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn artifact_integrity_and_bounded_evidence_have_no_prompt_reply_or_secret_leakage(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-artifacts").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    result.reasons.push("safe reason".to_string());
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct ArtifactRow {
+        artifact_kind: String,
+        data: Option<Vec<u8>>,
+        sha256: String,
+        content_type: String,
+        byte_size: i64,
+        page_index: Option<i32>,
+        renderer_name: Option<String>,
+        normalized_transform: Option<Value>,
+    }
+    let rows: Vec<ArtifactRow> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT artifact_kind, data, sha256, content_type, byte_size, page_index, renderer_name, normalized_transform
+             FROM ingestion_artifacts WHERE workspace_id = {ws} ORDER BY artifact_kind, page_index"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        let data = row.data.as_ref().expect("artifact data");
+        assert_eq!(hex::encode(Sha256::digest(data)), row.sha256);
+        assert_eq!(data.len() as i64, row.byte_size);
+    }
+    let evidence = rows
+        .iter()
+        .find(|row| row.artifact_kind == "extraction_evidence")
+        .expect("evidence");
+    assert_eq!(evidence.content_type, "application/json");
+    let evidence_text = String::from_utf8(evidence.data.clone().unwrap()).unwrap();
+    assert!(!evidence_text.contains("SYSTEM_PROMPT"));
+    assert!(!evidence_text.contains("api_key"));
+    assert!(!evidence_text.contains("provider_reply"));
+    assert!(evidence_text.contains("rendered_png"));
+    assert!(evidence_text.contains("books.extraction-text-normalizer.v1"));
+    assert!(evidence_text.contains("evidence_normalization"));
+    assert!(evidence_text.contains("final_normalized_page_1000"));
+    assert!(evidence_text.contains("extraction_row_model"));
+    assert!(evidence_text.contains("extraction_row_source"));
+    assert!(evidence_text.contains("extraction_row_prompt_version"));
+    assert!(evidence_text.contains("claude-sonnet-5-5"));
+    let evidence_json: Value = serde_json::from_str(&evidence_text).unwrap();
+    assert_eq!(evidence_json["pages"][0]["model"], json!("claude-sonnet-5-5"));
+    let rendered = rows
+        .iter()
+        .find(|row| row.artifact_kind == "rendered_page")
+        .expect("rendered");
+    assert_eq!(rendered.page_index, Some(0));
+    assert_eq!(
+        rendered.renderer_name.as_deref(),
+        Some("books-statement-normalized-png")
+    );
+    assert_eq!(
+        rendered.normalized_transform.as_ref().unwrap()["coordinate_space"],
+        json!("final_normalized_page_1000")
+    );
+    assert_eq!(
+        rendered.normalized_transform.as_ref().unwrap()["model"],
+        json!("claude-sonnet-5-5")
+    );
+
+    let mutation = with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extraction_pages SET model = 'mutated-model'
+             WHERE workspace_id = {ws} AND extraction_id = {extraction} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(mutation.is_err(), "direct SQL mutated write-once page model provenance");
+    Ok(())
+}
+
+#[laravel::test]
+async fn rls_isolation_and_direct_sql_provenance_immutability_hold(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-rls-one").await;
+    let (other_ws, _other_user) = workspace(&app, "bridge-rls-two").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    let wrong = bridge(other_ws, extraction).await;
+    assert!(wrong.is_err());
+    assert_eq!(counts(other_ws).await, (0, 0, 0, 0));
+
+    bridge(ws, extraction).await?;
+    for (field, mutation) in [
+        ("source_channel", "'manual_csv'"),
+        ("target_kind", "'ledger_transaction_candidate'"),
+        ("source_connection_id", "gen_random_uuid()"),
+        ("source_key", "'mutated'"),
+        ("source_extraction_id", "NULL"),
+        ("external_event_id", "'mutated'"),
+        ("external_object_id", "'mutated'"),
+        ("ingestion_idempotency_key", "'mutated'"),
+        ("payload_sha256", "repeat('f', 64)"),
+        ("normalized_payload_sha256", "NULL"),
+        ("filename", "'mutated'"),
+        ("content_type", "'text/csv'"),
+        ("byte_size", "0"),
+        ("parser_version", "'mutated'"),
+        ("extraction_version", "'mutated'"),
+        ("model_version", "'mutated'"),
+        ("normalization_version", "'mutated'"),
+        ("semantic_input_mode", "NULL"),
+        ("prompt_version", "'mutated'"),
+    ] {
+        assert_direct_envelope_update_rejected(ws, extraction, field, mutation).await;
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn unicode_decimal_dr_cr_and_multipage_order_are_preserved(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-unicode-money").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut first = line(0, "123.45678901 CR", 0);
+    first.description = "Émoticône 🦀 ".into();
+    first.reference = Some("-✓".into());
+    let mut second = line(1, "77.25 DR", 1);
+    second.reference = Some("  ".into());
+    let result = completed_result(vec![first, second], 2, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 2).await;
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct Row {
+        row_index: i32,
+        amount: Decimal,
+        direction: String,
+        description: String,
+        reference: Option<String>,
+        page: Option<i32>,
+    }
+    let rows: Vec<Row> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT row_index, amount, direction, description, reference, page
+             FROM ingestion_items WHERE workspace_id = {ws} ORDER BY row_index"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].row_index, 0);
+    assert_eq!(rows[0].amount, "123.45678901".parse::<Decimal>().unwrap());
+    assert_eq!(rows[0].direction, "inflow");
+    assert_eq!(rows[0].description, "Émoticône 🦀 ");
+    assert_eq!(rows[0].reference.as_deref(), Some("-✓"));
+    assert_eq!(rows[1].amount, "-77.25".parse::<Decimal>().unwrap());
+    assert_eq!(rows[1].direction, "outflow");
+    assert_eq!(rows[1].reference.as_deref(), Some("  "));
+    assert_eq!(rows[1].page, Some(1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn oversized_evidence_is_bounded_and_large_row_payload_is_bounded(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-oversized-evidence").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    for index in 0..1050 {
+        result.checks.push(Check {
+            name: format!("warning_{index}"),
+            passed: false,
+            severity: Severity::Warning,
+            detail: Some("x".repeat(1000)),
+        });
+    }
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let evidence_size: Option<i64> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT byte_size FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'extraction_evidence'"
+        )
+        .scalar()
+        .await
+    })
+    .await?;
+    assert!(evidence_size.unwrap() <= 1024 * 1024);
+    assert!(counts(ws).await.1 > 0);
+
+    let (ws2, user2) = workspace(&app, "bridge-large-row").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let mut extracted = line(0, "10.00", 0);
+    extracted.description = "x".repeat(100_000);
+    let result = completed_result(vec![extracted], 1, Some("PHP"), Some(fa2));
+    let extraction = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    bridge(ws2, extraction).await?;
+    let size: Option<i64> = with_workspace_context(ws2, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT octet_length(raw_payload::text)::bigint FROM ingestion_items WHERE workspace_id = {ws2}")
+            .scalar()
+            .await
+    })
+    .await?;
+    assert!(size.unwrap() <= 65_536);
+    Ok(())
+}
+
+#[laravel::test]
+async fn recovery_redispatches_missing_completed_bridge(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-recovery-dispatch").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let _extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    let queue = queue::fake();
+    let dispatched = recover_completed_extraction_bridges().await?;
+    assert_eq!(dispatched, 1);
+    queue.assert_pushed::<NormalizeStatementExtractionJob>();
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_original_bytes_or_page_png_quarantines_without_candidate_rows(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-missing-original").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET file_data = NULL
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "missing_original_upload_bytes").await;
+
+    let (ws2, user2) = workspace(&app, "bridge-missing-png").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    let extraction = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extraction_pages SET png = NULL
+             WHERE workspace_id = {ws2} AND extraction_id = {extraction} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    bridge(ws2, extraction).await?;
+    assert_quarantined_reason(ws2, "missing_rendered_page_png:0").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn unsupported_content_fails_closed_and_nonstatement_completed_result_quarantines(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-unsupported-type").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "application/msword", result, 1).await;
+    let outcome = bridge(ws, extraction).await;
+    assert!(
+        outcome
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported_statement_content_type")
+    );
+    assert_eq!(counts(ws).await, (0, 0, 0, 0));
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    #[derive(db::FromRow)]
+    struct UnsupportedRetentionRow {
+        extraction_rows: i64,
+        file_bytes: i64,
+        page_rows: i64,
+    }
+    let retention: UnsupportedRetentionRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT
+                 COUNT(*)::bigint AS extraction_rows,
+                 COUNT(*) FILTER (WHERE file_data IS NOT NULL)::bigint AS file_bytes,
+                 (SELECT COUNT(*)::bigint FROM statement_extraction_pages WHERE workspace_id = {ws} AND extraction_id = {extraction}) AS page_rows
+             FROM statement_extractions WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("unsupported retention aggregate missing"))
+    })
+    .await?;
+    assert_eq!(
+        (retention.extraction_rows, retention.file_bytes, retention.page_rows),
+        (1, 0, 0)
+    );
+    let queue = queue::fake();
+    assert_eq!(recover_completed_extraction_bridges().await?, 0);
+    queue.assert_not_pushed::<NormalizeStatementExtractionJob>();
+
+    let (ws2, user2) = workspace(&app, "bridge-nonstatement").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    result.classification.is_statement = false;
+    let extraction = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    bridge(ws2, extraction).await?;
+    assert_quarantined_reason(ws2, "non_statement_extraction").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn preexisting_conflicting_bridge_identity_fails_closed(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-identity-conflict").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        let mut input = app::ingestion::NewEnvelope::manual(
+            ws,
+            SourceChannel::ImageStatement,
+            IngestionTargetKind::ReconciliationStatementCandidate,
+            format!("statement-extraction:{extraction}"),
+            format!("normalize-statement-extraction:{extraction}"),
+            "e".repeat(64),
+            None,
+        );
+        input.source_extraction_id = Some(extraction);
+        input.external_object_id = Some(extraction.to_string());
+        input.normalized_payload_sha256 = Some("f".repeat(64));
+        input.semantic_input_mode = Some("rendered_png".to_string());
+        app::ingestion::IngestionService::create_envelope(input, app::ingestion::IngestionActor::job(str::uuid()))
+            .await?;
+        Ok(())
+    })
+    .await?;
+
+    let replay = bridge(ws, extraction).await;
+    assert!(replay.unwrap_err().to_string().contains("bridge_identity_conflict"));
+    assert_eq!(counts(ws).await, (1, 0, 0, 1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn transient_extraction_purge_preserves_bridged_provenance_and_retained_artifacts(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-retention").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+
+    #[derive(db::FromRow)]
+    struct RetentionRow {
+        extraction_rows: i64,
+        extraction_file_bytes: i64,
+        extraction_pages: i64,
+        retained_artifact_bytes: i64,
+    }
+    let row: RetentionRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT
+                 (SELECT COUNT(*)::bigint FROM statement_extractions WHERE workspace_id = {ws} AND id = {extraction}) AS extraction_rows,
+                 (SELECT COUNT(*)::bigint FROM statement_extractions WHERE workspace_id = {ws} AND id = {extraction} AND file_data IS NOT NULL) AS extraction_file_bytes,
+                 (SELECT COUNT(*)::bigint FROM statement_extraction_pages WHERE workspace_id = {ws} AND extraction_id = {extraction}) AS extraction_pages,
+                 (SELECT COUNT(*)::bigint FROM ingestion_artifacts WHERE workspace_id = {ws} AND data IS NOT NULL) AS retained_artifact_bytes"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("retention aggregate missing"))
+    })
+    .await?;
+    assert_eq!(row.extraction_rows, 1);
+    assert_eq!(row.extraction_file_bytes, 0);
+    assert_eq!(row.extraction_pages, 0);
+    assert_eq!(row.retained_artifact_bytes, 3);
+
+    let (ws2, user2) = workspace(&app, "bridge-quarantined-retention").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "0.00", 0)], 1, Some("PHP"), Some(fa2));
+    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    bridge(ws2, extraction2).await?;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws2} AND id = {extraction2}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    let remaining_bytes: i64 = with_admin_context(async move || {
+        db::query!(
+            "SELECT COUNT(*)::bigint FROM statement_extractions
+             WHERE workspace_id = {ws2} AND id = {extraction2} AND file_data IS NOT NULL"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("count missing"))
+    })
+    .await?;
+    assert_eq!(remaining_bytes, 1);
+
+    let (ws3, user3) = workspace(&app, "bridge-committed-quarantined-retention").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 8)], 1, Some("PHP"), Some(fa3));
+    let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    bridge(ws3, extraction3).await?;
+    assert_quarantined_reason(ws3, "page_out_of_range:8").await;
+    let reconciliation3 = reconciliation(ws3, user3.id as i64, fa3).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET expires_at = now() - interval '1 minute', reconciliation_id = {reconciliation3}
+             WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    #[derive(db::FromRow)]
+    struct CommittedQuarantinedRow {
+        file_bytes: i64,
+        page_rows: i64,
+    }
+    let committed_quarantined: CommittedQuarantinedRow = with_admin_context(async move || {
+        db::query!(
+            "SELECT
+                 COUNT(*) FILTER (WHERE file_data IS NOT NULL)::bigint AS file_bytes,
+                 (SELECT COUNT(*)::bigint FROM statement_extraction_pages WHERE workspace_id = {ws3} AND extraction_id = {extraction3}) AS page_rows
+             FROM statement_extractions WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("committed quarantined aggregate missing"))
+    })
+    .await?;
+    assert_eq!(
+        (committed_quarantined.file_bytes, committed_quarantined.page_rows),
+        (1, 1)
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn transient_purge_retains_completed_unbridged_extraction_for_recovery(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-recovery-retention").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET expires_at = now() - interval '1 minute'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    app::statement_reading::StatementReading::purge_expired().await?;
+    let remaining: i64 = with_admin_context(async move || {
+        db::query!("SELECT COUNT(*)::bigint FROM statement_extractions WHERE workspace_id = {ws} AND id = {extraction}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("count missing"))
+    })
+    .await?;
+    assert_eq!(remaining, 1);
+    bridge(ws, extraction).await?;
+    assert_eq!(counts(ws).await.0, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn retained_extraction_evidence_cannot_be_purged_while_envelope_is_nonterminal(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-retention-guard").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let artifact_id: Uuid = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT id FROM ingestion_artifacts WHERE workspace_id = {ws} AND artifact_kind = 'extraction_evidence'"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("artifact missing"))
+    })
+    .await?;
+    let purge = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        app::ingestion::IngestionService::purge_artifact(
+            ws,
+            artifact_id,
+            app::ingestion::IngestionActor::job(str::uuid()),
+            Some("test purge".to_string()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        purge
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be purged while its envelope is nonterminal")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn malformed_result_json_quarantines_with_redacted_evidence_and_replays(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-malformed-result-json").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET result = jsonb_set(result, '{{lines,0,transaction_date}}', '\"not-a-date\"'::jsonb)
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "malformed_extraction_result").await;
+    let before = counts(ws).await;
+    bridge(ws, extraction).await?;
+    assert_eq!(counts(ws).await, before);
+
+    let evidence: Option<Vec<u8>> = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT data FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'extraction_evidence'"
+        )
+        .scalar()
+        .await
+    })
+    .await?;
+    let evidence = String::from_utf8(evidence.expect("evidence artifact")).expect("utf8 evidence");
+    assert!(evidence.contains("malformed_result"));
+    assert!(evidence.contains("json_sha256"));
+    assert!(!evidence.contains("Line 0"));
+    assert!(!evidence.contains("not-a-date"));
+    let evidence_json: Value = serde_json::from_str(&evidence).expect("evidence json");
+    assert_eq!(evidence_json["pages"][0]["model"], json!("claude-sonnet-5-5"));
+    let rendered_model_matches: bool = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT COALESCE(normalized_transform->>'model', '') = 'claude-sonnet-5-5' FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'rendered_page' AND page_index = 0"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("rendered artifact missing"))
+    })
+    .await?;
+    assert!(rendered_model_matches);
+
+    let (ws2, user2) = workspace(&app, "bridge-missing-result-json").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET result = NULL
+             WHERE workspace_id = {ws2} AND id = {extraction2}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    bridge(ws2, extraction2).await?;
+    assert_quarantined_reason(ws2, "malformed_extraction_result").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn original_upload_hash_mismatch_quarantines_without_candidate_rows(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-original-hash-mismatch").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    let mutated = b"mutated-original-bytes".to_vec();
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET file_data = {mutated}
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "original_upload_sha256_mismatch").await;
+    Ok(())
+}

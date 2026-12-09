@@ -277,6 +277,67 @@ impl ExtractStatementJob {
 }
 
 #[derive(Debug, Clone, Queueable)]
+pub struct NormalizeStatementExtractionJob {
+    pub workspace_id: Uuid,
+    pub extraction_id: Uuid,
+}
+
+// The bridge performs no provider or network calls. Its extraction-row lock serializes concurrent
+// attempts and the partial unique envelope index makes the completed extraction bridge exactly-once.
+#[job(queue = "ingestion", tries = 3, backoff = 10.seconds(), timeout = 10.minutes())]
+impl NormalizeStatementExtractionJob {
+    pub async fn handle(self) -> laravel::Result<()> {
+        let workspace_id = self.workspace_id;
+        let extraction_id = self.extraction_id;
+        with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
+            crate::statement_reading::bridge::StatementExtractionBridge::bridge(workspace_id, extraction_id).await?;
+            Ok(())
+        })
+        .await
+    }
+}
+
+pub async fn recover_completed_extraction_bridges_task() -> laravel::Result<()> {
+    recover_completed_extraction_bridges().await.map(|_| ())
+}
+
+/// Redispatch bridge jobs for completed extractions whose post-completion dispatch was lost.
+pub async fn recover_completed_extraction_bridges() -> laravel::Result<usize> {
+    #[derive(db::FromRow)]
+    struct MissingBridgeRow {
+        workspace_id: Uuid,
+        id: Uuid,
+    }
+
+    let rows: Vec<MissingBridgeRow> = with_admin_context(async move || {
+        db::query!(
+            "SELECT e.workspace_id, e.id
+             FROM statement_extractions e
+             LEFT JOIN ingestion_envelopes i
+                 ON i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+             WHERE e.status = 'completed' AND i.id IS NULL
+               AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+             ORDER BY e.workspace_id, e.id
+             LIMIT 100"
+        )
+        .select_as()
+        .await
+    })
+    .await?;
+
+    let count = rows.len();
+    for row in rows {
+        NormalizeStatementExtractionJob {
+            workspace_id: row.workspace_id,
+            extraction_id: row.id,
+        }
+        .dispatch()
+        .await?;
+    }
+    Ok(count)
+}
+
+#[derive(Debug, Clone, Queueable)]
 pub struct ApplyProposalJob {
     pub workspace_id: Uuid,
     pub proposal_id: Uuid,

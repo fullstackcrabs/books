@@ -25,7 +25,9 @@ use self::pdf::{PdfText, normalized_bbox, read_text_layer};
 use crate::accounting::reconciliation::FinancialAccountService;
 use crate::ai::{Ai, AiError, AiRequest, AiTask};
 use crate::events::{StatementExtractionUpdated, now_iso8601};
-use crate::jobs::ExtractStatementJob;
+pub mod bridge;
+
+use crate::jobs::{ExtractStatementJob, NormalizeStatementExtractionJob};
 use crate::models::{AiCapabilities, AiCapability, WorkspaceRole};
 use crate::tenancy::{with_admin_context, with_workspace_context};
 
@@ -179,6 +181,20 @@ struct PageRow {
     height: i32,
     status: String,
     result: Option<Json<PageReading>>,
+    model: Option<String>,
+}
+
+fn consistent_completed_page_model(pages: &[PageRow]) -> Option<String> {
+    let mut models = pages
+        .iter()
+        .filter(|page| page.status == "completed")
+        .map(|page| page.model.as_deref());
+    let first = models.next()??;
+    if models.all(|model| model == Some(first)) {
+        Some(first.to_string())
+    } else {
+        None
+    }
 }
 
 #[derive(db::FromRow)]
@@ -374,7 +390,6 @@ impl StatementReading {
         }
         let ai = Ai::for_workspace(workspace_id, extraction.uploaded_by);
         let mut pages = Self::pages(workspace_id, extraction_id).await?;
-        let mut model = None;
 
         for page in pages.iter_mut().filter(|page| page.status == "pending") {
             let image = NormalizedImage {
@@ -385,7 +400,7 @@ impl StatementReading {
             let request = page_request(&image, page.page_index, extraction.page_count);
             match ai.json::<PageReading>(STATEMENT_EXTRACTION, &request).await? {
                 Ok(outcome) => {
-                    model = Some(outcome.model_label);
+                    let outcome_model = outcome.model_label;
                     let not_statement = !outcome.value.is_statement;
                     Self::store_page(
                         workspace_id,
@@ -393,10 +408,12 @@ impl StatementReading {
                         page.page_index,
                         "completed",
                         Some(&outcome.value),
+                        Some(&outcome_model),
                     )
                     .await?;
                     page.status = "completed".to_string();
                     page.result = Some(Json(outcome.value));
+                    page.model = Some(outcome_model);
                     if page.page_index == 0 && not_statement {
                         break;
                     }
@@ -410,12 +427,13 @@ impl StatementReading {
                     return Err(laravel::Error::new(500, TransientProviderError(error)));
                 }
                 Err(error) => {
-                    Self::store_page(workspace_id, extraction_id, page.page_index, "failed", None).await?;
+                    Self::store_page(workspace_id, extraction_id, page.page_index, "failed", None, None).await?;
                     page.status = format!("failed:{}", error.class());
                 }
             }
         }
 
+        let completed_page_model = consistent_completed_page_model(&pages);
         let first_page_rejected = pages
             .first()
             .and_then(|page| page.result.as_ref())
@@ -447,35 +465,109 @@ impl StatementReading {
         let closings = Self::previous_closings(workspace_id).await?;
         let accounts: Vec<AccountCandidate> = accounts.iter().map(AccountCandidate::from).collect();
         let mut result = assemble_with_text_lines(&inputs, &accounts, |id| closings.get(&id).cloned(), &text_lines);
-        result.model = model;
+        result.model = completed_page_model;
         Self::finish(workspace_id, extraction_id, &result, None).await?;
         Ok(result)
     }
 
-    /// Removes expired transient artifacts. Uncommitted extractions are deleted;
-    /// committed rows remain for line provenance, while their heavyweight original
-    /// and normalized page bytes are removed because commit copied them to the reconciliation.
+    /// Removes expired transient artifacts. Uncommitted noncompleted extractions are deleted;
+    /// committed or fully bridged rows remain for metadata provenance while their heavyweight
+    /// bytes are removed only after no unresolved bridge needs them. Impossible completed rows
+    /// with unsupported content keep metadata but lose heavyweight bytes because they can never
+    /// enter the supported bridge recovery lane.
     pub async fn purge_expired() -> laravel::Result<()> {
         with_admin_context(|| async {
             db::query!(
                 "DELETE FROM statement_extraction_pages
                  WHERE (workspace_id, extraction_id) IN (
-                     SELECT workspace_id, id FROM statement_extractions
-                     WHERE expires_at <= now() AND reconciliation_id IS NOT NULL
+                     SELECT workspace_id, id FROM statement_extractions e
+                     WHERE expires_at <= now()
+                       AND (
+                           (
+                               (
+                                   reconciliation_id IS NOT NULL
+                                   OR EXISTS (
+                                       SELECT 1 FROM ingestion_envelopes i
+                                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                   )
+                               )
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                     AND i.ingestion_state IN ('received', 'normalizing', 'failed', 'quarantined')
+                               )
+                               AND NOT (
+                                   e.status = 'completed'
+                                   AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+                                   AND NOT EXISTS (
+                                       SELECT 1 FROM ingestion_envelopes i
+                                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                   )
+                               )
+                           )
+                           OR (
+                               e.status = 'completed'
+                               AND lower(e.content_type) NOT IN ('application/pdf', 'image/png', 'image/jpeg')
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
+                           )
+                       )
                  )"
             )
             .delete()
             .await?;
             db::query!(
-                "UPDATE statement_extractions
+                "UPDATE statement_extractions e
                  SET file_data = NULL, updated_at = now()
-                 WHERE expires_at <= now() AND reconciliation_id IS NOT NULL AND file_data IS NOT NULL"
+                 WHERE expires_at <= now() AND file_data IS NOT NULL
+                   AND (
+                       (
+                           (
+                               reconciliation_id IS NOT NULL
+                               OR EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM ingestion_envelopes i
+                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                                 AND i.ingestion_state IN ('received', 'normalizing', 'failed', 'quarantined')
+                           )
+                           AND NOT (
+                               e.status = 'completed'
+                               AND lower(e.content_type) IN ('application/pdf', 'image/png', 'image/jpeg')
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM ingestion_envelopes i
+                                   WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                               )
+                           )
+                       )
+                       OR (
+                           e.status = 'completed'
+                           AND lower(e.content_type) NOT IN ('application/pdf', 'image/png', 'image/jpeg')
+                           AND NOT EXISTS (
+                               SELECT 1 FROM ingestion_envelopes i
+                               WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                           )
+                       )
+                   )"
             )
             .update()
             .await?;
-            db::query!("DELETE FROM statement_extractions WHERE expires_at <= now() AND reconciliation_id IS NULL")
-                .delete()
-                .await?;
+            db::query!(
+                "DELETE FROM statement_extractions e
+                 WHERE expires_at <= now() AND reconciliation_id IS NULL
+                   AND status <> 'completed'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM ingestion_envelopes i
+                       WHERE i.workspace_id = e.workspace_id AND i.source_extraction_id = e.id
+                   )"
+            )
+            .delete()
+            .await?;
             Ok(())
         })
         .await
@@ -548,7 +640,7 @@ impl StatementReading {
     async fn pages(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<Vec<PageRow>> {
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
-                "SELECT page_index, png, width, height, status, result
+                "SELECT page_index, png, width, height, status, result, model
                  FROM statement_extraction_pages
                  WHERE workspace_id = {workspace_id} AND extraction_id = {extraction_id}
                  ORDER BY page_index ASC"
@@ -565,13 +657,15 @@ impl StatementReading {
         page_index: i32,
         status: &str,
         reading: Option<&PageReading>,
+        model: Option<&str>,
     ) -> laravel::Result<()> {
         let status = status.to_string();
         let result = reading.map(|reading| Json(reading.clone()));
+        let model = model.map(str::to_string);
         with_workspace_context(workspace_id, None, WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
                 "UPDATE statement_extraction_pages
-                 SET status = {status}, result = {result}, updated_at = now()
+                 SET status = {status}, result = {result}, model = {model}, updated_at = now()
                  WHERE workspace_id = {workspace_id} AND extraction_id = {extraction_id} AND page_index = {page_index}"
             )
             .update()
@@ -610,6 +704,14 @@ impl StatementReading {
         }
         .dispatch()
         .await?;
+        if result.status == ExtractionStatus::Completed {
+            NormalizeStatementExtractionJob {
+                workspace_id,
+                extraction_id,
+            }
+            .dispatch()
+            .await?;
+        }
         Ok(())
     }
 

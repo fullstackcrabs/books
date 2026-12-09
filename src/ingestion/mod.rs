@@ -297,6 +297,14 @@ impl IngestionActor {
             correlation_id,
         }
     }
+
+    pub fn job(correlation_id: Uuid) -> Self {
+        Self {
+            actor_type: ActorType::Job,
+            user_id: None,
+            correlation_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,6 +406,8 @@ pub struct NewEnvelope {
     pub extraction_version: Option<String>,
     pub model_version: Option<String>,
     pub normalization_version: Option<String>,
+    pub semantic_input_mode: Option<String>,
+    pub prompt_version: Option<String>,
     pub created_by: Option<i64>,
 }
 
@@ -431,6 +441,8 @@ impl NewEnvelope {
             extraction_version: None,
             model_version: None,
             normalization_version: None,
+            semantic_input_mode: None,
+            prompt_version: None,
             created_by,
         }
     }
@@ -581,6 +593,13 @@ impl IngestionService {
         if input.byte_size.is_some_and(|size| size < 0) {
             return Err(laravel::Error::msg("byte_size must be non-negative"));
         }
+        if input
+            .semantic_input_mode
+            .as_deref()
+            .is_some_and(|mode| mode != "rendered_png")
+        {
+            return Err(laravel::Error::msg("unsupported semantic_input_mode"));
+        }
         if let (Some(content_type), Some(byte_size)) = (input.content_type.as_deref(), input.byte_size) {
             validate_upload_size_cap(content_type, byte_size)?;
         }
@@ -605,6 +624,8 @@ impl IngestionService {
         let extraction_version = input.extraction_version;
         let model_version = input.model_version;
         let normalization_version = input.normalization_version;
+        let semantic_input_mode = input.semantic_input_mode;
+        let prompt_version = input.prompt_version;
         let created_by = input.created_by;
         let correlation_id = actor.correlation_id;
 
@@ -614,14 +635,14 @@ impl IngestionService {
                  source_key, source_extraction_id, external_event_id, external_object_id,
                  ingestion_idempotency_key, payload_sha256, normalized_payload_sha256, filename, content_type,
                  byte_size, parser_version, extraction_version, model_version, normalization_version,
-                 created_by, correlation_id
+                 semantic_input_mode, prompt_version, created_by, correlation_id
              )
              VALUES (
                  {id}, {workspace_id}, {source_channel}, {target_kind}, {financial_account_id}, {source_connection_id},
                  {source_key}, {source_extraction_id}, {external_event_id}, {external_object_id},
                  {ingestion_idempotency_key}, {payload_sha256}, {normalized_payload_sha256}, {filename}, {content_type},
                  {byte_size}, {parser_version}, {extraction_version}, {model_version}, {normalization_version},
-                 {created_by}, {correlation_id}
+                 {semantic_input_mode}, {prompt_version}, {created_by}, {correlation_id}
              )
              RETURNING *"
         )
@@ -900,12 +921,18 @@ impl IngestionService {
         struct ArtifactRetentionRow {
             envelope_id: Uuid,
             retention_state: String,
+            envelope_ingestion_state: String,
+            envelope_source_extraction_id: Option<Uuid>,
         }
 
         let row: Option<ArtifactRetentionRow> = db::query!(
-            "SELECT envelope_id, retention_state FROM ingestion_artifacts
-             WHERE workspace_id = {workspace_id} AND id = {artifact_id}
-             FOR UPDATE"
+            "SELECT a.envelope_id, a.retention_state, e.ingestion_state AS envelope_ingestion_state,
+                    e.source_extraction_id AS envelope_source_extraction_id
+             FROM ingestion_artifacts a
+             INNER JOIN ingestion_envelopes e
+                 ON e.workspace_id = a.workspace_id AND e.id = a.envelope_id
+             WHERE a.workspace_id = {workspace_id} AND a.id = {artifact_id}
+             FOR UPDATE OF a, e"
         )
         .select_one_as()
         .await?;
@@ -914,6 +941,14 @@ impl IngestionService {
         };
         if row.retention_state == RetentionState::Purged.as_str() {
             return Err(laravel::Error::msg("ingestion artifact is already purged"));
+        }
+        if row.envelope_source_extraction_id.is_some()
+            && matches!(row.retention_state.as_str(), "retained" | "durable")
+            && !matches!(row.envelope_ingestion_state.as_str(), "superseded" | "removed")
+        {
+            return Err(laravel::Error::msg(
+                "retained extraction evidence cannot be purged while its envelope is nonterminal",
+            ));
         }
 
         let previous_state = row.retention_state.as_str();
