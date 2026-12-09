@@ -869,6 +869,59 @@ impl IngestionService {
         Ok(artifact)
     }
 
+    pub async fn purge_artifact(
+        workspace_id: Uuid,
+        artifact_id: Uuid,
+        actor: IngestionActor,
+        reason: Option<String>,
+    ) -> laravel::Result<()> {
+        #[derive(db::FromRow)]
+        struct ArtifactRetentionRow {
+            envelope_id: Uuid,
+            retention_state: String,
+        }
+
+        let row: Option<ArtifactRetentionRow> = db::query!(
+            "SELECT envelope_id, retention_state FROM ingestion_artifacts
+             WHERE workspace_id = {workspace_id} AND id = {artifact_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+        let Some(row) = row else {
+            return Err(laravel::Error::msg("Ingestion artifact not found"));
+        };
+        if row.retention_state == RetentionState::Purged.as_str() {
+            return Err(laravel::Error::msg("ingestion artifact is already purged"));
+        }
+
+        let previous_state = row.retention_state.as_str();
+        db::query!(
+            "UPDATE ingestion_artifacts
+             SET retention_state = 'purged', data = NULL, purged_at = now(), updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {artifact_id} AND retention_state = {previous_state}"
+        )
+        .update()
+        .await?;
+
+        insert_event(EventInput {
+            workspace_id,
+            envelope_id: row.envelope_id,
+            item_id: None,
+            artifact_id: Some(artifact_id),
+            actor,
+            axis: EventAxis::Artifact,
+            event_type: "artifact.purged",
+            previous_state: Some(previous_state),
+            next_state: Some(RetentionState::Purged.as_str()),
+            reason,
+            metadata: json!({}),
+        })
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn transition_envelope_ingestion_state(
         workspace_id: Uuid,
         envelope_id: Uuid,

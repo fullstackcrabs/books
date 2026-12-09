@@ -232,11 +232,14 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "CREATE FUNCTION enforce_ingestion_envelope_immutable_target_kind()
+        "CREATE FUNCTION enforce_ingestion_envelope_immutable_identity()
          RETURNS trigger AS $$
          BEGIN
              IF NEW.target_kind IS DISTINCT FROM OLD.target_kind THEN
                  RAISE EXCEPTION 'ingestion envelope target_kind is immutable';
+             END IF;
+             IF NEW.source_extraction_id IS DISTINCT FROM OLD.source_extraction_id THEN
+                 RAISE EXCEPTION 'ingestion envelope source_extraction_id is immutable';
              END IF;
              RETURN NEW;
          END;
@@ -247,9 +250,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "CREATE TRIGGER ingestion_envelopes_immutable_target_kind
+        "CREATE TRIGGER ingestion_envelopes_immutable_identity
          BEFORE UPDATE ON ingestion_envelopes
-         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_envelope_immutable_target_kind()"
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_envelope_immutable_identity()"
     )
     .statement()
     .await?;
@@ -409,7 +412,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
             UNIQUE (workspace_id, id),
             UNIQUE (workspace_id, envelope_id, id),
-            CHECK (storage_key IS NULL AND (data IS NOT NULL OR retention_state = 'purged')),
+            CHECK (storage_key IS NULL),
+            CHECK (
+                (retention_state <> 'purged' AND data IS NOT NULL AND octet_length(data) = byte_size)
+                OR (retention_state = 'purged' AND data IS NULL)
+            ),
+            CHECK (
+                (retention_state = 'purged' AND purged_at IS NOT NULL)
+                OR (retention_state <> 'purged' AND purged_at IS NULL)
+            ),
             CHECK (
                 (content_type IN ('text/csv', 'application/csv', 'text/plain') AND byte_size <= 10485760)
                 OR (content_type IN ('application/pdf', 'image/png', 'image/jpeg', 'image/webp') AND byte_size <= 15728640)
@@ -426,6 +437,65 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         tx,
         "CREATE INDEX idx_ingestion_artifacts_envelope
          ON ingestion_artifacts (workspace_id, envelope_id, artifact_kind, page_index)"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_ingestion_artifact_evidence_immutability()
+         RETURNS trigger AS $$
+         BEGIN
+             IF NEW.id IS DISTINCT FROM OLD.id
+                OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id
+                OR NEW.envelope_id IS DISTINCT FROM OLD.envelope_id
+                OR NEW.artifact_kind IS DISTINCT FROM OLD.artifact_kind
+                OR NEW.storage_backend IS DISTINCT FROM OLD.storage_backend
+                OR NEW.storage_key IS DISTINCT FROM OLD.storage_key
+                OR NEW.sha256 IS DISTINCT FROM OLD.sha256
+                OR NEW.content_type IS DISTINCT FROM OLD.content_type
+                OR NEW.byte_size IS DISTINCT FROM OLD.byte_size
+                OR NEW.page_index IS DISTINCT FROM OLD.page_index
+                OR NEW.renderer_name IS DISTINCT FROM OLD.renderer_name
+                OR NEW.renderer_version IS DISTINCT FROM OLD.renderer_version
+                OR NEW.normalized_transform IS DISTINCT FROM OLD.normalized_transform
+                OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+                 RAISE EXCEPTION 'ingestion artifact evidence identity is immutable';
+             END IF;
+
+             IF OLD.retention_state = 'purged' THEN
+                 IF NEW.retention_state IS DISTINCT FROM OLD.retention_state
+                    OR NEW.data IS DISTINCT FROM OLD.data
+                    OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+                    OR NEW.purged_at IS DISTINCT FROM OLD.purged_at THEN
+                     RAISE EXCEPTION 'purged ingestion artifacts are immutable';
+                 END IF;
+                 RETURN NEW;
+             END IF;
+
+             IF NEW.retention_state = 'purged' THEN
+                 IF NEW.data IS NOT NULL THEN
+                     RAISE EXCEPTION 'purged ingestion artifacts must clear evidence bytes';
+                 END IF;
+                 IF NEW.purged_at IS NULL THEN
+                     RAISE EXCEPTION 'purged ingestion artifacts require purged_at';
+                 END IF;
+             ELSIF NEW.data IS DISTINCT FROM OLD.data THEN
+                 RAISE EXCEPTION 'ingestion artifact evidence bytes are immutable before purge';
+             END IF;
+
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_artifacts_evidence_immutability
+         BEFORE UPDATE ON ingestion_artifacts
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_artifact_evidence_immutability()"
     )
     .statement()
     .await?;

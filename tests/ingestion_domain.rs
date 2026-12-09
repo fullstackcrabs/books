@@ -600,6 +600,31 @@ async fn ingestion_item_validation_rejects_bad_amount_currency_bbox_and_payload(
     .await?;
     assert_eq!(correct.extraction_id, Some(extraction_id));
 
+    let clear_envelope_extraction = db::query!(
+        "UPDATE ingestion_envelopes
+         SET source_extraction_id = NULL
+         WHERE workspace_id = {ws_id} AND id = {extraction_envelope.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        clear_envelope_extraction.is_err(),
+        "envelope extraction provenance must be immutable after matching items exist"
+    );
+
+    let replacement_extraction_id = statement_extraction_id(ws_id, user_id).await?;
+    let reassign_envelope_extraction = db::query!(
+        "UPDATE ingestion_envelopes
+         SET source_extraction_id = {replacement_extraction_id}
+         WHERE workspace_id = {ws_id} AND id = {extraction_envelope.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        reassign_envelope_extraction.is_err(),
+        "envelope extraction provenance cannot be reassigned after matching items exist"
+    );
+
     let mut unsupported = item_input(ws_id, envelope.id);
     unsupported.row_index = 21;
     unsupported.extraction_id = Some(extraction_id);
@@ -1198,6 +1223,87 @@ async fn ingestion_artifacts_validate_storage_shape_and_record_provenance(_app: 
         "database must reject external_key artifacts in v1"
     );
 
+    let replacement_bytes = vec![9_u8; 9];
+    let mutate_data = db::query!(
+        "UPDATE ingestion_artifacts
+         SET data = {replacement_bytes}
+         WHERE workspace_id = {ws_id} AND id = {artifact.id}"
+    )
+    .update()
+    .await;
+    assert!(mutate_data.is_err(), "artifact evidence bytes must be immutable");
+
+    let replacement_hash = sha(13);
+    let mutate_hash = db::query!(
+        "UPDATE ingestion_artifacts
+         SET sha256 = {replacement_hash}
+         WHERE workspace_id = {ws_id} AND id = {artifact.id}"
+    )
+    .update()
+    .await;
+    assert!(mutate_hash.is_err(), "artifact evidence hash must be immutable");
+
+    let mutate_renderer = db::query!(
+        "UPDATE ingestion_artifacts
+         SET renderer_version = 'mutated'
+         WHERE workspace_id = {ws_id} AND id = {artifact.id}"
+    )
+    .update()
+    .await;
+    assert!(
+        mutate_renderer.is_err(),
+        "artifact renderer provenance must be immutable"
+    );
+
+    let oversized_bytes = vec![7_u8; (1024 * 1024) + 1];
+    let oversized_id = str::uuid();
+    let oversized_hash = sha(14);
+    let undersized_declaration = db::query!(
+        "INSERT INTO ingestion_artifacts (
+             id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256, content_type, byte_size
+         )
+         VALUES (
+             {oversized_id}, {ws_id}, {envelope.id}, 'original_upload', 'postgres_bytea', {oversized_bytes},
+             {oversized_hash}, 'application/json', 1
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        undersized_declaration.is_err(),
+        "database must compare byte_size to actual BYTEA length before applying caps"
+    );
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::purge_artifact(
+            ws_id,
+            artifact.id,
+            actor(user_id),
+            Some("retention window elapsed".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let purge_state: bool = db::query!(
+        "SELECT retention_state = 'purged' AND data IS NULL AND purged_at IS NOT NULL
+         FROM ingestion_artifacts
+         WHERE workspace_id = {ws_id} AND id = {artifact.id}"
+    )
+    .scalar()
+    .await?
+    .expect("artifact purge state");
+    assert!(purge_state, "explicit purge must clear bytes and retain purge metadata");
+
+    let mutate_purged = db::query!(
+        "UPDATE ingestion_artifacts
+         SET expires_at = now()
+         WHERE workspace_id = {ws_id} AND id = {artifact.id}"
+    )
+    .update()
+    .await;
+    assert!(mutate_purged.is_err(), "purged artifacts must be immutable");
+
     let event_count: i64 = db::query!(
         "SELECT COUNT(*) FROM ingestion_events
          WHERE workspace_id = {ws_id} AND envelope_id = {envelope.id} AND axis = 'artifact'"
@@ -1205,7 +1311,7 @@ async fn ingestion_artifacts_validate_storage_shape_and_record_provenance(_app: 
     .scalar()
     .await?
     .unwrap_or(0);
-    assert_eq!(event_count, 1);
+    assert_eq!(event_count, 2);
 
     Ok(())
 }
