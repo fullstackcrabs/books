@@ -1767,6 +1767,34 @@ async fn extraction_provenance_http_detail_is_scoped_redacted_and_readonly(app: 
         before,
         "read-only detail endpoints mutated ingestion state"
     );
+
+    let envelope_id = Uuid::parse_str(detail["envelope"]["id"].as_str().expect("envelope id")).expect("envelope uuid");
+    let mismatched_id = str::uuid();
+    let mismatched_data = vec![1_u8];
+    let mismatched_hash = "0".repeat(64);
+    with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, page_index, retention_state
+             )
+             VALUES (
+                 {mismatched_id}, {ws}, {envelope_id}, 'rendered_page', 'postgres_bytea', {mismatched_data},
+                 {mismatched_hash}, 'image/png', 1, 0, 'retained'
+             )"
+        )
+        .insert()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let mismatched_bytes = app
+        .get(format!(
+            "/w/extract-prov-http/ingestion/artifacts/{mismatched_id}/bytes"
+        ))
+        .acting_as(&user)
+        .await;
+    mismatched_bytes.assert_status(422);
     Ok(())
 }
 

@@ -12,9 +12,9 @@ export function normalizedBBoxEvidence(value: JsonValue | null | undefined): Bbo
     if (!Array.isArray(value) || value.length !== 4) {
         return { status: 'invalid', reason: 'Bounding box is not a four-value array.' };
     }
-    const numbers = value.map((entry) => (typeof entry === 'number' && Number.isFinite(entry) ? entry : Number.NaN));
+    const numbers = value.map((entry) => (typeof entry === 'number' && Number.isInteger(entry) ? entry : Number.NaN));
     if (numbers.some((entry) => Number.isNaN(entry))) {
-        return { status: 'invalid', reason: 'Bounding box contains a non-numeric coordinate.' };
+        return { status: 'invalid', reason: 'Bounding box contains a non-integer or non-numeric coordinate.' };
     }
     const [ymin, xmin, ymax, xmax] = numbers as NormalizedBBox;
     if (![ymin, xmin, ymax, xmax].every((entry) => entry >= 0 && entry <= 1000)) {
@@ -56,4 +56,10 @@ export function hasFinalNormalizedPageContract(value: JsonValue | null | undefin
     if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
     const record = value as Record<string, JsonValue>;
     return record.coordinate_space === 'final_normalized_page_1000' && record.normalization_version === 1;
+}
+
+export function hasRenderedPngPageContract(value: JsonValue | null | undefined): boolean {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const record = value as Record<string, JsonValue>;
+    return hasFinalNormalizedPageContract(record) && record.semantic_input_mode === 'rendered_png';
 }

@@ -8,6 +8,7 @@ use laravel::str::{self, Uuid};
 use laravel::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::http::json::parse_json;
@@ -507,12 +508,13 @@ pub async fn artifact_bytes(
         struct ArtifactBytesRow {
             artifact_kind: String,
             content_type: String,
+            sha256: String,
             retention_state: String,
             data: Option<Vec<u8>>,
         }
 
         let artifact: Option<ArtifactBytesRow> = db::query!(
-            "SELECT artifact_kind, content_type, retention_state, data
+            "SELECT artifact_kind, content_type, sha256, retention_state, data
              FROM ingestion_artifacts
              WHERE workspace_id = {ws_id} AND id = {artifact_id}"
         )
@@ -534,6 +536,9 @@ pub async fn artifact_bytes(
     let Some(data) = artifact.data else {
         laravel::abort!(404, "Ingestion artifact bytes are unavailable");
     };
+    if hex::encode(Sha256::digest(&data)) != artifact.sha256 {
+        laravel::abort!(422, "Ingestion artifact bytes do not match their immutable hash");
+    }
 
     Ok(Response::new(data)
         .with_status(StatusCode::OK)

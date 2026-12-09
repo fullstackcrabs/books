@@ -4,6 +4,7 @@ import {
     bboxOverlayStyle,
     extractionLineFlags,
     hasFinalNormalizedPageContract,
+    hasRenderedPngPageContract,
     normalizedBBoxEvidence,
     numericConfidence,
 } from '@/components/review/extractionEvidence';
@@ -120,7 +121,12 @@ export function ExtractionProvenanceOverview({ provenance }: { provenance: Extra
             <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {provenanceFact('Extraction ID', provenance.extraction_id, true)}
                 {provenanceFact('Extraction row status', provenance.extraction_row?.status)}
+                {provenanceFact('Extraction source', provenance.extraction_row?.source)}
                 {provenanceFact('Evidence state', stateLabel(provenance.evidence_state))}
+                {provenanceFact(
+                    'Extraction created',
+                    provenance.extraction_row ? formatDateTime(provenance.extraction_row.created_at) : null,
+                )}
                 {provenanceFact('Semantic input mode', provenance.envelope.semantic_input_mode)}
                 {provenanceFact('Model', provenance.envelope.model_version ?? evidence?.model)}
                 {provenanceFact('Prompt version', provenance.envelope.prompt_version ?? evidence?.prompt_version)}
@@ -201,6 +207,8 @@ export function ExtractionEvidencePanel({
     const coordinateTruthful =
         hasFinalNormalizedPageContract(evidence?.evidence_normalization) &&
         provenance.envelope.semantic_input_mode === 'rendered_png';
+    const artifactContractTruthful = hasRenderedPngPageContract(selectedArtifact?.normalized_transform);
+    const overlayTruthful = coordinateTruthful && artifactContractTruthful;
 
     return (
         <section className="border-t border-slate-200 pt-4 dark:border-slate-800">
@@ -215,7 +223,12 @@ export function ExtractionEvidencePanel({
                 <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                     {provenanceFact('Extraction ID', provenance.extraction_id, true)}
                     {provenanceFact('Extraction row status', provenance.extraction_row?.status)}
+                    {provenanceFact('Extraction source', provenance.extraction_row?.source)}
                     {provenanceFact('Evidence state', stateLabel(provenance.evidence_state))}
+                    {provenanceFact(
+                        'Extraction created',
+                        provenance.extraction_row ? formatDateTime(provenance.extraction_row.created_at) : null,
+                    )}
                     {provenanceFact('Semantic input mode', provenance.envelope.semantic_input_mode)}
                     {provenanceFact('Model', provenance.envelope.model_version ?? evidence?.model)}
                     {provenanceFact('Prompt version', provenance.envelope.prompt_version ?? evidence?.prompt_version)}
@@ -337,7 +350,7 @@ export function ExtractionEvidencePanel({
                                     className="block h-auto w-full"
                                     onError={() => setImageFailed(true)}
                                 />
-                                {selectedIsItemPage && bboxEvidence.status === 'valid' && (
+                                {selectedIsItemPage && overlayTruthful && bboxEvidence.status === 'valid' && (
                                     <div className="pointer-events-none absolute inset-0" aria-hidden="true">
                                         <div
                                             className="absolute rounded-sm border-2 border-cyan-500 bg-cyan-400/15 shadow-[0_0_0_1px_rgba(8,145,178,0.45)]"
@@ -355,6 +368,12 @@ export function ExtractionEvidencePanel({
                                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
                                 This row’s bbox belongs to {artifactPageLabel(item.page)} (extraction index {item.page}
                                 ); no overlay is drawn on the selected page.
+                            </p>
+                        )}
+                        {selectedArtifact && !artifactContractTruthful && (
+                            <p className="text-rose-700 dark:text-rose-300">
+                                Invalid or incomplete rendered-page coordinate/input provenance; no overlay is drawn for
+                                this artifact.
                             </p>
                         )}
                         {bboxEvidence.status === 'missing' && (

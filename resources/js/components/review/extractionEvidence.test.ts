@@ -3,6 +3,7 @@ import {
     bboxOverlayStyle,
     extractionLineFlags,
     hasFinalNormalizedPageContract,
+    hasRenderedPngPageContract,
     normalizedBBoxEvidence,
 } from './extractionEvidence';
 
@@ -66,5 +67,30 @@ describe('hasFinalNormalizedPageContract', () => {
             }),
         ).toBe(false);
         expect(hasFinalNormalizedPageContract(null)).toBe(false);
+    });
+});
+
+describe('hasRenderedPngPageContract', () => {
+    it('requires rendered PNG input in addition to normalized coordinates', () => {
+        expect(
+            hasRenderedPngPageContract({
+                coordinate_space: 'final_normalized_page_1000',
+                normalization_version: 1,
+                semantic_input_mode: 'rendered_png',
+            }),
+        ).toBe(true);
+        expect(
+            hasRenderedPngPageContract({
+                coordinate_space: 'final_normalized_page_1000',
+                normalization_version: 1,
+                semantic_input_mode: 'source_pixels',
+            }),
+        ).toBe(false);
+        expect(
+            hasRenderedPngPageContract({
+                coordinate_space: 'final_normalized_page_1000',
+                normalization_version: 1,
+            }),
+        ).toBe(false);
     });
 });
