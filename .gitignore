@@ -20,3 +20,10 @@
 **/target/
 .agents/skills/impeccable-rust/bin/
 .agents/skills/impeccable-rust/.crates*
+
+# Local benchmark reports
+/benchmark/results/
+
+# Python cache
+__pycache__/
+*.py[cod]

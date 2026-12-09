@@ -25,6 +25,8 @@ pub struct ProviderTarget<'a> {
     pub api_key: &'a str,
     pub model_id: &'a str,
     pub supports_json_schema: bool,
+    /// Maximum HTTP attempts inside one logical provider call, including the first.
+    pub max_http_attempts: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +35,8 @@ pub struct ProviderReply {
     pub tokens_in: Option<i32>,
     pub tokens_out: Option<i32>,
     pub tool_calls: Vec<AiToolCall>,
+    /// Whether the provider reported that output stopped at the token limit.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,7 +123,7 @@ pub(crate) async fn send(
     };
     let response = request
         .timeout(timeout)
-        .retry(3, Backoff::exponential(250.milliseconds()))
+        .retry(target.max_http_attempts, Backoff::exponential(250.milliseconds()))
         .retry_when(|error, _attempt| match error {
             client::Error::Connection(_) => true,
             client::Error::Status(response) => {

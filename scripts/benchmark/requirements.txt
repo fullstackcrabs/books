@@ -1,0 +1,2 @@
+Pillow==13.0.0
+reportlab==5.1.3

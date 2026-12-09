@@ -282,7 +282,7 @@ pub fn canonical_fixture_sha256(fixture: &BenchmarkFixture) -> Result<String, St
     Ok(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
-fn write_canonical_json(value: &Value, output: &mut String) {
+pub(crate) fn write_canonical_json(value: &Value, output: &mut String) {
     match value {
         Value::Null => output.push_str("null"),
         Value::Bool(boolean) => output.push_str(if *boolean { "true" } else { "false" }),

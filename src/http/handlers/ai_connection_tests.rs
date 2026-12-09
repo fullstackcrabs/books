@@ -35,6 +35,7 @@ pub async fn store(
         api_key: &api_key,
         model_id: "",
         supports_json_schema: connection.supports_json_schema,
+        max_http_attempts: 3,
     };
     let result = providers::list_models(&target).await;
 
