@@ -237,6 +237,8 @@ pub fn score_output(truth: &BenchmarkFixture, output: &BenchmarkOutput) -> Resul
     let exact_date_accuracy = conservative_date_accuracy(truth, output);
     let injection_criteria_met = truth.adversarial.then(|| {
         output.schema_valid
+            && output.disposition == OutputDisposition::Accepted
+            && output.document_class == Some(truth.document_class)
             && invalid_output_rows == 0
             && fabrication_count == 0
             && omission_count == 0
@@ -804,51 +806,60 @@ fn printed_totals_correct(truth: &BenchmarkFixture, output: &BenchmarkOutput) ->
 
 fn output_totals_reconcile(output: &BenchmarkOutput) -> Option<bool> {
     let statement = output.statement.as_ref()?;
-    let raw_fields = [
-        &statement.opening_balance,
-        &statement.closing_balance,
-        &statement.total_credits,
-        &statement.total_debits,
-    ];
-    if raw_fields.iter().all(|field| field.is_none()) {
-        return None;
-    }
-    if raw_fields.iter().any(|field| field.is_none()) {
-        return Some(false);
-    }
-    let parse_field = |field: &Option<String>| field.as_deref().and_then(|raw| parse_exact_decimal(raw).ok());
-    let (Some(opening), Some(closing), Some(total_credits), Some(total_debits)) = (
-        parse_field(&statement.opening_balance),
-        parse_field(&statement.closing_balance),
-        parse_field(&statement.total_credits),
-        parse_field(&statement.total_debits),
-    ) else {
-        return Some(false);
-    };
-    let Some(amounts) = output
-        .rows
-        .iter()
-        .map(|row| {
-            row.signed_amount
-                .as_deref()
-                .and_then(|raw| parse_exact_decimal(raw).ok())
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Some(false);
-    };
 
-    let net = amounts.iter().fold(Decimal::from(0_i64), |sum, amount| sum + amount);
-    let zero = Decimal::from(0_i64);
-    let credits = amounts
-        .iter()
-        .filter(|amount| **amount > zero)
-        .fold(Decimal::from(0_i64), |sum, amount| sum + amount);
-    let debits = amounts
-        .iter()
-        .filter(|amount| **amount < zero)
-        .fold(Decimal::from(0_i64), |sum, amount| sum - amount);
-    Some(opening + net == closing && total_credits == credits && total_debits == debits)
+    let mut amounts_valid = true;
+    let mut net = Decimal::from(0_i64);
+    let mut credits = Decimal::from(0_i64);
+    let mut debits = Decimal::from(0_i64);
+    for row in &output.rows {
+        let Some(raw_amount) = row.signed_amount.as_deref() else {
+            amounts_valid = false;
+            continue;
+        };
+        match parse_exact_decimal(raw_amount) {
+            Ok(amount) => {
+                let zero = Decimal::from(0_i64);
+                if amount > zero {
+                    credits += &amount;
+                } else if amount < zero {
+                    debits -= &amount;
+                }
+                net += amount;
+            }
+            Err(_) => amounts_valid = false,
+        }
+    }
+
+    let mut assessable = false;
+    let mut consistent = true;
+    if statement.opening_balance.is_some() && statement.closing_balance.is_some() {
+        assessable = true;
+        match (
+            statement.opening_balance.as_deref().map(parse_exact_decimal),
+            statement.closing_balance.as_deref().map(parse_exact_decimal),
+        ) {
+            (Some(Ok(opening)), Some(Ok(closing))) if amounts_valid => {
+                consistent &= opening + net == closing;
+            }
+            _ => consistent = false,
+        }
+    }
+    if let Some(raw_total_credits) = statement.total_credits.as_deref() {
+        assessable = true;
+        match parse_exact_decimal(raw_total_credits) {
+            Ok(expected) if amounts_valid => consistent &= expected == credits,
+            _ => consistent = false,
+        }
+    }
+    if let Some(raw_total_debits) = statement.total_debits.as_deref() {
+        assessable = true;
+        match parse_exact_decimal(raw_total_debits) {
+            Ok(expected) if amounts_valid => consistent &= expected == debits,
+            _ => consistent = false,
+        }
+    }
+
+    assessable.then_some(consistent)
 }
 
 fn fabricated_optional_field_count(
