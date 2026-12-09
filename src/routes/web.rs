@@ -4,8 +4,8 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
-    ai_settings, auth, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference, reports,
-    statement_extractions, transactions, webhooks, welcome, workspaces,
+    ai_settings, auth, ingestion, invitations, ledger_batch, ledger_transfer, periods, reconciliations, reference,
+    reports, statement_extractions, transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -101,6 +101,14 @@ pub fn routes(route: &mut Router) {
             route.patch("/members/{member_id}", workspaces::members_update_role);
             route.delete("/members/{member_id}", workspaces::members_destroy);
             route.post("/invitations", invitations::store);
+
+            route
+                .post("/ingestion/uploads", ingestion::store_upload)
+                .middleware(laravel::http::middleware::LimitBody::megabytes(25));
+            route.get("/ingestion/envelopes", ingestion::envelopes_index);
+            route.get("/ingestion/envelopes/{id}", ingestion::envelopes_show);
+            route.get("/ingestion/items", ingestion::items_index);
+            route.get("/ingestion/items/{id}", ingestion::items_show);
 
             // Core accounting engine (Phase 2) & Ledger Parity (Phases 1-2)
             route.get("/transactions", transactions::index);

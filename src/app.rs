@@ -23,6 +23,14 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_middleware(|middleware, _| {
             middleware.trust_proxies(["127.0.0.1", "::1"]);
+            middleware.replace(laravel::http::middleware::TrimStrings::except([
+                "csv_content",
+                "csv_content_base64",
+            ]));
+            middleware.replace(laravel::http::middleware::ConvertEmptyStringsToNull::except([
+                "csv_content",
+                "csv_content_base64",
+            ]));
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);
