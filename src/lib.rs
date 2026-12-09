@@ -5,6 +5,7 @@ pub mod config;
 mod console;
 pub mod events;
 pub mod http;
+pub mod ingestion;
 pub mod jobs;
 pub mod listeners;
 pub mod mail;
