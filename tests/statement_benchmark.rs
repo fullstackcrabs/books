@@ -768,4 +768,13 @@ async fn committed_65_case_corpus_loads_and_verifies_artifact_hashes() {
     assert_eq!(corpus.manifest.fixtures.len(), 65);
     assert_eq!(corpus.artifacts.len(), 65);
     validate_manifest(&corpus.manifest).expect("committed benchmark manifest must validate");
+    assert!(
+        corpus
+            .manifest
+            .fixtures
+            .iter()
+            .flat_map(|fixture| fixture.rows.iter())
+            .all(|row| row.description.chars().count() <= 40),
+        "truth descriptions must fit the printable generator layout without truncation or column overlap"
+    );
 }

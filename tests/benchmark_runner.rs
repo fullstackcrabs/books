@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use app::models::AiProviderKind;
-use app::statement_reading::benchmark::fixture::BenchmarkFixture;
+use app::statement_reading::benchmark::fixture::{BenchmarkDocumentClass, BenchmarkFixture};
 use app::statement_reading::benchmark::runner::{
     BenchmarkInputMode, BenchmarkProvider, BenchmarkRunConfig, load_corpus, run_benchmark,
 };
@@ -147,6 +147,7 @@ async fn benchmark_runner_scores_a_direct_pdf_success_without_leaking_keys(app: 
     assert_eq!(record.attempt, 1);
     assert_eq!(record.tokens_in, Some(1200));
     assert_eq!(record.tokens_out, Some(300));
+    assert_eq!(record.input_pages, 1);
     assert_eq!(record.parsed_line_count, 20);
     assert!(record.output_sha256.as_deref().is_some_and(|hash| hash.len() == 64));
     let metrics = record.metrics.as_ref().expect("successful output is scored");
@@ -160,6 +161,10 @@ async fn benchmark_runner_scores_a_direct_pdf_success_without_leaking_keys(app: 
     assert!((record.estimated_cost_usd.unwrap() - expected_cost).abs() < 0.000000001);
     assert!(report.complete);
     assert!(!report.cost_cap_stopped);
+    assert!(!report.cost_unknown_stopped);
+    assert!(record.token_usage_complete);
+    assert!(record.cost_estimate_complete);
+    assert!(report.cost_accounting_complete);
     assert_eq!(report.providers.len(), 1);
     assert_eq!(report.providers[0].retry_limit, 0);
     assert_eq!(report.providers[0].cost_per_input_page_usd, 0.001);
@@ -464,5 +469,247 @@ async fn schema_range_invalid_output_is_repaired_rather_than_scored_valid(app: A
     assert_eq!(record.attempt, 2);
     assert_eq!(record.metrics.as_ref().unwrap().line_recall, Some(1.0));
     http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn rendered_multipage_conflicting_document_class_is_scored_incorrectly(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-003").await;
+    let page_one_output = page_provider_output(&truth, 1, true);
+    let mut page_two_output = page_provider_output(&truth, 2, false);
+    page_two_output["document_class"] = serde_json::to_value(BenchmarkDocumentClass::Invoice).unwrap();
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&page_one_output.to_string()))
+                .push(openai_reply(&page_two_output.to_string())),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config(
+        "PDF-BD-003",
+        provider(BenchmarkInputMode::RenderedPng),
+        1,
+        10.0,
+    ))
+    .await?;
+    let record = &report.telemetry[0];
+    assert_eq!(record.merge_conflict_count, 1);
+    let metrics = record.metrics.as_ref().expect("conflicted output is still scored");
+    assert!(!metrics.document_classification_correct);
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn rendered_multipage_wrong_row_page_is_not_treated_as_correct(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-003").await;
+    let mut page_one_output = page_provider_output(&truth, 1, true);
+    page_one_output["rows"][0]["page"] = json!(2);
+    let page_two_output = page_provider_output(&truth, 2, false);
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&page_one_output.to_string()))
+                .push(openai_reply(&page_two_output.to_string())),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config(
+        "PDF-BD-003",
+        provider(BenchmarkInputMode::RenderedPng),
+        1,
+        10.0,
+    ))
+    .await?;
+    let record = &report.telemetry[0];
+    let metrics = record.metrics.as_ref().expect("wrong row pages remain scored evidence");
+    assert_eq!(metrics.line_recall, Some(1.0));
+    assert!(metrics.bbox_page_accuracy.is_some_and(|accuracy| accuracy < 1.0));
+    assert_eq!(record.merge_conflict_count, 0);
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn rendered_multipage_contradictory_totals_are_conflicts_not_first_wins(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-003").await;
+    let page_one_output = page_provider_output(&truth, 1, true);
+    let mut page_two_output = page_provider_output(&truth, 2, true);
+    page_two_output["statement"]["closing_balance"] = json!("-999999.99");
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&page_one_output.to_string()))
+                .push(openai_reply(&page_two_output.to_string())),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config(
+        "PDF-BD-003",
+        provider(BenchmarkInputMode::RenderedPng),
+        1,
+        10.0,
+    ))
+    .await?;
+    let record = &report.telemetry[0];
+    assert_eq!(record.merge_conflict_count, 1);
+    let metrics = record.metrics.as_ref().expect("conflicted output is still scored");
+    assert_eq!(metrics.printed_totals_correct, Some(false));
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn rendered_multipage_mixed_dispositions_are_conflict_telemetry(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-003").await;
+    let page_one_output = page_provider_output(&truth, 1, true);
+    let mut page_two_output = page_provider_output(&truth, 2, false);
+    page_two_output["disposition"] = serde_json::to_value(OutputDisposition::Rejected).unwrap();
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&page_one_output.to_string()))
+                .push(openai_reply(&page_two_output.to_string())),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config(
+        "PDF-BD-003",
+        provider(BenchmarkInputMode::RenderedPng),
+        1,
+        10.0,
+    ))
+    .await?;
+    let record = &report.telemetry[0];
+    assert_eq!(record.merge_conflict_count, 1);
+    assert_eq!(
+        record.status,
+        app::statement_reading::benchmark::runner::BenchmarkAttemptStatus::Success
+    );
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn repair_failure_preserves_first_response_usage_and_stops_cost_unknown_run(
+    app: Application,
+) -> laravel::Result<()> {
+    let _app = app;
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply("not valid benchmark json"))
+                .push(500),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config("PDF-BD-001", provider(BenchmarkInputMode::DirectPdf), 2, 10.0)).await?;
+    assert_eq!(report.telemetry.len(), 1, "unknown-cost attempts must stop repetitions");
+    let record = &report.telemetry[0];
+    assert_eq!(
+        record.status,
+        app::statement_reading::benchmark::runner::BenchmarkAttemptStatus::Failed
+    );
+    assert_eq!(record.attempt, 2);
+    assert_eq!(record.tokens_in, Some(1200));
+    assert_eq!(record.tokens_out, Some(300));
+    assert_eq!(record.input_pages, 2);
+    assert!(!record.token_usage_complete);
+    assert!(!record.cost_estimate_complete);
+    assert!(
+        record.estimated_cost_usd.is_some(),
+        "known first-response billable usage is retained"
+    );
+    assert!(report.cost_unknown_stopped);
+    assert!(!report.cost_accounting_complete);
+    assert!(!report.complete);
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn later_rendered_page_failure_preserves_prior_page_usage(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-003").await;
+    let page_one_output = page_provider_output(&truth, 1, true);
+    let http = client::fake()
+        .with(
+            "api.openai.com/v1/chat/completions",
+            client::sequence()
+                .push(openai_reply(&page_one_output.to_string()))
+                .push(500),
+        )
+        .prevent_stray_requests();
+
+    let report = run_benchmark(&config(
+        "PDF-BD-003",
+        provider(BenchmarkInputMode::RenderedPng),
+        2,
+        10.0,
+    ))
+    .await?;
+    assert_eq!(report.telemetry.len(), 1, "unknown-cost attempts must stop repetitions");
+    let record = &report.telemetry[0];
+    assert_eq!(
+        record.status,
+        app::statement_reading::benchmark::runner::BenchmarkAttemptStatus::Failed
+    );
+    assert_eq!(record.attempt, 2);
+    assert_eq!(record.tokens_in, Some(1200));
+    assert_eq!(record.tokens_out, Some(300));
+    assert_eq!(record.input_pages, 2);
+    assert!(!record.token_usage_complete);
+    assert!(!record.cost_estimate_complete);
+    assert!(
+        record.estimated_cost_usd.is_some(),
+        "known first-page billable usage is retained"
+    );
+    assert!(report.cost_unknown_stopped);
+    assert!(!report.cost_accounting_complete);
+    assert!(!report.complete);
+    http.assert_sent_count(2);
+    Ok(())
+}
+
+#[laravel::test]
+async fn successful_output_with_missing_usage_stops_cost_unknown_run(app: Application) -> laravel::Result<()> {
+    let _app = app;
+    let truth = fixture("PDF-BD-001").await;
+    let mut reply = openai_reply(&provider_output(&truth).to_string());
+    reply.as_object_mut().unwrap().remove("usage");
+    let http = client::fake()
+        .with("api.openai.com/v1/chat/completions", reply)
+        .prevent_stray_requests();
+    let mut provider = provider(BenchmarkInputMode::DirectPdf);
+    provider.cost_per_input_page_usd = 0.0;
+
+    let report = run_benchmark(&config("PDF-BD-001", provider, 2, 10.0)).await?;
+    assert_eq!(
+        report.telemetry.len(),
+        1,
+        "successful but uncosted output must stop repetitions"
+    );
+    let record = &report.telemetry[0];
+    assert_eq!(
+        record.status,
+        app::statement_reading::benchmark::runner::BenchmarkAttemptStatus::Success
+    );
+    assert!(record.output_sha256.is_some());
+    assert!(!record.token_usage_complete);
+    assert!(!record.cost_estimate_complete);
+    assert!(report.cost_unknown_stopped);
+    assert!(!report.cost_accounting_complete);
+    assert!(!report.complete);
+    http.assert_sent_count(1);
     Ok(())
 }

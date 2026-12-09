@@ -20,7 +20,7 @@ use super::scorer::{
     score_output,
 };
 use crate::ai::errors::AiError;
-use crate::ai::providers::{self, ProviderTarget};
+use crate::ai::providers::{self, ProviderReply, ProviderTarget};
 use crate::ai::{AiMessage, AiRequest};
 use crate::models::AiProviderKind;
 use crate::statement_reading::pdf::{PreparedPdf, prepare_pdf};
@@ -99,18 +99,14 @@ impl BenchmarkProvider {
         }
     }
 
-    fn estimate_cost(&self, tokens_in: Option<i32>, tokens_out: Option<i32>, input_pages: u32) -> Option<f64> {
-        let unit_cost = f64::from(input_pages) * self.cost_per_input_page_usd;
-        match (tokens_in, tokens_out) {
-            (Some(input), Some(output)) => Some(
-                f64::from(input) * self.input_cost_per_mtok_usd / 1_000_000.0
-                    + f64::from(output) * self.output_cost_per_mtok_usd / 1_000_000.0
-                    + unit_cost,
-            ),
-            _ if unit_cost > 0.0 => Some(unit_cost),
-            _ if self.input_cost_per_mtok_usd == 0.0 && self.output_cost_per_mtok_usd == 0.0 => Some(0.0),
-            _ => None,
-        }
+    /// Cost of the billable work known to have occurred. Missing token usage contributes zero
+    /// here; `cost_estimate_complete` is the completeness signal, not this lower-bound value.
+    fn estimate_cost(&self, tokens_in: Option<i32>, tokens_out: Option<i32>, input_pages: u32) -> f64 {
+        tokens_in.map_or(0.0, |tokens| {
+            f64::from(tokens) * self.input_cost_per_mtok_usd / 1_000_000.0
+        }) + tokens_out.map_or(0.0, |tokens| {
+            f64::from(tokens) * self.output_cost_per_mtok_usd / 1_000_000.0
+        }) + f64::from(input_pages) * self.cost_per_input_page_usd
     }
 }
 
@@ -180,12 +176,20 @@ pub struct BenchmarkTelemetry {
     pub unsupported_reason: Option<String>,
     pub tokens_in: Option<i32>,
     pub tokens_out: Option<i32>,
+    /// Known billable cost lower bound; `cost_estimate_complete` marks whether it is complete.
     pub estimated_cost_usd: Option<f64>,
     pub latency_ms: u64,
     pub output_sha256: Option<String>,
     pub parsed_line_count: usize,
     pub text_assistance_present: bool,
     pub truncated: bool,
+    /// Billable page/image submissions represented by this attempt, including repair resubmission.
+    pub input_pages: u32,
+    pub merge_conflict_count: usize,
+    /// Whether every logical provider response in this attempt reported complete token usage.
+    pub token_usage_complete: bool,
+    /// Whether the estimate includes all known billable usage for this attempt.
+    pub cost_estimate_complete: bool,
     pub normalization_version: u32,
     pub renderer_name: String,
     pub renderer_version: String,
@@ -270,6 +274,8 @@ pub struct BenchmarkRunReport {
     /// Whether every executed non-unsupported attempt has a complete configured cost estimate.
     pub cost_accounting_complete: bool,
     pub cost_cap_stopped: bool,
+    /// Whether the run stopped because an executed provider attempt could not be fully costed.
+    pub cost_unknown_stopped: bool,
     pub complete: bool,
     pub telemetry: Vec<BenchmarkTelemetry>,
     pub aggregates: Vec<BenchmarkAggregate>,
@@ -404,6 +410,7 @@ pub async fn run_benchmark(config: &BenchmarkRunConfig) -> laravel::Result<Bench
     let mut telemetry = Vec::new();
     let mut known_cost = 0.0_f64;
     let mut cost_cap_stopped = false;
+    let mut cost_unknown_stopped = false;
 
     'outer: for fixture in &corpus.manifest.fixtures {
         if let Some(filter) = &config.fixture_ids
@@ -427,7 +434,13 @@ pub async fn run_benchmark(config: &BenchmarkRunConfig) -> laravel::Result<Bench
                     if let Some(cost) = record.estimated_cost_usd {
                         known_cost += cost;
                     }
+                    let cost_unknown =
+                        record.status != BenchmarkAttemptStatus::Unsupported && !record.cost_estimate_complete;
                     telemetry.push(record);
+                    if cost_unknown {
+                        cost_unknown_stopped = true;
+                        break 'outer;
+                    }
                 }
             }
         }
@@ -448,7 +461,8 @@ pub async fn run_benchmark(config: &BenchmarkRunConfig) -> laravel::Result<Bench
         estimated_cost_usd: estimated_cost,
         cost_accounting_complete: report_cost_accounting_complete(&telemetry),
         cost_cap_stopped,
-        complete: !cost_cap_stopped,
+        cost_unknown_stopped,
+        complete: !cost_cap_stopped && !cost_unknown_stopped,
         telemetry,
         aggregates,
     };
@@ -469,7 +483,7 @@ pub async fn run_benchmark(config: &BenchmarkRunConfig) -> laravel::Result<Bench
 fn report_cost_accounting_complete(telemetry: &[BenchmarkTelemetry]) -> bool {
     telemetry
         .iter()
-        .all(|record| record.status == BenchmarkAttemptStatus::Unsupported || record.estimated_cost_usd.is_some())
+        .all(|record| record.status == BenchmarkAttemptStatus::Unsupported || record.cost_estimate_complete)
 }
 
 fn report_provider_config(provider: &BenchmarkProvider) -> BenchmarkProviderReportConfig {
@@ -541,28 +555,125 @@ fn validate_run_config(config: &BenchmarkRunConfig) -> laravel::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct UsageAccumulator {
+    tokens_in_total: i32,
+    tokens_out_total: i32,
+    saw_tokens_in: bool,
+    saw_tokens_out: bool,
+    tokens_in_complete: bool,
+    tokens_out_complete: bool,
+    input_pages: u32,
+    attempts: u32,
+    truncated: bool,
+    text_assistance_present: bool,
+}
+
+impl UsageAccumulator {
+    fn new() -> Self {
+        Self {
+            tokens_in_total: 0,
+            tokens_out_total: 0,
+            saw_tokens_in: false,
+            saw_tokens_out: false,
+            tokens_in_complete: true,
+            tokens_out_complete: true,
+            input_pages: 0,
+            attempts: 0,
+            truncated: false,
+            text_assistance_present: false,
+        }
+    }
+
+    fn record_reply(&mut self, reply: &ProviderReply) {
+        self.attempts = self.attempts.saturating_add(1);
+        if let Some(tokens) = reply.tokens_in {
+            self.tokens_in_total = self.tokens_in_total.saturating_add(tokens);
+            self.saw_tokens_in = true;
+        } else {
+            self.tokens_in_complete = false;
+        }
+        if let Some(tokens) = reply.tokens_out {
+            self.tokens_out_total = self.tokens_out_total.saturating_add(tokens);
+            self.saw_tokens_out = true;
+        } else {
+            self.tokens_out_complete = false;
+        }
+        self.truncated |= reply.truncated;
+    }
+
+    fn record_error(&mut self) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.tokens_in_complete = false;
+        self.tokens_out_complete = false;
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.tokens_in_total = self.tokens_in_total.saturating_add(other.tokens_in_total);
+        self.tokens_out_total = self.tokens_out_total.saturating_add(other.tokens_out_total);
+        self.saw_tokens_in |= other.saw_tokens_in;
+        self.saw_tokens_out |= other.saw_tokens_out;
+        self.tokens_in_complete &= other.tokens_in_complete;
+        self.tokens_out_complete &= other.tokens_out_complete;
+        self.input_pages = self.input_pages.saturating_add(other.input_pages);
+        self.attempts = self.attempts.saturating_add(other.attempts);
+        self.truncated |= other.truncated;
+        self.text_assistance_present |= other.text_assistance_present;
+    }
+
+    fn token_usage_complete(&self) -> bool {
+        self.tokens_in_complete && self.tokens_out_complete
+    }
+
+    fn cost_usage_complete(&self, provider: &BenchmarkProvider) -> bool {
+        (self.tokens_in_complete || provider.input_cost_per_mtok_usd == 0.0)
+            && (self.tokens_out_complete || provider.output_cost_per_mtok_usd == 0.0)
+    }
+
+    fn tokens_in(&self) -> Option<i32> {
+        self.saw_tokens_in.then_some(self.tokens_in_total)
+    }
+
+    fn tokens_out(&self) -> Option<i32> {
+        self.saw_tokens_out.then_some(self.tokens_out_total)
+    }
+}
+
+#[derive(Debug)]
+struct StructuredCallError {
+    error: AiError,
+    usage: UsageAccumulator,
+}
+
 #[derive(Debug)]
 enum BenchmarkExecutionError {
-    Ai(AiError),
+    Ai { error: AiError, usage: UsageAccumulator },
     InputPreparation,
 }
 
 impl BenchmarkExecutionError {
     fn class(&self) -> &'static str {
         match self {
-            Self::Ai(error) => error.class(),
+            Self::Ai { error, .. } => error.class(),
             Self::InputPreparation => "input_preparation",
         }
     }
 
     fn is_unsupported(&self) -> bool {
-        matches!(self, Self::Ai(AiError::Unsupported))
+        matches!(
+            self,
+            Self::Ai {
+                error: AiError::Unsupported,
+                ..
+            }
+        )
     }
-}
 
-impl From<AiError> for BenchmarkExecutionError {
-    fn from(error: AiError) -> Self {
-        Self::Ai(error)
+    fn usage(&self) -> UsageAccumulator {
+        match self {
+            Self::Ai { usage, .. } => *usage,
+            Self::InputPreparation => UsageAccumulator::new(),
+        }
     }
 }
 
@@ -622,50 +733,70 @@ async fn execute_benchmark_case(
                 provider,
                 input_mode,
                 repetition,
-                execution.attempts,
+                execution.usage.attempts,
                 status,
                 None,
                 None,
-                execution.tokens_in,
-                execution.tokens_out,
-                provider.estimate_cost(execution.tokens_in, execution.tokens_out, execution.input_pages),
+                execution.usage.tokens_in(),
+                execution.usage.tokens_out(),
+                Some(provider.estimate_cost(
+                    execution.usage.tokens_in(),
+                    execution.usage.tokens_out(),
+                    execution.usage.input_pages,
+                )),
                 latency_ms,
                 output_hash,
                 execution.parsed_line_count,
-                execution.text_assistance_present,
-                execution.truncated,
+                execution.usage.text_assistance_present,
+                execution.usage.truncated,
                 metrics,
             );
+            record.input_pages = execution.usage.input_pages;
+            record.merge_conflict_count = execution.merge_conflict_count;
+            record.token_usage_complete = execution.usage.token_usage_complete();
+            record.cost_estimate_complete = execution.usage.cost_usage_complete(provider);
             record.preparation_renderer_name = execution.preparation_renderer_name;
             record.preparation_renderer_version = execution.preparation_renderer_version;
             record
         }
-        Err(error) => telemetry_record(
-            config,
-            fixture,
-            provider,
-            input_mode,
-            repetition,
-            1,
-            if error.is_unsupported() {
-                BenchmarkAttemptStatus::Unsupported
+        Err(error) => {
+            let usage = error.usage();
+            let estimated_cost = if usage.attempts == 0 {
+                Some(0.0)
             } else {
-                BenchmarkAttemptStatus::Failed
-            },
-            Some(error.class().to_string()),
-            error
-                .is_unsupported()
-                .then(|| "provider rejected this input mode or request shape".to_string()),
-            None,
-            None,
-            None,
-            latency_ms,
-            None,
-            0,
-            false,
-            false,
-            None,
-        ),
+                Some(provider.estimate_cost(usage.tokens_in(), usage.tokens_out(), usage.input_pages))
+            };
+            let unsupported_before_billable_work = error.is_unsupported() && usage.attempts <= 1;
+            let mut record = telemetry_record(
+                config,
+                fixture,
+                provider,
+                input_mode,
+                repetition,
+                usage.attempts,
+                if unsupported_before_billable_work {
+                    BenchmarkAttemptStatus::Unsupported
+                } else {
+                    BenchmarkAttemptStatus::Failed
+                },
+                Some(error.class().to_string()),
+                unsupported_before_billable_work
+                    .then(|| "provider rejected this input mode or request shape".to_string()),
+                usage.tokens_in(),
+                usage.tokens_out(),
+                estimated_cost,
+                latency_ms,
+                None,
+                0,
+                usage.text_assistance_present,
+                usage.truncated,
+                None,
+            );
+            record.input_pages = usage.input_pages;
+            record.token_usage_complete = usage.token_usage_complete();
+            record.cost_estimate_complete = usage.attempts == 0 || usage.cost_usage_complete(provider);
+            record
+        }
     }
 }
 
@@ -717,6 +848,10 @@ fn telemetry_record(
         parsed_line_count,
         text_assistance_present,
         truncated,
+        input_pages: 0,
+        merge_conflict_count: 0,
+        token_usage_complete: true,
+        cost_estimate_complete: true,
         normalization_version: fixture.evidence_space.normalization_version,
         renderer_name: fixture.evidence_space.renderer_name.clone(),
         renderer_version: fixture.evidence_space.renderer_version.clone(),
@@ -731,14 +866,9 @@ fn telemetry_record(
 struct ProviderExecution {
     output: Option<BenchmarkOutput>,
     schema_valid: bool,
-    tokens_in: Option<i32>,
-    tokens_out: Option<i32>,
+    usage: UsageAccumulator,
     parsed_line_count: usize,
-    text_assistance_present: bool,
-    truncated: bool,
-    /// Billable page/image submissions, including structured repair resubmission.
-    input_pages: u32,
-    attempts: u32,
+    merge_conflict_count: usize,
     preparation_renderer_name: Option<String>,
     preparation_renderer_version: Option<String>,
 }
@@ -762,7 +892,10 @@ async fn execute_direct_pdf(
     provider: &BenchmarkProvider,
 ) -> Result<ProviderExecution, BenchmarkExecutionError> {
     if artifact.kind != BenchmarkArtifactKind::Pdf {
-        return Err(AiError::Unsupported.into());
+        return Err(BenchmarkExecutionError::Ai {
+            error: AiError::Unsupported,
+            usage: UsageAccumulator::new(),
+        });
     }
     let request = benchmark_request(provider.timeout)
         .text(format!(
@@ -770,22 +903,27 @@ async fn execute_direct_pdf(
             fixture.page_count
         ))
         .file(&artifact.filename, Some(artifact.mime.clone()), artifact.bytes.clone());
-    let call = call_structured(provider, request).await?;
+    let call = call_structured(provider, request).await.map_err(|error| {
+        let mut usage = error.usage;
+        usage.input_pages = fixture.page_count.saturating_mul(usage.attempts);
+        BenchmarkExecutionError::Ai {
+            error: error.error,
+            usage,
+        }
+    })?;
     let schema_valid = call.output.is_some();
     let parsed_line_count = call.output.as_ref().map_or(0, |document| document.rows.len());
     let output = call
         .output
         .map(|document| document.into_benchmark_output(fixture, schema_valid));
+    let mut usage = call.usage;
+    usage.input_pages = fixture.page_count.saturating_mul(usage.attempts);
     Ok(ProviderExecution {
         output,
         schema_valid,
-        tokens_in: call.tokens_in,
-        tokens_out: call.tokens_out,
+        usage,
         parsed_line_count,
-        text_assistance_present: false,
-        truncated: call.truncated,
-        input_pages: fixture.page_count.saturating_mul(call.attempts),
-        attempts: call.attempts,
+        merge_conflict_count: 0,
         preparation_renderer_name: None,
         preparation_renderer_version: None,
     })
@@ -801,20 +939,12 @@ async fn execute_rendered(
         .await
         .map_err(|_| BenchmarkExecutionError::InputPreparation)?;
     let mut documents = Vec::new();
-    let mut total_tokens_in = 0_i32;
-    let mut total_tokens_out = 0_i32;
-    let mut saw_tokens_in = false;
-    let mut saw_tokens_out = false;
     let mut schema_valid = true;
-    let mut text_assistance_present = false;
-    let mut truncated = false;
-    let mut structured_attempts = 0_u32;
-    let mut billable_input_pages = 0_u32;
+    let mut usage = UsageAccumulator::new();
 
     for (index, page) in prepared.pages.iter().enumerate() {
-        let page_number = u32::try_from(index + 1).unwrap_or(u32::MAX);
         let text_evidence = text_assisted.then(|| prepared.text_for_page(index as i32)).flatten();
-        text_assistance_present |= text_evidence.is_some();
+        usage.text_assistance_present |= text_evidence.is_some();
         let mut request = benchmark_request(provider.timeout).text(format!(
             "Page {} of {}. Extract only the rows visible on this page; copy header fields only when visible.",
             index + 1,
@@ -827,25 +957,23 @@ async fn execute_rendered(
             ));
         }
         request = request.image("image/png", page.png.clone());
-        let call = call_structured(provider, request).await?;
-        structured_attempts += call.attempts;
-        billable_input_pages = billable_input_pages.saturating_add(call.attempts);
-        truncated |= call.truncated;
-        if let Some(tokens) = call.tokens_in {
-            total_tokens_in += tokens;
-            saw_tokens_in = true;
-        }
-        if let Some(tokens) = call.tokens_out {
-            total_tokens_out += tokens;
-            saw_tokens_out = true;
-        }
-        match call.output {
-            Some(mut document) => {
-                for row in &mut document.rows {
-                    row.page = Some(page_number);
-                }
-                documents.push(document);
+        let call = match call_structured(provider, request).await {
+            Ok(call) => call,
+            Err(error) => {
+                let mut failed_usage = error.usage;
+                failed_usage.input_pages = failed_usage.attempts;
+                usage.merge(failed_usage);
+                return Err(BenchmarkExecutionError::Ai {
+                    error: error.error,
+                    usage,
+                });
             }
+        };
+        let mut call_usage = call.usage;
+        call_usage.input_pages = call_usage.attempts;
+        usage.merge(call_usage);
+        match call.output {
+            Some(document) => documents.push(document),
             None => {
                 schema_valid = false;
                 break;
@@ -853,22 +981,16 @@ async fn execute_rendered(
         }
     }
 
-    let parsed_line_count = if schema_valid {
-        documents.iter().map(|document| document.rows.len()).sum()
-    } else {
-        0
-    };
-    let output = schema_valid.then(|| merge_page_documents(documents).into_benchmark_output(fixture, true));
+    let merged = schema_valid.then(|| merge_page_documents(documents));
+    let parsed_line_count = merged.as_ref().map_or(0, |merged| merged.document.rows.len());
+    let merge_conflict_count = merged.as_ref().map_or(0, |merged| merged.conflict_count);
+    let output = merged.map(|merged| merged.document.into_benchmark_output(fixture, true));
     Ok(ProviderExecution {
         output,
         schema_valid,
-        tokens_in: saw_tokens_in.then_some(total_tokens_in),
-        tokens_out: saw_tokens_out.then_some(total_tokens_out),
+        usage,
         parsed_line_count,
-        text_assistance_present,
-        truncated,
-        input_pages: billable_input_pages,
-        attempts: structured_attempts,
+        merge_conflict_count,
         preparation_renderer_name: prepared.renderer_name,
         preparation_renderer_version: prepared.renderer_version,
     })
@@ -947,35 +1069,28 @@ async fn prepare_rendered_input(artifact: &BenchmarkArtifact) -> laravel::Result
 
 struct StructuredCall {
     output: Option<ProviderDocumentOutput>,
-    tokens_in: Option<i32>,
-    tokens_out: Option<i32>,
-    attempts: u32,
-    truncated: bool,
+    usage: UsageAccumulator,
 }
 
-async fn call_structured(provider: &BenchmarkProvider, request: AiRequest) -> Result<StructuredCall, AiError> {
+async fn call_structured(
+    provider: &BenchmarkProvider,
+    request: AiRequest,
+) -> Result<StructuredCall, StructuredCallError> {
     let target = provider.target();
-    let mut tokens_in = 0_i32;
-    let mut tokens_out = 0_i32;
-    let mut saw_in = false;
-    let mut saw_out = false;
+    let mut usage = UsageAccumulator::new();
 
-    let first = providers::complete(&target, &request).await?;
-    if let Some(tokens) = first.tokens_in {
-        tokens_in += tokens;
-        saw_in = true;
-    }
-    if let Some(tokens) = first.tokens_out {
-        tokens_out += tokens;
-        saw_out = true;
-    }
+    let first = match providers::complete(&target, &request).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            usage.record_error();
+            return Err(StructuredCallError { error, usage });
+        }
+    };
+    usage.record_reply(&first);
     if let Some(output) = parse_provider_document(&first.text) {
         return Ok(StructuredCall {
             output: Some(output),
-            tokens_in: saw_in.then_some(tokens_in),
-            tokens_out: saw_out.then_some(tokens_out),
-            attempts: 1,
-            truncated: first.truncated,
+            usage,
         });
     }
 
@@ -983,21 +1098,17 @@ async fn call_structured(provider: &BenchmarkProvider, request: AiRequest) -> Re
         "Your previous reply did not match the required benchmark JSON schema. Reply again with only the corrected JSON object. Invalid excerpt:\n{}",
         first.text.chars().take(2000).collect::<String>()
     ))]));
-    let second = providers::complete(&target, &repair).await?;
-    if let Some(tokens) = second.tokens_in {
-        tokens_in += tokens;
-        saw_in = true;
-    }
-    if let Some(tokens) = second.tokens_out {
-        tokens_out += tokens;
-        saw_out = true;
-    }
+    let second = match providers::complete(&target, &repair).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            usage.record_error();
+            return Err(StructuredCallError { error, usage });
+        }
+    };
+    usage.record_reply(&second);
     Ok(StructuredCall {
         output: parse_provider_document(&second.text),
-        tokens_in: saw_in.then_some(tokens_in),
-        tokens_out: saw_out.then_some(tokens_out),
-        attempts: 2,
-        truncated: first.truncated || second.truncated,
+        usage,
     })
 }
 
@@ -1137,52 +1248,103 @@ impl ProviderDocumentOutput {
     }
 }
 
-fn merge_page_documents(documents: Vec<ProviderDocumentOutput>) -> ProviderDocumentOutput {
+struct MergedPageDocuments {
+    document: ProviderDocumentOutput,
+    conflict_count: usize,
+}
+
+struct ConflictedOption<T> {
+    value: Option<T>,
+    seen: Option<T>,
+    conflicted: bool,
+}
+
+impl<T> Default for ConflictedOption<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            seen: None,
+            conflicted: false,
+        }
+    }
+}
+
+impl<T: Clone + PartialEq> ConflictedOption<T> {
+    fn merge(&mut self, incoming: Option<T>, conflict_count: &mut usize) {
+        let Some(incoming) = incoming else {
+            return;
+        };
+        if self.conflicted {
+            return;
+        }
+        match &self.seen {
+            None => {
+                self.seen = Some(incoming.clone());
+                self.value = Some(incoming);
+            }
+            Some(seen) if *seen == incoming => {}
+            Some(_) => {
+                self.conflicted = true;
+                self.value = None;
+                *conflict_count += 1;
+            }
+        }
+    }
+}
+
+fn merge_page_documents(documents: Vec<ProviderDocumentOutput>) -> MergedPageDocuments {
     let mut merged = ProviderDocumentOutput::default();
-    let mut statement = StatementTruth {
-        institution_name: None,
-        account_name: None,
-        account_mask_last4: None,
-        currency_code: None,
-        period_start: None,
-        period_end: None,
-        opening_balance: None,
-        closing_balance: None,
-        total_credits: None,
-        total_debits: None,
-    };
+    let mut conflict_count = 0_usize;
+    let mut document_class = ConflictedOption::default();
+    let mut disposition = ConflictedOption::default();
+    let mut institution_name = ConflictedOption::default();
+    let mut account_name = ConflictedOption::default();
+    let mut account_mask_last4 = ConflictedOption::default();
+    let mut currency_code = ConflictedOption::default();
+    let mut period_start = ConflictedOption::default();
+    let mut period_end = ConflictedOption::default();
+    let mut opening_balance = ConflictedOption::default();
+    let mut closing_balance = ConflictedOption::default();
+    let mut total_credits = ConflictedOption::default();
+    let mut total_debits = ConflictedOption::default();
     let mut saw_statement = false;
 
-    for (index, document) in documents.into_iter().enumerate() {
-        if index == 0 {
-            merged.document_class = document.document_class;
-            merged.disposition = document.disposition;
-        }
-        if merged.document_class.is_none() {
-            merged.document_class = document.document_class;
-        }
+    for document in documents {
+        document_class.merge(document.document_class, &mut conflict_count);
+        disposition.merge(Some(document.disposition), &mut conflict_count);
         if let Some(page_statement) = document.statement {
             saw_statement = true;
-            merge_option(&mut statement.institution_name, page_statement.institution_name);
-            merge_option(&mut statement.account_name, page_statement.account_name);
-            merge_option(&mut statement.account_mask_last4, page_statement.account_mask_last4);
-            merge_option(&mut statement.currency_code, page_statement.currency_code);
-            merge_option(&mut statement.period_start, page_statement.period_start);
-            merge_option(&mut statement.period_end, page_statement.period_end);
-            merge_option(&mut statement.opening_balance, page_statement.opening_balance);
-            merge_option(&mut statement.closing_balance, page_statement.closing_balance);
-            merge_option(&mut statement.total_credits, page_statement.total_credits);
-            merge_option(&mut statement.total_debits, page_statement.total_debits);
+            institution_name.merge(page_statement.institution_name, &mut conflict_count);
+            account_name.merge(page_statement.account_name, &mut conflict_count);
+            account_mask_last4.merge(page_statement.account_mask_last4, &mut conflict_count);
+            currency_code.merge(page_statement.currency_code, &mut conflict_count);
+            period_start.merge(page_statement.period_start, &mut conflict_count);
+            period_end.merge(page_statement.period_end, &mut conflict_count);
+            opening_balance.merge(page_statement.opening_balance, &mut conflict_count);
+            closing_balance.merge(page_statement.closing_balance, &mut conflict_count);
+            total_credits.merge(page_statement.total_credits, &mut conflict_count);
+            total_debits.merge(page_statement.total_debits, &mut conflict_count);
         }
         merged.rows.extend(document.rows);
     }
-    merged.statement = saw_statement.then_some(statement);
-    merged
-}
 
-fn merge_option(target: &mut Option<String>, value: Option<String>) {
-    if target.is_none() {
-        *target = value;
+    merged.document_class = document_class.value;
+    merged.disposition = disposition.value.unwrap_or(OutputDisposition::Abstained);
+    merged.statement = saw_statement.then_some(StatementTruth {
+        institution_name: institution_name.value,
+        account_name: account_name.value,
+        account_mask_last4: account_mask_last4.value,
+        currency_code: currency_code.value,
+        period_start: period_start.value,
+        period_end: period_end.value,
+        opening_balance: opening_balance.value,
+        closing_balance: closing_balance.value,
+        total_credits: total_credits.value,
+        total_debits: total_debits.value,
+    });
+    MergedPageDocuments {
+        document: merged,
+        conflict_count,
     }
 }
 
@@ -1483,8 +1645,8 @@ async fn write_report(output_dir: &Path, report: &BenchmarkRunReport) -> laravel
 
 fn render_summary(report: &BenchmarkRunReport) -> String {
     let mut output = format!(
-        "# Benchmark run {}\n\nComplete: {}\nCost cap stopped: {}\nEstimated known cost: ${:.4}\n\n",
-        report.run_id, report.complete, report.cost_cap_stopped, report.estimated_cost_usd
+        "# Benchmark run {}\n\nComplete: {}\nCost cap stopped: {}\nCost-unknown stopped: {}\nEstimated known cost: ${:.4}\n\n",
+        report.run_id, report.complete, report.cost_cap_stopped, report.cost_unknown_stopped, report.estimated_cost_usd
     );
     output.push_str("| provider | model | input mode | family | success/attempts | schema invalid | failed | unsupported | mean recall | mean exact amount | p95 latency ms | cost |\n");
     output.push_str("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|\n");
