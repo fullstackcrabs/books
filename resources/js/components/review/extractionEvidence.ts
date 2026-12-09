@@ -76,3 +76,15 @@ export function extractionProvenancePanelState(
     if (!hasProvenance) return 'unavailable';
     return 'present';
 }
+
+export function extractionPageModelClaims(
+    pages: Array<{ page_index?: number; model?: string | null }> | null | undefined,
+): string | null {
+    if (!pages || pages.length === 0) return null;
+    return pages
+        .map((page, index) => {
+            const label = page.page_index === undefined ? `Page evidence ${index + 1}` : `Page ${page.page_index + 1}`;
+            return `${label}: ${page.model?.trim() || 'unavailable'}`;
+        })
+        .join('; ');
+}

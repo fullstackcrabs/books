@@ -4,6 +4,7 @@ import {
     extractionLineFlags,
     hasFinalNormalizedPageContract,
     hasRenderedPngPageContract,
+    extractionPageModelClaims,
     extractionProvenancePanelState,
     normalizedBBoxEvidence,
 } from './extractionEvidence';
@@ -103,5 +104,17 @@ describe('extractionProvenancePanelState', () => {
         expect(extractionProvenancePanelState(true, false, false)).toBe('unavailable');
         expect(extractionProvenancePanelState(true, true, false)).toBe('present');
         expect(extractionProvenancePanelState(false, false, false)).toBe('manual');
+    });
+});
+
+describe('extractionPageModelClaims', () => {
+    it('labels page model claims separately with human page numbers', () => {
+        expect(
+            extractionPageModelClaims([
+                { page_index: 0, model: 'claude-sonnet-5-5' },
+                { page_index: 1, model: null },
+            ]),
+        ).toBe('Page 1: claude-sonnet-5-5; Page 2: unavailable');
+        expect(extractionPageModelClaims([])).toBeNull();
     });
 });

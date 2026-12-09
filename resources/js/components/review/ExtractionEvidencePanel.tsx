@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
     bboxOverlayStyle,
     extractionLineFlags,
+    extractionPageModelClaims,
     extractionProvenancePanelState,
     hasFinalNormalizedPageContract,
     hasRenderedPngPageContract,
@@ -117,6 +118,7 @@ export function ExtractionProvenanceOverview({ provenance }: { provenance: Extra
     }
     const evidence = provenance.evidence;
     const coordinateTruthful = hasFinalNormalizedPageContract(evidence?.evidence_normalization);
+    const pageModelClaims = extractionPageModelClaims(evidence?.pages);
     return (
         <div className="space-y-4">
             <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -129,8 +131,13 @@ export function ExtractionProvenanceOverview({ provenance }: { provenance: Extra
                     provenance.extraction_row ? formatDateTime(provenance.extraction_row.created_at) : null,
                 )}
                 {provenanceFact('Semantic input mode', provenance.envelope.semantic_input_mode)}
-                {provenanceFact('Model', provenance.envelope.model_version ?? evidence?.model)}
-                {provenanceFact('Prompt version', provenance.envelope.prompt_version ?? evidence?.prompt_version)}
+                {provenanceFact('Canonical envelope model', provenance.envelope.model_version)}
+                {provenanceFact('Extraction row model (bridged)', evidence?.extraction_row_model)}
+                {provenanceFact('Extraction result model', evidence?.model)}
+                {provenanceFact('Rendered page models', pageModelClaims)}
+                {provenanceFact('Canonical envelope prompt', provenance.envelope.prompt_version)}
+                {provenanceFact('Extraction row prompt (bridged)', evidence?.extraction_row_prompt_version)}
+                {provenanceFact('Extraction result prompt', evidence?.prompt_version)}
                 {provenanceFact('Extraction bridge', provenance.envelope.extraction_version)}
                 {provenanceFact('Parser version', provenance.envelope.parser_version)}
                 {provenanceFact('Text normalization', provenance.envelope.normalization_version)}
@@ -248,8 +255,13 @@ export function ExtractionEvidencePanel({
                         provenance.extraction_row ? formatDateTime(provenance.extraction_row.created_at) : null,
                     )}
                     {provenanceFact('Semantic input mode', provenance.envelope.semantic_input_mode)}
-                    {provenanceFact('Model', provenance.envelope.model_version ?? evidence?.model)}
-                    {provenanceFact('Prompt version', provenance.envelope.prompt_version ?? evidence?.prompt_version)}
+                    {provenanceFact('Canonical envelope model', provenance.envelope.model_version)}
+                    {provenanceFact('Extraction row model (bridged)', evidence?.extraction_row_model)}
+                    {provenanceFact('Extraction result model', evidence?.model)}
+                    {provenanceFact('Rendered page models', extractionPageModelClaims(evidence?.pages))}
+                    {provenanceFact('Canonical envelope prompt', provenance.envelope.prompt_version)}
+                    {provenanceFact('Extraction row prompt (bridged)', evidence?.extraction_row_prompt_version)}
+                    {provenanceFact('Extraction result prompt', evidence?.prompt_version)}
                     {provenanceFact('Text normalization', provenance.envelope.normalization_version)}
                     {provenanceFact('Extraction bridge', provenance.envelope.extraction_version)}
                     {provenanceFact('Parser version', provenance.envelope.parser_version)}
