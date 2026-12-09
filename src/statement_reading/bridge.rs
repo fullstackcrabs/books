@@ -45,6 +45,7 @@ struct ExtractionBridgeRow {
     file_data: Option<Vec<u8>>,
     source: String,
     model: Option<String>,
+    prompt_version: Option<String>,
     result: Option<db::Json<Value>>,
 }
 
@@ -69,6 +70,7 @@ struct ExistingEnvelopeRow {
     payload_sha256: String,
     normalized_payload_sha256: Option<String>,
     semantic_input_mode: Option<String>,
+    prompt_version: Option<String>,
 }
 
 struct LinePlan {
@@ -92,7 +94,7 @@ impl StatementExtractionBridge {
         .await?;
 
         let extraction: Option<ExtractionBridgeRow> = db::query!(
-            "SELECT status, page_count, filename, content_type, file_sha256, file_data, source, model, result
+            "SELECT status, page_count, filename, content_type, file_sha256, file_data, source, model, prompt_version, result
              FROM statement_extractions
              WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
         )
@@ -133,8 +135,14 @@ impl StatementExtractionBridge {
         .await?;
 
         let normalized_payload_sha256 = match &parsed_result {
-            Ok(result) => normalized_payload_hash(result, &extraction.file_sha256),
-            Err(_) => malformed_normalized_payload_hash(&result_json, &extraction.file_sha256),
+            Ok(result) => {
+                normalized_payload_hash(result, &extraction.file_sha256, extraction.prompt_version.as_deref())
+            }
+            Err(_) => malformed_normalized_payload_hash(
+                &result_json,
+                &extraction.file_sha256,
+                extraction.prompt_version.as_deref(),
+            ),
         };
 
         let semantic_input_mode = match &parsed_result {
@@ -144,9 +152,21 @@ impl StatementExtractionBridge {
             _ => None,
         };
 
+        let row_prompt_version = extraction
+            .prompt_version
+            .as_deref()
+            .filter(|version| !version.trim().is_empty());
+        let prompt_version = match (&parsed_result, row_prompt_version) {
+            (Ok(result), Some(row_version)) => {
+                let result_version = result.prompt_version.as_str();
+                (!result_version.trim().is_empty() && result_version == row_version).then_some(row_version)
+            }
+            _ => None,
+        };
+
         let existing: Option<ExistingEnvelopeRow> = db::query!(
             "SELECT id, source_channel, target_kind, source_key, ingestion_idempotency_key,
-                    payload_sha256, normalized_payload_sha256, semantic_input_mode
+                    payload_sha256, normalized_payload_sha256, semantic_input_mode, prompt_version
              FROM ingestion_envelopes
              WHERE workspace_id = {workspace_id} AND source_extraction_id = {extraction_id}"
         )
@@ -159,7 +179,8 @@ impl StatementExtractionBridge {
                 && existing.ingestion_idempotency_key == idempotency_key
                 && existing.payload_sha256 == payload_sha256
                 && existing.normalized_payload_sha256.as_deref() == Some(normalized_payload_sha256.as_str())
-                && existing.semantic_input_mode.as_deref() == semantic_input_mode;
+                && existing.semantic_input_mode.as_deref() == semantic_input_mode
+                && existing.prompt_version.as_deref() == prompt_version;
             if !coherent {
                 return Err(laravel::Error::msg(format!(
                     "bridge_identity_conflict for extraction {extraction_id}"
@@ -208,6 +229,18 @@ impl StatementExtractionBridge {
                 "unsupported_extraction_source:result={}",
                 result.source.as_str()
             ));
+        }
+        let result_prompt_version = Some(result.prompt_version.as_str()).filter(|version| !version.trim().is_empty());
+        if row_prompt_version.is_none() {
+            hard_errors.push("missing_extraction_row_prompt_provenance".to_string());
+        }
+        if result_prompt_version.is_none() {
+            hard_errors.push("missing_result_prompt_provenance".to_string());
+        }
+        if let (Some(row), Some(result)) = (row_prompt_version, result_prompt_version)
+            && row != result
+        {
+            hard_errors.push(format!("prompt_provenance_mismatch:row={row}:result={result}"));
         }
         if source_channel.is_none() {
             hard_errors.push(format!("unsupported_statement_content_type:{content_type}"));
@@ -431,7 +464,7 @@ impl StatementExtractionBridge {
         envelope_input.model_version = result.model.clone();
         envelope_input.normalization_version = Some(EXTRACTION_TEXT_NORMALIZER_VERSION.to_string());
         envelope_input.semantic_input_mode = semantic_input_mode.map(str::to_string);
-        envelope_input.prompt_version = Some(result.prompt_version.clone());
+        envelope_input.prompt_version = prompt_version.map(str::to_string);
 
         let envelope = IngestionService::create_envelope(envelope_input, actor).await?;
 
@@ -455,6 +488,7 @@ impl StatementExtractionBridge {
             &hard_errors,
             extraction.model.as_deref(),
             extraction.source.as_str(),
+            extraction.prompt_version.as_deref(),
             semantic_input_mode,
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
@@ -639,6 +673,7 @@ async fn copy_original_and_page_artifacts(input: ArtifactCopyInput<'_>) -> larav
                             "pipeline": pipeline,
                             "width": page.width,
                             "height": page.height,
+                            "model": page.model,
                             "rotation": if input.content_type == "application/pdf" { Value::Null } else { json!("exif_applied") },
                             "crop": if input.content_type == "application/pdf" { json!("pdf_cropbox") } else { Value::Null },
                             "perspective": Value::Null,
@@ -747,6 +782,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
         "schema_version": "books.ingestion.extraction_evidence.v1",
         "status": "malformed",
         "extraction_row_source": extraction.source,
+        "extraction_row_prompt_version": extraction.prompt_version,
         "semantic_input_mode": Option::<&str>::None,
         "text_normalization": {
             "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
@@ -958,6 +994,7 @@ fn bounded_extraction_evidence_json(
     hard_errors: &[String],
     extraction_row_model: Option<&str>,
     extraction_row_source: &str,
+    extraction_row_prompt_version: Option<&str>,
     semantic_input_mode: Option<&str>,
 ) -> Value {
     let mut evidence = extraction_evidence_json(
@@ -966,6 +1003,7 @@ fn bounded_extraction_evidence_json(
         hard_errors,
         extraction_row_model,
         extraction_row_source,
+        extraction_row_prompt_version,
         semantic_input_mode,
     );
     let mut omissions = Vec::new();
@@ -1026,6 +1064,7 @@ fn extraction_evidence_json(
     hard_errors: &[String],
     extraction_row_model: Option<&str>,
     extraction_row_source: &str,
+    extraction_row_prompt_version: Option<&str>,
     semantic_input_mode: Option<&str>,
 ) -> Value {
     let truncated = result.lines.len() > MAX_LINE_PROVENANCE;
@@ -1066,6 +1105,7 @@ fn extraction_evidence_json(
         "extraction_row_model": extraction_row_model,
         "extraction_row_source": extraction_row_source,
         "source": result.source,
+        "extraction_row_prompt_version": extraction_row_prompt_version,
         "prompt_version": result.prompt_version,
         "semantic_input_mode": semantic_input_mode,
         "text_normalization": {
@@ -1084,6 +1124,7 @@ fn extraction_evidence_json(
             "has_png": page.png.as_ref().is_some_and(|png| !png.is_empty()),
             "png_sha256": page.png.as_ref().map(|png| hex::encode(Sha256::digest(png))),
             "has_page_result": page.result.is_some(),
+            "model": page.model,
         })).collect::<Vec<_>>(),
         "result_pages": result.pages,
         "checks": result.checks.iter().map(|check| json!({
@@ -1121,22 +1162,32 @@ fn normalize_extraction_text(raw: &str) -> String {
         .join(" ")
 }
 
-fn malformed_normalized_payload_hash(result_json: &Value, file_sha256: &str) -> String {
+fn malformed_normalized_payload_hash(
+    result_json: &Value,
+    file_sha256: &str,
+    row_prompt_version: Option<&str>,
+) -> String {
     let manifest = json!({
         "schema_version": "books.ingestion.extraction_bridge_payload.v1",
         "file_sha256": file_sha256,
+        "extraction_row_prompt_version": row_prompt_version,
         "text_normalization_version": EXTRACTION_TEXT_NORMALIZER_VERSION,
         "malformed_result_json": result_json,
     });
     hex::encode(Sha256::digest(serde_json::to_vec(&manifest).unwrap_or_default()))
 }
 
-fn normalized_payload_hash(result: &StatementExtraction, file_sha256: &str) -> String {
+fn normalized_payload_hash(
+    result: &StatementExtraction,
+    file_sha256: &str,
+    row_prompt_version: Option<&str>,
+) -> String {
     // Only immutable extraction identity is replay-safe: rendered page byte rows are transient
     // evidence and may be purged after the retained ingestion artifacts are written.
     let manifest = json!({
         "schema_version": "books.ingestion.extraction_bridge_payload.v1",
         "file_sha256": file_sha256,
+        "extraction_row_prompt_version": row_prompt_version,
         "text_normalization_version": EXTRACTION_TEXT_NORMALIZER_VERSION,
         "result": result,
     });

@@ -173,12 +173,34 @@ async fn seed_extraction_with_status(
     extraction_status: &str,
     page_status: &str,
 ) -> Uuid {
+    seed_extraction_with_status_and_second_page_model(
+        workspace_id,
+        user_id,
+        content_type,
+        result,
+        page_count,
+        (extraction_status, page_status),
+        None,
+    )
+    .await
+}
+
+async fn seed_extraction_with_status_and_second_page_model(
+    workspace_id: Uuid,
+    user_id: i64,
+    content_type: &str,
+    result: StatementExtraction,
+    page_count: usize,
+    statuses: (&str, &str),
+    second_page_model: Option<String>,
+) -> Uuid {
     let extraction_id = str::uuid();
     let original = format!("original-bytes-{extraction_id}").into_bytes();
     let file_sha256 = hex::encode(Sha256::digest(&original));
     let filename = format!("bridge-{extraction_id}.bin");
     let content_type = content_type.to_string();
     let result_model = result.model.clone();
+    let result_prompt_version = result.prompt_version.clone();
     let stored_result = db::Json(result.clone());
     let stored_page_result = db::Json(app::statement_reading::extraction::PageReading {
         document_type: DocumentType::BankStatement,
@@ -196,14 +218,14 @@ async fn seed_extraction_with_status(
         total_debits: None,
         lines: Vec::new(),
     });
-    let extraction_status = extraction_status.to_string();
-    let page_status = page_status.to_string();
+    let extraction_status = statuses.0.to_string();
+    let page_status = statuses.1.to_string();
     let count = page_count as i32;
     with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
             "INSERT INTO statement_extractions
-             (id, workspace_id, uploaded_by, file_sha256, filename, content_type, file_data, page_count, status, model, result)
-             VALUES ({extraction_id}, {workspace_id}, {user_id}, {file_sha256}, {filename}, {content_type}, {original}, {count}, {extraction_status}, {result_model}, {stored_result})"
+             (id, workspace_id, uploaded_by, file_sha256, filename, content_type, file_data, page_count, status, model, prompt_version, result)
+             VALUES ({extraction_id}, {workspace_id}, {user_id}, {file_sha256}, {filename}, {content_type}, {original}, {count}, {extraction_status}, {result_model}, {result_prompt_version}, {stored_result})"
         )
         .insert()
         .await?;
@@ -214,10 +236,15 @@ async fn seed_extraction_with_status(
             let height = 1400_i32;
             let page_result = stored_page_result.clone();
             let status = page_status.clone();
+            let model = if index == 1 {
+                second_page_model.clone().or_else(|| result_model.clone())
+            } else {
+                result_model.clone()
+            };
             db::query!(
                 "INSERT INTO statement_extraction_pages
                  (id, workspace_id, extraction_id, page_index, png, width, height, status, result, model)
-                 VALUES ({page_id}, {workspace_id}, {extraction_id}, {index}, {png}, {width}, {height}, {status}, {page_result}, {result_model})"
+                 VALUES ({page_id}, {workspace_id}, {extraction_id}, {index}, {png}, {width}, {height}, {status}, {page_result}, {model})"
             )
             .insert()
             .await?;
@@ -478,17 +505,16 @@ async fn missing_or_inconsistent_model_provenance_quarantines(app: Application) 
     let (ws2, user2) = workspace(&app, "bridge-inconsistent-page-models").await;
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 2, Some("PHP"), Some(fa2));
-    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 2).await;
-    with_admin_context(async move || {
-        db::query!(
-            "UPDATE statement_extraction_pages SET model = 'other-model'
-             WHERE workspace_id = {ws2} AND extraction_id = {extraction2} AND page_index = 1"
-        )
-        .update()
-        .await
-    })
-    .await
-    .expect("mutate page model");
+    let extraction2 = seed_extraction_with_status_and_second_page_model(
+        ws2,
+        user2.id as i64,
+        "image/png",
+        result,
+        2,
+        ("completed", "completed"),
+        Some("other-model".to_string()),
+    )
+    .await;
     bridge(ws2, extraction2).await?;
     assert_quarantined_reason(ws2, "inconsistent_page_model_provenance").await;
 
@@ -508,6 +534,69 @@ async fn missing_or_inconsistent_model_provenance_quarantines(app: Application) 
     .expect("mutate extraction model");
     bridge(ws3, extraction3).await?;
     assert_quarantined_reason(ws3, "model_provenance_mismatch").await;
+    Ok(())
+}
+
+#[laravel::test]
+async fn missing_or_mismatched_prompt_provenance_quarantines(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-prompt-mismatch").await;
+    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = 'statement-v0'
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate row prompt version");
+    bridge(ws, extraction).await?;
+    assert_quarantined_reason(ws, "prompt_provenance_mismatch:row=statement-v0:result=statement-v1").await;
+
+    let (ws2, user2) = workspace(&app, "bridge-empty-result-prompt").await;
+    let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
+    let mut result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
+    result.prompt_version = "  ".to_string();
+    let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
+    bridge(ws2, extraction2).await?;
+    assert_quarantined_reason(ws2, "missing_result_prompt_provenance").await;
+
+    let (ws3, user3) = workspace(&app, "bridge-missing-row-prompt").await;
+    let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
+    let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = NULL
+             WHERE workspace_id = {ws3} AND id = {extraction3}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("clear row prompt version");
+    bridge(ws3, extraction3).await?;
+    assert_quarantined_reason(ws3, "missing_extraction_row_prompt_provenance").await;
+
+    let (ws4, user4) = workspace(&app, "bridge-prompt-whitespace-mismatch").await;
+    let fa4 = financial_account(ws4, user4.id as i64, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa4));
+    let extraction4 = seed_extraction(ws4, user4.id as i64, "image/png", result, 1).await;
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions SET prompt_version = 'statement-v1 '
+             WHERE workspace_id = {ws4} AND id = {extraction4}"
+        )
+        .update()
+        .await
+    })
+    .await
+    .expect("mutate row prompt whitespace");
+    bridge(ws4, extraction4).await?;
+    assert_quarantined_reason(ws4, "prompt_provenance_mismatch").await;
     Ok(())
 }
 
@@ -934,7 +1023,10 @@ async fn artifact_integrity_and_bounded_evidence_have_no_prompt_reply_or_secret_
     assert!(evidence_text.contains("final_normalized_page_1000"));
     assert!(evidence_text.contains("extraction_row_model"));
     assert!(evidence_text.contains("extraction_row_source"));
+    assert!(evidence_text.contains("extraction_row_prompt_version"));
     assert!(evidence_text.contains("claude-sonnet-5-5"));
+    let evidence_json: Value = serde_json::from_str(&evidence_text).unwrap();
+    assert_eq!(evidence_json["pages"][0]["model"], json!("claude-sonnet-5-5"));
     let rendered = rows
         .iter()
         .find(|row| row.artifact_kind == "rendered_page")
@@ -948,6 +1040,21 @@ async fn artifact_integrity_and_bounded_evidence_have_no_prompt_reply_or_secret_
         rendered.normalized_transform.as_ref().unwrap()["coordinate_space"],
         json!("final_normalized_page_1000")
     );
+    assert_eq!(
+        rendered.normalized_transform.as_ref().unwrap()["model"],
+        json!("claude-sonnet-5-5")
+    );
+
+    let mutation = with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extraction_pages SET model = 'mutated-model'
+             WHERE workspace_id = {ws} AND extraction_id = {extraction} AND page_index = 0"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(mutation.is_err(), "direct SQL mutated write-once page model provenance");
     Ok(())
 }
 
@@ -1440,6 +1547,19 @@ async fn malformed_result_json_quarantines_with_redacted_evidence_and_replays(ap
     assert!(evidence.contains("json_sha256"));
     assert!(!evidence.contains("Line 0"));
     assert!(!evidence.contains("not-a-date"));
+    let evidence_json: Value = serde_json::from_str(&evidence).expect("evidence json");
+    assert_eq!(evidence_json["pages"][0]["model"], json!("claude-sonnet-5-5"));
+    let rendered_model_matches: bool = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT COALESCE(normalized_transform->>'model', '') = 'claude-sonnet-5-5' FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND artifact_kind = 'rendered_page' AND page_index = 0"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("rendered artifact missing"))
+    })
+    .await?;
+    assert!(rendered_model_matches);
 
     let (ws2, user2) = workspace(&app, "bridge-missing-result-json").await;
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
