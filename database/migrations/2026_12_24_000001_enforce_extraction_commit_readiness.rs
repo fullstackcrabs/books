@@ -3,23 +3,96 @@ use laravel::db::{self, AnyTransaction};
 pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     db::query!(
         tx,
+        "ALTER TABLE ingestion_envelopes
+         ADD COLUMN extraction_evidence_artifact_id UUID"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "UPDATE public.ingestion_envelopes envelope
+         SET extraction_evidence_artifact_id = artifact.id
+         FROM public.ingestion_artifacts artifact
+         WHERE artifact.workspace_id = envelope.workspace_id
+           AND artifact.envelope_id = envelope.id
+           AND artifact.artifact_kind = 'extraction_evidence'
+           AND envelope.source_extraction_id IS NOT NULL
+           AND (
+               SELECT COUNT(*) FROM public.ingestion_artifacts sibling
+                WHERE sibling.workspace_id = envelope.workspace_id
+                  AND sibling.envelope_id = envelope.id
+                  AND sibling.artifact_kind = 'extraction_evidence'
+           ) = 1"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "ALTER TABLE ingestion_envelopes
+         ADD CONSTRAINT ingestion_envelopes_extraction_evidence_artifact_fk
+         FOREIGN KEY (workspace_id, id, extraction_evidence_artifact_id)
+         REFERENCES ingestion_artifacts (workspace_id, envelope_id, id)
+         ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_ingestion_envelope_extraction_evidence_identity()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF TG_OP = 'INSERT' THEN
+                 IF NEW.extraction_evidence_artifact_id IS NOT NULL THEN
+                     RAISE EXCEPTION 'ingestion envelope extraction evidence identity must be established after artifact persistence';
+                 END IF;
+                 RETURN NEW;
+             END IF;
+
+             IF OLD.extraction_evidence_artifact_id IS NOT NULL
+                AND NEW.extraction_evidence_artifact_id IS DISTINCT FROM OLD.extraction_evidence_artifact_id THEN
+                 RAISE EXCEPTION 'ingestion envelope extraction evidence identity is immutable';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_envelopes_extraction_evidence_identity
+         BEFORE INSERT OR UPDATE ON ingestion_envelopes
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_envelope_extraction_evidence_identity()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE OR REPLACE FUNCTION assert_ingestion_statement_evidence_complete(
             p_workspace_id UUID,
             p_envelope_id UUID
-        ) RETURNS void AS $$
+        ) RETURNS void
+        SET search_path = public
+        AS $$
         DECLARE
             envelope_record RECORD;
             extraction_record RECORD;
             rendered_page_count BIGINT;
-            truthful_page_count BIGINT;
             page_model_count BIGINT;
             page_model TEXT;
             evidence_json JSONB;
         BEGIN
             SELECT source_channel, source_extraction_id, content_type, semantic_input_mode,
-                   model_version, prompt_version, extraction_version, payload_sha256, ingestion_state
+                   model_version, prompt_version, extraction_version, payload_sha256, ingestion_state, extraction_evidence_artifact_id
               INTO envelope_record
-              FROM ingestion_envelopes
+              FROM public.ingestion_envelopes
              WHERE workspace_id = p_workspace_id AND id = p_envelope_id;
 
             IF NOT FOUND THEN
@@ -39,9 +112,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
             END IF;
 
+            IF envelope_record.extraction_evidence_artifact_id IS NULL THEN
+                RAISE EXCEPTION 'missing_extraction_evidence_provenance';
+            END IF;
+
             SELECT status, source, model, prompt_version, result, page_count, file_sha256, content_type
               INTO extraction_record
-              FROM statement_extractions
+              FROM public.statement_extractions
              WHERE workspace_id = p_workspace_id AND id = envelope_record.source_extraction_id;
 
             IF NOT FOUND
@@ -50,12 +127,12 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
             END IF;
 
-            IF extraction_record.status <> 'completed'
-               OR extraction_record.source <> 'vision'
+            IF extraction_record.status IS DISTINCT FROM 'completed'
+               OR extraction_record.source IS DISTINCT FROM 'vision'
                OR extraction_record.file_sha256 IS DISTINCT FROM envelope_record.payload_sha256
                OR extraction_record.result IS NULL
-               OR extraction_record.result->>'status' <> 'completed'
-               OR extraction_record.result->>'source' <> 'vision' THEN
+               OR extraction_record.result->>'status' IS DISTINCT FROM 'completed'
+               OR extraction_record.result->>'source' IS DISTINCT FROM 'vision' THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
@@ -63,8 +140,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                OR NULLIF(BTRIM(COALESCE(extraction_record.prompt_version, '')), '') IS NULL
                OR NULLIF(BTRIM(COALESCE(extraction_record.result->>'model', '')), '') IS NULL
                OR NULLIF(BTRIM(COALESCE(extraction_record.result->>'prompt_version', '')), '') IS NULL
-               OR BTRIM(extraction_record.model) <> BTRIM(extraction_record.result->>'model')
-               OR extraction_record.prompt_version <> extraction_record.result->>'prompt_version' THEN
+               OR BTRIM(extraction_record.model) IS DISTINCT FROM BTRIM(extraction_record.result->>'model')
+               OR extraction_record.prompt_version IS DISTINCT FROM extraction_record.result->>'prompt_version' THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
@@ -111,24 +188,24 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             END IF;
 
             IF EXISTS(
-                SELECT 1 FROM statement_extraction_pages page
+                SELECT 1 FROM public.statement_extraction_pages page
                  WHERE page.workspace_id = p_workspace_id
                    AND page.extraction_id = envelope_record.source_extraction_id
             ) THEN
                 IF (
-                    SELECT COUNT(*) FROM statement_extraction_pages page
+                    SELECT COUNT(*) FROM public.statement_extraction_pages page
                      WHERE page.workspace_id = p_workspace_id
                        AND page.extraction_id = envelope_record.source_extraction_id
                 ) <> extraction_record.page_count
                    OR EXISTS(
-                    SELECT 1 FROM statement_extraction_pages page
+                    SELECT 1 FROM public.statement_extraction_pages page
                      WHERE page.workspace_id = p_workspace_id
                        AND page.extraction_id = envelope_record.source_extraction_id
                      GROUP BY page_index
                     HAVING COUNT(*) > 1
                    )
                    OR EXISTS(
-                    SELECT 1 FROM statement_extraction_pages page
+                    SELECT 1 FROM public.statement_extraction_pages page
                      WHERE page.workspace_id = p_workspace_id
                        AND page.extraction_id = envelope_record.source_extraction_id
                        AND (
@@ -146,7 +223,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
                 SELECT COUNT(DISTINCT BTRIM(page.model)), MIN(BTRIM(page.model))
                   INTO page_model_count, page_model
-                  FROM statement_extraction_pages page
+                  FROM public.statement_extraction_pages page
                  WHERE page.workspace_id = p_workspace_id
                    AND page.extraction_id = envelope_record.source_extraction_id;
 
@@ -155,27 +232,47 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 END IF;
             END IF;
 
-            IF NOT EXISTS(
-                SELECT 1 FROM ingestion_artifacts artifact
+            IF (
+                SELECT COUNT(*) FROM public.ingestion_artifacts artifact
+                 WHERE artifact.workspace_id = p_workspace_id
+                   AND artifact.envelope_id = p_envelope_id
+                   AND artifact.artifact_kind = 'original_upload'
+            ) <> 1
+               OR NOT EXISTS(
+                SELECT 1 FROM public.ingestion_artifacts artifact
                  WHERE artifact.workspace_id = p_workspace_id
                    AND artifact.envelope_id = p_envelope_id
                    AND artifact.artifact_kind = 'original_upload'
                    AND artifact.data IS NOT NULL
                    AND artifact.byte_size > 0
+                   AND artifact.byte_size = octet_length(artifact.data)
                    AND artifact.sha256 = envelope_record.payload_sha256
+                   AND encode(sha256(artifact.data), 'hex') = envelope_record.payload_sha256
                    AND artifact.content_type = lower(extraction_record.content_type)
             ) THEN
                 RAISE EXCEPTION 'missing_original_evidence';
             END IF;
 
+            IF (
+                SELECT COUNT(*) FROM public.ingestion_artifacts artifact
+                 WHERE artifact.workspace_id = p_workspace_id
+                   AND artifact.envelope_id = p_envelope_id
+                   AND artifact.artifact_kind = 'extraction_evidence'
+            ) <> 1 THEN
+                RAISE EXCEPTION 'missing_extraction_evidence_provenance';
+            END IF;
+
             SELECT convert_from(artifact.data, 'UTF8')::jsonb
               INTO evidence_json
-              FROM ingestion_artifacts artifact
+              FROM public.ingestion_artifacts artifact
              WHERE artifact.workspace_id = p_workspace_id
                AND artifact.envelope_id = p_envelope_id
+               AND artifact.id = envelope_record.extraction_evidence_artifact_id
                AND artifact.artifact_kind = 'extraction_evidence'
                AND artifact.data IS NOT NULL
                AND artifact.byte_size > 0
+               AND artifact.byte_size = octet_length(artifact.data)
+               AND encode(sha256(artifact.data), 'hex') = artifact.sha256
                AND artifact.content_type = 'application/json'
              LIMIT 1;
 
@@ -183,19 +280,19 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
             END IF;
 
-            IF evidence_json->>'schema_version' <> 'books.ingestion.extraction_evidence.v1'
-               OR evidence_json->>'status' <> 'completed'
-               OR evidence_json->>'source' <> 'vision'
-               OR evidence_json->>'extraction_row_source' <> 'vision'
-               OR evidence_json->>'semantic_input_mode' <> 'rendered_png'
+            IF evidence_json->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_evidence.v1'
+               OR evidence_json->>'status' IS DISTINCT FROM 'completed'
+               OR evidence_json->>'source' IS DISTINCT FROM 'vision'
+               OR evidence_json->>'extraction_row_source' IS DISTINCT FROM 'vision'
+               OR evidence_json->>'semantic_input_mode' IS DISTINCT FROM 'rendered_png'
                OR NULLIF(BTRIM(COALESCE(evidence_json->>'model', '')), '') IS NULL
                OR NULLIF(BTRIM(COALESCE(evidence_json->>'extraction_row_model', '')), '') IS NULL
                OR NULLIF(BTRIM(COALESCE(evidence_json->>'prompt_version', '')), '') IS NULL
                OR NULLIF(BTRIM(COALESCE(evidence_json->>'extraction_row_prompt_version', '')), '') IS NULL
-               OR evidence_json->>'model' <> extraction_record.result->>'model'
-               OR evidence_json->>'extraction_row_model' <> extraction_record.model
-               OR evidence_json->>'prompt_version' <> extraction_record.prompt_version
-               OR evidence_json->>'extraction_row_prompt_version' <> extraction_record.prompt_version
+               OR evidence_json->>'model' IS DISTINCT FROM extraction_record.result->>'model'
+               OR evidence_json->>'extraction_row_model' IS DISTINCT FROM extraction_record.model
+               OR evidence_json->>'prompt_version' IS DISTINCT FROM extraction_record.prompt_version
+               OR evidence_json->>'extraction_row_prompt_version' IS DISTINCT FROM extraction_record.prompt_version
                OR evidence_json->'result_pages' IS DISTINCT FROM extraction_record.result->'pages' THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
@@ -222,13 +319,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             END IF;
 
             IF EXISTS(
-                SELECT 1 FROM statement_extraction_pages page
+                SELECT 1 FROM public.statement_extraction_pages page
                  WHERE page.workspace_id = p_workspace_id
                    AND page.extraction_id = envelope_record.source_extraction_id
             ) AND EXISTS(
                 SELECT 1
                   FROM jsonb_array_elements(evidence_json->'pages') AS evidence_page(page)
-                  JOIN statement_extraction_pages page
+                  JOIN public.statement_extraction_pages page
                     ON page.workspace_id = p_workspace_id
                    AND page.extraction_id = envelope_record.source_extraction_id
                    AND page.page_index = (evidence_page.page->>'page_index')::integer
@@ -240,40 +337,42 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
-            SELECT COUNT(DISTINCT page_index)::bigint
+            SELECT COUNT(*)::bigint
               INTO rendered_page_count
-              FROM ingestion_artifacts
+              FROM public.ingestion_artifacts
              WHERE workspace_id = p_workspace_id
                AND envelope_id = p_envelope_id
-               AND artifact_kind = 'rendered_page'
-               AND page_index >= 0
-               AND page_index < extraction_record.page_count
-               AND data IS NOT NULL
-               AND byte_size > 0
-               AND content_type = 'image/png';
+               AND artifact_kind = 'rendered_page';
 
             IF rendered_page_count <> extraction_record.page_count THEN
                 RAISE EXCEPTION 'incomplete_rendered_page_evidence';
             END IF;
 
-            SELECT COUNT(DISTINCT page_index)::bigint
-              INTO truthful_page_count
-              FROM ingestion_artifacts
-             WHERE workspace_id = p_workspace_id
-               AND envelope_id = p_envelope_id
-               AND artifact_kind = 'rendered_page'
-               AND page_index >= 0
-               AND page_index < extraction_record.page_count
-               AND data IS NOT NULL
-               AND byte_size > 0
-               AND content_type = 'image/png'
-               AND BTRIM(COALESCE(renderer_name, '')) <> ''
-               AND BTRIM(COALESCE(renderer_version, '')) <> ''
-               AND normalized_transform->>'coordinate_space' = 'final_normalized_page_1000'
-               AND normalized_transform->>'normalization_version' = '1'
-               AND normalized_transform->>'semantic_input_mode' = 'rendered_png';
-
-            IF truthful_page_count <> extraction_record.page_count THEN
+            IF EXISTS(
+                SELECT 1
+                  FROM jsonb_array_elements(evidence_json->'pages') AS evidence_page(page)
+                 WHERE NOT EXISTS(
+                    SELECT 1 FROM public.ingestion_artifacts artifact
+                     WHERE artifact.workspace_id = p_workspace_id
+                       AND artifact.envelope_id = p_envelope_id
+                       AND artifact.artifact_kind = 'rendered_page'
+                       AND artifact.page_index = (evidence_page.page->>'page_index')::integer
+                       AND artifact.data IS NOT NULL
+                       AND artifact.byte_size > 0
+                       AND artifact.byte_size = octet_length(artifact.data)
+                       AND artifact.content_type = 'image/png'
+                       AND artifact.sha256 = evidence_page.page->>'png_sha256'
+                       AND encode(sha256(artifact.data), 'hex') = evidence_page.page->>'png_sha256'
+                       AND BTRIM(COALESCE(artifact.renderer_name, '')) <> ''
+                       AND BTRIM(COALESCE(artifact.renderer_version, '')) <> ''
+                       AND artifact.normalized_transform->>'coordinate_space' = 'final_normalized_page_1000'
+                       AND artifact.normalized_transform->>'normalization_version' = '1'
+                       AND artifact.normalized_transform->>'semantic_input_mode' = 'rendered_png'
+                       AND artifact.normalized_transform->>'model' = evidence_page.page->>'model'
+                       AND (artifact.normalized_transform->>'width')::integer = (evidence_page.page->>'width')::integer
+                       AND (artifact.normalized_transform->>'height')::integer = (evidence_page.page->>'height')::integer
+                 )
+            ) THEN
                 RAISE EXCEPTION 'untruthful_rendered_page_provenance';
             END IF;
         END;
@@ -284,8 +383,55 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE OR REPLACE FUNCTION enforce_ingestion_item_envelope_invariants()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         DECLARE
+             envelope_target TEXT;
+             envelope_extraction UUID;
+         BEGIN
+             SELECT target_kind, source_extraction_id
+               INTO envelope_target, envelope_extraction
+               FROM public.ingestion_envelopes
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.envelope_id;
+
+             IF envelope_extraction IS NOT NULL AND NEW.extraction_id IS DISTINCT FROM envelope_extraction THEN
+                 RAISE EXCEPTION 'ingestion item extraction_id must match the envelope source_extraction_id';
+             END IF;
+             IF envelope_extraction IS NULL AND NEW.extraction_id IS NOT NULL THEN
+                 RAISE EXCEPTION 'ingestion item extraction provenance requires an extraction-origin envelope';
+             END IF;
+
+             IF (
+                 NEW.committed_journal_id IS NOT NULL
+                 OR NEW.committed_journal_status IS NOT NULL
+                 OR NEW.committed_entry_number IS NOT NULL
+                 OR NEW.commit_state IN ('journal_draft_committed', 'journal_post_committed')
+             ) AND envelope_target <> 'ledger_transaction_candidate' THEN
+                 RAISE EXCEPTION 'journal commit linkage requires a ledger transaction candidate envelope';
+             END IF;
+
+             IF (
+                 NEW.committed_statement_line_id IS NOT NULL
+                 OR NEW.committed_reconciliation_id IS NOT NULL
+                 OR NEW.commit_state = 'statement_line_committed'
+             ) AND envelope_target <> 'reconciliation_statement_candidate' THEN
+                 RAISE EXCEPTION 'statement-line commit linkage requires a reconciliation statement candidate envelope';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE OR REPLACE FUNCTION enforce_ingestion_item_commit_readiness()
-         RETURNS trigger AS $$
+         RETURNS trigger
+         SET search_path = public
+         AS $$
          BEGIN
              IF TG_OP = 'INSERT' THEN
                  IF NEW.commit_state <> 'not_ready' THEN
@@ -312,7 +458,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                      IF NEW.ingestion_state <> 'normalized' THEN
                          RAISE EXCEPTION 'only normalized ingestion rows can become ready to commit or enter commit';
                      END IF;
-                     PERFORM assert_ingestion_statement_evidence_complete(NEW.workspace_id, NEW.envelope_id);
+                     PERFORM public.assert_ingestion_statement_evidence_complete(NEW.workspace_id, NEW.envelope_id);
                  END IF;
              END IF;
              RETURN NEW;
@@ -333,6 +479,118 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION enforce_ingestion_envelope_ingestion_lifecycle()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF TG_OP = 'INSERT' THEN
+                 IF NEW.ingestion_state <> 'received' THEN
+                     RAISE EXCEPTION 'initial ingestion envelope state must be received';
+                 END IF;
+                 RETURN NEW;
+             END IF;
+
+             IF OLD.quarantine_reason IS NOT NULL
+                AND NEW.quarantine_reason IS DISTINCT FROM OLD.quarantine_reason THEN
+                 RAISE EXCEPTION 'ingestion envelope quarantine reason is immutable audit evidence';
+             END IF;
+
+             IF NEW.ingestion_state IS DISTINCT FROM OLD.ingestion_state THEN
+                 IF NOT (
+                     (OLD.ingestion_state = 'received' AND NEW.ingestion_state IN ('normalizing', 'quarantined'))
+                     OR (OLD.ingestion_state = 'normalizing' AND NEW.ingestion_state IN ('normalized', 'failed', 'quarantined'))
+                     OR (OLD.ingestion_state = 'normalized' AND NEW.ingestion_state IN ('superseded', 'removed'))
+                     OR (OLD.ingestion_state = 'failed' AND NEW.ingestion_state IN ('normalizing', 'quarantined'))
+                     OR (OLD.ingestion_state = 'quarantined' AND NEW.ingestion_state IN ('normalizing', 'removed'))
+                 ) THEN
+                     RAISE EXCEPTION 'invalid ingestion envelope state transition from % to %', OLD.ingestion_state, NEW.ingestion_state;
+                 END IF;
+
+                 IF NEW.ingestion_state = 'quarantined'
+                    AND NULLIF(BTRIM(COALESCE(NEW.quarantine_reason, '')), '') IS NULL THEN
+                     RAISE EXCEPTION 'quarantined ingestion envelopes require an audited quarantine reason';
+                 END IF;
+
+                 IF NEW.ingestion_state = 'normalized' AND NEW.quarantine_reason IS NOT NULL THEN
+                     RAISE EXCEPTION 'quarantined ingestion envelope evidence cannot be whitewashed into normalized state';
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_envelopes_ingestion_lifecycle
+         BEFORE INSERT OR UPDATE ON ingestion_envelopes
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_envelope_ingestion_lifecycle()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_ingestion_item_ingestion_lifecycle()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         DECLARE
+             envelope_state TEXT;
+             envelope_extraction UUID;
+             envelope_quarantine_reason TEXT;
+         BEGIN
+             SELECT ingestion_state, source_extraction_id, quarantine_reason
+               INTO envelope_state, envelope_extraction, envelope_quarantine_reason
+               FROM public.ingestion_envelopes
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.envelope_id;
+
+             IF TG_OP = 'INSERT' THEN
+                 IF NEW.ingestion_state <> 'normalized' THEN
+                     RAISE EXCEPTION 'initial ingestion item state must be normalized';
+                 END IF;
+                 IF envelope_quarantine_reason IS NOT NULL THEN
+                     RAISE EXCEPTION 'normalized ingestion items cannot be inserted into quarantined envelope evidence';
+                 END IF;
+             ELSIF NEW.ingestion_state IS DISTINCT FROM OLD.ingestion_state THEN
+                 IF NOT (
+                     (OLD.ingestion_state = 'normalized' AND NEW.ingestion_state IN ('quarantined', 'superseded', 'removed'))
+                     OR (OLD.ingestion_state = 'quarantined' AND NEW.ingestion_state IN ('normalized', 'superseded', 'removed'))
+                 ) THEN
+                     RAISE EXCEPTION 'invalid ingestion item state transition from % to %', OLD.ingestion_state, NEW.ingestion_state;
+                 END IF;
+             END IF;
+
+             IF NEW.ingestion_state = 'normalized' AND envelope_state IN ('quarantined', 'failed', 'superseded', 'removed') THEN
+                 RAISE EXCEPTION 'normalized ingestion items cannot belong to a nonmaterializing envelope state';
+             END IF;
+
+             IF NEW.ingestion_state = 'normalized'
+                AND envelope_extraction IS NOT NULL
+                AND envelope_state NOT IN ('normalizing', 'normalized') THEN
+                 RAISE EXCEPTION 'extraction ingestion items can only materialize while the envelope is normalizing or normalized';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER ingestion_items_ingestion_lifecycle
+         BEFORE INSERT OR UPDATE ON ingestion_items
+         FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_item_ingestion_lifecycle()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE TABLE ingestion_statement_line_external_id_rows (
             statement_line_id UUID PRIMARY KEY,
             workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -347,7 +605,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "INSERT INTO ingestion_statement_line_external_id_rows
+        "INSERT INTO public.ingestion_statement_line_external_id_rows
          (statement_line_id, workspace_id, reconciliation_id, external_id)
          SELECT id, workspace_id, reconciliation_id, external_id
          FROM statement_lines
@@ -382,11 +640,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE POLICY tenant_isolation_ingestion_statement_line_external_id_rows
          ON ingestion_statement_line_external_id_rows FOR ALL TO PUBLIC
          USING (
-             workspace_id = current_workspace_id()
+             workspace_id = public.current_workspace_id()
              OR current_setting('app.internal_statement_line_external_id_audit', true) = 'on'
          )
          WITH CHECK (
-             workspace_id = current_workspace_id()
+             workspace_id = public.current_workspace_id()
              OR current_setting('app.internal_statement_line_external_id_audit', true) = 'on'
          )"
     )
@@ -402,12 +660,12 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          AS $$
          BEGIN
              IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.external_id IS NOT NULL THEN
-                 DELETE FROM ingestion_statement_line_external_id_rows
+                 DELETE FROM public.ingestion_statement_line_external_id_rows
                   WHERE statement_line_id = OLD.id;
              END IF;
 
              IF TG_OP IN ('INSERT', 'UPDATE') AND NEW.external_id IS NOT NULL THEN
-                 INSERT INTO ingestion_statement_line_external_id_rows
+                 INSERT INTO public.ingestion_statement_line_external_id_rows
                  (statement_line_id, workspace_id, reconciliation_id, external_id)
                  VALUES (NEW.id, NEW.workspace_id, NEW.reconciliation_id, NEW.external_id)
                  ON CONFLICT (statement_line_id)
@@ -445,7 +703,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          AS $$
              WITH duplicate_groups AS (
                 SELECT workspace_id, reconciliation_id, external_id, COUNT(*)::bigint AS row_count
-                FROM ingestion_statement_line_external_id_rows
+                FROM public.ingestion_statement_line_external_id_rows
                 GROUP BY workspace_id, reconciliation_id, external_id
                 HAVING COUNT(*) > 1
             )

@@ -595,6 +595,10 @@ async fn ingestion_item_validation_rejects_bad_amount_currency_bbox_and_payload(
         IngestionService::create_envelope(extraction_envelope_input, actor(user_id)).await
     })
     .await?;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        normalize_envelope(ws_id, extraction_envelope.id, actor(user_id)).await
+    })
+    .await?;
 
     let omitted = item_input(ws_id, extraction_envelope.id);
     let result = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {

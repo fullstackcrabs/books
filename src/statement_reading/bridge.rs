@@ -493,7 +493,7 @@ impl StatementExtractionBridge {
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
         if evidence_bytes.len() <= MAX_EVIDENCE_JSON_BYTES {
-            IngestionService::create_artifact(
+            let evidence_artifact = IngestionService::create_artifact(
                 NewArtifact {
                     workspace_id,
                     envelope_id: envelope.id,
@@ -518,6 +518,15 @@ impl StatementExtractionBridge {
                 },
                 actor,
             )
+            .await?;
+            let evidence_artifact_id = evidence_artifact.id;
+            let envelope_id = envelope.id;
+            db::query!(
+                "UPDATE ingestion_envelopes
+                 SET extraction_evidence_artifact_id = {evidence_artifact_id}
+                 WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+            )
+            .update()
             .await?;
         } else {
             hard_errors.push("oversized_extraction_evidence_artifact".to_string());

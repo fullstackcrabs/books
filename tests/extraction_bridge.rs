@@ -2214,7 +2214,7 @@ async fn direct_sql_cannot_ready_items_inserted_into_quarantined_envelopes(app: 
     let item_id = str::uuid();
     let dedupe_hash = format!("{:064x}", 9929);
     let correlation_id = str::uuid();
-    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+    let insert_result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
             "INSERT INTO ingestion_items (
                  id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
@@ -2227,25 +2227,89 @@ async fn direct_sql_cannot_ready_items_inserted_into_quarantined_envelopes(app: 
         .insert()
         .await
     })
-    .await?;
+    .await;
+    assert!(
+        insert_result
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined envelope evidence"),
+        "quarantined extraction envelopes must reject direct normalized item insertion"
+    );
 
-    let direct_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+    let jump_whitewash = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
-            "UPDATE ingestion_items
-             SET commit_state = 'ready_to_commit'
-             WHERE workspace_id = {ws} AND id = {item_id}"
+            "UPDATE ingestion_envelopes
+             SET ingestion_state = 'normalized'
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
         )
         .update()
         .await
     })
     .await;
     assert!(
-        direct_update
+        jump_whitewash
             .unwrap_err()
             .to_string()
-            .contains("ingestion envelope must be normalized"),
-        "rows inserted into quarantined envelopes must not become commit-ready through direct SQL"
+            .contains("invalid ingestion envelope state transition"),
+        "direct SQL must not jump a quarantined envelope to normalized"
     );
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes
+             SET ingestion_state = 'normalizing'
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let dedupe_hash = format!("{:064x}", 9930);
+    let normalizing_insert = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, extraction_id, dedupe_hash, correlation_id
+             ) VALUES (
+                 {item_id}, {ws}, {envelope_id}, 0, DATE '2025-11-03', 'direct', 'direct',
+                 10, 'PHP', 'inflow', {extraction}, {dedupe_hash}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        normalizing_insert
+            .unwrap_err()
+            .to_string()
+            .contains("quarantined envelope evidence"),
+        "the quarantined-to-normalizing recovery state must not permit new normalized evidence rows"
+    );
+
+    let sequenced_whitewash = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes
+             SET ingestion_state = 'normalized'
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        sequenced_whitewash
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be whitewashed"),
+        "even the legal quarantined-to-normalizing reprocess path must not normalize unresolved quarantine evidence"
+    );
+    let envelope_state: String =
+        db::query!("SELECT ingestion_state FROM ingestion_envelopes WHERE workspace_id = {ws} AND id = {envelope_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("envelope state missing"))?;
+    assert_eq!(envelope_state, "normalizing");
     Ok(())
 }
 
@@ -2359,6 +2423,39 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
             .to_string()
             .contains("untruthful_extraction_provenance"),
         "readiness must compare current result page provenance with immutable extraction evidence"
+    );
+
+    with_admin_context(async move || {
+        db::query!(
+            "UPDATE statement_extractions
+             SET result = jsonb_set(
+                 jsonb_set(result, '{{status}}', '\"processing\"'::jsonb, false),
+                 '{{source}}', '\"seeded\"'::jsonb,
+                 false
+             )
+             WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+    let result_status_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated result status probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        result_status_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must reject inconsistent embedded result status/source rather than treating null SQL comparisons as valid"
     );
 
     let restored_result = db::Json(original_result);
@@ -2548,6 +2645,500 @@ async fn missing_rendered_evidence_blocks_commit_readiness_after_truthful_eviden
             .await?
             .ok_or_else(|| laravel::Error::msg("missing item commit state"))?;
     assert_eq!(state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_evidence_identity_is_write_once_and_duplicate_evidence_fails_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-evidence-identity").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+    let rooted_evidence_id: Option<Uuid> = db::query!(
+        "SELECT extraction_evidence_artifact_id FROM ingestion_envelopes
+         WHERE workspace_id = {ws} AND id = {envelope_id}"
+    )
+    .scalar()
+    .await?;
+    assert!(
+        rooted_evidence_id.is_some(),
+        "bridge must persist immutable extraction evidence identity"
+    );
+
+    let prebound_envelope_id = str::uuid();
+    let prebound_root = str::uuid();
+    let prebound_payload = format!("{:064x}", 9932);
+    let prebound_key = format!("prebound-{prebound_envelope_id}");
+    let prebound_correlation = str::uuid();
+    let prebound_insert = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_envelopes (
+                 id, workspace_id, source_channel, target_kind, source_key, ingestion_idempotency_key,
+                 payload_sha256, correlation_id, extraction_evidence_artifact_id
+             ) VALUES (
+                 {prebound_envelope_id}, {ws}, 'manual_csv', 'ledger_transaction_candidate', {prebound_key}, {prebound_key},
+                 {prebound_payload}, {prebound_correlation}, {prebound_root}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        prebound_insert
+            .unwrap_err()
+            .to_string()
+            .contains("must be established after artifact persistence"),
+        "direct SQL must not insert an envelope prebound to replacement extraction evidence"
+    );
+
+    let replacement_root = str::uuid();
+    let root_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes
+             SET extraction_evidence_artifact_id = {replacement_root}
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        root_update
+            .unwrap_err()
+            .to_string()
+            .contains("extraction evidence identity is immutable"),
+        "direct SQL must not rebind an envelope to replacement extraction evidence"
+    );
+
+    let duplicate_id = str::uuid();
+    let duplicate_data = br#"{"schema_version":"duplicate"}"#.to_vec();
+    let duplicate_len = duplicate_data.len() as i64;
+    let duplicate_hash = hex::encode(Sha256::digest(&duplicate_data));
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, retention_state
+             ) VALUES (
+                 {duplicate_id}, {ws}, {envelope_id}, 'extraction_evidence', 'postgres_bytea', {duplicate_data},
+                 {duplicate_hash}, 'application/json', {duplicate_len}, 'retained'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("duplicate extraction evidence probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .unwrap_err()
+            .to_string()
+            .contains("missing_extraction_evidence_provenance"),
+        "duplicate or replacement extraction evidence must fail closed rather than shadow immutable evidence"
+    );
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM ingestion_envelopes
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .delete()
+        .await
+    })
+    .await?;
+    let remaining_envelopes: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_envelopes WHERE workspace_id = {ws} AND id = {envelope_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(
+        remaining_envelopes, 0,
+        "the composite evidence identity foreign key must not deadlock administrative envelope cleanup"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn temporary_shadow_tables_do_not_bypass_item_envelope_invariants(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-shadow-item-invariant").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+
+    let item_id = str::uuid();
+    let dedupe_hash = format!("{:064x}", 9931);
+    let correlation_id = str::uuid();
+    let insert = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "CREATE TEMP TABLE ingestion_envelopes ON COMMIT DROP AS
+             SELECT * FROM public.ingestion_envelopes WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .statement()
+        .await?;
+        db::query!("UPDATE ingestion_envelopes SET source_extraction_id = NULL")
+            .update()
+            .await?;
+        db::query!(
+            "INSERT INTO public.ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, dedupe_hash, correlation_id
+             ) VALUES (
+                 {item_id}, {ws}, {envelope_id}, 1, DATE '2025-11-04', 'shadow', 'shadow',
+                 10, 'PHP', 'inflow', {dedupe_hash}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        insert.unwrap_err().to_string().contains("extraction_id must match"),
+        "temporary envelope shadow tables must not bypass extraction provenance invariants"
+    );
+    let inserted_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(inserted_count, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn temporary_shadow_tables_do_not_affect_readiness_validation(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-search-path-shadow").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+
+    let shadowed_call = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "CREATE TEMP TABLE ingestion_envelopes ON COMMIT DROP AS
+             SELECT * FROM public.ingestion_envelopes WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .statement()
+        .await?;
+        db::query!(
+            "CREATE TEMP TABLE statement_extractions ON COMMIT DROP AS
+             SELECT * FROM public.statement_extractions WHERE workspace_id = {ws} AND id = {extraction}"
+        )
+        .statement()
+        .await?;
+        db::query!(
+            "CREATE TEMP TABLE statement_extraction_pages ON COMMIT DROP AS
+             SELECT * FROM public.statement_extraction_pages WHERE workspace_id = {ws} AND extraction_id = {extraction}"
+        )
+        .statement()
+        .await?;
+        db::query!(
+            "CREATE TEMP TABLE ingestion_artifacts ON COMMIT DROP AS
+             SELECT * FROM public.ingestion_artifacts WHERE workspace_id = {ws} AND envelope_id = {envelope_id}"
+        )
+        .statement()
+        .await?;
+        db::query!(
+            "UPDATE public.ingestion_artifacts
+             SET retention_state = 'purged', data = NULL, purged_at = now(), updated_at = now()
+             WHERE workspace_id = {ws} AND envelope_id = {envelope_id} AND artifact_kind = 'rendered_page'"
+        )
+        .update()
+        .await?;
+        db::query!("SELECT assert_ingestion_statement_evidence_complete({ws}, {envelope_id})")
+            .statement()
+            .await
+    })
+    .await;
+    let error = shadowed_call
+        .expect_err("shadowed temporary evidence copies must not satisfy readiness validation")
+        .to_string();
+    assert!(
+        error.contains("rendered_page"),
+        "fixed-search-path validation must use public purged artifacts rather than temporary shadow tables: {error}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn replacement_original_upload_bytes_cannot_satisfy_payload_digest(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-original-replacement").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    let payload_sha256 = hex::encode(Sha256::digest(format!("original-bytes-{extraction}").as_bytes()));
+    bridge(ws, extraction).await?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+
+    let purged_probe_payload_sha256 = payload_sha256.clone();
+    let purged_probe_id = str::uuid();
+    let purged_probe_bytes = b"purged-junk-original".to_vec();
+    let purged_probe_len = purged_probe_bytes.len() as i64;
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_artifacts
+             SET retention_state = 'purged', data = NULL, purged_at = now(), updated_at = now()
+             WHERE workspace_id = {ws} AND envelope_id = {envelope_id} AND artifact_kind = 'original_upload'"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, retention_state
+             ) VALUES (
+                 {purged_probe_id}, {ws}, {envelope_id}, 'original_upload', 'postgres_bytea', {purged_probe_bytes},
+                 {purged_probe_payload_sha256}, 'application/pdf', {purged_probe_len}, 'retained'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+    let purged_probe_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("purge-and-replace original probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        purged_probe_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("missing_original_evidence"),
+        "the exact purge-then-insert original replacement path must fail closed"
+    );
+
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND envelope_id = {envelope_id} AND artifact_kind = 'original_upload'"
+        )
+        .delete()
+        .await
+    })
+    .await?;
+
+    let replacement_id = str::uuid();
+    let junk_bytes = b"junk-original-upload".to_vec();
+    let junk_len = junk_bytes.len() as i64;
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, retention_state
+             ) VALUES (
+                 {replacement_id}, {ws}, {envelope_id}, 'original_upload', 'postgres_bytea', {junk_bytes},
+                 {payload_sha256}, 'application/pdf', {junk_len}, 'retained'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("replacement original digest probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness.unwrap_err().to_string().contains("missing_original_evidence"),
+        "replacement original bytes must be rejected by actual payload digest validation"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn replacement_rendered_page_bytes_cannot_satisfy_evidence_hash(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-rendered-replacement").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+
+    let purged_probe_id = str::uuid();
+    let purged_probe_bytes = b"purged-fake-rendered-page".to_vec();
+    let purged_probe_len = purged_probe_bytes.len() as i64;
+    let purged_probe_sha256 = hex::encode(Sha256::digest(&purged_probe_bytes));
+    let purged_probe_transform = json!({
+        "coordinate_space": "final_normalized_page_1000",
+        "normalization_version": 1,
+        "semantic_input_mode": "rendered_png",
+        "width": 1000,
+        "height": 1400,
+        "model": "claude-sonnet-5-5",
+    });
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_artifacts
+             SET retention_state = 'purged', data = NULL, purged_at = now(), updated_at = now()
+             WHERE workspace_id = {ws} AND envelope_id = {envelope_id} AND artifact_kind = 'rendered_page'"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, page_index, renderer_name, renderer_version, normalized_transform, retention_state
+             ) VALUES (
+                 {purged_probe_id}, {ws}, {envelope_id}, 'rendered_page', 'postgres_bytea', {purged_probe_bytes},
+                 {purged_probe_sha256}, 'image/png', {purged_probe_len}, 0, 'books-statement-normalized-png',
+                 'books-statement-normalized-png.v1', {purged_probe_transform}, 'retained'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+    let purged_probe_readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("purge-and-replace rendered-page probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        purged_probe_readiness
+            .unwrap_err()
+            .to_string()
+            .contains("rendered_page"),
+        "the exact purge-then-insert rendered-page replacement path must fail closed"
+    );
+
+    with_admin_context(async move || {
+        db::query!(
+            "DELETE FROM ingestion_artifacts
+             WHERE workspace_id = {ws} AND envelope_id = {envelope_id} AND artifact_kind = 'rendered_page'"
+        )
+        .delete()
+        .await
+    })
+    .await?;
+
+    let replacement_id = str::uuid();
+    let fake_png = b"fake-rendered-page".to_vec();
+    let fake_len = fake_png.len() as i64;
+    let fake_sha256 = hex::encode(Sha256::digest(&fake_png));
+    let transform = json!({
+        "coordinate_space": "final_normalized_page_1000",
+        "normalization_version": 1,
+        "semantic_input_mode": "rendered_png",
+        "width": 1000,
+        "height": 1400,
+        "model": "claude-sonnet-5-5",
+    });
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_artifacts (
+                 id, workspace_id, envelope_id, artifact_kind, storage_backend, data, sha256,
+                 content_type, byte_size, page_index, renderer_name, renderer_version, normalized_transform, retention_state
+             ) VALUES (
+                 {replacement_id}, {ws}, {envelope_id}, 'rendered_page', 'postgres_bytea', {fake_png},
+                 {fake_sha256}, 'image/png', {fake_len}, 0, 'books-statement-normalized-png',
+                 'books-statement-normalized-png.v1', {transform}, 'retained'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await?;
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("replacement rendered-page digest probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_rendered_page_provenance"),
+        "replacement rendered bytes must be rejected unless their digest matches immutable extraction evidence"
+    );
     Ok(())
 }
 

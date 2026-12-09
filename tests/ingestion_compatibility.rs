@@ -266,6 +266,40 @@ async fn compatibility_modes_are_default_deterministic_authorized_audited_and_wr
 }
 
 #[laravel::test]
+async fn compatibility_audit_trigger_ignores_temporary_shadow_tables(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "compat-audit-shadow").await;
+    let user_id = user.id as i64;
+
+    let public_events: i64 = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "CREATE TEMP TABLE ingestion_compatibility_mode_events ON COMMIT DROP AS
+             SELECT * FROM public.ingestion_compatibility_mode_events WHERE false"
+        )
+        .statement()
+        .await?;
+        CompatibilityService::set_mode(
+            ws,
+            WorkspaceRole::Owner,
+            CompatibilityMode::ShadowStaging,
+            actor(user_id),
+            Some("shadow audit probe".into()),
+        )
+        .await?;
+        db::query!("SELECT COUNT(*)::bigint FROM public.ingestion_compatibility_mode_events WHERE workspace_id = {ws}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing public compatibility audit count"))
+    })
+    .await?;
+
+    assert_eq!(
+        public_events, 1,
+        "compatibility audit trigger must write the public append-only table despite a temporary shadow table"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn compatibility_http_endpoints_expose_default_and_validate_mode_transitions(
     app: Application,
 ) -> laravel::Result<()> {

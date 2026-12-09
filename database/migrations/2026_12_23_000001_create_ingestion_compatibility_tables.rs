@@ -161,7 +161,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     db::query!(
         tx,
         "CREATE FUNCTION enforce_ingestion_compatibility_mode_transition()
-         RETURNS trigger AS $$
+         RETURNS trigger
+         SET search_path = public
+         AS $$
          BEGIN
              IF COALESCE(current_setting('app.current_user_role', true), '') NOT IN ('owner', 'admin') THEN
                  RAISE EXCEPTION 'only workspace owners and admins can change ingestion compatibility mode';
@@ -198,7 +200,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     db::query!(
         tx,
         "CREATE FUNCTION audit_ingestion_compatibility_mode_change()
-         RETURNS trigger AS $$
+         RETURNS trigger
+         SET search_path = public
+         AS $$
          DECLARE
              actor_user BIGINT;
              actor_type TEXT;
@@ -212,7 +216,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  actor_type := NULL;
              END IF;
              IF TG_OP = 'INSERT' OR OLD.mode IS DISTINCT FROM NEW.mode THEN
-                 INSERT INTO ingestion_compatibility_mode_events (
+                 INSERT INTO public.ingestion_compatibility_mode_events (
                      id, workspace_id, actor_type, actor_user_id, previous_mode, next_mode,
                      reason, metadata, correlation_id
                  ) VALUES (
