@@ -581,6 +581,22 @@ impl BusinessRuleService {
             .update()
             .await?;
         }
+        let rule_proposal_cancellation = if target == BusinessRuleStatus::Disabled {
+            let cancellation = crate::rule_proposals::RuleProposalService::cancel_open_proposals_for_disabled_version(
+                workspace_id,
+                transition_version.id,
+                actor,
+            )
+            .await?;
+            json!({
+                "cancelled_proposal_ids": cancellation.cancelled_proposal_ids,
+                "skipped_closed_proposal_ids": cancellation.skipped_closed_proposal_ids,
+                "cancelled_proposal_item_ids": cancellation.cancelled_proposal_item_ids,
+                "skipped_mixed_proposal_item_ids": cancellation.skipped_mixed_proposal_item_ids,
+            })
+        } else {
+            Value::Null
+        };
         insert_event(
             workspace_id,
             input.rule_id,
@@ -595,6 +611,7 @@ impl BusinessRuleService {
                 "enabled_version_id": enabled_version,
                 "revision_version_id": revision_version_id,
                 "previous_enabled_version_id": rule.current_enabled_version_id,
+                "rule_proposal_cancellation": rule_proposal_cancellation,
             }),
         )
         .await?;

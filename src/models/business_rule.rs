@@ -115,7 +115,7 @@ pub struct RuleSimulation {
 pub struct RuleEvaluation {
     pub id: Uuid,
     pub workspace_id: Uuid,
-    pub simulation_id: Uuid,
+    pub simulation_id: Option<Uuid>,
     pub rule_version_id: Uuid,
     pub ingestion_item_id: Uuid,
     pub outcome: String,
@@ -123,5 +123,40 @@ pub struct RuleEvaluation {
     pub schema_version: i64,
     pub evaluator_version: i64,
     pub normalizer_version: i64,
+    pub evaluation_input_json: Option<Value>,
+    pub evaluation_input_sha256: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[model]
+pub struct RuleGenerationBatch {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub idempotency_key: String,
+    pub generation_fingerprint_sha256: String,
+    pub canonical_request_json: String,
+    pub result_json: Value,
+    pub actor_type: String,
+    pub actor_user_id: Option<i64>,
+    pub correlation_id: Uuid,
+    pub created_at: Timestamp,
+}
+
+#[model]
+pub struct RuleProposalItem {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub rule_evaluation_id: Uuid,
+    pub rule_version_id: Uuid,
+    pub proposal_id: Uuid,
+    pub proposal_item_id: Uuid,
+    pub payload_version_id: Uuid,
+    pub ingestion_item_id: Uuid,
+    pub action_family: String,
+    pub intended_diff_json: Value,
+    pub canonical_provenance_sha256: String,
+    pub actor_type: String,
+    pub actor_user_id: Option<i64>,
+    pub correlation_id: Uuid,
     pub created_at: Timestamp,
 }

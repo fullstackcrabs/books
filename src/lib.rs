@@ -13,6 +13,7 @@ pub mod mail;
 pub mod models;
 pub mod proposals;
 pub mod routes;
+pub mod rule_proposals;
 pub mod rules;
 #[path = "../database/seeders/mod.rs"]
 pub mod seeders;

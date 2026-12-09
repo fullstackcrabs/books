@@ -553,6 +553,7 @@ impl ProposalService {
             "expired",
             actor,
             None,
+            None,
         )
         .await
     }
@@ -564,6 +565,16 @@ impl ProposalService {
         proposal_id: Uuid,
         actor: IngestionActor,
         reason: Option<String>,
+    ) -> laravel::Result<()> {
+        Self::cancel_before_approval_with_item_outcome_reason(workspace_id, proposal_id, actor, reason, None).await
+    }
+
+    pub(crate) async fn cancel_before_approval_with_item_outcome_reason(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        actor: IngestionActor,
+        reason: Option<String>,
+        item_outcome_reason: Option<&str>,
     ) -> laravel::Result<()> {
         let proposal = lock_proposal(workspace_id, proposal_id).await?;
         if !matches!(proposal.status.as_str(), "draft" | "pending_review") {
@@ -579,6 +590,7 @@ impl ProposalService {
             "cancelled",
             actor,
             reason,
+            item_outcome_reason,
         )
         .await
     }
@@ -1778,6 +1790,22 @@ fn effect_uuid(effect: &Value, key: &str) -> laravel::Result<Option<Uuid>> {
         .map_err(|_| laravel::Error::msg(format!("invalid {key} in proposal effect")))
 }
 
+pub(crate) async fn lock_assignment_advisory_in_canonical_order(
+    workspace_id: Uuid,
+    item_ids: &[Uuid],
+) -> laravel::Result<()> {
+    let mut item_ids = item_ids.to_vec();
+    item_ids.sort();
+    item_ids.dedup();
+    for item_id in item_ids {
+        let assignment_lock_key = format!("proposal-staging-assignment:{workspace_id}:{item_id}");
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({assignment_lock_key}, 0))")
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
 async fn lock_application_entities(workspace_id: Uuid, rows: &[ProposalItem]) -> laravel::Result<()> {
     let mut item_ids = BTreeSet::new();
     let mut account_ids = BTreeSet::new();
@@ -1791,12 +1819,8 @@ async fn lock_application_entities(workspace_id: Uuid, rows: &[ProposalItem]) ->
             party_ids.insert(id);
         }
     }
-    for item_id in item_ids.clone() {
-        let assignment_lock_key = format!("proposal-staging-assignment:{workspace_id}:{item_id}");
-        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({assignment_lock_key}, 0))")
-            .statement()
-            .await?;
-    }
+    let ordered_item_ids = item_ids.iter().copied().collect::<Vec<_>>();
+    lock_assignment_advisory_in_canonical_order(workspace_id, &ordered_item_ids).await?;
     crate::ingestion::lock_items_in_canonical_order(workspace_id, item_ids.iter().copied()).await?;
     for account_id in account_ids {
         db::query!(
@@ -2764,6 +2788,7 @@ async fn insert_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn transition_open_proposal_terminal(
     workspace_id: Uuid,
     proposal_id: Uuid,
@@ -2772,6 +2797,7 @@ async fn transition_open_proposal_terminal(
     next_status: &str,
     actor: IngestionActor,
     reason: Option<String>,
+    item_outcome_reason: Option<&str>,
 ) -> laravel::Result<()> {
     db::query!(
         "UPDATE proposals
@@ -2781,12 +2807,13 @@ async fn transition_open_proposal_terminal(
     )
     .update()
     .await?;
-    let outcome_reason = match next_status {
+    let default_outcome_reason = match next_status {
         "expired" => "proposal_expired",
         "cancelled" => "proposal_cancelled",
         "superseded" => "proposal_superseded",
         _ => "proposal_terminal_transition",
     };
+    let outcome_reason = item_outcome_reason.unwrap_or(default_outcome_reason);
     db::query!(
         "UPDATE proposal_items
          SET open_status = NULL, outcome_status = {next_status}, outcome_reason = {outcome_reason}, updated_at = now()
