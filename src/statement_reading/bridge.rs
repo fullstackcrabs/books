@@ -7,8 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::accounting::money::normalize_currency;
 use crate::ingestion::{
-    ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, NewArtifact,
-    NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend,
+    ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDedupeHashInput,
+    NewArtifact, NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend, item_dedupe_hash,
 };
 use crate::statement_reading::extraction::{
     ExtractionSource, ExtractionStatus, Severity, StatementExtraction, parse_money, valid_bbox,
@@ -76,6 +76,17 @@ struct ExistingEnvelopeRow {
 struct LinePlan {
     item: NewItem,
     review_reasons: Vec<String>,
+}
+
+struct ExtractionEvidenceContext<'a> {
+    extraction_row_model: Option<&'a str>,
+    extraction_row_source: &'a str,
+    extraction_row_prompt_version: Option<&'a str>,
+    semantic_input_mode: Option<&'a str>,
+    workspace_id: Uuid,
+    extraction_id: Uuid,
+    currency: Option<&'a str>,
+    financial_account_id: Option<Uuid>,
 }
 
 pub struct StatementExtractionBridge;
@@ -486,10 +497,16 @@ impl StatementExtractionBridge {
             &result,
             &pages,
             &hard_errors,
-            extraction.model.as_deref(),
-            extraction.source.as_str(),
-            extraction.prompt_version.as_deref(),
-            semantic_input_mode,
+            ExtractionEvidenceContext {
+                extraction_row_model: extraction.model.as_deref(),
+                extraction_row_source: extraction.source.as_str(),
+                extraction_row_prompt_version: extraction.prompt_version.as_deref(),
+                semantic_input_mode,
+                workspace_id,
+                extraction_id,
+                currency: currency.as_deref(),
+                financial_account_id,
+            },
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
         if evidence_bytes.len() <= MAX_EVIDENCE_JSON_BYTES {
@@ -1001,20 +1018,9 @@ fn bounded_extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
-    extraction_row_model: Option<&str>,
-    extraction_row_source: &str,
-    extraction_row_prompt_version: Option<&str>,
-    semantic_input_mode: Option<&str>,
+    context: ExtractionEvidenceContext<'_>,
 ) -> Value {
-    let mut evidence = extraction_evidence_json(
-        result,
-        pages,
-        hard_errors,
-        extraction_row_model,
-        extraction_row_source,
-        extraction_row_prompt_version,
-        semantic_input_mode,
-    );
+    let mut evidence = extraction_evidence_json(result, pages, hard_errors, context);
     let mut omissions = Vec::new();
     if serde_json::to_vec(&evidence)
         .map(|bytes| bytes.len())
@@ -1071,10 +1077,7 @@ fn extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
-    extraction_row_model: Option<&str>,
-    extraction_row_source: &str,
-    extraction_row_prompt_version: Option<&str>,
-    semantic_input_mode: Option<&str>,
+    context: ExtractionEvidenceContext<'_>,
 ) -> Value {
     let truncated = result.lines.len() > MAX_LINE_PROVENANCE;
     let line_provenance: Vec<Value> = result
@@ -1095,6 +1098,44 @@ fn extraction_evidence_json(
             })
         })
         .collect();
+    let line_identities: Vec<Value> = result
+        .lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            let amount = parse_money(&line.amount)?;
+            let direction = if amount > Decimal::from(0) { "inflow" } else { "outflow" };
+            let description_normalized = normalize_extraction_text(&line.description);
+            let reference_normalized = line.reference.as_deref().map(normalize_extraction_text);
+            let dedupe_hash = item_dedupe_hash(ItemDedupeHashInput {
+                workspace_id: context.workspace_id,
+                target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
+                financial_account_id: context.financial_account_id,
+                transaction_date: line.transaction_date,
+                amount: amount.clone(),
+                direction,
+                description_normalized: &description_normalized,
+                strong_reference: None,
+            });
+            Some(json!({
+                "line_index": index,
+                "external_line_id": format!("extraction:{}:line:{index}", context.extraction_id),
+                "transaction_date": line.transaction_date.to_string(),
+                "amount": amount.normalized().to_string(),
+                "currency_code": context.currency,
+                "direction": direction,
+                "description_sha256": hex::encode(Sha256::digest(line.description.as_bytes())),
+                "description_normalized_sha256": hex::encode(Sha256::digest(description_normalized.as_bytes())),
+                "reference_sha256": line.reference.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
+                "reference_normalized_sha256": reference_normalized.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
+                "confidence": format!("{:.3}", line.confidence),
+                "page": line.page,
+                "bbox": line.bbox,
+                "flags": line.flags,
+                "dedupe_hash": dedupe_hash,
+            }))
+        })
+        .collect();
     json!({
         "schema_version": "books.ingestion.extraction_evidence.v1",
         "status": result.status,
@@ -1111,12 +1152,12 @@ fn extraction_evidence_json(
         "period": result.period,
         "balances": result.balances,
         "model": result.model,
-        "extraction_row_model": extraction_row_model,
-        "extraction_row_source": extraction_row_source,
+        "extraction_row_model": context.extraction_row_model,
+        "extraction_row_source": context.extraction_row_source,
         "source": result.source,
-        "extraction_row_prompt_version": extraction_row_prompt_version,
+        "extraction_row_prompt_version": context.extraction_row_prompt_version,
         "prompt_version": result.prompt_version,
-        "semantic_input_mode": semantic_input_mode,
+        "semantic_input_mode": context.semantic_input_mode,
         "text_normalization": {
             "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
             "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",
@@ -1144,6 +1185,7 @@ fn extraction_evidence_json(
         })).collect::<Vec<_>>(),
         "reasons": result.reasons.iter().map(|reason| cap_text(reason)).collect::<Vec<_>>(),
         "line_count": result.lines.len(),
+        "line_identities": line_identities,
         "line_provenance": line_provenance,
         "line_provenance_truncated": truncated,
         "hard_validation_errors": hard_errors,

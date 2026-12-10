@@ -2196,6 +2196,120 @@ async fn direct_sql_cannot_bypass_rendered_evidence_commit_readiness(app: Applic
 }
 
 #[laravel::test]
+async fn normalized_extraction_envelope_rejects_item_injection_and_content_mutation(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-exact-item-mapping").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let mut missing_bbox_line = line(1, "-2.50", 0);
+    missing_bbox_line.bbox = None;
+    let result = completed_result(vec![line(0, "10.00", 0), missing_bbox_line], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} ORDER BY row_index LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("bridge envelope missing"))?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("exact immutable extraction line mapping".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let injected_id = str::uuid();
+    let injected_hash = format!("{:064x}", 9941);
+    let injected_correlation = str::uuid();
+    let injection = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "INSERT INTO ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, extraction_id, dedupe_hash, correlation_id
+             ) VALUES (
+                 {injected_id}, {ws}, {envelope_id}, 99, DATE '2025-11-03', 'injected', 'injected',
+                 999, 'PHP', 'inflow', {extraction}, {injected_hash}, {injected_correlation}
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        injection
+            .unwrap_err()
+            .to_string()
+            .contains("only materialize while the envelope is normalizing"),
+        "the exact reviewer injection probe must fail once the extraction envelope is normalized"
+    );
+    let injected_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_items WHERE workspace_id = {ws} AND id = {injected_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(injected_count, 0);
+
+    let mutation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items
+             SET amount = 999, description = 'mutated', description_normalized = 'mutated'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        mutation
+            .unwrap_err()
+            .to_string()
+            .contains("extraction ingestion item content is immutable"),
+        "equivalent direct-SQL mutation of extraction line content must fail closed"
+    );
+    let amount_unchanged: bool =
+        db::query!("SELECT amount = 10 FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .unwrap_or(false);
+    assert!(amount_unchanged);
+
+    with_admin_context(async move || {
+        db::query!("DELETE FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .delete()
+            .await
+    })
+    .await?;
+    let membership_check = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!("SELECT assert_ingestion_statement_evidence_complete({ws}, {envelope_id})")
+            .statement()
+            .await
+    })
+    .await;
+    assert!(
+        membership_check
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_line_membership"),
+        "readiness must validate exact item count/membership against immutable extraction evidence"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn direct_sql_cannot_ready_items_inserted_into_quarantined_envelopes(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-quarantine-direct-sql").await;
     let user_id = user.id as i64;

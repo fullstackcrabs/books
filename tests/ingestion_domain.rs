@@ -596,7 +596,14 @@ async fn ingestion_item_validation_rejects_bad_amount_currency_bbox_and_payload(
     })
     .await?;
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
-        normalize_envelope(ws_id, extraction_envelope.id, actor(user_id)).await
+        IngestionService::transition_envelope_ingestion_state(
+            ws_id,
+            extraction_envelope.id,
+            EnvelopeIngestionState::Normalizing,
+            actor(user_id),
+            None,
+        )
+        .await
     })
     .await?;
 

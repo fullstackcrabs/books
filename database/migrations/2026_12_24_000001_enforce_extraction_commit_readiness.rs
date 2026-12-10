@@ -375,6 +375,95 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             ) THEN
                 RAISE EXCEPTION 'untruthful_rendered_page_provenance';
             END IF;
+
+            IF jsonb_typeof(evidence_json->'line_identities') IS DISTINCT FROM 'array'
+               OR (evidence_json->>'line_count')::integer IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities')
+               OR (
+                   SELECT COUNT(DISTINCT (identity.value->>'line_index')::integer)
+                     FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
+               ) IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities')
+               OR EXISTS(
+                    SELECT 1
+                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
+                     WHERE (identity.value->>'line_index')::integer NOT BETWEEN 0 AND jsonb_array_length(evidence_json->'line_identities') - 1
+                        OR identity.value->>'external_line_id' IS DISTINCT FROM
+                           'extraction:' || envelope_record.source_extraction_id::text || ':line:' || (identity.value->>'line_index')::text
+               ) THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+
+            IF (
+                SELECT COUNT(*) FROM public.ingestion_items item
+                 WHERE item.workspace_id = p_workspace_id
+                   AND item.envelope_id = p_envelope_id
+            ) <> jsonb_array_length(evidence_json->'line_identities') THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+
+            IF EXISTS(
+                WITH expected AS (
+                    SELECT (identity.value->>'line_index')::integer AS line_index, identity.value
+                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
+                ), actual AS (
+                    SELECT item.*
+                      FROM public.ingestion_items item
+                     WHERE item.workspace_id = p_workspace_id
+                       AND item.envelope_id = p_envelope_id
+                )
+                SELECT 1
+                  FROM expected
+                  FULL JOIN actual ON actual.row_index = expected.line_index
+                 WHERE expected.value IS NULL
+                    OR actual.id IS NULL
+                    OR actual.extraction_id IS DISTINCT FROM envelope_record.source_extraction_id
+                    OR actual.external_line_id IS DISTINCT FROM expected.value->>'external_line_id'
+                    OR actual.transaction_date IS DISTINCT FROM (expected.value->>'transaction_date')::date
+                    OR actual.amount IS DISTINCT FROM (expected.value->>'amount')::numeric
+                    OR actual.currency_code IS DISTINCT FROM expected.value->>'currency_code'
+                    OR actual.direction IS DISTINCT FROM expected.value->>'direction'
+                    OR encode(sha256(convert_to(actual.description, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_sha256'
+                    OR encode(sha256(convert_to(actual.description_normalized, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_normalized_sha256'
+                    OR (actual.reference IS NULL) IS DISTINCT FROM (expected.value->>'reference_sha256' IS NULL)
+                    OR (
+                        actual.reference IS NOT NULL
+                        AND encode(sha256(convert_to(actual.reference, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_sha256'
+                    )
+                    OR (actual.reference_normalized IS NULL) IS DISTINCT FROM (expected.value->>'reference_normalized_sha256' IS NULL)
+                    OR (
+                        actual.reference_normalized IS NOT NULL
+                        AND encode(sha256(convert_to(actual.reference_normalized, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_normalized_sha256'
+                    )
+                    OR actual.strong_reference IS NOT NULL
+                    OR actual.payee_name IS NOT NULL
+                    OR actual.payee_normalized IS NOT NULL
+                    OR actual.confidence IS DISTINCT FROM (expected.value->>'confidence')::numeric
+                    OR actual.page IS DISTINCT FROM (expected.value->>'page')::integer
+                    OR NOT (expected.value ? 'bbox')
+                    OR (actual.bbox IS NULL) IS DISTINCT FROM (expected.value->'bbox' = 'null'::jsonb)
+                    OR (
+                        actual.bbox IS NOT NULL
+                        AND actual.bbox IS DISTINCT FROM expected.value->'bbox'
+                    )
+                    OR actual.dedupe_hash IS DISTINCT FROM expected.value->>'dedupe_hash'
+                    OR actual.duplicate_metadata IS DISTINCT FROM '{{}}'::jsonb
+                    OR actual.raw_payload IS NULL
+                    OR actual.raw_payload->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_line.v1'
+                    OR actual.raw_payload->>'extraction_id' IS DISTINCT FROM envelope_record.source_extraction_id::text
+                    OR (actual.raw_payload->>'line_index')::integer IS DISTINCT FROM expected.line_index
+                    OR actual.raw_payload->>'transaction_date' IS DISTINCT FROM expected.value->>'transaction_date'
+                    OR NOT (actual.raw_payload ? 'bbox')
+                    OR (actual.bbox IS NULL) IS DISTINCT FROM (actual.raw_payload->'bbox' = 'null'::jsonb)
+                    OR (
+                        actual.bbox IS NOT NULL
+                        AND actual.raw_payload->'bbox' IS DISTINCT FROM actual.bbox
+                    )
+                    OR actual.raw_payload->'flags' IS DISTINCT FROM expected.value->'flags'
+                    OR actual.raw_payload->>'coordinate_space' IS DISTINCT FROM 'final_normalized_page_1000'
+                    OR actual.raw_payload->>'text_normalization_version' IS DISTINCT FROM 'books.extraction-text-normalizer.v1'
+                    OR actual.raw_payload->>'semantic_input_mode' IS DISTINCT FROM 'rendered_png'
+            ) THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_content';
+            END IF;
         END;
         $$ LANGUAGE plpgsql"
     )
@@ -534,6 +623,64 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION enforce_extraction_item_content_immutability()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         DECLARE
+             envelope_extraction UUID;
+         BEGIN
+             SELECT source_extraction_id
+               INTO envelope_extraction
+               FROM public.ingestion_envelopes
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.envelope_id;
+
+             IF envelope_extraction IS NOT NULL AND (
+                 NEW.id IS DISTINCT FROM OLD.id
+                 OR NEW.row_index IS DISTINCT FROM OLD.row_index
+                 OR NEW.external_line_id IS DISTINCT FROM OLD.external_line_id
+                 OR NEW.transaction_date IS DISTINCT FROM OLD.transaction_date
+                 OR NEW.description IS DISTINCT FROM OLD.description
+                 OR NEW.description_normalized IS DISTINCT FROM OLD.description_normalized
+                 OR NEW.reference IS DISTINCT FROM OLD.reference
+                 OR NEW.reference_normalized IS DISTINCT FROM OLD.reference_normalized
+                 OR NEW.strong_reference IS DISTINCT FROM OLD.strong_reference
+                 OR NEW.amount IS DISTINCT FROM OLD.amount
+                 OR NEW.currency_code IS DISTINCT FROM OLD.currency_code
+                 OR NEW.direction IS DISTINCT FROM OLD.direction
+                 OR NEW.payee_name IS DISTINCT FROM OLD.payee_name
+                 OR NEW.payee_normalized IS DISTINCT FROM OLD.payee_normalized
+                 OR NEW.confidence IS DISTINCT FROM OLD.confidence
+                 OR NEW.extraction_id IS DISTINCT FROM OLD.extraction_id
+                 OR NEW.page IS DISTINCT FROM OLD.page
+                 OR NEW.bbox IS DISTINCT FROM OLD.bbox
+                 OR NEW.dedupe_hash IS DISTINCT FROM OLD.dedupe_hash
+                 OR NEW.duplicate_metadata IS DISTINCT FROM OLD.duplicate_metadata
+                 OR NEW.raw_payload IS DISTINCT FROM OLD.raw_payload
+                 OR NEW.created_by IS DISTINCT FROM OLD.created_by
+                 OR NEW.correlation_id IS DISTINCT FROM OLD.correlation_id
+                 OR NEW.created_at IS DISTINCT FROM OLD.created_at
+             ) THEN
+                 RAISE EXCEPTION 'extraction ingestion item content is immutable';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER extraction_items_content_immutability
+         BEFORE UPDATE ON ingestion_items
+         FOR EACH ROW EXECUTE FUNCTION enforce_extraction_item_content_immutability()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE FUNCTION enforce_ingestion_item_ingestion_lifecycle()
          RETURNS trigger
          SET search_path = public
@@ -554,6 +701,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  END IF;
                  IF envelope_quarantine_reason IS NOT NULL THEN
                      RAISE EXCEPTION 'normalized ingestion items cannot be inserted into quarantined envelope evidence';
+                 END IF;
+                 IF envelope_extraction IS NOT NULL AND envelope_state <> 'normalizing' THEN
+                     RAISE EXCEPTION 'extraction ingestion items can only materialize while the envelope is normalizing';
                  END IF;
              ELSIF NEW.ingestion_state IS DISTINCT FROM OLD.ingestion_state THEN
                  IF NOT (
