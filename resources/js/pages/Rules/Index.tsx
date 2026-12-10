@@ -1548,55 +1548,25 @@ export default function RulesIndex() {
                                                     Enable rule
                                                 </button>
                                             )}
-                                            {canPost && effectiveLifecycleStatus === 'approved' && (
+                                            {canPost && effectiveLifecycleStatus === 'enabled' && (
                                                 <button
                                                     type="button"
                                                     disabled={transitioning !== null}
                                                     onClick={() => void transition('disabled')}
                                                     className={secondaryButton()}
                                                 >
-                                                    Disable approved rule
+                                                    Disable rule
                                                 </button>
                                             )}
-                                            {canPost && effectiveLifecycleStatus === 'enabled' && (
-                                                <>
-                                                    <button
-                                                        type="button"
-                                                        disabled={transitioning !== null}
-                                                        onClick={() => void transition('disabled')}
-                                                        className={secondaryButton()}
-                                                    >
-                                                        Disable rule
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        disabled={transitioning !== null}
-                                                        onClick={() => void transition('superseded')}
-                                                        className={secondaryButton()}
-                                                    >
-                                                        Supersede rule
-                                                    </button>
-                                                </>
-                                            )}
                                             {canPost && effectiveLifecycleStatus === 'disabled' && (
-                                                <>
-                                                    <button
-                                                        type="button"
-                                                        disabled={transitioning !== null}
-                                                        onClick={() => void transition('enabled')}
-                                                        className={primaryButton()}
-                                                    >
-                                                        Enable rule
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        disabled={transitioning !== null}
-                                                        onClick={() => void transition('superseded')}
-                                                        className={secondaryButton()}
-                                                    >
-                                                        Supersede rule
-                                                    </button>
-                                                </>
+                                                <button
+                                                    type="button"
+                                                    disabled={transitioning !== null}
+                                                    onClick={() => void transition('enabled')}
+                                                    className={primaryButton()}
+                                                >
+                                                    Enable rule
+                                                </button>
                                             )}
                                         </div>
                                     </div>
