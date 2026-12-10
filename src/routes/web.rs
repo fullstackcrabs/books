@@ -5,7 +5,8 @@ use laravel::prelude::*;
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
     ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, periods, proposals,
-    reconciliations, reference, reports, statement_extractions, transactions, webhooks, welcome, workspaces,
+    reconciliations, reference, reports, rule_feedback, statement_extractions, transactions, webhooks, welcome,
+    workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -114,6 +115,7 @@ pub fn routes(route: &mut Router) {
             route.get("/proposals", proposals::index);
             route.get("/proposals/{id}", proposals::show);
             route.post("/proposals/{id}/approve", proposals::approve);
+            route.post("/proposals/{id}/reject", rule_feedback::reject_proposal);
             route
                 .post("/ingestion/uploads", ingestion::store_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));
@@ -126,6 +128,12 @@ pub fn routes(route: &mut Router) {
             route.get("/ingestion/envelopes/{id}", ingestion::envelopes_show);
             route.get("/ingestion/items", ingestion::items_index);
             route.get("/ingestion/items/{id}", ingestion::items_show);
+            route.get("/ingestion/items/{id}/feedback", rule_feedback::item_feedback);
+            route.post(
+                "/ingestion/items/{id}/manual-correction",
+                rule_feedback::manual_correction,
+            );
+            route.post("/ingestion/items/{id}/not-this", rule_feedback::not_this);
             route.get("/ingestion/artifacts/{id}/bytes", ingestion::artifact_bytes);
             route.get("/ingestion/compatibility", ingestion::compatibility_show);
             route.post("/ingestion/compatibility/mode", ingestion::compatibility_update_mode);

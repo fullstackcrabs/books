@@ -17,6 +17,7 @@ pub mod proposals;
 pub mod reconciliations;
 pub mod reference;
 pub mod reports;
+pub mod rule_feedback;
 pub mod statement_extractions;
 pub mod transactions;
 pub mod webhooks;
