@@ -1132,15 +1132,101 @@ async fn rls_isolation_and_direct_sql_provenance_immutability_hold(app: Applicat
 }
 
 #[laravel::test]
+async fn large_valid_statement_uses_fixed_size_line_membership_evidence(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-large-statement").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let lines = (0..2300)
+        .map(|index| {
+            let mut extracted = line(index, "10.00", 0);
+            extracted.description = format!("L{index}");
+            extracted.reference = None;
+            extracted.bbox = None;
+            extracted
+        })
+        .collect::<Vec<_>>();
+    let result = completed_result(lines, 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+
+    bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct LargeEvidenceRow {
+        ingestion_state: String,
+        item_count: i64,
+        evidence_bytes: i64,
+        evidence_line_count: String,
+        chain_algorithm: Option<String>,
+        chain_sha256: Option<String>,
+        has_embedded_line_identities: bool,
+    }
+    let evidence: LargeEvidenceRow = with_workspace_context(ws, None, WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "SELECT envelope.ingestion_state,
+                    (SELECT COUNT(*)::bigint FROM ingestion_items item
+                      WHERE item.workspace_id = envelope.workspace_id AND item.envelope_id = envelope.id) AS item_count,
+                    artifact.byte_size AS evidence_bytes,
+                    convert_from(artifact.data, 'UTF8')::jsonb->>'line_count' AS evidence_line_count,
+                    convert_from(artifact.data, 'UTF8')::jsonb->>'line_identity_algorithm' AS chain_algorithm,
+                    convert_from(artifact.data, 'UTF8')::jsonb->>'line_identity_chain_sha256' AS chain_sha256,
+                    (convert_from(artifact.data, 'UTF8')::jsonb->'line_identities') IS NOT NULL AS has_embedded_line_identities
+             FROM ingestion_envelopes envelope
+             JOIN ingestion_artifacts artifact
+               ON artifact.workspace_id = envelope.workspace_id
+              AND artifact.envelope_id = envelope.id
+              AND artifact.id = envelope.extraction_evidence_artifact_id
+             WHERE envelope.workspace_id = {ws} AND envelope.source_extraction_id = {extraction}"
+        )
+        .select_as()
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| laravel::Error::msg("large statement evidence missing"))
+    })
+    .await?;
+    assert_eq!(evidence.ingestion_state, "normalized");
+    assert_eq!(evidence.item_count, 2300);
+    assert_eq!(evidence.evidence_line_count, "2300");
+    assert!(
+        evidence.evidence_bytes < 1024 * 1024,
+        "fixed-size chain evidence must fit the JSON artifact cap"
+    );
+    assert_eq!(
+        evidence.chain_algorithm.as_deref(),
+        Some("books.ingestion.extraction-line-sha256-chain.v1")
+    );
+    assert_eq!(evidence.chain_sha256.as_deref().map(str::len), Some(64));
+    assert!(!evidence.has_embedded_line_identities);
+
+    let item_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} ORDER BY row_index LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("large statement item missing"))?;
+    IngestionService::transition_commit_state(
+        ws,
+        item_id,
+        CommitState::ReadyToCommit,
+        IngestionActor::user(user_id, str::uuid()),
+        Some("large statement exact chain readiness".into()),
+    )
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
 async fn unicode_decimal_dr_cr_and_multipage_order_are_preserved(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-unicode-money").await;
-    let fa = financial_account(ws, user.id as i64, "PHP").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
     let mut first = line(0, "123.45678901 CR", 0);
     first.description = "Émoticône 🦀 ".into();
     first.reference = Some("-✓".into());
     let mut second = line(1, "77.25 DR", 1);
     second.reference = Some("  ".into());
-    let result = completed_result(vec![first, second], 2, Some("PHP"), Some(fa));
+    let third = line(2, "0.00000001", 1);
+    let result = completed_result(vec![first, second, third], 2, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 2).await;
     bridge(ws, extraction).await?;
 
@@ -1162,7 +1248,7 @@ async fn unicode_decimal_dr_cr_and_multipage_order_are_preserved(app: Applicatio
         .await
     })
     .await?;
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].row_index, 0);
     assert_eq!(rows[0].amount, "123.45678901".parse::<Decimal>().unwrap());
     assert_eq!(rows[0].direction, "inflow");
@@ -1172,6 +1258,23 @@ async fn unicode_decimal_dr_cr_and_multipage_order_are_preserved(app: Applicatio
     assert_eq!(rows[1].direction, "outflow");
     assert_eq!(rows[1].reference.as_deref(), Some("  "));
     assert_eq!(rows[1].page, Some(1));
+    assert_eq!(rows[2].amount, "0.00000001".parse::<Decimal>().unwrap());
+    assert_eq!(rows[2].direction, "inflow");
+
+    let item_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} AND row_index = 2"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("unicode extraction item missing"))?;
+    IngestionService::transition_commit_state(
+        ws,
+        item_id,
+        CommitState::ReadyToCommit,
+        IngestionActor::user(user_id, str::uuid()),
+        Some("unicode exact chain readiness".into()),
+    )
+    .await?;
     Ok(())
 }
 
@@ -2547,6 +2650,58 @@ async fn completed_extraction_result_line_tampering_is_immutable_and_readiness_f
             .to_string()
             .contains("untruthful_extraction_line_provenance"),
         "readiness must compare immutable line identities with current extraction-result lines"
+    );
+    let state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
+    assert_eq!(state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_readiness_revalidates_dedupe_financial_account_scope(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-dedupe-scope-readiness").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes
+             SET financial_account_id = NULL
+             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+        )
+        .update()
+        .await
+    })
+    .await?;
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("mutated dedupe financial account scope probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_provenance"),
+        "readiness must bind immutable dedupe scope evidence to the live envelope financial account"
     );
     let state: String =
         db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")

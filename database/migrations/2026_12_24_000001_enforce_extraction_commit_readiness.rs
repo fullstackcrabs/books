@@ -75,6 +75,394 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE OR REPLACE FUNCTION books_hash_push_text(p_bytes bytea, p_value text)
+         RETURNS bytea
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         SELECT CASE
+             WHEN p_value IS NULL THEN p_bytes || int4send(-1)
+             ELSE p_bytes || int4send(octet_length(convert_to(p_value, 'UTF8'))) || convert_to(p_value, 'UTF8')
+         END
+         $$ LANGUAGE sql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_canonical_numeric_text(p_value numeric)
+         RETURNS text
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         DECLARE
+             canonical TEXT;
+         BEGIN
+             IF p_value IS NULL THEN
+                 RETURN NULL;
+             END IF;
+             canonical := p_value::text;
+             IF position('.' in canonical) > 0 THEN
+                 canonical := rtrim(canonical, '0');
+                 canonical := rtrim(canonical, '.');
+             END IF;
+             IF canonical = '' OR canonical = '-0' THEN
+                 canonical := '0';
+             END IF;
+             RETURN canonical;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_jsonb_required_text(p_object jsonb, p_key text)
+         RETURNS text
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF p_object IS NULL
+                OR jsonb_typeof(p_object) IS DISTINCT FROM 'object'
+                OR NOT (p_object ? p_key)
+                OR jsonb_typeof(p_object->p_key) IS DISTINCT FROM 'string' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             RETURN p_object->>p_key;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_jsonb_optional_text(p_object jsonb, p_key text)
+         RETURNS text
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF p_object IS NULL OR jsonb_typeof(p_object) IS DISTINCT FROM 'object' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             IF NOT (p_object ? p_key) OR p_object->p_key = 'null'::jsonb THEN
+                 RETURN NULL;
+             END IF;
+             IF jsonb_typeof(p_object->p_key) IS DISTINCT FROM 'string' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             RETURN p_object->>p_key;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_jsonb_required_i32(p_object jsonb, p_key text)
+         RETURNS integer
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         DECLARE
+             raw TEXT;
+         BEGIN
+             IF p_object IS NULL
+                OR jsonb_typeof(p_object) IS DISTINCT FROM 'object'
+                OR NOT (p_object ? p_key)
+                OR jsonb_typeof(p_object->p_key) IS DISTINCT FROM 'number' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             raw := p_object->>p_key;
+             IF raw !~ '^-?[0-9]+$' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             RETURN raw::integer;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_jsonb_required_f64(p_object jsonb, p_key text)
+         RETURNS float8
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF p_object IS NULL
+                OR jsonb_typeof(p_object) IS DISTINCT FROM 'object'
+                OR NOT (p_object ? p_key)
+                OR jsonb_typeof(p_object->p_key) IS DISTINCT FROM 'number' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             RETURN (p_object->>p_key)::float8;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_jsonb_required_bool(p_object jsonb, p_key text)
+         RETURNS boolean
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF p_object IS NULL
+                OR jsonb_typeof(p_object) IS DISTINCT FROM 'object'
+                OR NOT (p_object ? p_key)
+                OR jsonb_typeof(p_object->p_key) IS DISTINCT FROM 'boolean' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             RETURN (p_object->>p_key)::boolean;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_append_identity_bbox(p_bytes bytea, p_value jsonb)
+         RETURNS bytea
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         DECLARE
+             coordinate_index INTEGER;
+             raw TEXT;
+         BEGIN
+             IF p_value IS NULL OR p_value = 'null'::jsonb THEN
+                 RETURN p_bytes || boolsend(false);
+             END IF;
+             IF jsonb_typeof(p_value) IS DISTINCT FROM 'array' OR jsonb_array_length(p_value) <> 4 THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             p_bytes := p_bytes || boolsend(true);
+             FOR coordinate_index IN 0..3 LOOP
+                 IF jsonb_typeof(p_value->coordinate_index) IS DISTINCT FROM 'number' THEN
+                     RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+                 END IF;
+                 raw := p_value->>coordinate_index;
+                 IF raw !~ '^-?[0-9]+$' THEN
+                     RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+                 END IF;
+                 p_bytes := p_bytes || int4send(raw::integer);
+             END LOOP;
+             RETURN p_bytes;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_append_identity_string_array_hashes(p_bytes bytea, p_value jsonb)
+         RETURNS bytea
+         IMMUTABLE
+         SET search_path = public
+         AS $$
+         DECLARE
+             element JSONB;
+         BEGIN
+             IF jsonb_typeof(p_value) IS DISTINCT FROM 'array' THEN
+                 RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+             END IF;
+             p_bytes := p_bytes || int4send(jsonb_array_length(p_value));
+             FOR element IN SELECT value FROM jsonb_array_elements(p_value) AS elements(value) LOOP
+                 IF jsonb_typeof(element) IS DISTINCT FROM 'string' THEN
+                     RAISE EXCEPTION 'malformed_extraction_line_identity_component';
+                 END IF;
+                 p_bytes := p_bytes || sha256(convert_to(element #>> '{{}}', 'UTF8'));
+             END LOOP;
+             RETURN p_bytes;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_extraction_line_identity_hash(
+            p_extraction_id UUID,
+            p_line_index INTEGER,
+            p_extraction_line JSONB,
+            p_item public.ingestion_items
+        ) RETURNS bytea
+        IMMUTABLE
+        SET search_path = public
+        AS $$
+        DECLARE
+            identity_bytes BYTEA;
+            optional_text TEXT;
+            raw_payload JSONB;
+        BEGIN
+            IF p_item.id IS NULL THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+            IF p_item.row_index IS DISTINCT FROM p_line_index THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+            IF p_item.extraction_id IS NULL
+               OR p_item.external_line_id IS NULL
+               OR p_item.raw_payload IS NULL
+               OR jsonb_typeof(p_item.raw_payload) IS DISTINCT FROM 'object'
+               OR p_item.strong_reference IS NOT NULL
+               OR p_item.payee_name IS NOT NULL
+               OR p_item.payee_normalized IS NOT NULL
+               OR p_item.duplicate_metadata IS DISTINCT FROM '{{}}'::jsonb THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_content';
+            END IF;
+            raw_payload := p_item.raw_payload;
+            IF NOT (raw_payload ? 'running_balance') OR NOT (raw_payload ? 'bbox') OR NOT (raw_payload ? 'reference') THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_content';
+            END IF;
+
+            identity_bytes := convert_to('books.ingestion.extraction_line_identity.v2|', 'UTF8');
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_extraction_id::text);
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.extraction_id::text);
+            identity_bytes := identity_bytes || int4send(p_line_index);
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.external_line_id);
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(p_extraction_line, 'transaction_date'));
+            identity_bytes := identity_bytes || sha256(convert_to(public.books_jsonb_required_text(p_extraction_line, 'amount'), 'UTF8'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.transaction_date::text);
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_canonical_numeric_text(p_item.amount));
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.currency_code);
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.direction);
+            identity_bytes := identity_bytes || sha256(convert_to(public.books_jsonb_required_text(p_extraction_line, 'description'), 'UTF8'));
+            identity_bytes := identity_bytes || sha256(convert_to(p_item.description, 'UTF8'));
+            identity_bytes := identity_bytes || sha256(convert_to(p_item.description_normalized, 'UTF8'));
+
+            optional_text := public.books_jsonb_optional_text(p_extraction_line, 'reference');
+            identity_bytes := identity_bytes || boolsend(optional_text IS NOT NULL);
+            IF optional_text IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(optional_text, 'UTF8'));
+            END IF;
+            identity_bytes := identity_bytes || boolsend(p_item.reference IS NOT NULL);
+            IF p_item.reference IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(p_item.reference, 'UTF8'));
+            END IF;
+            identity_bytes := identity_bytes || boolsend(p_item.reference_normalized IS NOT NULL);
+            IF p_item.reference_normalized IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(p_item.reference_normalized, 'UTF8'));
+            END IF;
+
+            optional_text := public.books_jsonb_optional_text(p_extraction_line, 'running_balance');
+            identity_bytes := identity_bytes || boolsend(optional_text IS NOT NULL);
+            IF optional_text IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(optional_text, 'UTF8'));
+            END IF;
+            optional_text := public.books_jsonb_optional_text(raw_payload, 'running_balance');
+            identity_bytes := identity_bytes || boolsend(optional_text IS NOT NULL);
+            IF optional_text IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(optional_text, 'UTF8'));
+            END IF;
+
+            identity_bytes := identity_bytes || float8send(public.books_jsonb_required_f64(p_extraction_line, 'confidence'));
+            identity_bytes := identity_bytes || boolsend(p_item.confidence IS NOT NULL);
+            IF p_item.confidence IS NOT NULL THEN
+                identity_bytes := public.books_hash_push_text(identity_bytes, public.books_canonical_numeric_text(p_item.confidence));
+            END IF;
+            identity_bytes := identity_bytes || float8send(public.books_jsonb_required_f64(raw_payload, 'confidence'));
+            identity_bytes := identity_bytes || int4send(public.books_jsonb_required_i32(p_extraction_line, 'page'));
+            identity_bytes := identity_bytes || boolsend(p_item.page IS NOT NULL);
+            IF p_item.page IS NOT NULL THEN
+                identity_bytes := identity_bytes || int4send(p_item.page);
+            END IF;
+            identity_bytes := identity_bytes || int4send(public.books_jsonb_required_i32(raw_payload, 'page'));
+            identity_bytes := public.books_append_identity_bbox(identity_bytes, p_extraction_line->'bbox');
+            identity_bytes := public.books_append_identity_bbox(identity_bytes, p_item.bbox);
+            identity_bytes := public.books_append_identity_bbox(identity_bytes, raw_payload->'bbox');
+            identity_bytes := public.books_append_identity_string_array_hashes(identity_bytes, p_extraction_line->'flags');
+            identity_bytes := public.books_append_identity_string_array_hashes(identity_bytes, raw_payload->'flags');
+            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.dedupe_hash);
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'schema_version'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'extraction_id'));
+            identity_bytes := identity_bytes || int4send(public.books_jsonb_required_i32(raw_payload, 'line_index'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'transaction_date'));
+            identity_bytes := identity_bytes || sha256(convert_to(public.books_jsonb_required_text(raw_payload, 'amount'), 'UTF8'));
+            identity_bytes := identity_bytes || sha256(convert_to(public.books_jsonb_required_text(raw_payload, 'description'), 'UTF8'));
+            identity_bytes := identity_bytes || boolsend(public.books_jsonb_required_bool(raw_payload, 'description_truncated'));
+            optional_text := public.books_jsonb_optional_text(raw_payload, 'reference');
+            identity_bytes := identity_bytes || boolsend(optional_text IS NOT NULL);
+            IF optional_text IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(optional_text, 'UTF8'));
+            END IF;
+            identity_bytes := identity_bytes || boolsend(public.books_jsonb_required_bool(raw_payload, 'reference_truncated'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'coordinate_space'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'text_normalization_version'));
+            identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'semantic_input_mode'));
+            RETURN sha256(identity_bytes);
+        END;
+        $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE OR REPLACE FUNCTION books_extraction_line_chain_sha256(
+            p_workspace_id UUID,
+            p_envelope_id UUID,
+            p_extraction_id UUID,
+            p_result JSONB,
+            p_line_count INTEGER
+        ) RETURNS text
+        SET search_path = public
+        AS $$
+        DECLARE
+            chain BYTEA;
+            line_record RECORD;
+            item_record public.ingestion_items%ROWTYPE;
+            seed BYTEA;
+        BEGIN
+            IF p_line_count < 0
+               OR p_result IS NULL
+               OR jsonb_typeof(p_result->'lines') IS DISTINCT FROM 'array'
+               OR jsonb_array_length(p_result->'lines') IS DISTINCT FROM p_line_count THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+
+            seed := convert_to('books.ingestion.extraction_line_chain.v2|', 'UTF8') || int4send(p_line_count);
+            chain := sha256(seed);
+            FOR line_record IN
+                SELECT (result_line.ordinality - 1)::integer AS line_index, result_line.value AS extraction_line
+                  FROM jsonb_array_elements(p_result->'lines') WITH ORDINALITY AS result_line(value, ordinality)
+                 ORDER BY result_line.ordinality
+            LOOP
+                SELECT * INTO item_record
+                  FROM public.ingestion_items item
+                 WHERE item.workspace_id = p_workspace_id
+                   AND item.envelope_id = p_envelope_id
+                   AND item.row_index = line_record.line_index;
+                chain := sha256(chain || public.books_extraction_line_identity_hash(
+                    p_extraction_id,
+                    line_record.line_index,
+                    line_record.extraction_line,
+                    item_record
+                ));
+            END LOOP;
+            RETURN encode(chain, 'hex');
+        END;
+        $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE OR REPLACE FUNCTION assert_ingestion_statement_evidence_complete(
             p_workspace_id UUID,
             p_envelope_id UUID
@@ -90,7 +478,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             evidence_json JSONB;
         BEGIN
             SELECT source_channel, source_extraction_id, content_type, semantic_input_mode,
-                   model_version, prompt_version, extraction_version, payload_sha256, ingestion_state, extraction_evidence_artifact_id
+                   model_version, prompt_version, extraction_version, payload_sha256, ingestion_state, extraction_evidence_artifact_id,
+                   financial_account_id
               INTO envelope_record
               FROM public.ingestion_envelopes
              WHERE workspace_id = p_workspace_id AND id = p_envelope_id;
@@ -280,7 +669,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
             END IF;
 
-            IF evidence_json->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_evidence.v1'
+            IF evidence_json->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_evidence.v2'
                OR evidence_json->>'status' IS DISTINCT FROM 'completed'
                OR evidence_json->>'source' IS DISTINCT FROM 'vision'
                OR evidence_json->>'extraction_row_source' IS DISTINCT FROM 'vision'
@@ -294,6 +683,22 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                OR evidence_json->>'prompt_version' IS DISTINCT FROM extraction_record.prompt_version
                OR evidence_json->>'extraction_row_prompt_version' IS DISTINCT FROM extraction_record.prompt_version
                OR evidence_json->'result_pages' IS DISTINCT FROM extraction_record.result->'pages' THEN
+                RAISE EXCEPTION 'untruthful_extraction_provenance';
+            END IF;
+
+            IF jsonb_typeof(evidence_json->'dedupe_financial_account_scope') IS DISTINCT FROM 'object'
+               OR COALESCE(evidence_json->'dedupe_financial_account_scope'->>'present', '') !~ '^(true|false)$'
+               OR (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
+                  IS DISTINCT FROM (envelope_record.financial_account_id IS NOT NULL)
+               OR (
+                    (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
+                    AND evidence_json->'dedupe_financial_account_scope'->>'financial_account_id'
+                        IS DISTINCT FROM envelope_record.financial_account_id::text
+               )
+               OR (
+                    NOT (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
+                    AND evidence_json->'dedupe_financial_account_scope'->>'financial_account_id' IS NOT NULL
+               ) THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
@@ -376,134 +781,47 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_rendered_page_provenance';
             END IF;
 
-            IF jsonb_typeof(evidence_json->'line_identities') IS DISTINCT FROM 'array'
-               OR (evidence_json->>'line_count')::integer IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities')
-               OR (
-                   SELECT COUNT(DISTINCT (identity.value->>'line_index')::integer)
-                     FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
-               ) IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities')
-               OR EXISTS(
-                    SELECT 1
-                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
-                     WHERE (identity.value->>'line_index')::integer NOT BETWEEN 0 AND jsonb_array_length(evidence_json->'line_identities') - 1
-                        OR identity.value->>'external_line_id' IS DISTINCT FROM
-                           'extraction:' || envelope_record.source_extraction_id::text || ':line:' || (identity.value->>'line_index')::text
-               ) THEN
+            IF COALESCE(evidence_json->>'line_count', '') !~ '^[0-9]+$' THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_membership';
             END IF;
 
             IF jsonb_typeof(extraction_record.result->'lines') IS DISTINCT FROM 'array'
-               OR jsonb_array_length(extraction_record.result->'lines') IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities') THEN
+               OR jsonb_array_length(extraction_record.result->'lines') IS DISTINCT FROM (evidence_json->>'line_count')::integer THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_provenance';
             END IF;
 
-            IF EXISTS(
-                WITH expected AS (
-                    SELECT (identity.value->>'line_index')::integer AS line_index, identity.value
-                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
-                ), actual AS (
-                    SELECT result_line.ordinality - 1 AS line_index, result_line.value
-                      FROM jsonb_array_elements(extraction_record.result->'lines') WITH ORDINALITY AS result_line(value, ordinality)
-                )
-                SELECT 1
-                  FROM expected
-                  JOIN actual ON actual.line_index = expected.line_index
-                 WHERE encode(sha256(convert_to(actual.value->>'amount', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'amount_sha256'
-                    OR actual.value->>'transaction_date' IS DISTINCT FROM expected.value->>'transaction_date'
-                    OR encode(sha256(convert_to(actual.value->>'description', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_sha256'
-                    OR (actual.value->>'reference' IS NULL) IS DISTINCT FROM (expected.value->>'reference_sha256' IS NULL)
-                    OR (
-                        actual.value->>'reference' IS NOT NULL
-                        AND encode(sha256(convert_to(actual.value->>'reference', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_sha256'
-                    )
-                    OR (actual.value->>'running_balance' IS NULL) IS DISTINCT FROM (expected.value->>'running_balance_sha256' IS NULL)
-                    OR (
-                        actual.value->>'running_balance' IS NOT NULL
-                        AND encode(sha256(convert_to(actual.value->>'running_balance', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'running_balance_sha256'
-                    )
-                    OR (actual.value->>'confidence')::float8 IS DISTINCT FROM (expected.value->>'result_confidence')::float8
-                    OR (actual.value->>'page')::integer IS DISTINCT FROM (expected.value->>'page')::integer
-                    OR actual.value->'bbox' IS DISTINCT FROM expected.value->'bbox'
-                    OR actual.value->'flags' IS DISTINCT FROM expected.value->'flags'
-            ) THEN
+            IF evidence_json->>'line_identity_algorithm' IS DISTINCT FROM 'books.ingestion.extraction-line-sha256-chain.v1'
+               OR COALESCE(evidence_json->>'line_identity_chain_sha256', '') !~ '^[0-9a-f]{{64}}$' THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_provenance';
-            END IF;
-
-            IF evidence_json->>'result_sha256' IS DISTINCT FROM encode(sha256(convert_to((extraction_record.result)::text, 'UTF8')), 'hex') THEN
-                RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
             IF (
                 SELECT COUNT(*) FROM public.ingestion_items item
                  WHERE item.workspace_id = p_workspace_id
                    AND item.envelope_id = p_envelope_id
-            ) <> jsonb_array_length(evidence_json->'line_identities') THEN
+            ) <> (evidence_json->>'line_count')::integer
+               OR EXISTS(
+                    SELECT 1 FROM public.ingestion_items item
+                     WHERE item.workspace_id = p_workspace_id
+                       AND item.envelope_id = p_envelope_id
+                     GROUP BY item.row_index
+                    HAVING COUNT(*) > 1
+               ) THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_membership';
             END IF;
 
-            IF EXISTS(
-                WITH expected AS (
-                    SELECT (identity.value->>'line_index')::integer AS line_index, identity.value
-                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
-                ), actual AS (
-                    SELECT item.*
-                      FROM public.ingestion_items item
-                     WHERE item.workspace_id = p_workspace_id
-                       AND item.envelope_id = p_envelope_id
-                )
-                SELECT 1
-                  FROM expected
-                  FULL JOIN actual ON actual.row_index = expected.line_index
-                 WHERE expected.value IS NULL
-                    OR actual.id IS NULL
-                    OR actual.extraction_id IS DISTINCT FROM envelope_record.source_extraction_id
-                    OR actual.external_line_id IS DISTINCT FROM expected.value->>'external_line_id'
-                    OR actual.transaction_date IS DISTINCT FROM (expected.value->>'transaction_date')::date
-                    OR actual.amount IS DISTINCT FROM (expected.value->>'amount')::numeric
-                    OR actual.currency_code IS DISTINCT FROM expected.value->>'currency_code'
-                    OR actual.direction IS DISTINCT FROM expected.value->>'direction'
-                    OR encode(sha256(convert_to(actual.description, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_sha256'
-                    OR encode(sha256(convert_to(actual.description_normalized, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_normalized_sha256'
-                    OR (actual.reference IS NULL) IS DISTINCT FROM (expected.value->>'reference_sha256' IS NULL)
-                    OR (
-                        actual.reference IS NOT NULL
-                        AND encode(sha256(convert_to(actual.reference, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_sha256'
-                    )
-                    OR (actual.reference_normalized IS NULL) IS DISTINCT FROM (expected.value->>'reference_normalized_sha256' IS NULL)
-                    OR (
-                        actual.reference_normalized IS NOT NULL
-                        AND encode(sha256(convert_to(actual.reference_normalized, 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_normalized_sha256'
-                    )
-                    OR actual.strong_reference IS NOT NULL
-                    OR actual.payee_name IS NOT NULL
-                    OR actual.payee_normalized IS NOT NULL
-                    OR actual.confidence IS DISTINCT FROM (expected.value->>'confidence')::numeric
-                    OR actual.page IS DISTINCT FROM (expected.value->>'page')::integer
-                    OR NOT (expected.value ? 'bbox')
-                    OR (actual.bbox IS NULL) IS DISTINCT FROM (expected.value->'bbox' = 'null'::jsonb)
-                    OR (
-                        actual.bbox IS NOT NULL
-                        AND actual.bbox IS DISTINCT FROM expected.value->'bbox'
-                    )
-                    OR actual.dedupe_hash IS DISTINCT FROM expected.value->>'dedupe_hash'
-                    OR actual.duplicate_metadata IS DISTINCT FROM '{{}}'::jsonb
-                    OR actual.raw_payload IS NULL
-                    OR actual.raw_payload->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_line.v1'
-                    OR actual.raw_payload->>'extraction_id' IS DISTINCT FROM envelope_record.source_extraction_id::text
-                    OR (actual.raw_payload->>'line_index')::integer IS DISTINCT FROM expected.line_index
-                    OR actual.raw_payload->>'transaction_date' IS DISTINCT FROM expected.value->>'transaction_date'
-                    OR NOT (actual.raw_payload ? 'bbox')
-                    OR (actual.bbox IS NULL) IS DISTINCT FROM (actual.raw_payload->'bbox' = 'null'::jsonb)
-                    OR (
-                        actual.bbox IS NOT NULL
-                        AND actual.raw_payload->'bbox' IS DISTINCT FROM actual.bbox
-                    )
-                    OR actual.raw_payload->'flags' IS DISTINCT FROM expected.value->'flags'
-                    OR actual.raw_payload->>'coordinate_space' IS DISTINCT FROM 'final_normalized_page_1000'
-                    OR actual.raw_payload->>'text_normalization_version' IS DISTINCT FROM 'books.extraction-text-normalizer.v1'
-                    OR actual.raw_payload->>'semantic_input_mode' IS DISTINCT FROM 'rendered_png'
-            ) THEN
-                RAISE EXCEPTION 'untruthful_extraction_line_content';
+            IF public.books_extraction_line_chain_sha256(
+                p_workspace_id,
+                p_envelope_id,
+                envelope_record.source_extraction_id,
+                extraction_record.result,
+                (evidence_json->>'line_count')::integer
+            ) IS DISTINCT FROM evidence_json->>'line_identity_chain_sha256' THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_provenance';
+            END IF;
+
+            IF evidence_json->>'result_sha256' IS DISTINCT FROM encode(sha256(convert_to((extraction_record.result)::text, 'UTF8')), 'hex') THEN
+                RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
         END;
         $$ LANGUAGE plpgsql"

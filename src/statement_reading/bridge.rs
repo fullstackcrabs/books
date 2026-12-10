@@ -20,6 +20,10 @@ pub const EXTRACTION_TEXT_NORMALIZER_VERSION: &str = "books.extraction-text-norm
 const MAX_EVIDENCE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LINE_PROVENANCE: usize = 500;
 const MAX_TEXT_CHARS: usize = 1024;
+const EXTRACTION_EVIDENCE_SCHEMA_VERSION: &str = "books.ingestion.extraction_evidence.v2";
+const LINE_IDENTITY_ALGORITHM: &str = "books.ingestion.extraction-line-sha256-chain.v1";
+const LINE_IDENTITY_DOMAIN: &[u8] = b"books.ingestion.extraction_line_identity.v2|";
+const LINE_CHAIN_DOMAIN: &[u8] = b"books.ingestion.extraction_line_chain.v2|";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeDisposition {
@@ -83,11 +87,9 @@ struct ExtractionEvidenceContext<'a> {
     extraction_row_source: &'a str,
     extraction_row_prompt_version: Option<&'a str>,
     semantic_input_mode: Option<&'a str>,
-    workspace_id: Uuid,
-    extraction_id: Uuid,
-    currency: Option<&'a str>,
     financial_account_id: Option<Uuid>,
     result_sha256: String,
+    line_identity_chain_sha256: Option<String>,
 }
 
 pub struct StatementExtractionBridge;
@@ -502,6 +504,15 @@ impl StatementExtractionBridge {
         .scalar()
         .await?
         .ok_or_else(|| laravel::Error::msg("statement extraction result digest missing"))?;
+        let line_identity_chain_sha256 = if hard_errors.is_empty() {
+            let chain = extraction_line_chain_sha256(&result, &line_plans, extraction_id, financial_account_id);
+            if chain.is_none() {
+                hard_errors.push("line_identity_digest_unavailable".to_string());
+            }
+            chain
+        } else {
+            None
+        };
         let evidence = bounded_extraction_evidence_json(
             &result,
             &pages,
@@ -511,11 +522,9 @@ impl StatementExtractionBridge {
                 extraction_row_source: extraction.source.as_str(),
                 extraction_row_prompt_version: extraction.prompt_version.as_deref(),
                 semantic_input_mode,
-                workspace_id,
-                extraction_id,
-                currency: currency.as_deref(),
                 financial_account_id,
                 result_sha256,
+                line_identity_chain_sha256,
             },
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
@@ -815,7 +824,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
     let result_bytes = serde_json::to_vec(result_json).unwrap_or_default();
     let line_count = result_json.get("lines").and_then(Value::as_array).map(Vec::len);
     let evidence = json!({
-        "schema_version": "books.ingestion.extraction_evidence.v1",
+        "schema_version": EXTRACTION_EVIDENCE_SCHEMA_VERSION,
         "status": "malformed",
         "extraction_row_source": extraction.source,
         "extraction_row_prompt_version": extraction.prompt_version,
@@ -1024,6 +1033,243 @@ fn plan_line(
     })
 }
 
+fn push_identity_text(bytes: &mut Vec<u8>, value: &str) {
+    bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+}
+
+fn push_identity_bool(bytes: &mut Vec<u8>, value: bool) {
+    bytes.push(u8::from(value));
+}
+
+fn push_identity_i32(bytes: &mut Vec<u8>, value: i32) {
+    bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_identity_optional_i32(bytes: &mut Vec<u8>, value: Option<i32>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_i32(bytes, value);
+    }
+}
+
+fn push_identity_f64(bytes: &mut Vec<u8>, value: f64) {
+    bytes.extend_from_slice(&value.to_bits().to_be_bytes());
+}
+
+fn push_identity_hash_text(bytes: &mut Vec<u8>, value: &str) {
+    bytes.extend_from_slice(&Sha256::digest(value.as_bytes()));
+}
+
+fn push_identity_optional_hash_text(bytes: &mut Vec<u8>, value: Option<&str>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_hash_text(bytes, value);
+    }
+}
+
+fn push_identity_decimal_text(bytes: &mut Vec<u8>, value: Option<&Decimal>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_text(bytes, &value.normalized().to_string());
+    }
+}
+
+fn push_identity_bbox(bytes: &mut Vec<u8>, bbox: Option<[i32; 4]>) {
+    push_identity_bool(bytes, bbox.is_some());
+    if let Some(bbox) = bbox {
+        for coordinate in bbox {
+            push_identity_i32(bytes, coordinate);
+        }
+    }
+}
+
+fn push_identity_bbox_json(bytes: &mut Vec<u8>, bbox: Option<&Value>) -> Result<(), String> {
+    let Some(value) = bbox else {
+        push_identity_bool(bytes, false);
+        return Ok(());
+    };
+    if value.is_null() {
+        push_identity_bool(bytes, false);
+        return Ok(());
+    }
+    let coordinates = value.as_array().ok_or_else(|| "malformed_bbox_identity".to_string())?;
+    if coordinates.len() != 4 {
+        return Err("malformed_bbox_identity".to_string());
+    }
+    push_identity_bool(bytes, true);
+    for coordinate in coordinates {
+        let coordinate = coordinate
+            .as_i64()
+            .and_then(|coordinate| i32::try_from(coordinate).ok())
+            .ok_or_else(|| "malformed_bbox_identity".to_string())?;
+        push_identity_i32(bytes, coordinate);
+    }
+    Ok(())
+}
+
+fn push_identity_flags(bytes: &mut Vec<u8>, flags: &[String]) {
+    push_identity_i32(bytes, flags.len() as i32);
+    for flag in flags {
+        push_identity_hash_text(bytes, flag);
+    }
+}
+
+fn push_identity_flags_json(bytes: &mut Vec<u8>, value: &Value) -> Result<(), String> {
+    let flags = value.as_array().ok_or_else(|| "malformed_flags_identity".to_string())?;
+    push_identity_i32(bytes, flags.len() as i32);
+    for flag in flags {
+        let flag = flag.as_str().ok_or_else(|| "malformed_flags_identity".to_string())?;
+        push_identity_hash_text(bytes, flag);
+    }
+    Ok(())
+}
+
+fn payload_field<'a>(payload: &'a Value, key: &str) -> Result<&'a Value, String> {
+    payload
+        .get(key)
+        .ok_or_else(|| format!("missing_raw_payload_identity_field:{key}"))
+}
+
+fn payload_text<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
+    payload_field(payload, key)?
+        .as_str()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_optional_text<'a>(payload: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    let value = payload_field(payload, key)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_i32(payload: &Value, key: &str) -> Result<i32, String> {
+    payload_field(payload, key)?
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_f64(payload: &Value, key: &str) -> Result<f64, String> {
+    payload_field(payload, key)?
+        .as_f64()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_bool(payload: &Value, key: &str) -> Result<bool, String> {
+    payload_field(payload, key)?
+        .as_bool()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn extraction_line_identity_bytes(
+    index: usize,
+    line: &crate::statement_reading::extraction::ExtractedLine,
+    item: &NewItem,
+    extraction_id: Uuid,
+    financial_account_id: Option<Uuid>,
+) -> Result<Vec<u8>, String> {
+    let raw_payload = item
+        .raw_payload
+        .as_ref()
+        .ok_or_else(|| "missing_raw_payload_identity".to_string())?;
+    if item.row_index != index as i32 {
+        return Err("line_identity_row_index_mismatch".to_string());
+    }
+    let mut bytes = LINE_IDENTITY_DOMAIN.to_vec();
+    push_identity_text(&mut bytes, &extraction_id.to_string());
+    push_identity_text(
+        &mut bytes,
+        &item
+            .extraction_id
+            .ok_or_else(|| "missing_item_extraction_identity".to_string())?
+            .to_string(),
+    );
+    push_identity_i32(&mut bytes, index as i32);
+    push_identity_text(
+        &mut bytes,
+        item.external_line_id
+            .as_deref()
+            .ok_or_else(|| "missing_external_line_identity".to_string())?,
+    );
+    push_identity_text(&mut bytes, &line.transaction_date.to_string());
+    push_identity_hash_text(&mut bytes, &line.amount);
+    push_identity_text(&mut bytes, &item.transaction_date.to_string());
+    push_identity_text(&mut bytes, &item.amount.normalized().to_string());
+    push_identity_text(&mut bytes, &item.currency_code);
+    push_identity_text(&mut bytes, item.direction.as_str());
+    push_identity_hash_text(&mut bytes, &line.description);
+    push_identity_hash_text(&mut bytes, &item.description);
+    push_identity_hash_text(&mut bytes, &item.description_normalized);
+    push_identity_optional_hash_text(&mut bytes, line.reference.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.reference.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.reference_normalized.as_deref());
+    push_identity_optional_hash_text(&mut bytes, line.running_balance.as_deref());
+    push_identity_optional_hash_text(&mut bytes, payload_optional_text(raw_payload, "running_balance")?);
+    push_identity_f64(&mut bytes, line.confidence);
+    push_identity_decimal_text(&mut bytes, item.confidence.as_ref());
+    push_identity_f64(&mut bytes, payload_f64(raw_payload, "confidence")?);
+    push_identity_i32(&mut bytes, line.page);
+    push_identity_optional_i32(&mut bytes, item.page);
+    push_identity_i32(&mut bytes, payload_i32(raw_payload, "page")?);
+    push_identity_bbox(&mut bytes, line.bbox);
+    push_identity_bbox_json(&mut bytes, item.bbox.as_ref())?;
+    push_identity_bbox_json(&mut bytes, Some(payload_field(raw_payload, "bbox")?))?;
+    push_identity_flags(&mut bytes, &line.flags);
+    push_identity_flags_json(&mut bytes, payload_field(raw_payload, "flags")?)?;
+    let dedupe_hash = item_dedupe_hash(ItemDedupeHashInput {
+        workspace_id: item.workspace_id,
+        target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
+        financial_account_id,
+        transaction_date: item.transaction_date,
+        amount: item.amount.clone(),
+        direction: item.direction.as_str(),
+        description_normalized: &item.description_normalized,
+        strong_reference: item.strong_reference.as_deref(),
+    });
+    push_identity_text(&mut bytes, &dedupe_hash);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "schema_version")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "extraction_id")?);
+    push_identity_i32(&mut bytes, payload_i32(raw_payload, "line_index")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "transaction_date")?);
+    push_identity_hash_text(&mut bytes, payload_text(raw_payload, "amount")?);
+    push_identity_hash_text(&mut bytes, payload_text(raw_payload, "description")?);
+    push_identity_bool(&mut bytes, payload_bool(raw_payload, "description_truncated")?);
+    push_identity_optional_hash_text(&mut bytes, payload_optional_text(raw_payload, "reference")?);
+    push_identity_bool(&mut bytes, payload_bool(raw_payload, "reference_truncated")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "coordinate_space")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "text_normalization_version")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "semantic_input_mode")?);
+    Ok(bytes)
+}
+
+fn extraction_line_chain_sha256(
+    result: &StatementExtraction,
+    line_plans: &[LinePlan],
+    extraction_id: Uuid,
+    financial_account_id: Option<Uuid>,
+) -> Option<String> {
+    if result.lines.len() != line_plans.len() || result.lines.len() > i32::MAX as usize {
+        return None;
+    }
+    let mut seed = LINE_CHAIN_DOMAIN.to_vec();
+    seed.extend_from_slice(&(result.lines.len() as i32).to_be_bytes());
+    let mut chain = Sha256::digest(seed).to_vec();
+    for ((index, line), plan) in result.lines.iter().enumerate().zip(line_plans.iter()) {
+        let identity =
+            extraction_line_identity_bytes(index, line, &plan.item, extraction_id, financial_account_id).ok()?;
+        let line_hash = Sha256::digest(identity);
+        chain.extend_from_slice(&line_hash);
+        chain = Sha256::digest(chain).to_vec();
+    }
+    Some(hex::encode(chain))
+}
+
 fn bounded_extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
@@ -1108,49 +1354,8 @@ fn extraction_evidence_json(
             })
         })
         .collect();
-    let line_identities: Vec<Value> = result
-        .lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| {
-            let amount = parse_money(&line.amount)?;
-            let direction = if amount > Decimal::from(0) { "inflow" } else { "outflow" };
-            let description_normalized = normalize_extraction_text(&line.description);
-            let reference_normalized = line.reference.as_deref().map(normalize_extraction_text);
-            let dedupe_hash = item_dedupe_hash(ItemDedupeHashInput {
-                workspace_id: context.workspace_id,
-                target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
-                financial_account_id: context.financial_account_id,
-                transaction_date: line.transaction_date,
-                amount: amount.clone(),
-                direction,
-                description_normalized: &description_normalized,
-                strong_reference: None,
-            });
-            Some(json!({
-                "line_index": index,
-                "external_line_id": format!("extraction:{}:line:{index}", context.extraction_id),
-                "transaction_date": line.transaction_date.to_string(),
-                "amount": amount.normalized().to_string(),
-                "amount_sha256": hex::encode(Sha256::digest(line.amount.as_bytes())),
-                "currency_code": context.currency,
-                "direction": direction,
-                "description_sha256": hex::encode(Sha256::digest(line.description.as_bytes())),
-                "description_normalized_sha256": hex::encode(Sha256::digest(description_normalized.as_bytes())),
-                "reference_sha256": line.reference.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
-                "reference_normalized_sha256": reference_normalized.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
-                "confidence": format!("{:.3}", line.confidence),
-                "result_confidence": line.confidence,
-                "running_balance_sha256": line.running_balance.as_ref().map(|balance| hex::encode(Sha256::digest(balance.as_bytes()))),
-                "page": line.page,
-                "bbox": line.bbox,
-                "flags": line.flags,
-                "dedupe_hash": dedupe_hash,
-            }))
-        })
-        .collect();
     json!({
-        "schema_version": "books.ingestion.extraction_evidence.v1",
+        "schema_version": EXTRACTION_EVIDENCE_SCHEMA_VERSION,
         "status": result.status,
         "confidence": result.confidence,
         "classification": result.classification,
@@ -1179,6 +1384,10 @@ fn extraction_evidence_json(
             "coordinate_space": "final_normalized_page_1000",
             "normalization_version": 1,
         },
+        "dedupe_financial_account_scope": {
+            "present": context.financial_account_id.is_some(),
+            "financial_account_id": context.financial_account_id,
+        },
         "pages": pages.iter().map(|page| json!({
             "page_index": page.page_index,
             "width": page.width,
@@ -1199,7 +1408,8 @@ fn extraction_evidence_json(
         })).collect::<Vec<_>>(),
         "reasons": result.reasons.iter().map(|reason| cap_text(reason)).collect::<Vec<_>>(),
         "line_count": result.lines.len(),
-        "line_identities": line_identities,
+        "line_identity_algorithm": LINE_IDENTITY_ALGORITHM,
+        "line_identity_chain_sha256": context.line_identity_chain_sha256.as_deref(),
         "line_provenance": line_provenance,
         "line_provenance_truncated": truncated,
         "hard_validation_errors": hard_errors,
