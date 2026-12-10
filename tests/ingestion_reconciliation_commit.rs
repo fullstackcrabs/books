@@ -325,6 +325,7 @@ async fn external_test_app() -> laravel::Result<Application> {
         .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
     let url = format!("{prefix}/{database}");
     Ok(app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
         .create())
 }
