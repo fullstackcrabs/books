@@ -250,8 +250,8 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                             Review transactions
                         </h1>
                         <p className="mt-1 max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                            Durable manual CSV staging with source provenance and explicit bank-import commit handoff.
-                            Commit readiness is advisory; the server revalidates every row at commit time.
+                            Durable staging with source provenance and explicit bank-import or reconciliation commit
+                            handoff. Commit readiness is advisory; the server revalidates every row at commit time.
                         </p>
                     </div>
                     <button
