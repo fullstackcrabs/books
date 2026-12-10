@@ -10,6 +10,7 @@ use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 pub mod bank_import_commit;
 pub mod compatibility;
 pub mod manual_csv;
+pub mod reconciliation_commit;
 
 const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
 const MAX_RAW_PAYLOAD_JSON_BYTES: usize = 64 * 1024;

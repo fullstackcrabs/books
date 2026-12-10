@@ -1007,7 +1007,9 @@ async fn financial_account_change_resets_stale_ready_to_commit(_app: Application
 }
 
 #[laravel::test]
-async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application) -> laravel::Result<()> {
+async fn commit_linkage_is_target_aware_mutually_exclusive_and_extraction_scoped(
+    _app: Application,
+) -> laravel::Result<()> {
     let (ws_id, user_id) = setup_workspace("ingestion-linkage", "PHP").await?;
     let journal_id = draft_journal_id(ws_id, user_id, "JE-TARGET-1").await?;
     let (reconciliation_id, statement_line_id) = statement_line_ids(ws_id).await?;
@@ -1074,20 +1076,35 @@ async fn commit_linkage_is_target_aware_and_mutually_exclusive(_app: Application
             wrong_family.is_err(),
             "journal linkage must reject reconciliation targets"
         );
-        IngestionService::record_commit_transition(
-            ws_id,
-            reconciliation_item.id,
-            CommitState::StatementLineCommitted,
-            CommitLinkage::StatementLine {
-                statement_line_id,
-                reconciliation_id,
-                idempotency_key: None,
-                source: CommitSource::StagedBridge,
-            },
-            actor,
-            None,
-        )
-        .await?;
+        let unprovenanced_probe = db::transaction(async move |_tx| {
+            let unprovenanced_statement = IngestionService::record_commit_transition(
+                ws_id,
+                reconciliation_item.id,
+                CommitState::StatementLineCommitted,
+                CommitLinkage::StatementLine {
+                    statement_line_id,
+                    reconciliation_id,
+                    idempotency_key: None,
+                    source: CommitSource::StagedBridge,
+                },
+                actor,
+                None,
+            )
+            .await;
+            assert!(
+                unprovenanced_statement.is_err(),
+                "statement linkage must reject rows without truthful extraction provenance"
+            );
+            Err::<(), laravel::Error>(laravel::Error::msg("rollback_unprovenanced_statement_probe"))
+        })
+        .await;
+        assert!(
+            unprovenanced_probe
+                .unwrap_err()
+                .to_string()
+                .contains("rollback_unprovenanced_statement_probe"),
+            "unprovenanced statement probe must roll back cleanly"
+        );
         Ok(())
     })
     .await?;
