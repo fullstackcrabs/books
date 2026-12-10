@@ -82,6 +82,17 @@ describe('assignment and proposal feedback values', () => {
 });
 
 describe('outcome and aggregation copy', () => {
+    it('labels idempotent replay without implying a duplicate correction', () => {
+        expect(
+            correctionOutcomeMessages({
+                idempotent_replay: true,
+                cancelled_proposal_ids: [],
+                commit_state_reset: false,
+                commit_readiness_restored: false,
+            })[0],
+        ).toContain('no duplicate correction');
+    });
+
     it('distinguishes readiness restored from readiness still invalidated', () => {
         expect(
             correctionOutcomeMessages({
