@@ -1434,7 +1434,8 @@ impl IngestionService {
 
         let account_currency: Option<String> = db::query!(
             "SELECT currency_code FROM financial_accounts
-             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}"
+             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}
+             FOR NO KEY UPDATE"
         )
         .scalar()
         .await?;

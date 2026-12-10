@@ -326,3 +326,447 @@ async fn null_account_scope_uses_workspace_currency_for_mismatch_checks(_app: Ap
     );
     Ok(())
 }
+
+async fn test_database_url() -> laravel::Result<String> {
+    let database: String = db::query!("SELECT current_database() AS name")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("current database missing"))?;
+    let base_url = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string(".env").ok().and_then(|env| {
+                env.lines()
+                    .find_map(|line| line.strip_prefix("DATABASE_URL=").map(str::to_string))
+            })
+        })
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL missing"))?;
+    let prefix = base_url
+        .rsplit_once('/')
+        .map(|(prefix, _)| prefix)
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL must include a database path"))?;
+    Ok(format!("{prefix}/{database}"))
+}
+
+async fn raw_test_connection() -> laravel::Result<laravel::db::sqlx::postgres::PgConnection> {
+    use laravel::db::sqlx::{Connection as SqlxConnection, postgres::PgConnection};
+
+    let url = test_database_url().await?;
+    PgConnection::connect(&url)
+        .await
+        .map_err(|error| sqlx_failure("connect raw test database", error))
+}
+
+async fn setup_committed_lock_fixture(slug: &str) -> laravel::Result<(Uuid, i64, Uuid, Uuid, Uuid, Uuid)> {
+    use laravel::db::sqlx::query;
+
+    let mut connection = raw_test_connection().await?;
+    let user_id: i64 = laravel::db::sqlx::query_scalar(
+        "INSERT INTO users (name, email, password, created_at, updated_at)
+         VALUES ('Currency Scope Tester', $1, 'password', now(), now())
+         RETURNING id",
+    )
+    .bind(format!("{slug}@example.test"))
+    .fetch_one(&mut connection)
+    .await
+    .map_err(|error| sqlx_failure("insert lock fixture user", error))?;
+
+    let ws = str::uuid();
+    query(
+        "INSERT INTO workspaces (id, name, slug, functional_currency, timezone, created_by)
+         VALUES ($1, 'Currency Scope Test Co', $2, 'PHP', 'Asia/Manila', $3)",
+    )
+    .bind(ws)
+    .bind(slug)
+    .bind(user_id)
+    .execute(&mut connection)
+    .await
+    .map_err(|error| sqlx_failure("insert lock fixture workspace", error))?;
+
+    let mut ledger_accounts = Vec::new();
+    for account_number in ["10100", "10200", "11000"] {
+        let account_id = str::uuid();
+        query(
+            "INSERT INTO accounts (
+                 id, workspace_id, account_number, name, account_type, normal_balance, currency_code
+             ) VALUES ($1, $2, $3, 'Lock Fixture Account', 'asset', 'debit', 'PHP')",
+        )
+        .bind(account_id)
+        .bind(ws)
+        .bind(account_number)
+        .execute(&mut connection)
+        .await
+        .map_err(|error| sqlx_failure("insert lock fixture ledger account", error))?;
+        ledger_accounts.push(account_id);
+    }
+
+    let mut financial_accounts = Vec::new();
+    for (index, currency) in ["PHP", "PHP", "USD"].into_iter().enumerate() {
+        let financial_account_id = str::uuid();
+        let name = format!("Lock Fixture Bank {index}");
+        query(
+            "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+             VALUES ($1, $2, $3, $4, 'bank', $5)",
+        )
+        .bind(financial_account_id)
+        .bind(ws)
+        .bind(ledger_accounts[index])
+        .bind(name)
+        .bind(currency)
+        .execute(&mut connection)
+        .await
+        .map_err(|error| sqlx_failure("insert lock fixture financial account", error))?;
+        financial_accounts.push(financial_account_id);
+    }
+
+    let envelope_id = str::uuid();
+    let envelope_correlation_id = str::uuid();
+    let source_key = format!("manual://{slug}");
+    let idempotency_key = format!("idem-{slug}");
+    query(
+        "INSERT INTO ingestion_envelopes (
+             id, workspace_id, source_channel, target_kind, financial_account_id, source_key,
+             ingestion_idempotency_key, payload_sha256, ingestion_state, created_by, correlation_id
+         ) VALUES (
+             $1, $2, 'manual_csv', 'ledger_transaction_candidate', $3, $4,
+             $5, '0000000000000000000000000000000000000000000000000000000000000029', 'received', $6, $7
+         )",
+    )
+    .bind(envelope_id)
+    .bind(ws)
+    .bind(financial_accounts[0])
+    .bind(source_key)
+    .bind(idempotency_key)
+    .bind(user_id)
+    .bind(envelope_correlation_id)
+    .execute(&mut connection)
+    .await
+    .map_err(|error| sqlx_failure("insert lock fixture envelope", error))?;
+    query("UPDATE ingestion_envelopes SET ingestion_state = 'normalizing' WHERE workspace_id = $1 AND id = $2")
+        .bind(ws)
+        .bind(envelope_id)
+        .execute(&mut connection)
+        .await
+        .map_err(|error| sqlx_failure("normalize lock fixture envelope", error))?;
+
+    for row_index in 0..12 {
+        let item_id = str::uuid();
+        let item_correlation_id = str::uuid();
+        let dedupe_hash = format!("{:064x}", row_index + 1);
+        query(
+            "INSERT INTO ingestion_items (
+                 id, workspace_id, envelope_id, row_index, transaction_date, description, description_normalized,
+                 amount, currency_code, direction, dedupe_hash, created_by, correlation_id
+             ) VALUES (
+                 $1, $2, $3, $4, '2026-11-03', 'Client deposit', 'client deposit',
+                 5000.00000000, 'PHP', 'inflow', $5, $6, $7
+             )",
+        )
+        .bind(item_id)
+        .bind(ws)
+        .bind(envelope_id)
+        .bind(row_index)
+        .bind(dedupe_hash)
+        .bind(user_id)
+        .bind(item_correlation_id)
+        .execute(&mut connection)
+        .await
+        .map_err(|error| sqlx_failure("insert lock fixture item", error))?;
+    }
+
+    query("UPDATE ingestion_envelopes SET ingestion_state = 'normalized' WHERE workspace_id = $1 AND id = $2")
+        .bind(ws)
+        .bind(envelope_id)
+        .execute(&mut connection)
+        .await
+        .map_err(|error| sqlx_failure("finish lock fixture envelope", error))?;
+    let item_id: Uuid = laravel::db::sqlx::query_scalar(
+        "SELECT id FROM ingestion_items WHERE workspace_id = $1 AND envelope_id = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(ws)
+    .bind(envelope_id)
+    .fetch_one(&mut connection)
+    .await
+    .map_err(|error| sqlx_failure("read lock fixture item", error))?;
+
+    Ok((
+        ws,
+        user_id,
+        envelope_id,
+        item_id,
+        financial_accounts[1],
+        financial_accounts[2],
+    ))
+}
+
+fn sqlx_failure(context: &str, error: laravel::db::sqlx::Error) -> laravel::Error {
+    laravel::Error::msg(format!("{context}: {error}"))
+}
+
+async fn lock_order_probe(
+    ws: Uuid,
+    user_id: i64,
+    envelope_id: Uuid,
+    item_id: Uuid,
+    correction_account: Uuid,
+    readiness_locks_first: bool,
+    expect_currency_mismatch: bool,
+) -> laravel::Result<()> {
+    use laravel::db::sqlx::{Connection as SqlxConnection, PgConnection};
+    use tokio::sync::oneshot;
+    use tokio::time::{Duration, sleep};
+
+    let url = test_database_url().await?;
+    let mut correction_connection = PgConnection::connect(&url)
+        .await
+        .map_err(|error| sqlx_failure("connect correction", error))?;
+    let mut readiness_connection = PgConnection::connect(&url)
+        .await
+        .map_err(|error| sqlx_failure("connect readiness", error))?;
+    laravel::db::sqlx::query("SET application_name = 'correction_lock_probe'")
+        .execute(&mut correction_connection)
+        .await
+        .map_err(|error| sqlx_failure("name correction connection", error))?;
+    laravel::db::sqlx::query("SET application_name = 'readiness_lock_probe'")
+        .execute(&mut readiness_connection)
+        .await
+        .map_err(|error| sqlx_failure("name readiness connection", error))?;
+    let (envelope_locked_tx, envelope_locked_rx) = oneshot::channel::<()>();
+    let (item_locked_tx, item_locked_rx) = oneshot::channel::<()>();
+    let mut envelope_locked_rx = Some(envelope_locked_rx);
+    let mut item_locked_rx = Some(item_locked_rx);
+
+    let correction = async move {
+        if readiness_locks_first {
+            item_locked_rx
+                .take()
+                .expect("item lock receiver")
+                .await
+                .map_err(|_| laravel::Error::msg("readiness did not lock the item"))?;
+        }
+        laravel::db::sqlx::query("BEGIN")
+            .execute(&mut correction_connection)
+            .await
+            .map_err(|error| sqlx_failure("begin correction", error))?;
+        let envelope_lock = laravel::db::sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM ingestion_envelopes WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(ws)
+        .bind(envelope_id)
+        .fetch_one(&mut correction_connection)
+        .await;
+        if let Err(error) = envelope_lock {
+            let _ = laravel::db::sqlx::query("ROLLBACK")
+                .execute(&mut correction_connection)
+                .await;
+            return Err(sqlx_failure("correction envelope lock", error));
+        }
+        let _ = envelope_locked_tx.send(());
+        if !readiness_locks_first {
+            item_locked_rx
+                .take()
+                .expect("item lock receiver")
+                .await
+                .map_err(|_| laravel::Error::msg("readiness did not lock the item"))?;
+        }
+        let account_lock = laravel::db::sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM financial_accounts WHERE workspace_id = $1 AND id = $2 FOR NO KEY UPDATE",
+        )
+        .bind(ws)
+        .bind(correction_account)
+        .fetch_one(&mut correction_connection)
+        .await;
+        if let Err(error) = account_lock {
+            let _ = laravel::db::sqlx::query("ROLLBACK")
+                .execute(&mut correction_connection)
+                .await;
+            return Err(sqlx_failure("correction account lock", error));
+        }
+        let item_lock = laravel::db::sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM ingestion_items WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(ws)
+        .bind(item_id)
+        .fetch_one(&mut correction_connection)
+        .await;
+        let correction_result = match item_lock {
+            Ok(_) => laravel::db::sqlx::query_scalar::<_, Uuid>(
+                "UPDATE ingestion_envelopes
+                     SET financial_account_id = $3
+                     WHERE workspace_id = $1 AND id = $2
+                     RETURNING id",
+            )
+            .bind(ws)
+            .bind(envelope_id)
+            .bind(correction_account)
+            .fetch_one(&mut correction_connection)
+            .await
+            .map(|_| ())
+            .map_err(|error| sqlx_failure("correction account update", error)),
+            Err(error) => Err(sqlx_failure("correction item lock", error)),
+        };
+        match correction_result {
+            Ok(()) => laravel::db::sqlx::query("COMMIT")
+                .execute(&mut correction_connection)
+                .await
+                .map_err(|error| sqlx_failure("commit correction", error))?,
+            Err(error) => {
+                let _ = laravel::db::sqlx::query("ROLLBACK")
+                    .execute(&mut correction_connection)
+                    .await;
+                return Err(error);
+            }
+        };
+        Ok(())
+    };
+
+    let readiness = async move {
+        if !readiness_locks_first {
+            envelope_locked_rx
+                .take()
+                .expect("envelope lock receiver")
+                .await
+                .map_err(|_| laravel::Error::msg("correction did not lock the envelope"))?;
+        }
+        laravel::db::sqlx::query("BEGIN")
+            .execute(&mut readiness_connection)
+            .await
+            .map_err(|error| sqlx_failure("begin readiness", error))?;
+        let item_lock = laravel::db::sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM ingestion_items WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(ws)
+        .bind(item_id)
+        .fetch_one(&mut readiness_connection)
+        .await;
+        if let Err(error) = item_lock {
+            let _ = laravel::db::sqlx::query("ROLLBACK")
+                .execute(&mut readiness_connection)
+                .await;
+            return Err(sqlx_failure("readiness item lock", error));
+        }
+        let _ = item_locked_tx.send(());
+        if readiness_locks_first {
+            envelope_locked_rx
+                .take()
+                .expect("envelope lock receiver")
+                .await
+                .map_err(|_| laravel::Error::msg("correction did not lock the envelope"))?;
+        }
+        let mut correction_is_waiting = false;
+        for _ in 0..100 {
+            correction_is_waiting = laravel::db::sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                     SELECT 1
+                       FROM pg_stat_activity
+                      WHERE application_name = 'correction_lock_probe'
+                        AND wait_event_type = 'Lock'
+                 )",
+            )
+            .fetch_one(&mut readiness_connection)
+            .await
+            .map_err(|error| sqlx_failure("inspect correction lock wait", error))?;
+            if correction_is_waiting {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        if !correction_is_waiting {
+            let _ = laravel::db::sqlx::query("ROLLBACK")
+                .execute(&mut readiness_connection)
+                .await;
+            return Err(laravel::Error::msg(
+                "correction transaction did not reach the item lock wait required by the deadlock probe",
+            ));
+        }
+        let readiness_update = laravel::db::sqlx::query_scalar::<_, Uuid>(
+            "UPDATE ingestion_items
+             SET commit_state = 'ready_to_commit'
+             WHERE workspace_id = $1 AND id = $2
+             RETURNING id",
+        )
+        .bind(ws)
+        .bind(item_id)
+        .fetch_one(&mut readiness_connection)
+        .await;
+        match readiness_update {
+            Ok(_) => laravel::db::sqlx::query("COMMIT")
+                .execute(&mut readiness_connection)
+                .await
+                .map_err(|error| sqlx_failure("commit readiness", error))?,
+            Err(error) => {
+                let _ = laravel::db::sqlx::query("ROLLBACK")
+                    .execute(&mut readiness_connection)
+                    .await;
+                return Err(sqlx_failure("commit readiness update", error));
+            }
+        };
+        Ok(())
+    };
+
+    let (correction, readiness) = tokio::join!(correction, readiness);
+    if expect_currency_mismatch {
+        let error = correction.expect_err("currency-mismatched correction must fail closed");
+        assert!(
+            error.to_string().contains("ingestion_item_currency_scope_mismatch"),
+            "unexpected correction failure: {error}"
+        );
+    } else {
+        correction?;
+    }
+    readiness?;
+    let mut verification_connection = PgConnection::connect(&url)
+        .await
+        .map_err(|error| sqlx_failure("connect verification", error))?;
+    let scoped_currency: String = laravel::db::sqlx::query_scalar(
+        "SELECT account.currency_code
+         FROM ingestion_envelopes envelope
+         JOIN financial_accounts account
+           ON account.workspace_id = envelope.workspace_id
+          AND account.id = envelope.financial_account_id
+         WHERE envelope.workspace_id = $1 AND envelope.id = $2",
+    )
+    .bind(ws)
+    .bind(envelope_id)
+    .fetch_one(&mut verification_connection)
+    .await
+    .map_err(|error| sqlx_failure("read final correction scope", error))?;
+    assert_eq!(scoped_currency, "PHP");
+    laravel::db::sqlx::query("DELETE FROM workspaces WHERE id = $1")
+        .bind(ws)
+        .execute(&mut verification_connection)
+        .await
+        .map_err(|error| sqlx_failure("clean up lock fixture workspace", error))?;
+    laravel::db::sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&mut verification_connection)
+        .await
+        .map_err(|error| sqlx_failure("clean up lock fixture user", error))?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn account_correction_and_commit_readiness_lock_order_cannot_deadlock(_app: Application) -> laravel::Result<()> {
+    for iteration in 0..3 {
+        let (ws, user_id, envelope_id, item_id, correction_account, _mismatched_account) =
+            setup_committed_lock_fixture(&format!("lock-readiness-first-{iteration}-{}", str::uuid())).await?;
+        lock_order_probe(ws, user_id, envelope_id, item_id, correction_account, true, false).await?;
+        if iteration == 0 {
+            let (ws, user_id, envelope_id, item_id, _correction_account, mismatched_account) =
+                setup_committed_lock_fixture(&format!("lock-mismatch-first-{iteration}-{}", str::uuid())).await?;
+            lock_order_probe(ws, user_id, envelope_id, item_id, mismatched_account, true, true).await?;
+        }
+    }
+    for iteration in 0..3 {
+        let (ws, user_id, envelope_id, item_id, correction_account, _mismatched_account) =
+            setup_committed_lock_fixture(&format!("lock-correction-first-{iteration}-{}", str::uuid())).await?;
+        lock_order_probe(ws, user_id, envelope_id, item_id, correction_account, false, false).await?;
+        if iteration == 0 {
+            let (ws, user_id, envelope_id, item_id, _correction_account, mismatched_account) =
+                setup_committed_lock_fixture(&format!("lock-mismatch-second-{iteration}-{}", str::uuid())).await?;
+            lock_order_probe(ws, user_id, envelope_id, item_id, mismatched_account, false, true).await?;
+        }
+    }
+    Ok(())
+}

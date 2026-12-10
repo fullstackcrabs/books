@@ -36,12 +36,18 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     .statement()
     .await?;
 
+    // Lock-order protocol: scope mutations lock the parent scope and then item rows in
+    // canonical UUID order. Item inserts lock the parent because no committed prior row
+    // version exists for those scans to serialize against. Item updates only validate:
+    // locking the parent after service or direct-SQL code locks the item would invert the
+    // established envelope-to-item order and can deadlock.
     db::query!(
         tx,
         "CREATE OR REPLACE FUNCTION assert_ingestion_item_currency_scope(
             p_workspace_id UUID,
             p_envelope_id UUID,
-            p_currency_code TEXT
+            p_currency_code TEXT,
+            p_lock_scope BOOLEAN
         ) RETURNS void
         VOLATILE
         SET search_path = public
@@ -50,28 +56,38 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             envelope_financial_account UUID;
             expected_currency TEXT;
         BEGIN
-            SELECT financial_account_id
-              INTO envelope_financial_account
-              FROM public.ingestion_envelopes
-             WHERE workspace_id = p_workspace_id
-               AND id = p_envelope_id
-             FOR NO KEY UPDATE;
+            IF p_lock_scope THEN
+                SELECT financial_account_id
+                  INTO envelope_financial_account
+                  FROM public.ingestion_envelopes
+                 WHERE workspace_id = p_workspace_id
+                   AND id = p_envelope_id
+                 FOR NO KEY UPDATE;
+            ELSE
+                SELECT financial_account_id
+                  INTO envelope_financial_account
+                  FROM public.ingestion_envelopes
+                 WHERE workspace_id = p_workspace_id
+                   AND id = p_envelope_id;
+            END IF;
 
             IF NOT FOUND THEN
                 RETURN;
             END IF;
 
-            IF envelope_financial_account IS NOT NULL THEN
-                PERFORM 1
-                  FROM public.financial_accounts
-                 WHERE workspace_id = p_workspace_id
-                   AND id = envelope_financial_account
-                 FOR NO KEY UPDATE;
-            ELSE
-                PERFORM 1
-                  FROM public.workspaces
-                 WHERE id = p_workspace_id
-                 FOR NO KEY UPDATE;
+            IF p_lock_scope THEN
+                IF envelope_financial_account IS NOT NULL THEN
+                    PERFORM 1
+                      FROM public.financial_accounts
+                     WHERE workspace_id = p_workspace_id
+                       AND id = envelope_financial_account
+                     FOR NO KEY UPDATE;
+                ELSE
+                    PERFORM 1
+                      FROM public.workspaces
+                     WHERE id = p_workspace_id
+                     FOR NO KEY UPDATE;
+                END IF;
             END IF;
 
             expected_currency := public.books_ingestion_scope_currency(p_workspace_id, envelope_financial_account);
@@ -91,7 +107,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          SET search_path = public
          AS $$
          BEGIN
-             PERFORM public.assert_ingestion_item_currency_scope(NEW.workspace_id, NEW.envelope_id, NEW.currency_code);
+             PERFORM public.assert_ingestion_item_currency_scope(NEW.workspace_id, NEW.envelope_id, NEW.currency_code, TG_OP = 'INSERT');
              RETURN NEW;
          END;
          $$ LANGUAGE plpgsql"
@@ -116,6 +132,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          AS $$
          DECLARE
              expected_currency TEXT;
+             locked_item RECORD;
          BEGIN
              IF NEW.financial_account_id IS DISTINCT FROM OLD.financial_account_id THEN
                  IF NEW.financial_account_id IS NOT NULL THEN
@@ -134,15 +151,18 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                       FOR NO KEY UPDATE;
                  END IF;
                  expected_currency := public.books_ingestion_scope_currency(NEW.workspace_id, NEW.financial_account_id);
-                 IF EXISTS(
-                     SELECT 1
+                 FOR locked_item IN
+                     SELECT item.id, item.currency_code
                        FROM public.ingestion_items item
                       WHERE item.workspace_id = NEW.workspace_id
                         AND item.envelope_id = NEW.id
-                        AND item.currency_code IS DISTINCT FROM expected_currency
-                 ) THEN
-                     RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
-                 END IF;
+                      ORDER BY item.id
+                      FOR NO KEY UPDATE OF item
+                 LOOP
+                     IF locked_item.currency_code IS DISTINCT FROM expected_currency THEN
+                         RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
+                     END IF;
+                 END LOOP;
              END IF;
              RETURN NEW;
          END;
@@ -166,19 +186,25 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          RETURNS trigger
          SET search_path = public
          AS $$
+         DECLARE
+             locked_item RECORD;
          BEGIN
-             IF NEW.currency_code IS DISTINCT FROM OLD.currency_code
-                AND EXISTS(
-                    SELECT 1
-                      FROM public.ingestion_envelopes envelope
-                      JOIN public.ingestion_items item
-                        ON item.workspace_id = envelope.workspace_id
-                       AND item.envelope_id = envelope.id
-                     WHERE envelope.workspace_id = NEW.workspace_id
-                       AND envelope.financial_account_id = NEW.id
-                       AND item.currency_code IS DISTINCT FROM NEW.currency_code
-                ) THEN
-                 RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
+             IF NEW.currency_code IS DISTINCT FROM OLD.currency_code THEN
+                 FOR locked_item IN
+                     SELECT item.id, item.currency_code
+                       FROM public.ingestion_envelopes envelope
+                       JOIN public.ingestion_items item
+                         ON item.workspace_id = envelope.workspace_id
+                        AND item.envelope_id = envelope.id
+                      WHERE envelope.workspace_id = NEW.workspace_id
+                        AND envelope.financial_account_id = NEW.id
+                      ORDER BY item.id
+                      FOR NO KEY UPDATE OF item
+                 LOOP
+                     IF locked_item.currency_code IS DISTINCT FROM NEW.currency_code THEN
+                         RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
+                     END IF;
+                 END LOOP;
              END IF;
              RETURN NEW;
          END;
@@ -202,19 +228,25 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          RETURNS trigger
          SET search_path = public
          AS $$
+         DECLARE
+             locked_item RECORD;
          BEGIN
-             IF NEW.functional_currency IS DISTINCT FROM OLD.functional_currency
-                AND EXISTS(
-                    SELECT 1
-                      FROM public.ingestion_envelopes envelope
-                      JOIN public.ingestion_items item
-                        ON item.workspace_id = envelope.workspace_id
-                       AND item.envelope_id = envelope.id
-                     WHERE envelope.workspace_id = NEW.id
-                       AND envelope.financial_account_id IS NULL
-                       AND item.currency_code IS DISTINCT FROM NEW.functional_currency
-                ) THEN
-                 RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
+             IF NEW.functional_currency IS DISTINCT FROM OLD.functional_currency THEN
+                 FOR locked_item IN
+                     SELECT item.id, item.currency_code
+                       FROM public.ingestion_envelopes envelope
+                       JOIN public.ingestion_items item
+                         ON item.workspace_id = envelope.workspace_id
+                        AND item.envelope_id = envelope.id
+                      WHERE envelope.workspace_id = NEW.id
+                        AND envelope.financial_account_id IS NULL
+                      ORDER BY item.id
+                      FOR NO KEY UPDATE OF item
+                 LOOP
+                     IF locked_item.currency_code IS DISTINCT FROM NEW.functional_currency THEN
+                         RAISE EXCEPTION 'ingestion_item_currency_scope_mismatch';
+                     END IF;
+                 END LOOP;
              END IF;
              RETURN NEW;
          END;
@@ -283,7 +315,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  END IF;
 
                  IF NEW.commit_state IN ('ready_to_commit', 'commit_in_progress') THEN
-                     PERFORM public.assert_ingestion_item_currency_scope(NEW.workspace_id, NEW.envelope_id, NEW.currency_code);
+                     PERFORM public.assert_ingestion_item_currency_scope(NEW.workspace_id, NEW.envelope_id, NEW.currency_code, false);
                      IF NEW.ingestion_state <> 'normalized' THEN
                          RAISE EXCEPTION 'only normalized ingestion rows can become ready to commit or enter commit';
                      END IF;
