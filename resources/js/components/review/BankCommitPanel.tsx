@@ -1,5 +1,14 @@
 import { Link } from '@inertiajs/react';
-import { AlertTriangle, CheckCircle2, ExternalLink, Landmark, Loader2, RefreshCw, ShieldAlert } from 'lucide-react';
+import {
+    AlertTriangle,
+    ArrowRight,
+    CheckCircle2,
+    ExternalLink,
+    Landmark,
+    Loader2,
+    RefreshCw,
+    ShieldAlert,
+} from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
     bankCommitEligibility,
@@ -466,8 +475,10 @@ export function BankCommitPanel({
                         >
                             {committing ? (
                                 <Loader2 className="h-4 w-4 animate-spin" />
-                            ) : (
+                            ) : eligibility.action === 'retry' ? (
                                 <RefreshCw className="h-4 w-4" />
+                            ) : (
+                                <ArrowRight className="h-4 w-4" />
                             )}
                             {committing
                                 ? 'Committing…'
