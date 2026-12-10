@@ -301,6 +301,709 @@ async fn line_count(workspace_id: Uuid, reconciliation_id: Uuid) -> laravel::Res
     .unwrap_or(0))
 }
 
+struct ExternalFixture {
+    slug: String,
+    workspace_id: Uuid,
+    user: User,
+    financial_account_id: Uuid,
+    other_financial_account_id: Uuid,
+    reconciliation_id: Uuid,
+    envelope_id: Uuid,
+    item_ids: Vec<Uuid>,
+}
+
+async fn external_test_app() -> laravel::Result<Application> {
+    let outside = db::default_connection()?.outside_transaction();
+    let database: String = db::query!(outside, "SELECT current_database()")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let url = format!("{prefix}/{database}");
+    Ok(app::configure()
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create())
+}
+
+async fn external_fixture(app: &Application, slug: &str, row_count: i32) -> laravel::Result<ExternalFixture> {
+    let fixture_app = app.clone();
+    let slug_owned = format!("{slug}-{}", str::uuid().simple());
+    app.scope(async move || {
+        let (ws, user) = workspace(&fixture_app, &slug_owned).await;
+        let user_id = user.id as i64;
+        enable_staging(ws, user_id).await?;
+        let financial_account_id = financial_account(ws, user_id).await?;
+        let other_financial_account_id = financial_account_on_ledger(ws, "10100").await?;
+        let reconciliation_id = reconciliation(ws, user_id, financial_account_id).await?;
+        let lines = (0..row_count).map(|index| line(index, "10.00")).collect::<Vec<_>>();
+        let (_extraction, envelope_id, item_ids) = stage_ready_rows(ws, user_id, financial_account_id, lines).await?;
+        Ok(ExternalFixture {
+            slug: slug_owned,
+            workspace_id: ws,
+            user,
+            financial_account_id,
+            other_financial_account_id,
+            reconciliation_id,
+            envelope_id,
+            item_ids,
+        })
+    })
+    .await
+}
+
+async fn wait_for_reconciliation_write_lock(app: &Application) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let locked: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM pg_locks
+                     WHERE locktype = 'relation'
+                       AND relation = 'reconciliations'::regclass
+                       AND mode IN ('RowShareLock', 'RowExclusiveLock')
+                       AND granted
+                 )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if locked {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for reconciliation write lock"))
+    })
+    .await
+}
+
+async fn wait_for_query_lock_wait(app: &Application, query_fragment: &str) -> laravel::Result<()> {
+    let query_fragment = query_fragment.to_string();
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let needle = query_fragment.clone();
+            let waiting: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND position({needle} in query) > 0
+                 )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for query lock wait"))
+    })
+    .await
+}
+
+async fn cleanup_external_fixture(app: &Application, workspace_id: Uuid, user_id: i64) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        conn.transaction(async move |tx| {
+            db::query!(tx, "DELETE FROM workspaces WHERE id = {workspace_id}")
+                .statement()
+                .await?;
+            db::query!(tx, "DELETE FROM users WHERE id = {user_id}")
+                .statement()
+                .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[laravel::test]
+async fn two_connection_repoint_before_first_commit_validation_is_reread_and_fails_closed(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-repoint-first", 1).await?;
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let repoint_app = external_app.clone();
+    let reconciliation_id = fixture.reconciliation_id;
+    let other_financial_account_id = fixture.other_financial_account_id;
+    let repoint = tokio::spawn(async move {
+        repoint_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT id FROM financial_accounts WHERE id = {other_financial_account_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    db::query!(
+                        tx,
+                        "SELECT id FROM reconciliations WHERE id = {reconciliation_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    db::query!(
+                        tx,
+                        "UPDATE reconciliations
+                         SET financial_account_id = {other_financial_account_id}, updated_at = now()
+                         WHERE id = {reconciliation_id}"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("repoint lock signal missing"))?;
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let envelope_id = fixture.envelope_id;
+    let item_ids = fixture.item_ids.clone();
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+                    .acting_as(&user)
+                    .json(payload(envelope_id, reconciliation_id, &item_ids))
+                    .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "FROM reconciliations").await?;
+    let _ = release_tx.send(());
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    repoint
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+
+    response.assert_status(422);
+    assert!(
+        response.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("envelope account does not match")
+    );
+    assert_eq!(line_count(fixture.workspace_id, fixture.reconciliation_id).await?, 0);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_repoint_waiting_behind_first_commit_fails_after_rows_become_visible(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-bridge-first", 20).await?;
+    let reconciliation_id = fixture.reconciliation_id;
+
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let envelope_id = fixture.envelope_id;
+    let item_ids = fixture.item_ids.clone();
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+                    .acting_as(&user)
+                    .json(payload(envelope_id, reconciliation_id, &item_ids))
+                    .await
+            })
+            .await
+    });
+
+    wait_for_reconciliation_write_lock(&external_app).await?;
+
+    let repoint_app = external_app.clone();
+    let other_financial_account_id = fixture.other_financial_account_id;
+    let repoint = tokio::spawn(async move {
+        repoint_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT id FROM financial_accounts WHERE id = {other_financial_account_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    db::query!(
+                        tx,
+                        "UPDATE reconciliations
+                         SET financial_account_id = {other_financial_account_id}, updated_at = now()
+                         WHERE id = {reconciliation_id}"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "UPDATE reconciliations").await?;
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let repoint_result = repoint.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+
+    response.assert_status(200);
+    assert_eq!(response.json()["commit"]["inserted"], json!(20));
+    let error = repoint_result
+        .expect_err("post-commit repoint must fail closed")
+        .to_string();
+    assert!(
+        error.contains("committed reconciliation financial-account scope is immutable"),
+        "unexpected repoint error: {error}"
+    );
+    assert_eq!(line_count(fixture.workspace_id, fixture.reconciliation_id).await?, 20);
+    let persisted: Uuid = external_app
+        .scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            db::query!(
+                conn,
+                "SELECT financial_account_id FROM reconciliations WHERE id = {reconciliation_id}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("reconciliation missing"))
+        })
+        .await?;
+    assert_eq!(persisted, fixture.financial_account_id);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_finalize_waiting_behind_first_commit_completes_after_commit(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-finalize", 20).await?;
+    let reconciliation_id = fixture.reconciliation_id;
+
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let envelope_id = fixture.envelope_id;
+    let item_ids = fixture.item_ids.clone();
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+                    .acting_as(&user)
+                    .json(payload(envelope_id, reconciliation_id, &item_ids))
+                    .await
+            })
+            .await
+    });
+
+    wait_for_reconciliation_write_lock(&external_app).await?;
+
+    let finalize_app = external_app.clone();
+    let workspace_id = fixture.workspace_id;
+    let user_id = fixture.user.id as i64;
+    let finalize = tokio::spawn(async move {
+        finalize_app
+            .scope(async move || {
+                with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+                    ReconciliationService::finalize(workspace_id, user_id, reconciliation_id).await
+                })
+                .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "FROM reconciliations").await?;
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let finalized = finalize
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+
+    response.assert_status(200);
+    assert_eq!(response.json()["commit"]["inserted"], json!(20));
+    assert_eq!(finalized.status, "completed");
+    assert_eq!(line_count(fixture.workspace_id, fixture.reconciliation_id).await?, 20);
+
+    let cleanup_workspace_id = fixture.workspace_id;
+    let cleanup_user_id = fixture.user.id as i64;
+    let replay_scope_app = external_app.clone();
+    let request_app = replay_scope_app.clone();
+    let replay = replay_scope_app
+        .scope(async move || {
+            request_app
+                .post(format!("/w/{}/ingestion/reconciliation-commits", fixture.slug))
+                .acting_as(&fixture.user)
+                .json(payload(
+                    fixture.envelope_id,
+                    fixture.reconciliation_id,
+                    &fixture.item_ids,
+                ))
+                .await
+        })
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["commit"]["existing"], json!(20));
+    assert_eq!(replay.json()["commit"]["replayed"], json!(20));
+    cleanup_external_fixture(&external_app, cleanup_workspace_id, cleanup_user_id).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_finalize_shape_first_cannot_deadlock_commit(_app: Application) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-finalize-first", 20).await?;
+    let reconciliation_id = fixture.reconciliation_id;
+    let workspace_id = fixture.workspace_id;
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let shape_app = external_app.clone();
+    let finalize_shape = tokio::spawn(async move {
+        shape_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT id FROM reconciliations WHERE id = {reconciliation_id} AND workspace_id = {workspace_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    db::query!(
+                        tx,
+                        "SELECT books_closed_through FROM workspaces WHERE id = {workspace_id} FOR SHARE"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("finalize-shape lock signal missing"))?;
+
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let envelope_id = fixture.envelope_id;
+    let item_ids = fixture.item_ids.clone();
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+                    .acting_as(&user)
+                    .json(payload(envelope_id, reconciliation_id, &item_ids))
+                    .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "FROM reconciliations").await?;
+    let _ = release_tx.send(());
+    finalize_shape
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+
+    response.assert_status(200);
+    assert_eq!(response.json()["commit"]["inserted"], json!(20));
+    assert_eq!(line_count(fixture.workspace_id, fixture.reconciliation_id).await?, 20);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_direct_sql_terminal_first_blocks_repoint(_app: Application) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-terminal-first", 1).await?;
+    let workspace_id = fixture.workspace_id;
+    let reconciliation_id = fixture.reconciliation_id;
+    let item_id = fixture.item_ids[0];
+    let statement_line_id = str::uuid();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let terminal_app = external_app.clone();
+    let terminal = tokio::spawn(async move {
+        terminal_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "INSERT INTO statement_lines
+                         (id, workspace_id, reconciliation_id, transaction_date, description, reference, amount,
+                          external_id, bbox, page, confidence, extraction_id)
+                         SELECT {statement_line_id}, workspace_id, {reconciliation_id}, transaction_date,
+                                description, reference, amount, external_line_id, bbox, page, confidence, extraction_id
+                         FROM ingestion_items
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .insert()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    db::query!(
+                        tx,
+                        "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .update()
+                    .await?;
+                    let key = "direct-sql-terminal-first".to_string();
+                    let source = "staged_bridge".to_string();
+                    db::query!(
+                        tx,
+                        "UPDATE ingestion_items
+                         SET commit_state = 'statement_line_committed',
+                             committed_statement_line_id = {statement_line_id},
+                             committed_reconciliation_id = {reconciliation_id},
+                             commit_idempotency_key = {key},
+                             commit_applied_at = now(),
+                             commit_source = {source}
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .update()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("terminal linkage lock signal missing"))?;
+
+    let repoint_app = external_app.clone();
+    let other_financial_account_id = fixture.other_financial_account_id;
+    let repoint = tokio::spawn(async move {
+        repoint_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "UPDATE reconciliations
+                         SET financial_account_id = {other_financial_account_id}, updated_at = now()
+                         WHERE id = {reconciliation_id}"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "UPDATE reconciliations").await?;
+    let _ = release_tx.send(());
+    terminal
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let repoint_result = repoint.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let error = repoint_result
+        .expect_err("repoint behind committed terminal linkage must fail")
+        .to_string();
+    assert!(
+        error.contains("committed reconciliation financial-account scope is immutable"),
+        "unexpected repoint error: {error}"
+    );
+
+    let persisted: Uuid = external_app
+        .scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            db::query!(
+                conn,
+                "SELECT financial_account_id FROM reconciliations WHERE id = {reconciliation_id}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("reconciliation missing"))
+        })
+        .await?;
+    assert_eq!(persisted, fixture.financial_account_id);
+    let terminal_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id} AND commit_state = 'statement_line_committed'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(terminal_count, 1);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_repoint_first_direct_sql_terminal_revalidates_and_fails(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "recon-race-repoint-terminal", 1).await?;
+    let workspace_id = fixture.workspace_id;
+    let reconciliation_id = fixture.reconciliation_id;
+    let item_id = fixture.item_ids[0];
+    let statement_line_id = str::uuid();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let repoint_app = external_app.clone();
+    let other_financial_account_id = fixture.other_financial_account_id;
+    let repoint = tokio::spawn(async move {
+        repoint_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "UPDATE reconciliations
+                         SET financial_account_id = {other_financial_account_id}, updated_at = now()
+                         WHERE id = {reconciliation_id}"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("repoint lock signal missing"))?;
+
+    let terminal_app = external_app.clone();
+    let terminal = tokio::spawn(async move {
+        terminal_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "INSERT INTO statement_lines
+                         (id, workspace_id, reconciliation_id, transaction_date, description, reference, amount,
+                          external_id, bbox, page, confidence, extraction_id)
+                         SELECT {statement_line_id}, workspace_id, {reconciliation_id}, transaction_date,
+                                description, reference, amount, external_line_id, bbox, page, confidence, extraction_id
+                         FROM ingestion_items
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .insert()
+                    .await?;
+                    db::query!(
+                        tx,
+                        "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .update()
+                    .await?;
+                    let key = "direct-sql-repoint-first".to_string();
+                    let source = "staged_bridge".to_string();
+                    db::query!(
+                        tx,
+                        "UPDATE ingestion_items
+                         SET commit_state = 'statement_line_committed',
+                             committed_statement_line_id = {statement_line_id},
+                             committed_reconciliation_id = {reconciliation_id},
+                             commit_idempotency_key = {key},
+                             commit_applied_at = now(),
+                             commit_source = {source}
+                         WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                    )
+                    .update()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    wait_for_query_lock_wait(&external_app, "INSERT INTO statement_lines").await?;
+    let _ = release_tx.send(());
+    repoint
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let terminal_result = terminal.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let error = terminal_result
+        .expect_err("terminal linkage behind committed repoint must fail")
+        .to_string();
+    assert!(
+        error.contains("incoherent_staged_statement_commit_scope"),
+        "unexpected terminal linkage error: {error}"
+    );
+
+    let persisted: Uuid = external_app
+        .scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            db::query!(
+                conn,
+                "SELECT financial_account_id FROM reconciliations WHERE id = {reconciliation_id}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("reconciliation missing"))
+        })
+        .await?;
+    assert_eq!(persisted, fixture.other_financial_account_id);
+    assert_eq!(line_count(fixture.workspace_id, fixture.reconciliation_id).await?, 0);
+    let terminal_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id} AND commit_state = 'statement_line_committed'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(terminal_count, 0);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
 #[laravel::test]
 async fn staged_reconciliation_commit_inserts_links_events_and_exactly_replays(
     app: Application,

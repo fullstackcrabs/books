@@ -1243,6 +1243,8 @@ impl ReconciliationService {
         .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))
     }
 
+    // Canonical reconciliation writers lock this row before the workspace period guard or child
+    // statement-line rows. Do not invert that order in callers.
     async fn fetch_reconciliation_for_update(workspace_id: Uuid, id: Uuid) -> laravel::Result<Reconciliation> {
         db::query!(
             "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,

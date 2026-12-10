@@ -164,8 +164,30 @@ impl StagedReconciliationCommitService {
         }
 
         let workspace_id = input.workspace_id;
+        let reconciliation_id = input.reconciliation_id;
+        // Canonical reconciliation-writer order is reconciliation first, workspace period guard
+        // second, then ingestion scope rows. Legacy finalize/reconfigure/document paths already use
+        // that order; keeping it here prevents inverse workspace/reconciliation lock cycles.
+        let reconciliation: Option<ReconciliationRow> = db::query!(
+            "SELECT financial_account_id FROM reconciliations
+             WHERE workspace_id = {workspace_id} AND id = {reconciliation_id}
+             FOR UPDATE"
+        )
+        .select_one_as()
+        .await?;
+        let Some(reconciliation) = reconciliation else {
+            let workspace_exists: Option<Uuid> = db::query!("SELECT id FROM workspaces WHERE id = {workspace_id}")
+                .scalar()
+                .await?;
+            return Err(laravel::Error::msg(if workspace_exists.is_some() {
+                "Reconciliation not found in workspace"
+            } else {
+                "Workspace not found"
+            }));
+        };
+
         let workspace_exists: Option<Uuid> =
-            db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+            db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR SHARE")
                 .scalar()
                 .await?;
         if workspace_exists.is_none() {
@@ -234,16 +256,10 @@ impl StagedReconciliationCommitService {
             return Err(laravel::Error::msg("Financial account not found in workspace"));
         };
 
-        let reconciliation_id = input.reconciliation_id;
-        let reconciliation: Option<ReconciliationRow> = db::query!(
-            "SELECT financial_account_id FROM reconciliations
-             WHERE workspace_id = {workspace_id} AND id = {reconciliation_id}"
-        )
-        .select_one_as()
-        .await?;
-        let Some(reconciliation) = reconciliation else {
-            return Err(laravel::Error::msg("Reconciliation not found in workspace"));
-        };
+        // The reconciliation lock is already held before envelope/account validation and remains
+        // held through every row write. Concurrent repoint/reconfigure/finalize transactions then
+        // serialize either before validation (and are re-read here) or after the commit outcome
+        // becomes visible.
         if reconciliation.financial_account_id != financial_account_id {
             return Err(laravel::Error::msg(
                 "staged reconciliation commit envelope account does not match the reconciliation financial account",
