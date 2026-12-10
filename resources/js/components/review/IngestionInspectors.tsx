@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { FileSearch, Loader2 } from 'lucide-react';
 import { fetchWorkspaceJson } from '@/components/review/api';
 import { BankCommitPanel, type IngestionCompatibilityState } from '@/components/review/BankCommitPanel';
+import { ReconciliationCommitPanel } from '@/components/review/ReconciliationCommitPanel';
 import { ExtractionEvidencePanel, ExtractionProvenanceOverview } from '@/components/review/ExtractionEvidencePanel';
 import {
     EmptyValue,
@@ -389,14 +390,16 @@ export function ItemInspector({
                         </dl>
                     </Section>
 
-                    <ExtractionEvidencePanel
-                        slug={slug}
-                        item={current}
-                        artifacts={detailForCurrent?.artifacts ?? []}
-                        provenance={detailForCurrent?.extraction_provenance ?? null}
-                        provenanceLoading={detailForCurrent === null && !error}
-                        events={detailForCurrent?.events ?? []}
-                    />
+                    <div id={`extraction-evidence-${current.id}`}>
+                        <ExtractionEvidencePanel
+                            slug={slug}
+                            item={current}
+                            artifacts={detailForCurrent?.artifacts ?? []}
+                            provenance={detailForCurrent?.extraction_provenance ?? null}
+                            provenanceLoading={detailForCurrent === null && !error}
+                            events={detailForCurrent?.events ?? []}
+                        />
+                    </div>
 
                     <Section title="Duplicate and source metadata">
                         <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -442,22 +445,40 @@ export function ItemInspector({
                         </div>
                     </Section>
 
-                    <Section title="Commit status and bank-import handoff">
-                        <BankCommitPanel
-                            slug={slug}
-                            item={current}
-                            envelope={detailForCurrent?.envelope ?? envelope}
-                            events={detailForCurrent?.events ?? []}
-                            accounts={accounts}
-                            financialAccounts={financialAccounts}
-                            compatibility={compatibility}
-                            compatibilityError={compatibilityError}
-                            accountsError={accountsError}
-                            workspaceRole={workspaceRole}
-                            onDetailReload={loadDetail}
-                            onQueueChanged={onQueueChanged}
-                        />
-                    </Section>
+                    {(detailForCurrent?.envelope ?? envelope)?.target_kind === 'reconciliation_statement_candidate' ? (
+                        <Section title="Commit status and reconciliation handoff">
+                            <ReconciliationCommitPanel
+                                slug={slug}
+                                item={current}
+                                envelope={detailForCurrent?.envelope ?? envelope}
+                                events={detailForCurrent?.events ?? []}
+                                financialAccounts={financialAccounts}
+                                compatibility={compatibility}
+                                compatibilityError={compatibilityError}
+                                workspaceRole={workspaceRole}
+                                evidenceAnchorId={`extraction-evidence-${current.id}`}
+                                onDetailReload={loadDetail}
+                                onQueueChanged={onQueueChanged}
+                            />
+                        </Section>
+                    ) : (
+                        <Section title="Commit status and bank-import handoff">
+                            <BankCommitPanel
+                                slug={slug}
+                                item={current}
+                                envelope={detailForCurrent?.envelope ?? envelope}
+                                events={detailForCurrent?.events ?? []}
+                                accounts={accounts}
+                                financialAccounts={financialAccounts}
+                                compatibility={compatibility}
+                                compatibilityError={compatibilityError}
+                                accountsError={accountsError}
+                                workspaceRole={workspaceRole}
+                                onDetailReload={loadDetail}
+                                onQueueChanged={onQueueChanged}
+                            />
+                        </Section>
+                    )}
 
                     <Section title={`Audit history${detail ? ` · ${detail.events.length}` : ''}`}>
                         {loading && !detail ? (
