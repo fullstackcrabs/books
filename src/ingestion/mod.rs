@@ -1600,6 +1600,7 @@ impl IngestionService {
             strong_reference: Option<String>,
             review_state: String,
             commit_state: String,
+            has_open_proposal: bool,
         }
 
         let item_ids: Vec<Uuid> = db::query!(
@@ -1611,17 +1612,24 @@ impl IngestionService {
         .await?;
         lock_items_in_canonical_order(workspace_id, item_ids).await?;
         let rows: Vec<ItemHashRow> = db::query!(
-            "SELECT id, transaction_date, amount, currency_code, direction, description_normalized, strong_reference,
-                    review_state, commit_state
-             FROM ingestion_items
-             WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
-             ORDER BY id"
+            "SELECT item.id, item.transaction_date, item.amount, item.currency_code, item.direction,
+                    item.description_normalized, item.strong_reference, item.review_state, item.commit_state,
+                    EXISTS(
+                        SELECT 1 FROM proposal_items proposal
+                        WHERE proposal.workspace_id = item.workspace_id
+                          AND proposal.ingestion_item_id = item.id
+                          AND proposal.open_status IS NOT NULL
+                    ) AS has_open_proposal
+             FROM ingestion_items item
+             WHERE item.workspace_id = {workspace_id} AND item.envelope_id = {envelope_id}
+             ORDER BY item.id"
         )
         .select_as()
         .await?;
 
         if rows.iter().any(|row| {
             row.review_state == ReviewState::ProposalOpen.as_str()
+                || row.has_open_proposal
                 || matches!(
                     row.commit_state.as_str(),
                     "commit_in_progress"
@@ -1668,15 +1676,47 @@ impl IngestionService {
             .update()
             .await?;
             if row.commit_state == CommitState::ReadyToCommit.as_str() {
-                transition_commit_state_inner(
-                    workspace_id,
-                    item_id,
-                    CommitState::NotReady,
-                    actor,
-                    Some("financial account change invalidated commit readiness".into()),
-                    false,
+                let current_commit_state: Option<String> = db::query!(
+                    "SELECT commit_state FROM ingestion_items
+                     WHERE workspace_id = {workspace_id} AND id = {item_id}"
                 )
+                .scalar()
                 .await?;
+                let reason = "financial account change invalidated commit readiness".to_string();
+                match current_commit_state.as_deref() {
+                    Some(state) if state == CommitState::ReadyToCommit.as_str() => {
+                        transition_commit_state_inner(
+                            workspace_id,
+                            item_id,
+                            CommitState::NotReady,
+                            actor,
+                            Some(reason),
+                            false,
+                        )
+                        .await?;
+                    }
+                    Some(state) if state == CommitState::NotReady.as_str() => {
+                        insert_event(EventInput {
+                            workspace_id,
+                            envelope_id,
+                            item_id: Some(item_id),
+                            artifact_id: None,
+                            actor,
+                            axis: EventAxis::Commit,
+                            event_type: "item.commit_state_changed",
+                            previous_state: Some(CommitState::ReadyToCommit.as_str()),
+                            next_state: Some(CommitState::NotReady.as_str()),
+                            reason: Some(reason),
+                            metadata: json!({}),
+                        })
+                        .await?;
+                    }
+                    other => {
+                        return Err(laravel::Error::msg(format!(
+                            "financial account correction left unexpected commit state for item {item_id}: {other:?}"
+                        )));
+                    }
+                }
             }
         }
 

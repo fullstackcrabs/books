@@ -4,7 +4,8 @@ use std::str::FromStr;
 
 use app::accounting::{CoaPreset, apply_coa_preset};
 use app::ingestion::{
-    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, SourceChannel,
+    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, ReviewState,
+    SourceChannel,
 };
 use app::models::WorkspaceRole;
 use app::proposals::{
@@ -55,6 +56,23 @@ async fn expense_account_id(workspace_id: Uuid) -> laravel::Result<Uuid> {
         .scalar()
         .await?
         .ok_or_else(|| laravel::Error::msg("missing expense account"))
+}
+
+async fn bank_financial_account(workspace_id: Uuid) -> laravel::Result<Uuid> {
+    let account_number = "10100".to_string();
+    let ledger_account: Option<Uuid> =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = {account_number}")
+            .scalar()
+            .await?;
+    let ledger_account = ledger_account.ok_or_else(|| laravel::Error::msg("missing bank ledger account"))?;
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+         VALUES ({id}, {workspace_id}, {ledger_account}, 'Proposal Bank', 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
 }
 
 async fn party_id(workspace_id: Uuid, name: &str) -> laravel::Result<Uuid> {
@@ -1145,5 +1163,151 @@ async fn evaluable_payload_validation_rejects_reserved_malformed_and_duplicate_e
     .await;
     assert!(duplicate_tag_row.is_err(), "staging assignment tags must be unique");
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn envelope_scope_freeze_uses_authoritative_open_proposal_items(_app: Application) -> laravel::Result<()> {
+    let (ws_id, user_id) = setup_workspace("proposal-envelope-freeze").await?;
+    let financial_account_id = bank_financial_account(ws_id).await?;
+
+    let (unreviewed_envelope, unreviewed_item) = create_item(ws_id, user_id, "freeze-unreviewed").await?;
+    let account_id = expense_account_id(ws_id).await?;
+    let created = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::create_draft(
+            proposal_input(
+                ws_id,
+                "freeze-unreviewed-create",
+                vec![category_effect(unreviewed_item, account_id)],
+            ),
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+    let submit_input = SubmitProposalInput {
+        workspace_id: ws_id,
+        proposal_id: created.proposal_id,
+        expected_payload_sha256: created.payload_sha256.clone(),
+        expected_base_state_sha256: created.base_state_sha256.clone(),
+        idempotency_key: "freeze-unreviewed-submit".into(),
+    };
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::submit(submit_input, actor(user_id)).await
+    })
+    .await?;
+
+    #[derive(db::FromRow)]
+    struct OpenProbeRow {
+        review_state: String,
+        open_status: Option<String>,
+    }
+    let open_probe: OpenProbeRow = db::query!(
+        "SELECT item.review_state, proposal.open_status
+         FROM ingestion_items item
+         JOIN proposal_items proposal
+           ON proposal.workspace_id = item.workspace_id AND proposal.ingestion_item_id = item.id
+         WHERE item.workspace_id = {ws_id} AND item.id = {unreviewed_item}"
+    )
+    .select_one_as()
+    .await?
+    .expect("open proposal probe");
+    assert_eq!(open_probe.review_state, "unreviewed");
+    assert_eq!(open_probe.open_status.as_deref(), Some("pending_review"));
+
+    let legitimate_open_relink =
+        with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            db::query!(
+                "UPDATE ingestion_envelopes SET financial_account_id = {financial_account_id}
+             WHERE workspace_id = {ws_id} AND id = {unreviewed_envelope}"
+            )
+            .update()
+            .await?;
+            Ok(())
+        })
+        .await;
+    assert!(
+        legitimate_open_relink
+            .expect_err("unreviewed row with authoritative open proposal must freeze envelope scope")
+            .to_string()
+            .contains("ingestion_envelope_account_scope_committed_frozen")
+    );
+
+    let (washed_envelope, washed_item) = create_item(ws_id, user_id, "freeze-state-wash").await?;
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_review_state(ws_id, washed_item, ReviewState::NeedsReview, actor(user_id), None)
+            .await?;
+        IngestionService::transition_review_state(ws_id, washed_item, ReviewState::Ready, actor(user_id), None).await?;
+        Ok(())
+    })
+    .await?;
+    let washed_created = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::create_draft(
+            proposal_input(
+                ws_id,
+                "freeze-washed-create",
+                vec![category_effect(washed_item, account_id)],
+            ),
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+    let washed_submit_input = SubmitProposalInput {
+        workspace_id: ws_id,
+        proposal_id: washed_created.proposal_id,
+        expected_payload_sha256: washed_created.payload_sha256.clone(),
+        expected_base_state_sha256: washed_created.base_state_sha256.clone(),
+        idempotency_key: "freeze-washed-submit".into(),
+    };
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::submit(washed_submit_input, actor(user_id)).await
+    })
+    .await?;
+    let proposal_state: Option<String> =
+        db::query!("SELECT review_state FROM ingestion_items WHERE workspace_id = {ws_id} AND id = {washed_item}")
+            .scalar()
+            .await?;
+    assert_eq!(proposal_state.as_deref(), Some("proposal_open"));
+
+    with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items SET review_state = 'ready'
+             WHERE workspace_id = {ws_id} AND id = {washed_item}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    let washed_probe: OpenProbeRow = db::query!(
+        "SELECT item.review_state, proposal.open_status
+         FROM ingestion_items item
+         JOIN proposal_items proposal
+           ON proposal.workspace_id = item.workspace_id AND proposal.ingestion_item_id = item.id
+         WHERE item.workspace_id = {ws_id} AND item.id = {washed_item}"
+    )
+    .select_one_as()
+    .await?
+    .expect("state-washed open proposal probe");
+    assert_eq!(washed_probe.review_state, "ready");
+    assert_eq!(washed_probe.open_status.as_deref(), Some("pending_review"));
+
+    let state_washed_relink = with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes SET financial_account_id = {financial_account_id}
+             WHERE workspace_id = {ws_id} AND id = {washed_envelope}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        state_washed_relink
+            .expect_err("washed denormalized review state must not bypass authoritative proposal freeze")
+            .to_string()
+            .contains("ingestion_envelope_account_scope_committed_frozen")
+    );
     Ok(())
 }

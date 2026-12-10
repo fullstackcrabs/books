@@ -12,10 +12,18 @@ use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 
 async fn setup_workspace(slug: &str, currency: &str) -> laravel::Result<Uuid> {
+    let user_id: i64 = db::query!(
+        "INSERT INTO users (name, email, password, created_at, updated_at)
+         VALUES ('Accounting Tester', {slug}, 'password', now(), now())
+         RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .expect("inserted accounting user id");
     let ws_id = str::uuid();
     db::query!(
-        "INSERT INTO workspaces (id, name, slug, functional_currency, timezone)
-         VALUES ({ws_id}, 'Accounting Test Co', {slug}, {currency}, 'Asia/Manila')"
+        "INSERT INTO workspaces (id, name, slug, functional_currency, timezone, created_by)
+         VALUES ({ws_id}, 'Accounting Test Co', {slug}, {currency}, 'Asia/Manila', {user_id})"
     )
     .insert()
     .await?;
@@ -353,7 +361,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
 
         db::query!(
             tx,
-            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {header_id}"
+            "UPDATE journal_headers SET status = 'posted', posted_at = now(), posted_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {header_id}"
         )
         .update()
         .await?;
@@ -402,7 +410,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
 
         db::query!(
             tx,
-            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {posted_header_id}"
+            "UPDATE journal_headers SET status = 'posted', posted_at = now(), posted_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {posted_header_id}"
         )
         .update()
         .await?;
@@ -435,7 +443,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
     assert!(
         db::query!(
             "UPDATE journal_headers
-             SET status = 'void', description = 'Rewritten during void', voided_at = now()
+             SET status = 'void', description = 'Rewritten during void', voided_at = now(), voided_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id)
              WHERE id = {posted_header_id}"
         )
         .update()
@@ -444,7 +452,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
     );
 
     // Clean void without financial field mutation succeeds, and subsequent edits are blocked
-    db::query!("UPDATE journal_headers SET status = 'void', voided_at = now() WHERE id = {posted_header_id}")
+    db::query!("UPDATE journal_headers SET status = 'void', voided_at = now(), voided_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {posted_header_id}")
         .update()
         .await?;
 
@@ -491,7 +499,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
 
         db::query!(
             tx,
-            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {closed_period_header_id}"
+            "UPDATE journal_headers SET status = 'posted', posted_at = now(), posted_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {closed_period_header_id}"
         )
         .update()
         .await?;
@@ -506,14 +514,22 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
         .await?;
 
     let locked_id = str::uuid();
-    let locked_post = db::query!(
+    db::query!(
         "INSERT INTO journal_headers (
              id, workspace_id, entry_number, entry_date, transaction_type, status,
-             description, currency_code, posted_at
+             description, currency_code
          )
-         VALUES ({locked_id}, {ws_id}, 'JE-LOCKED-1', {closed_date}, 'journal', 'posted', 'Locked', 'PHP', now())"
+         VALUES ({locked_id}, {ws_id}, 'JE-LOCKED-1', {closed_date}, 'journal', 'draft', 'Locked', 'PHP')"
     )
     .insert()
+    .await?;
+    let locked_post = db::query!(
+        "UPDATE journal_headers
+         SET status = 'posted', posted_at = now(),
+             posted_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id)
+         WHERE id = {locked_id}"
+    )
+    .update()
     .await;
     assert!(
         locked_post.is_err(),
@@ -521,7 +537,7 @@ async fn db_triggers_enforce_balance_immutability_void_guard_period_lock_and_mul
     );
 
     let locked_void = db::query!(
-        "UPDATE journal_headers SET status = 'void', voided_at = now() WHERE id = {closed_period_header_id}"
+        "UPDATE journal_headers SET status = 'void', voided_at = now(), voided_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {closed_period_header_id}"
     )
     .update()
     .await;
@@ -584,7 +600,7 @@ async fn reconciliation_matches_enforces_journal_line_uniqueness(_app: Applicati
 
         db::query!(
             tx,
-            "UPDATE journal_headers SET status = 'posted', posted_at = now() WHERE id = {header_id}"
+            "UPDATE journal_headers SET status = 'posted', posted_at = now(), posted_by = (SELECT created_by FROM workspaces WHERE workspaces.id = journal_headers.workspace_id) WHERE id = {header_id}"
         )
         .update()
         .await?;

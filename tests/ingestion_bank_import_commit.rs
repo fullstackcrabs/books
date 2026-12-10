@@ -262,6 +262,193 @@ async fn staged_bank_import_commit_creates_links_events_and_exactly_replays(app:
 }
 
 #[laravel::test]
+async fn direct_sql_journal_lifecycle_requires_posted_metadata_and_post_before_void(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "bridge-journal-lifecycle";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let (financial_account_id, _bank_account_id) = financial_account(ws).await?;
+    let category_id = account_number(ws, "40100").await?;
+    let (envelope_id, item_ids) = stage_ready_rows(
+        ws,
+        user_id,
+        financial_account_id,
+        "date,description,amount
+2026-11-03,Client deposit,500.00
+2026-11-04,Second deposit,600.00
+",
+    )
+    .await?;
+    let response = app
+        .post(format!("/w/{slug}/ingestion/bank-import-commits"))
+        .acting_as(&user)
+        .json(json!({
+            "envelope_id": envelope_id,
+            "item_ids": [item_ids[0]],
+            "default_category_id": category_id,
+            "post": false,
+        }))
+        .await;
+    response.assert_status(200);
+    let journal_id = response.json()["commit"]["results"][0]["journal_id"]
+        .as_str()
+        .expect("journal id")
+        .parse::<Uuid>()
+        .unwrap();
+
+    let metadataless_post = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE journal_headers SET status = 'posted', updated_at = now()
+             WHERE workspace_id = {ws} AND id = {journal_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        metadataless_post
+            .expect_err("metadata-less direct posting must fail")
+            .to_string()
+            .contains("incoherent_journal_lifecycle_metadata")
+    );
+
+    let draft_status: Option<String> =
+        db::query!("SELECT status FROM journal_headers WHERE workspace_id = {ws} AND id = {journal_id}")
+            .scalar()
+            .await?;
+    assert_eq!(draft_status.as_deref(), Some("draft"));
+
+    let direct_draft_void = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE journal_headers
+             SET status = 'void', voided_at = now(), voided_by = {user_id}, updated_at = now()
+             WHERE workspace_id = {ws} AND id = {journal_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        direct_draft_void
+            .expect_err("direct draft-to-void transition must fail")
+            .to_string()
+            .contains("invalid_journal_status_transition")
+    );
+
+    let item_id = item_ids[0];
+    let terminal_void_link = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE journal_headers
+             SET status = 'posted', posted_at = now(), posted_by = {user_id}, updated_at = now()
+             WHERE workspace_id = {ws} AND id = {journal_id}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE journal_headers
+             SET status = 'void', voided_at = now(), voided_by = {user_id}, updated_at = now()
+             WHERE workspace_id = {ws} AND id = {journal_id}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'journal_post_committed',
+                 committed_journal_status = 'void',
+                 commit_applied_at = now(), updated_at = now()
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        terminal_void_link
+            .expect_err("direct draft-to-terminal-void linkage must fail even when journal metadata is coherent")
+            .to_string()
+            .contains("draft_post_linkage_requires_posted_journal_status")
+    );
+
+    let final_status: Option<String> =
+        db::query!("SELECT committed_journal_status FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?;
+    assert_eq!(final_status.as_deref(), Some("draft"));
+
+    let never_posted_journal_id = str::uuid();
+    let never_posted_entry = "JE-NEVER-POSTED";
+    db::query!(
+        "INSERT INTO journal_headers (
+             id, workspace_id, entry_number, entry_date, transaction_type, status,
+             description, currency_code, created_by
+         )
+         VALUES ({never_posted_journal_id}, {ws}, {never_posted_entry}, DATE '2026-11-05', 'journal', 'draft',
+                 'never posted lifecycle probe', 'PHP', {user_id})"
+    )
+    .insert()
+    .await?;
+    let initial_voided_draft = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE journal_headers
+             SET status = 'void', voided_at = now(), voided_by = {user_id}, updated_at = now()
+             WHERE workspace_id = {ws} AND id = {never_posted_journal_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        initial_voided_draft
+            .expect_err("initially voiding a never-posted draft must fail")
+            .to_string()
+            .contains("invalid_journal_status_transition")
+    );
+
+    let initial_link_item = item_ids[1];
+    let initial_void_link = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+             WHERE workspace_id = {ws} AND id = {initial_link_item}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'journal_post_committed',
+                 committed_journal_id = {never_posted_journal_id},
+                 committed_journal_status = 'void',
+                 committed_entry_number = {never_posted_entry},
+                 commit_applied_at = now(),
+                 commit_source = 'staged_bridge',
+                 updated_at = now()
+             WHERE workspace_id = {ws} AND id = {initial_link_item}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        initial_void_link
+            .expect_err("initial terminal linkage to a never-posted voided draft must fail")
+            .to_string()
+            .contains("untruthful_committed_journal_linkage")
+    );
+    let initial_link_state: Option<String> =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {initial_link_item}")
+            .scalar()
+            .await?;
+    assert_eq!(initial_link_state.as_deref(), Some("ready_to_commit"));
+    Ok(())
+}
+
+#[laravel::test]
 async fn staged_bank_import_commit_posts_and_later_posting_links_back(app: Application) -> laravel::Result<()> {
     let slug = "bridge-post";
     let (ws, user) = workspace(&app, slug).await;
@@ -1361,7 +1548,8 @@ async fn direct_sql_journal_status_mutation_fails_live_linkage_invariant(app: Ap
 
     let mutation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
-            "UPDATE journal_headers SET status = 'void', updated_at = now()
+            "UPDATE journal_headers
+             SET status = 'void', voided_at = now(), voided_by = {user_id}, updated_at = now()
              WHERE workspace_id = {ws} AND id = {journal_id}"
         )
         .update()
@@ -1681,6 +1869,15 @@ async fn direct_sql_committed_envelope_relink_fails_closed_and_precommit_scope_r
         "precommit relink must atomically recompute dedupe scope"
     );
     assert_ne!(Some(hash_truth.dedupe_hash), old_hash);
+    let precommit_state: Option<String> =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {precommit_item}")
+            .scalar()
+            .await?;
+    assert_eq!(
+        precommit_state.as_deref(),
+        Some("not_ready"),
+        "lawful direct-SQL scope correction must invalidate stale readiness atomically"
+    );
 
     let item_id = item_ids[0];
     let state: Option<String> =
