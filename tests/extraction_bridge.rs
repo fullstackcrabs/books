@@ -19,6 +19,8 @@ use laravel::queue;
 use laravel::str::{self, Uuid};
 use laravel::testing::prelude::*;
 use serde_json::{Value, json};
+use std::future::Future;
+
 use sha2::{Digest, Sha256};
 
 async fn create_user(email: &str) -> User {
@@ -266,6 +268,35 @@ async fn bridge(workspace_id: Uuid, extraction_id: Uuid) -> laravel::Result<()> 
         extraction_id,
     }
     .handle()
+    .await
+}
+
+/// Uses privileged test access to construct legacy/inconsistent extraction states that runtime SQL must not create.
+async fn with_terminal_extraction_fixture_mutation<T, F, Fut>(f: F) -> laravel::Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = laravel::Result<T>>,
+{
+    with_admin_context(|| async {
+        db::query!("ALTER TABLE statement_extractions DISABLE TRIGGER statement_extractions_terminal_immutability")
+            .statement()
+            .await?;
+        db::query!(
+            "ALTER TABLE statement_extraction_pages DISABLE TRIGGER statement_extraction_pages_terminal_immutability"
+        )
+        .statement()
+        .await?;
+        let result = f().await;
+        db::query!("ALTER TABLE statement_extractions ENABLE TRIGGER statement_extractions_terminal_immutability")
+            .statement()
+            .await?;
+        db::query!(
+            "ALTER TABLE statement_extraction_pages ENABLE TRIGGER statement_extraction_pages_terminal_immutability"
+        )
+        .statement()
+        .await?;
+        result
+    })
     .await
 }
 
@@ -526,7 +557,7 @@ async fn missing_or_inconsistent_model_provenance_quarantines(app: Application) 
     let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
     let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET model = 'other-model'
              WHERE workspace_id = {ws3} AND id = {extraction3}"
@@ -547,7 +578,7 @@ async fn missing_or_mismatched_prompt_provenance_quarantines(app: Application) -
     let fa = financial_account(ws, user.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET prompt_version = 'statement-v0'
              WHERE workspace_id = {ws} AND id = {extraction}"
@@ -572,7 +603,7 @@ async fn missing_or_mismatched_prompt_provenance_quarantines(app: Application) -
     let fa3 = financial_account(ws3, user3.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa3));
     let extraction3 = seed_extraction(ws3, user3.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET prompt_version = NULL
              WHERE workspace_id = {ws3} AND id = {extraction3}"
@@ -589,7 +620,7 @@ async fn missing_or_mismatched_prompt_provenance_quarantines(app: Application) -
     let fa4 = financial_account(ws4, user4.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa4));
     let extraction4 = seed_extraction(ws4, user4.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET prompt_version = 'statement-v1 '
              WHERE workspace_id = {ws4} AND id = {extraction4}"
@@ -626,7 +657,7 @@ async fn non_vision_or_inconsistent_extraction_source_quarantines(app: Applicati
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
     let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET source = 'seeded'
              WHERE workspace_id = {ws2} AND id = {extraction2}"
@@ -892,7 +923,7 @@ async fn missing_unread_and_inconsistent_page_evidence_quarantines(app: Applicat
     let fa4 = financial_account(ws4, user4.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa4));
     let extraction = seed_extraction(ws4, user4.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extraction_pages SET result = '{{}}'::jsonb
              WHERE workspace_id = {ws4} AND extraction_id = {extraction} AND page_index = 0"
@@ -1225,7 +1256,7 @@ async fn missing_original_bytes_or_page_png_quarantines_without_candidate_rows(
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
     let extraction = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extraction_pages SET png = NULL
              WHERE workspace_id = {ws2} AND extraction_id = {extraction} AND page_index = 0"
@@ -1537,7 +1568,7 @@ async fn malformed_result_json_quarantines_with_redacted_evidence_and_replays(ap
     let fa = financial_account(ws, user.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET result = jsonb_set(result, '{{lines,0,transaction_date}}', '\"not-a-date\"'::jsonb)
@@ -1586,7 +1617,7 @@ async fn malformed_result_json_quarantines_with_redacted_evidence_and_replays(ap
     let fa2 = financial_account(ws2, user2.id as i64, "PHP").await;
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa2));
     let extraction2 = seed_extraction(ws2, user2.id as i64, "image/png", result, 1).await;
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET result = NULL
              WHERE workspace_id = {ws2} AND id = {extraction2}"
@@ -1607,7 +1638,7 @@ async fn original_upload_hash_mismatch_quarantines_without_candidate_rows(app: A
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user.id as i64, "image/png", result, 1).await;
     let mutated = b"mutated-original-bytes".to_vec();
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions SET file_data = {mutated}
              WHERE workspace_id = {ws} AND id = {extraction}"
@@ -2428,6 +2459,105 @@ async fn direct_sql_cannot_ready_items_inserted_into_quarantined_envelopes(app: 
 }
 
 #[laravel::test]
+async fn completed_extraction_result_line_tampering_is_immutable_and_readiness_fails_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-result-line-tamper").await;
+    let user_id = user.id as i64;
+    let fa = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let extraction = seed_extraction(ws, user_id, "image/png", result, 1).await;
+    bridge(ws, extraction).await?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("positive extraction result provenance control".into()),
+        )
+        .await?;
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::NotReady,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("reset positive control".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let exact_tamper_sql = format!(
+        "UPDATE statement_extractions
+         SET result = jsonb_set(result, '{{lines,0,amount}}', '\"999.00\"'::jsonb, false)
+         WHERE workspace_id = '{ws}' AND id = '{extraction}'"
+    );
+    let runtime_tamper_sql = exact_tamper_sql.clone();
+    let runtime_tamper = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let connection = db::default_connection().expect("default database connection");
+        connection
+            .query(db::sqlx::AssertSqlSafe(runtime_tamper_sql))
+            .update()
+            .await
+    })
+    .await;
+    assert!(
+        runtime_tamper
+            .unwrap_err()
+            .to_string()
+            .contains("terminal statement extraction provenance is immutable"),
+        "workspace-scoped direct SQL must not mutate completed extraction-result line content"
+    );
+
+    let privileged_tamper = with_terminal_extraction_fixture_mutation(async move || {
+        let connection = db::default_connection().expect("default database connection");
+        connection
+            .query(db::sqlx::AssertSqlSafe(exact_tamper_sql.clone()))
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        privileged_tamper.is_ok(),
+        "privileged fixture setup must be able to create legacy inconsistent state for dual-control validation"
+    );
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("exact jsonb amount tamper probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .unwrap_err()
+            .to_string()
+            .contains("untruthful_extraction_line_provenance"),
+        "readiness must compare immutable line identities with current extraction-result lines"
+    );
+    let state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
+    assert_eq!(state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
 async fn readiness_revalidates_current_extraction_provenance(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-provenance-readiness").await;
     let user_id = user.id as i64;
@@ -2444,7 +2574,7 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
             .await?
             .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET model = NULL, source = 'seeded'
@@ -2480,7 +2610,7 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
             .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
     assert_eq!(state, "not_ready");
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET model = 'claude-sonnet-5-5', source = 'vision', file_sha256 = '0000000000000000000000000000000000000000000000000000000000000000'
@@ -2509,7 +2639,7 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
         "readiness must revalidate extraction file-hash identity against immutable envelope payload identity"
     );
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET file_sha256 = {correct_file_sha256},
@@ -2539,7 +2669,7 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
         "readiness must compare current result page provenance with immutable extraction evidence"
     );
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET result = jsonb_set(
@@ -2573,7 +2703,7 @@ async fn readiness_revalidates_current_extraction_provenance(app: Application) -
     );
 
     let restored_result = db::Json(original_result);
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET result = {restored_result}
@@ -2621,7 +2751,7 @@ async fn extraction_bridge_backfill_preflight_distinguishes_purged_original_evid
     let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET file_data = NULL
@@ -2657,7 +2787,7 @@ async fn extraction_bridge_backfill_preflight_marks_row_source_and_rendered_evid
     let png_result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
     let missing_png_extraction = seed_extraction(ws, user_id, "application/pdf", png_result, 1).await;
 
-    with_admin_context(async move || {
+    with_terminal_extraction_fixture_mutation(async move || {
         db::query!(
             "UPDATE statement_extractions
              SET source = 'seeded'

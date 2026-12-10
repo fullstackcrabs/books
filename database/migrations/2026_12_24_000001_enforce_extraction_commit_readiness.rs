@@ -392,6 +392,47 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_extraction_line_membership';
             END IF;
 
+            IF jsonb_typeof(extraction_record.result->'lines') IS DISTINCT FROM 'array'
+               OR jsonb_array_length(extraction_record.result->'lines') IS DISTINCT FROM jsonb_array_length(evidence_json->'line_identities') THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_provenance';
+            END IF;
+
+            IF EXISTS(
+                WITH expected AS (
+                    SELECT (identity.value->>'line_index')::integer AS line_index, identity.value
+                      FROM jsonb_array_elements(evidence_json->'line_identities') AS identity(value)
+                ), actual AS (
+                    SELECT result_line.ordinality - 1 AS line_index, result_line.value
+                      FROM jsonb_array_elements(extraction_record.result->'lines') WITH ORDINALITY AS result_line(value, ordinality)
+                )
+                SELECT 1
+                  FROM expected
+                  JOIN actual ON actual.line_index = expected.line_index
+                 WHERE encode(sha256(convert_to(actual.value->>'amount', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'amount_sha256'
+                    OR actual.value->>'transaction_date' IS DISTINCT FROM expected.value->>'transaction_date'
+                    OR encode(sha256(convert_to(actual.value->>'description', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'description_sha256'
+                    OR (actual.value->>'reference' IS NULL) IS DISTINCT FROM (expected.value->>'reference_sha256' IS NULL)
+                    OR (
+                        actual.value->>'reference' IS NOT NULL
+                        AND encode(sha256(convert_to(actual.value->>'reference', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'reference_sha256'
+                    )
+                    OR (actual.value->>'running_balance' IS NULL) IS DISTINCT FROM (expected.value->>'running_balance_sha256' IS NULL)
+                    OR (
+                        actual.value->>'running_balance' IS NOT NULL
+                        AND encode(sha256(convert_to(actual.value->>'running_balance', 'UTF8')), 'hex') IS DISTINCT FROM expected.value->>'running_balance_sha256'
+                    )
+                    OR (actual.value->>'confidence')::float8 IS DISTINCT FROM (expected.value->>'result_confidence')::float8
+                    OR (actual.value->>'page')::integer IS DISTINCT FROM (expected.value->>'page')::integer
+                    OR actual.value->'bbox' IS DISTINCT FROM expected.value->'bbox'
+                    OR actual.value->'flags' IS DISTINCT FROM expected.value->'flags'
+            ) THEN
+                RAISE EXCEPTION 'untruthful_extraction_line_provenance';
+            END IF;
+
+            IF evidence_json->>'result_sha256' IS DISTINCT FROM encode(sha256(convert_to((extraction_record.result)::text, 'UTF8')), 'hex') THEN
+                RAISE EXCEPTION 'untruthful_extraction_provenance';
+            END IF;
+
             IF (
                 SELECT COUNT(*) FROM public.ingestion_items item
                  WHERE item.workspace_id = p_workspace_id
@@ -735,6 +776,113 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE TRIGGER ingestion_items_ingestion_lifecycle
          BEFORE INSERT OR UPDATE ON ingestion_items
          FOR EACH ROW EXECUTE FUNCTION enforce_ingestion_item_ingestion_lifecycle()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_statement_extraction_terminal_immutability()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         BEGIN
+             IF NEW.file_data IS DISTINCT FROM OLD.file_data
+                AND NEW.file_data IS NOT NULL
+                AND encode(sha256(NEW.file_data), 'hex') IS DISTINCT FROM NEW.file_sha256 THEN
+                 RAISE EXCEPTION 'statement extraction file bytes must match the immutable file hash';
+             END IF;
+
+             IF NEW.id IS DISTINCT FROM OLD.id
+                OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id
+                OR NEW.file_sha256 IS DISTINCT FROM OLD.file_sha256
+                OR NEW.filename IS DISTINCT FROM OLD.filename
+                OR NEW.content_type IS DISTINCT FROM OLD.content_type
+                OR NEW.page_count IS DISTINCT FROM OLD.page_count
+                OR NEW.source IS DISTINCT FROM OLD.source
+                OR NEW.prompt_version IS DISTINCT FROM OLD.prompt_version
+                OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+                 RAISE EXCEPTION 'statement extraction identity provenance is immutable';
+             END IF;
+
+             IF OLD.status = 'processing'
+                AND NEW.status = 'processing'
+                AND (
+                    NEW.model IS DISTINCT FROM OLD.model
+                    OR NEW.result IS DISTINCT FROM OLD.result
+                    OR NEW.error IS DISTINCT FROM OLD.error
+                ) THEN
+                 RAISE EXCEPTION 'in-progress statement extraction result provenance cannot be mutated';
+             END IF;
+
+             IF OLD.status IN ('completed', 'rejected', 'failed') AND (
+                 NEW.status IS DISTINCT FROM OLD.status
+                 OR NEW.model IS DISTINCT FROM OLD.model
+                 OR NEW.result IS DISTINCT FROM OLD.result
+                 OR NEW.error IS DISTINCT FROM OLD.error
+             ) THEN
+                 RAISE EXCEPTION 'terminal statement extraction provenance is immutable';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER statement_extractions_terminal_immutability
+         BEFORE UPDATE ON statement_extractions
+         FOR EACH ROW EXECUTE FUNCTION enforce_statement_extraction_terminal_immutability()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_statement_extraction_page_terminal_immutability()
+         RETURNS trigger
+         SET search_path = public
+         AS $$
+         DECLARE
+             extraction_status TEXT;
+         BEGIN
+             SELECT status
+               INTO extraction_status
+               FROM public.statement_extractions
+              WHERE workspace_id = NEW.workspace_id AND id = NEW.extraction_id;
+
+             IF NEW.id IS DISTINCT FROM OLD.id
+                OR NEW.workspace_id IS DISTINCT FROM OLD.workspace_id
+                OR NEW.extraction_id IS DISTINCT FROM OLD.extraction_id
+                OR NEW.page_index IS DISTINCT FROM OLD.page_index
+                OR NEW.png IS DISTINCT FROM OLD.png
+                OR NEW.width IS DISTINCT FROM OLD.width
+                OR NEW.height IS DISTINCT FROM OLD.height
+                OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+                 RAISE EXCEPTION 'statement extraction page evidence identity is immutable';
+             END IF;
+
+             IF extraction_status IN ('completed', 'rejected', 'failed') AND (
+                 NEW.status IS DISTINCT FROM OLD.status
+                 OR NEW.result IS DISTINCT FROM OLD.result
+                 OR NEW.model IS DISTINCT FROM OLD.model
+             ) THEN
+                 RAISE EXCEPTION 'terminal statement extraction page provenance is immutable';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER statement_extraction_pages_terminal_immutability
+         BEFORE UPDATE ON statement_extraction_pages
+         FOR EACH ROW EXECUTE FUNCTION enforce_statement_extraction_page_terminal_immutability()"
     )
     .statement()
     .await?;

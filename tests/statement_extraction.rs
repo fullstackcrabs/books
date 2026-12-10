@@ -597,13 +597,21 @@ async fn extraction_reuse_requires_the_current_prompt_version(app: Application) 
     .expect("vision is configured");
 
     with_admin_context(async move || {
-        db::query!(
+        db::query!("ALTER TABLE statement_extractions DISABLE TRIGGER statement_extractions_terminal_immutability")
+            .statement()
+            .await?;
+        let updated = db::query!(
             "UPDATE statement_extractions
              SET prompt_version = 'statement-v0'
              WHERE workspace_id = {ws_id} AND id = {first_id}"
         )
         .update()
-        .await
+        .await;
+        db::query!("ALTER TABLE statement_extractions ENABLE TRIGGER statement_extractions_terminal_immutability")
+            .statement()
+            .await?;
+        updated?;
+        Ok(())
     })
     .await?;
 
@@ -1545,6 +1553,9 @@ async fn rejected_and_failed_extractions_cannot_commit(app: Application) -> lara
         let stored_result = db::Json(terminal);
         let status_raw = status.as_str();
         with_admin_context(async move || {
+            db::query!("ALTER TABLE statement_extractions DISABLE TRIGGER statement_extractions_terminal_immutability")
+                .statement()
+                .await?;
             db::query!(
                 "UPDATE statement_extractions
                  SET status = {status_raw}, result = {stored_result}, updated_at = now()
@@ -1552,6 +1563,9 @@ async fn rejected_and_failed_extractions_cannot_commit(app: Application) -> lara
             )
             .update()
             .await?;
+            db::query!("ALTER TABLE statement_extractions ENABLE TRIGGER statement_extractions_terminal_immutability")
+                .statement()
+                .await?;
             Ok(())
         })
         .await?;

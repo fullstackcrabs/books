@@ -87,6 +87,7 @@ struct ExtractionEvidenceContext<'a> {
     extraction_id: Uuid,
     currency: Option<&'a str>,
     financial_account_id: Option<Uuid>,
+    result_sha256: String,
 }
 
 pub struct StatementExtractionBridge;
@@ -493,6 +494,14 @@ impl StatementExtractionBridge {
         })
         .await?;
 
+        let result_sha256: String = db::query!(
+            "SELECT encode(sha256(convert_to((result)::text, 'UTF8')), 'hex')
+             FROM statement_extractions
+             WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("statement extraction result digest missing"))?;
         let evidence = bounded_extraction_evidence_json(
             &result,
             &pages,
@@ -506,6 +515,7 @@ impl StatementExtractionBridge {
                 extraction_id,
                 currency: currency.as_deref(),
                 financial_account_id,
+                result_sha256,
             },
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
@@ -1122,6 +1132,7 @@ fn extraction_evidence_json(
                 "external_line_id": format!("extraction:{}:line:{index}", context.extraction_id),
                 "transaction_date": line.transaction_date.to_string(),
                 "amount": amount.normalized().to_string(),
+                "amount_sha256": hex::encode(Sha256::digest(line.amount.as_bytes())),
                 "currency_code": context.currency,
                 "direction": direction,
                 "description_sha256": hex::encode(Sha256::digest(line.description.as_bytes())),
@@ -1129,6 +1140,8 @@ fn extraction_evidence_json(
                 "reference_sha256": line.reference.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
                 "reference_normalized_sha256": reference_normalized.as_ref().map(|reference| hex::encode(Sha256::digest(reference.as_bytes()))),
                 "confidence": format!("{:.3}", line.confidence),
+                "result_confidence": line.confidence,
+                "running_balance_sha256": line.running_balance.as_ref().map(|balance| hex::encode(Sha256::digest(balance.as_bytes()))),
                 "page": line.page,
                 "bbox": line.bbox,
                 "flags": line.flags,
@@ -1177,6 +1190,7 @@ fn extraction_evidence_json(
             "model": page.model,
         })).collect::<Vec<_>>(),
         "result_pages": result.pages,
+        "result_sha256": context.result_sha256,
         "checks": result.checks.iter().map(|check| json!({
             "name": cap_text(&check.name),
             "passed": check.passed,
