@@ -2963,6 +2963,139 @@ async fn extraction_missing_financial_account_can_be_assigned_and_recomputed(app
 }
 
 #[laravel::test]
+async fn currency_mismatched_extraction_scope_cannot_become_commit_ready(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-currency-scope-readiness").await;
+    let user_id = user.id as i64;
+    let php_account = financial_account(ws, user_id, "PHP").await;
+    let usd_account = financial_account_on_ledger(ws, user_id, "USD", "10100").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(php_account));
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("extraction envelope missing"))?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+
+    let reverse_order = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items item
+             SET dedupe_hash = public.books_ingestion_item_dedupe_sha256(
+                 item.workspace_id,
+                 'reconciliation_statement_candidate',
+                 {usd_account},
+                 item.transaction_date,
+                 item.amount,
+                 item.direction,
+                 item.description_normalized,
+                 item.strong_reference
+             )
+             WHERE item.workspace_id = {ws} AND item.id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        reverse_order
+            .expect_err("dedupe-first currency manipulation must fail against the live original scope")
+            .to_string()
+            .contains("untruthful_extraction_dedupe_state")
+    );
+
+    let account_first = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes
+             SET financial_account_id = {usd_account}
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        account_first
+            .expect_err("account-first currency manipulation must fail at the database layer")
+            .to_string()
+            .contains("ingestion_item_currency_scope_mismatch")
+    );
+
+    with_admin_context(|| async {
+        db::query!("ALTER TABLE ingestion_envelopes DISABLE TRIGGER ingestion_envelopes_currency_scope")
+            .statement()
+            .await?;
+        db::query!("ALTER TABLE ingestion_items DISABLE TRIGGER ingestion_items_currency_scope")
+            .statement()
+            .await?;
+        let update_result = async {
+            db::query!(
+                "UPDATE ingestion_envelopes
+                 SET financial_account_id = {usd_account}
+                 WHERE workspace_id = {ws} AND id = {envelope_id}"
+            )
+            .update()
+            .await?;
+            db::query!(
+                "UPDATE ingestion_items item
+                 SET dedupe_hash = public.books_ingestion_item_dedupe_sha256(
+                     item.workspace_id,
+                     'reconciliation_statement_candidate',
+                     {usd_account},
+                     item.transaction_date,
+                     item.amount,
+                     item.direction,
+                     item.description_normalized,
+                     item.strong_reference
+                 )
+                 WHERE item.workspace_id = {ws} AND item.id = {item_id}"
+            )
+            .update()
+            .await
+        }
+        .await;
+        db::query!("ALTER TABLE ingestion_envelopes ENABLE TRIGGER ingestion_envelopes_currency_scope")
+            .statement()
+            .await?;
+        db::query!("ALTER TABLE ingestion_items ENABLE TRIGGER ingestion_items_currency_scope")
+            .statement()
+            .await?;
+        update_result
+    })
+    .await?;
+
+    let readiness = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("currency-mismatched canonical dedupe probe".into()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        readiness
+            .expect_err("readiness must independently reject a currency-mismatched live account scope")
+            .to_string()
+            .contains("ingestion_item_currency_scope_mismatch")
+    );
+    let commit_state: String =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
+    assert_eq!(commit_state, "not_ready");
+    Ok(())
+}
+
+#[laravel::test]
 async fn readiness_revalidates_current_extraction_provenance(app: Application) -> laravel::Result<()> {
     let (ws, user) = workspace(&app, "bridge-provenance-readiness").await;
     let user_id = user.id as i64;
