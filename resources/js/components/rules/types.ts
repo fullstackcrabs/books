@@ -146,12 +146,46 @@ export interface RuleIndexResponse {
     financial_accounts: RuleFinancialAccount[];
 }
 
+export interface RuleFeedbackProvenance {
+    rule_version_id: string;
+    rule_version_number: number;
+    rule_canonical_sha256: string;
+    feedback_event_id: string;
+    position: number;
+    ingestion_item_id: string;
+    envelope_id: string;
+    row_index: number;
+    external_line_id: string | null;
+    extraction_id: string | null;
+    page: number | null;
+    bbox: JsonValue | null;
+    feedback_kind: string;
+    polarity: string;
+    action_family: string;
+    pattern_description_normalized: string;
+    direction: string;
+    currency_code: string;
+    target_kind: string;
+    financial_account_id: string | null;
+    prior_value: Record<string, JsonValue>;
+    new_value: Record<string, JsonValue>;
+    prior_source_type: string;
+    prior_source: JsonValue;
+    reason: string | null;
+    actor_type: string;
+    actor_user_id: number;
+    correlation_id: string;
+    feedback_sequence: number;
+    created_at: string;
+}
+
 export interface RuleDetailResponse {
     rule: BusinessRule;
     versions: BusinessRuleVersion[];
     events: BusinessRuleEvent[];
     approvals: BusinessRuleVersionApproval[];
     simulations: RuleSimulation[];
+    feedback_provenance: RuleFeedbackProvenance[];
 }
 
 export interface RuleEvaluationDetail {

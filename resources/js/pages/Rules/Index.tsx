@@ -29,6 +29,7 @@ import {
     predicateOperators,
 } from '@/components/rules/ast';
 import type { JsonObject, PredicateDraft, RuleEditorDraft } from '@/components/rules/ast';
+import { RuleFeedbackProvenancePanel } from '@/components/rules/RuleFeedbackProvenancePanel';
 import type {
     BusinessRule,
     BusinessRuleVersion,
@@ -111,6 +112,23 @@ function StatusBadge({ status }: { status: string }) {
             className={`inline-flex max-w-full rounded-md border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap ${statusClasses(status)}`}
         >
             {stateLabel(status)}
+        </span>
+    );
+}
+
+function InertBadge({ status }: { status: string }) {
+    if (status === 'enabled') return null;
+    const triage = status === 'learned' || status === 'suggested';
+    return (
+        <span
+            className={`inline-flex max-w-full rounded-md border px-1.5 py-0.5 text-[10px] font-bold whitespace-nowrap ${
+                triage
+                    ? 'border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-900/70 dark:bg-violet-950/35 dark:text-violet-200'
+                    : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+            }`}
+            title="This rule does not evaluate in production while it is not enabled."
+        >
+            {triage ? 'inert · untriaged' : 'not evaluating'}
         </span>
     );
 }
@@ -947,9 +965,23 @@ export default function RulesIndex() {
         [slug],
     );
 
+    const requestedRuleId = useMemo(() => {
+        const queryIndex = page.url.indexOf('?');
+        if (queryIndex < 0) return null;
+        return new URLSearchParams(page.url.slice(queryIndex + 1)).get('rule');
+    }, [page.url]);
+    const appliedRuleQueryRef = useRef<string | null>(null);
+
     useEffect(() => {
         void loadIndex();
     }, [loadIndex]);
+
+    useEffect(() => {
+        if (!requestedRuleId || appliedRuleQueryRef.current === `${page.url}:${requestedRuleId}`) return;
+        if (!indexData?.rules.some((rule) => rule.id === requestedRuleId)) return;
+        appliedRuleQueryRef.current = `${page.url}:${requestedRuleId}`;
+        setSelectedRuleId(requestedRuleId);
+    }, [indexData?.rules, page.url, requestedRuleId]);
 
     useEffect(() => {
         if (!slug) return;
@@ -1314,7 +1346,10 @@ export default function RulesIndex() {
                                                     <p className="min-w-0 text-sm font-bold wrap-anywhere text-slate-950 dark:text-white">
                                                         {ruleName(rule)}
                                                     </p>
-                                                    <StatusBadge status={rule.status} />
+                                                    <div className="flex shrink-0 flex-col items-end gap-1">
+                                                        <StatusBadge status={rule.status} />
+                                                        <InertBadge status={rule.status} />
+                                                    </div>
                                                 </div>
                                                 <p className="mt-1 truncate text-xs text-slate-500 dark:text-slate-400">
                                                     {actionSummary(
@@ -1392,6 +1427,7 @@ export default function RulesIndex() {
                                                     {ruleName(selectedRule)}
                                                 </h2>
                                                 <StatusBadge status={selectedRule.status} />
+                                                <InertBadge status={selectedRule.status} />
                                                 {selectedRule.revision_status && (
                                                     <StatusBadge status={`${selectedRule.revision_status}_revision`} />
                                                 )}
@@ -1407,6 +1443,56 @@ export default function RulesIndex() {
                                             </p>
                                         </div>
                                         <div className="flex flex-wrap gap-2">
+                                            {canDraft && effectiveLifecycleStatus === 'learned' && (
+                                                <button
+                                                    type="button"
+                                                    disabled={transitioning !== null}
+                                                    onClick={() => void transition('suggested')}
+                                                    className={primaryButton()}
+                                                >
+                                                    {transitioning === 'suggested' && (
+                                                        <Loader2 className="h-4 w-4 animate-spin" />
+                                                    )}
+                                                    Mark suggested
+                                                </button>
+                                            )}
+                                            {canDraft && effectiveLifecycleStatus === 'suggested' && (
+                                                <button
+                                                    type="button"
+                                                    disabled={transitioning !== null}
+                                                    onClick={() => void transition('draft')}
+                                                    className={primaryButton()}
+                                                >
+                                                    {transitioning === 'draft' && (
+                                                        <Loader2 className="h-4 w-4 animate-spin" />
+                                                    )}
+                                                    Move to draft
+                                                </button>
+                                            )}
+                                            {canDraft && effectiveLifecycleStatus === 'rejected' && (
+                                                <button
+                                                    type="button"
+                                                    disabled={transitioning !== null}
+                                                    onClick={() => void transition('draft')}
+                                                    className={secondaryButton()}
+                                                >
+                                                    Return to draft
+                                                </button>
+                                            )}
+                                            {canPost &&
+                                                ['learned', 'suggested', 'draft'].includes(
+                                                    effectiveLifecycleStatus,
+                                                ) && (
+                                                    <button
+                                                        type="button"
+                                                        disabled={transitioning !== null}
+                                                        onClick={() => void transition('rejected')}
+                                                        className={secondaryButton()}
+                                                        title="Rejection requires approval/post capability even for untriaged learned candidates."
+                                                    >
+                                                        Reject candidate
+                                                    </button>
+                                                )}
                                             {canDraft && canEditCurrent && (
                                                 <button type="button" onClick={startEdit} className={secondaryButton()}>
                                                     <FileDiff className="h-4 w-4" /> Edit as immutable revision
@@ -1462,25 +1548,55 @@ export default function RulesIndex() {
                                                     Enable rule
                                                 </button>
                                             )}
-                                            {canPost && effectiveLifecycleStatus === 'enabled' && (
+                                            {canPost && effectiveLifecycleStatus === 'approved' && (
                                                 <button
                                                     type="button"
                                                     disabled={transitioning !== null}
                                                     onClick={() => void transition('disabled')}
                                                     className={secondaryButton()}
                                                 >
-                                                    Disable rule
+                                                    Disable approved rule
                                                 </button>
                                             )}
+                                            {canPost && effectiveLifecycleStatus === 'enabled' && (
+                                                <>
+                                                    <button
+                                                        type="button"
+                                                        disabled={transitioning !== null}
+                                                        onClick={() => void transition('disabled')}
+                                                        className={secondaryButton()}
+                                                    >
+                                                        Disable rule
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        disabled={transitioning !== null}
+                                                        onClick={() => void transition('superseded')}
+                                                        className={secondaryButton()}
+                                                    >
+                                                        Supersede rule
+                                                    </button>
+                                                </>
+                                            )}
                                             {canPost && effectiveLifecycleStatus === 'disabled' && (
-                                                <button
-                                                    type="button"
-                                                    disabled={transitioning !== null}
-                                                    onClick={() => void transition('enabled')}
-                                                    className={primaryButton()}
-                                                >
-                                                    Enable rule
-                                                </button>
+                                                <>
+                                                    <button
+                                                        type="button"
+                                                        disabled={transitioning !== null}
+                                                        onClick={() => void transition('enabled')}
+                                                        className={primaryButton()}
+                                                    >
+                                                        Enable rule
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        disabled={transitioning !== null}
+                                                        onClick={() => void transition('superseded')}
+                                                        className={secondaryButton()}
+                                                    >
+                                                        Supersede rule
+                                                    </button>
+                                                </>
                                             )}
                                         </div>
                                     </div>
@@ -1609,7 +1725,8 @@ export default function RulesIndex() {
                                             </h3>
                                             <p className="mt-1 max-w-3xl text-sm text-slate-600 dark:text-slate-300">
                                                 Choose exact immutable row snapshots and rule versions. Output explains
-                                                match, no-match, effects, and conflicts; it never applies them.
+                                                match, no-match, effects, and conflicts in an isolated preview; it never
+                                                applies them, writes production state, or generates proposals.
                                             </p>
                                         </div>
                                         <button
@@ -1833,6 +1950,27 @@ export default function RulesIndex() {
                                             </p>
                                         </div>
                                     )}
+                                </section>
+
+                                <section className="min-w-0 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                                    <h3 className="flex items-center gap-2 text-base font-bold text-slate-950 dark:text-white">
+                                        <Fingerprint className="h-4 w-4 text-[#2a9d8f]" /> Correction-feedback
+                                        provenance
+                                    </h3>
+                                    <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+                                        Positive correction evidence is immutable audit provenance. It does not make
+                                        this candidate authoritative.
+                                    </p>
+                                    <div className="mt-4">
+                                        <RuleFeedbackProvenancePanel
+                                            slug={slug}
+                                            rows={detail.feedback_provenance}
+                                            provenanceSummary={detail.rule.provenance_summary}
+                                            accounts={indexData?.accounts ?? []}
+                                            parties={indexData?.parties ?? []}
+                                            financialAccounts={indexData?.financial_accounts ?? []}
+                                        />
+                                    </div>
                                 </section>
 
                                 <section className="grid min-w-0 gap-4 xl:grid-cols-2">
