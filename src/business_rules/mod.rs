@@ -18,6 +18,7 @@ use crate::rules::{
 pub const MAX_SIMULATION_INPUT_ROWS: usize = 1_000;
 pub const MAX_SIMULATION_RULE_VERSIONS: usize = 500;
 pub const MAX_SIMULATION_TTL_SECONDS: i64 = 86_400;
+pub const LEARNED_FEEDBACK_IDEMPOTENCY_PREFIX: &str = "learned-feedback:";
 
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_AGENT_TEXT_BYTES: usize = 256;
@@ -137,6 +138,7 @@ pub struct RuleSimulationOutcome {
     pub simulation_id: Uuid,
     pub snapshot_sha256: String,
     pub evaluation_count: i64,
+    pub inert_preview: bool,
     pub idempotent_replay: bool,
 }
 
@@ -157,6 +159,13 @@ impl BusinessRuleService {
         role: WorkspaceRole,
     ) -> laravel::Result<BusinessRuleOutcome> {
         validate_idempotency_key(&input.idempotency_key)?;
+        if input.idempotency_key.starts_with(LEARNED_FEEDBACK_IDEMPOTENCY_PREFIX)
+            && actor.actor_type != ActorType::System
+        {
+            return Err(laravel::Error::msg(
+                "business_rule_reserved_idempotency_namespace: learned-feedback keys are reserved for system-generated candidates",
+            ));
+        }
         validate_agent_provenance(input.agent_provenance.as_ref())?;
         validate_provenance_summary(&input.provenance_summary)?;
         let parsed = parse_rule_ast(&input.ast, input.origin, input.priority)?;
@@ -276,6 +285,7 @@ impl BusinessRuleService {
         validate_idempotency_key(&input.idempotency_key)?;
         validate_provenance_summary(&input.provenance_summary)?;
         let workspace_id = input.workspace_id;
+        lock_workspace_for_rule_write(workspace_id).await?;
         let rule = lock_rule(workspace_id, input.rule_id).await?;
         let origin = parse_origin(&rule.rule_origin)?;
         let parsed = parse_rule_ast(&input.ast, origin, input.priority)?;
@@ -430,6 +440,7 @@ impl BusinessRuleService {
             ));
         }
 
+        lock_workspace_for_rule_write(workspace_id).await?;
         let rule = lock_rule(workspace_id, input.rule_id).await?;
         let revision_version_id = rule.revision_version_id;
         let current = if let Some(revision_status) = rule.revision_status.as_deref() {
@@ -671,7 +682,7 @@ impl BusinessRuleService {
         let workspace_id = input.workspace_id;
         lock_operation(workspace_id, "simulate", &input.idempotency_key).await?;
         if let Some(existing) = find_operation(workspace_id, "simulate", &input.idempotency_key).await? {
-            return replay_simulation_or_conflict(existing, &canonical_request);
+            return replay_simulation_or_conflict(workspace_id, existing, &canonical_request).await;
         }
         require_user_capability(
             &actor,
@@ -679,6 +690,40 @@ impl BusinessRuleService {
             WorkspaceRole::can_draft_journals,
             "create rule simulations",
         )?;
+
+        #[derive(db::FromRow)]
+        struct VersionLifecycleRow {
+            id: Uuid,
+            status: String,
+            current_enabled_version_id: Option<Uuid>,
+        }
+        let lifecycle_versions = sorted_ids(&input.rule_version_ids);
+        let mut lifecycle_rows = Vec::new();
+        for version_id in lifecycle_versions {
+            let row: Option<VersionLifecycleRow> = db::query!(
+                "SELECT rv.id, br.status, br.current_enabled_version_id
+                 FROM business_rule_versions rv
+                 JOIN business_rules br
+                   ON br.workspace_id = rv.workspace_id AND br.id = rv.rule_id
+                 WHERE rv.workspace_id = {workspace_id} AND rv.id = {version_id}"
+            )
+            .select_one_as()
+            .await?;
+            let Some(row) = row else {
+                return Err(laravel::Error::msg("business rule version not found for simulation"));
+            };
+            lifecycle_rows.push(row);
+        }
+        let inert_version_count = lifecycle_rows
+            .iter()
+            .filter(|row| row.status != "enabled" || row.current_enabled_version_id != Some(row.id))
+            .count();
+        if inert_version_count > 0 && input.rule_version_ids.len() != 1 {
+            return Err(laravel::Error::msg(
+                "candidate or non-current rule versions may be simulated only as isolated single-version inert previews",
+            ));
+        }
+        let inert_preview = inert_version_count > 0;
 
         let materialization = build_simulation_materialization(
             workspace_id,
@@ -725,12 +770,12 @@ impl BusinessRuleService {
             "INSERT INTO rule_simulations (
                  id, workspace_id, schema_version, evaluator_version, normalizer_version,
                  workspace_timezone, workspace_currency, canonical_snapshot_json, snapshot_sha256,
-                 input_rows_json, rule_snapshots_json, target_snapshots_json, expires_at,
+                 input_rows_json, rule_snapshots_json, target_snapshots_json, inert_preview, expires_at,
                  actor_type, actor_user_id, correlation_id
              ) VALUES (
                  {simulation_id}, {workspace_id}, 1, 1, 1,
                  {workspace_timezone}, {workspace_currency}, {canonical_snapshot_json}, {snapshot_sha256},
-                 {input_rows_json}, {rule_snapshots_json}, {target_snapshots_json},
+                 {input_rows_json}, {rule_snapshots_json}, {target_snapshots_json}, {inert_preview},
                  clock_timestamp() + ({ttl} * INTERVAL '1 second'), {actor_type}, {actor_user_id}, {correlation_id}
              )"
         )
@@ -779,6 +824,7 @@ impl BusinessRuleService {
             simulation_id,
             snapshot_sha256: materialization.snapshot_sha256,
             evaluation_count,
+            inert_preview,
             idempotent_replay: false,
         };
         insert_operation(
@@ -1009,7 +1055,8 @@ async fn build_simulation_materialization(
     ingestion_item_ids: &[Uuid],
     expires_in_seconds: i64,
 ) -> laravel::Result<SimulationMaterialization> {
-    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+    crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
+    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id}")
         .select_one_as()
         .await?;
     let workspace = workspace.ok_or_else(|| laravel::Error::msg("workspace not found"))?;
@@ -1018,6 +1065,7 @@ async fn build_simulation_materialization(
 
     let mut versions = Vec::new();
     let mut rule_snapshots = Vec::new();
+    let mut parent_rule_ids = BTreeSet::new();
     for version_id in &rule_ids {
         let version: Option<BusinessRuleVersion> = db::query!(
             "SELECT * FROM business_rule_versions
@@ -1030,6 +1078,7 @@ async fn build_simulation_materialization(
                 "business rule version {version_id} not found for simulation"
             )));
         };
+        parent_rule_ids.insert(version.rule_id);
         rule_snapshots.push(json!({
             "canonical_ast_json": version.canonical_ast_json,
             "canonical_sha256": version.canonical_sha256,
@@ -1042,8 +1091,18 @@ async fn build_simulation_materialization(
         versions.push(version);
     }
 
-    // Static simulation lock protocol: workspace, envelope UUIDs, item UUIDs,
-    // financial-account UUIDs, account UUIDs, then party UUIDs. This nests the
+    for rule_id in parent_rule_ids {
+        db::query!(
+            "SELECT id FROM business_rules
+             WHERE workspace_id = {workspace_id} AND id = {rule_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+
+    // Static simulation lock protocol: workspace mutex, business-rule UUIDs, envelope UUIDs,
+    // item UUIDs, financial-account UUIDs, account UUIDs, then party UUIDs. This nests the
     // envelope-before-items correction path and the proposal items-before-targets
     // path without reversing either one.
     let mut envelope_ids = BTreeSet::new();
@@ -1455,12 +1514,14 @@ fn output_effect_json(effect: &OutputEffect) -> Value {
 fn simulation_outcome_json(outcome: &RuleSimulationOutcome) -> Value {
     json!({
         "evaluation_count": outcome.evaluation_count,
+        "inert_preview": outcome.inert_preview,
         "simulation_id": outcome.simulation_id,
         "snapshot_sha256": outcome.snapshot_sha256,
     })
 }
 
-fn replay_simulation_or_conflict(
+async fn replay_simulation_or_conflict(
+    workspace_id: Uuid,
     existing: OperationRow,
     canonical_request: &str,
 ) -> laravel::Result<RuleSimulationOutcome> {
@@ -1469,10 +1530,18 @@ fn replay_simulation_or_conflict(
             "business_rule_idempotency_conflict: idempotency key was already used with a different request",
         ));
     }
-    parse_simulation_outcome(&existing.result_json).map(|mut outcome| {
-        outcome.idempotent_replay = true;
-        outcome
-    })
+    let mut outcome = parse_simulation_outcome(&existing.result_json)?;
+    if existing.result_json.get("inert_preview").is_none() {
+        let simulation_id = outcome.simulation_id;
+        outcome.inert_preview = db::query!(
+            "SELECT inert_preview FROM rule_simulations WHERE workspace_id = {workspace_id} AND id = {simulation_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+    }
+    outcome.idempotent_replay = true;
+    Ok(outcome)
 }
 
 fn parse_simulation_outcome(value: &Value) -> laravel::Result<RuleSimulationOutcome> {
@@ -1491,6 +1560,7 @@ fn parse_simulation_outcome(value: &Value) -> laravel::Result<RuleSimulationOutc
             .get("evaluation_count")
             .and_then(Value::as_i64)
             .ok_or_else(|| laravel::Error::msg("business rule simulation result missing evaluation_count"))?,
+        inert_preview: value.get("inert_preview").and_then(Value::as_bool).unwrap_or(false),
         idempotent_replay: false,
     })
 }
@@ -1595,6 +1665,11 @@ fn validate_idempotency_key(value: &str) -> laravel::Result<()> {
     } else {
         Ok(())
     }
+}
+
+async fn lock_workspace_for_rule_write(workspace_id: Uuid) -> laravel::Result<()> {
+    crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
+    Ok(())
 }
 
 async fn lock_rule(workspace_id: Uuid, rule_id: Uuid) -> laravel::Result<BusinessRule> {

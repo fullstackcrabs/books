@@ -74,6 +74,7 @@ struct RuleSimulationSummaryRow {
     rule_id: Uuid,
     simulation_id: Uuid,
     snapshot_sha256: String,
+    inert_preview: bool,
     expires_at: Timestamp,
     created_at: Timestamp,
     evaluation_count: i64,
@@ -100,6 +101,40 @@ struct RuleEvaluationDetailRow {
     ingestion_state: String,
     review_state: String,
     commit_state: String,
+}
+
+#[derive(Serialize, db::FromRow)]
+struct RuleFeedbackProvenanceRow {
+    rule_version_id: Uuid,
+    rule_version_number: i32,
+    rule_canonical_sha256: String,
+    feedback_event_id: Uuid,
+    position: i32,
+    ingestion_item_id: Uuid,
+    envelope_id: Uuid,
+    row_index: i32,
+    external_line_id: Option<String>,
+    extraction_id: Option<Uuid>,
+    page: Option<i32>,
+    bbox: Option<Value>,
+    feedback_kind: String,
+    polarity: String,
+    action_family: String,
+    pattern_description_normalized: String,
+    direction: String,
+    currency_code: String,
+    target_kind: String,
+    financial_account_id: Option<Uuid>,
+    prior_value: Value,
+    new_value: Value,
+    prior_source_type: String,
+    prior_source: Value,
+    reason: Option<String>,
+    actor_type: String,
+    actor_user_id: i64,
+    correlation_id: Uuid,
+    feedback_sequence: i64,
+    created_at: Timestamp,
 }
 
 pub async fn index(auth: Auth<User>, inertia: Inertia, request: Request) -> laravel::Result<Response> {
@@ -163,7 +198,7 @@ pub async fn show(
     })
     .await;
 
-    let Some((rule, versions, events, approvals, simulations)) = detail? else {
+    let Some((rule, versions, events, approvals, simulations, feedback_provenance)) = detail? else {
         laravel::abort!(404, "Business rule not found");
     };
 
@@ -173,6 +208,7 @@ pub async fn show(
         "events": events,
         "approvals": approvals,
         "simulations": simulations,
+        "feedback_provenance": feedback_provenance,
     }))
     .into_response())
 }
@@ -421,7 +457,7 @@ async fn load_rule_index_data(
              LIMIT {limit}
          ), latest_simulations AS (
              SELECT DISTINCT ON (rv.rule_id)
-                    rv.rule_id, rs.id AS simulation_id, rs.snapshot_sha256, rs.expires_at, rs.created_at
+                    rv.rule_id, rs.id AS simulation_id, rs.snapshot_sha256, rs.inert_preview, rs.expires_at, rs.created_at
              FROM business_rule_versions rv
              JOIN visible_rules vr ON vr.id = rv.rule_id
              JOIN rule_evaluations re
@@ -433,7 +469,7 @@ async fn load_rule_index_data(
              WHERE rv.workspace_id = {ws_id}
              ORDER BY rv.rule_id, rs.created_at DESC, rs.id DESC
          )
-         SELECT ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.expires_at, ls.created_at,
+         SELECT ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.inert_preview, ls.expires_at, ls.created_at,
                 COUNT(re.id) AS evaluation_count,
                 COUNT(re.id) FILTER (WHERE re.outcome = 'match') AS match_count,
                 COUNT(re.id) FILTER (WHERE re.outcome = 'no_match') AS no_match_count,
@@ -446,7 +482,7 @@ async fn load_rule_index_data(
            ON rv.workspace_id = re.workspace_id
           AND rv.id = re.rule_version_id
           AND rv.rule_id = ls.rule_id
-         GROUP BY ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.expires_at, ls.created_at"
+         GROUP BY ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.inert_preview, ls.expires_at, ls.created_at"
     )
     .select_as()
     .await?;
@@ -495,6 +531,7 @@ async fn load_rule_detail_data(
         Vec<BusinessRuleEvent>,
         Vec<BusinessRuleVersionApproval>,
         Vec<RuleSimulation>,
+        Vec<RuleFeedbackProvenanceRow>,
     )>,
 > {
     let rule: Option<BusinessRule> =
@@ -544,8 +581,37 @@ async fn load_rule_detail_data(
     )
     .select_as()
     .await?;
+    let feedback_provenance: Vec<RuleFeedbackProvenanceRow> = db::query!(
+        "SELECT p.rule_version_id, rv.version_number AS rule_version_number,
+                rv.canonical_sha256 AS rule_canonical_sha256,
+                p.feedback_event_id, p.position,
+                e.ingestion_item_id, i.envelope_id, i.row_index, i.external_line_id,
+                i.extraction_id, i.page, i.bbox,
+                e.feedback_kind, e.polarity, e.action_family,
+                e.pattern_description_normalized, e.direction, e.currency_code, e.target_kind, e.financial_account_id,
+                e.prior_value, e.new_value, e.prior_source_type, e.prior_source,
+                e.reason, e.actor_type, e.actor_user_id, e.correlation_id, e.feedback_sequence, e.created_at
+         FROM business_rule_feedback_provenance p
+         JOIN rule_feedback_events e
+           ON e.workspace_id = p.workspace_id AND e.id = p.feedback_event_id
+         JOIN business_rule_versions rv
+           ON rv.workspace_id = p.workspace_id AND rv.id = p.rule_version_id
+         JOIN ingestion_items i
+           ON i.workspace_id = e.workspace_id AND i.id = e.ingestion_item_id
+         WHERE p.workspace_id = {ws_id} AND p.rule_id = {rule_id}
+         ORDER BY rv.version_number, p.position"
+    )
+    .select_as()
+    .await?;
 
-    Ok(Some((rule, versions, events, approvals, simulations)))
+    Ok(Some((
+        rule,
+        versions,
+        events,
+        approvals,
+        simulations,
+        feedback_provenance,
+    )))
 }
 
 fn editor_provenance(name: &str, action: &str) -> Value {
@@ -589,6 +655,7 @@ fn simulation_outcome_json(outcome: &crate::business_rules::RuleSimulationOutcom
         "simulation_id": outcome.simulation_id,
         "snapshot_sha256": outcome.snapshot_sha256,
         "evaluation_count": outcome.evaluation_count,
+        "inert_preview": outcome.inert_preview,
         "idempotent_replay": outcome.idempotent_replay,
     })
 }
@@ -605,6 +672,11 @@ fn business_rule_error_response(err: laravel::Error) -> laravel::Result<Response
     let message = err.to_string();
     let mapped = if message.contains("forbidden") {
         Some((StatusCode::FORBIDDEN, "business_rule_forbidden"))
+    } else if message.contains("reserved_idempotency_namespace") {
+        Some((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "business_rule_reserved_idempotency_namespace",
+        ))
     } else if message.contains("idempotency_conflict") {
         Some((StatusCode::CONFLICT, "business_rule_idempotency_conflict"))
     } else if message.contains("not found") {
@@ -624,6 +696,7 @@ fn business_rule_error_response(err: laravel::Error) -> laravel::Result<Response
         || message.contains("requires at least")
         || message.contains("exceeds maximum")
         || message.contains("duplicate")
+        || message.contains("isolated single-version")
     {
         Some((StatusCode::UNPROCESSABLE_ENTITY, "business_rule_validation_failed"))
     } else {

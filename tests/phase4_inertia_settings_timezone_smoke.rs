@@ -5,6 +5,7 @@ use laravel::db;
 use laravel::foundation::Application;
 use laravel::hash::Password;
 use laravel::model::create;
+use laravel::queue;
 use laravel::str::{self, Uuid};
 use laravel::testing::MakesHttpRequests;
 use laravel::time::{Timestamp, civil::Date};
@@ -582,6 +583,7 @@ async fn api_token_scopes_are_canonical_and_plaintext_is_create_only(app: Applic
 
 #[laravel::test]
 async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Application) -> laravel::Result<()> {
+    let q = queue::fake();
     let owner = make_user("M7 Owner", "m7-owner@example.com").await?;
     let viewer = make_user("M7 Viewer", "m7-viewer@example.com").await?;
 
@@ -715,6 +717,7 @@ async fn settings_m7_inertia_redirect_tokens_rbac_and_currency_guard(app: Applic
         }))
         .await;
     tx_resp.assert_status(201);
+    q.assert_pushed_times::<app::jobs::DeliverWebhookJob>(1);
 
     let locked_ccy = app
         .patch("/w/m7-books/settings")

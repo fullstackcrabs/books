@@ -1,6 +1,7 @@
 use laravel::testing::prelude::*;
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use app::business_rules::{
     BusinessRuleService, BusinessRuleStatus, EditBusinessRuleInput, NewBusinessRuleInput, TransitionBusinessRuleInput,
@@ -18,6 +19,7 @@ use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalGenerationOutc
 use app::rules::RuleOrigin;
 use app::tenancy::with_workspace_context;
 use laravel::db;
+use laravel::foundation::Application;
 use laravel::numeric::Decimal;
 use laravel::queue;
 use laravel::str::{self, Uuid};
@@ -541,6 +543,364 @@ async fn count_table(table: &str, workspace_id: Uuid) -> laravel::Result<i64> {
         }
         _ => Err(laravel::Error::msg("unsupported count table")),
     }
+}
+
+async fn external_admin_execute(sql: String) -> laravel::Result<()> {
+    use laravel::db::sqlx::{AssertSqlSafe, Connection as _, Executor as _};
+
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let admin_url = format!("{prefix}/postgres");
+    let mut connection = db::sqlx::postgres::PgConnection::connect(&admin_url).await?;
+    connection.execute(db::sqlx::raw_sql(AssertSqlSafe(sql))).await?;
+    Ok(())
+}
+
+fn external_database_url(database: &str) -> laravel::Result<String> {
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    Ok(format!("{prefix}/{database}"))
+}
+
+async fn external_rule_proposal_app() -> laravel::Result<(Application, String)> {
+    let database = format!("rule_proposals_external_{}", str::uuid().simple());
+    external_admin_execute(format!("CREATE DATABASE {database}")).await?;
+    let url = external_database_url(&database)?;
+    let app = app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create();
+    app.command("migrate").await.assert_successful();
+    Ok((app, database))
+}
+
+async fn cleanup_external_rule_proposal_database(database: String) -> laravel::Result<()> {
+    external_admin_execute(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await
+}
+
+async fn wait_for_rule_proposal_lock_waiter(
+    app: &Application,
+    query_fragment: &str,
+    minimum: i64,
+) -> laravel::Result<()> {
+    let query_fragment = query_fragment.to_string();
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let needle = query_fragment.clone();
+            let waiting: i64 = db::query!(
+                conn.clone(),
+                "SELECT COUNT(*)::bigint
+                 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND position({needle} in query) > 0"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if waiting >= minimum {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for rule-proposal lock waiter"))
+    })
+    .await
+}
+
+struct WorkspaceRuleRaceFixture {
+    workspace_id: Uuid,
+    user_id: i64,
+    rule_id: Uuid,
+    item_id: Uuid,
+}
+
+async fn external_workspace_rule_fixture(app: &Application, slug: &str) -> laravel::Result<WorkspaceRuleRaceFixture> {
+    let fixture_app = app.clone();
+    app.scope(async move || {
+        let (workspace_id, user_id) = setup_workspace(slug).await?;
+        let account_id = expense_account_id(workspace_id).await?;
+        let (rule_id, _version_id) =
+            create_enabled_rule(workspace_id, user_id, &format!("{slug}-rule"), category_ast(account_id)).await?;
+        let item_id = create_item(workspace_id, user_id, &format!("{slug}-item")).await?;
+        transition_review_ready(workspace_id, user_id, item_id).await?;
+        let _ = fixture_app;
+        Ok(WorkspaceRuleRaceFixture {
+            workspace_id,
+            user_id,
+            rule_id,
+            item_id,
+        })
+    })
+    .await
+}
+
+async fn hold_business_rule_lock(
+    app: Application,
+    workspace_id: Uuid,
+    rule_id: Uuid,
+) -> laravel::Result<(
+    tokio::task::JoinHandle<laravel::Result<()>>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        app.scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            conn.transaction(async move |tx| {
+                db::query!(
+                    tx,
+                    "SELECT id FROM business_rules WHERE workspace_id = {workspace_id} AND id = {rule_id} FOR UPDATE"
+                )
+                .statement()
+                .await?;
+                let _ = locked_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+            .await
+        })
+        .await
+    });
+    Ok((holder, locked_rx, release_tx))
+}
+
+#[laravel::test]
+async fn two_connection_revision_child_write_does_not_deadlock_generation(_app: Application) -> laravel::Result<()> {
+    let (external_app, external_database) = external_rule_proposal_app().await?;
+    let fixture = external_workspace_rule_fixture(&external_app, "workspace-proposal-generation").await?;
+    let initial = external_app
+        .scope(async move || {
+            generate(
+                fixture.workspace_id,
+                fixture.user_id,
+                vec![fixture.item_id],
+                false,
+                "workspace-proposal-generation-initial",
+            )
+            .await
+        })
+        .await?;
+    let proposal_id = initial.generated_proposals[0].proposal_id;
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (insert_tx, insert_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let holder_app = external_app.clone();
+    let workspace_id = fixture.workspace_id;
+    let user_id = fixture.user_id;
+    let revision_shape = tokio::spawn(async move {
+        holder_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT * FROM proposals WHERE workspace_id = {workspace_id} AND id = {proposal_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = insert_rx.await;
+                    let event_id = str::uuid();
+                    let correlation_id = str::uuid();
+                    db::query!(
+                        tx,
+                        "INSERT INTO proposal_events (
+                             id, workspace_id, proposal_id, actor_type, actor_user_id, event_type,
+                             previous_status, next_status, metadata, correlation_id
+                         ) VALUES (
+                             {event_id}, {workspace_id}, {proposal_id}, 'user', {user_id}, 'proposal.revised',
+                             'draft', 'draft', '{{}}'::jsonb, {correlation_id}
+                         )"
+                    )
+                    .insert()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("proposal revision lock signal missing"))?;
+
+    let generation_app = external_app.clone();
+    let generation = tokio::spawn(async move {
+        generation_app
+            .scope(async move || {
+                generate(
+                    workspace_id,
+                    user_id,
+                    vec![fixture.item_id],
+                    false,
+                    "workspace-proposal-generation-concurrent",
+                )
+                .await
+            })
+            .await
+    });
+    wait_for_rule_proposal_lock_waiter(&external_app, "SELECT status FROM proposals", 1).await?;
+    let _ = insert_tx.send(());
+
+    let generation_result = generation
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    revision_shape
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    generation_result?;
+    cleanup_external_rule_proposal_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_lifecycle_first_workspace_rule_order_serializes_generation(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_rule_proposal_app().await?;
+    let fixture = external_workspace_rule_fixture(&external_app, "workspace-rule-lifecycle-first").await?;
+    let (rule_holder, locked_rx, release_tx) =
+        hold_business_rule_lock(external_app.clone(), fixture.workspace_id, fixture.rule_id).await?;
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("business-rule holder signal missing"))?;
+    let order = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let lifecycle_app = external_app.clone();
+    let lifecycle_order = order.clone();
+    let lifecycle = tokio::spawn(async move {
+        let result = lifecycle_app
+            .scope(async move || {
+                transition_rule(
+                    fixture.workspace_id,
+                    fixture.user_id,
+                    fixture.rule_id,
+                    BusinessRuleStatus::Disabled,
+                    "workspace-rule-lifecycle-first-disable",
+                )
+                .await
+            })
+            .await;
+        lifecycle_order.lock().await.push("lifecycle");
+        result
+    });
+    wait_for_rule_proposal_lock_waiter(&external_app, "SELECT * FROM business_rules", 1).await?;
+
+    let generation_app = external_app.clone();
+    let generation_order = order.clone();
+    let generation = tokio::spawn(async move {
+        let result = generation_app
+            .scope(async move || {
+                generate(
+                    fixture.workspace_id,
+                    fixture.user_id,
+                    vec![fixture.item_id],
+                    false,
+                    "workspace-rule-lifecycle-first-generation",
+                )
+                .await
+            })
+            .await;
+        generation_order.lock().await.push("generation");
+        result
+    });
+    wait_for_rule_proposal_lock_waiter(&external_app, "SELECT id FROM workspaces", 1).await?;
+    let _ = release_tx.send(());
+
+    let lifecycle_result = lifecycle
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let generation_result = generation
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    rule_holder
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    lifecycle_result?;
+    generation_result?;
+    assert_eq!(order.lock().await.as_slice(), ["lifecycle", "generation"]);
+    cleanup_external_rule_proposal_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_generation_first_workspace_rule_order_serializes_lifecycle(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_rule_proposal_app().await?;
+    let fixture = external_workspace_rule_fixture(&external_app, "workspace-rule-generation-first").await?;
+    let (rule_holder, locked_rx, release_tx) =
+        hold_business_rule_lock(external_app.clone(), fixture.workspace_id, fixture.rule_id).await?;
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("business-rule holder signal missing"))?;
+    let order = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+
+    let generation_app = external_app.clone();
+    let generation_order = order.clone();
+    let generation = tokio::spawn(async move {
+        let result = generation_app
+            .scope(async move || {
+                generate(
+                    fixture.workspace_id,
+                    fixture.user_id,
+                    vec![fixture.item_id],
+                    false,
+                    "workspace-rule-generation-first-generation",
+                )
+                .await
+            })
+            .await;
+        generation_order.lock().await.push("generation");
+        result
+    });
+    wait_for_rule_proposal_lock_waiter(&external_app, "FOR UPDATE OF br", 1).await?;
+
+    let lifecycle_app = external_app.clone();
+    let lifecycle_order = order.clone();
+    let lifecycle = tokio::spawn(async move {
+        let result = lifecycle_app
+            .scope(async move || {
+                transition_rule(
+                    fixture.workspace_id,
+                    fixture.user_id,
+                    fixture.rule_id,
+                    BusinessRuleStatus::Disabled,
+                    "workspace-rule-generation-first-disable",
+                )
+                .await
+            })
+            .await;
+        lifecycle_order.lock().await.push("lifecycle");
+        result
+    });
+    wait_for_rule_proposal_lock_waiter(&external_app, "SELECT id FROM workspaces", 1).await?;
+    let _ = release_tx.send(());
+
+    let generation_result = generation
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let lifecycle_result = lifecycle
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    rule_holder
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    generation_result?;
+    lifecycle_result?;
+    assert_eq!(order.lock().await.as_slice(), ["generation", "lifecycle"]);
+    cleanup_external_rule_proposal_database(external_database).await?;
+    Ok(())
 }
 
 #[laravel::test]
@@ -1493,6 +1853,7 @@ async fn generation_audit_tables_are_immutable_and_tenant_scoped(_app: Applicati
 
     let simulation_id = str::uuid();
     let simulation_correlation_id = str::uuid();
+    let rule_snapshots_json = json!([{"rule_version_id": audit_version_id}]);
     db::query!(
         "INSERT INTO rule_simulations (
              id, workspace_id, schema_version, evaluator_version, normalizer_version,
@@ -1502,7 +1863,7 @@ async fn generation_audit_tables_are_immutable_and_tenant_scoped(_app: Applicati
          ) VALUES (
              {simulation_id}, {ws_id}, 1, 1, 1,
              'Asia/Manila', 'PHP', '{{}}', '0000000000000000000000000000000000000000000000000000000000000000',
-             '[]'::jsonb, '[]'::jsonb, '{{}}'::jsonb, now() + INTERVAL '1 hour',
+             '[]'::jsonb, {rule_snapshots_json}, '{{}}'::jsonb, now() + INTERVAL '1 hour',
              'system', NULL, {simulation_correlation_id}
          )"
     )

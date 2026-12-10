@@ -628,6 +628,35 @@ impl ProposalService {
         .await
     }
 
+    /// Rejects an unapproved pending-review proposal. Rejection is terminal, releases overlap
+    /// fencing, and never applies effects.
+    pub async fn reject_before_approval(
+        workspace_id: Uuid,
+        proposal_id: Uuid,
+        actor: IngestionActor,
+        reason: Option<String>,
+    ) -> laravel::Result<Uuid> {
+        let proposal = lock_proposal(workspace_id, proposal_id).await?;
+        if proposal.status != "pending_review" {
+            return Err(laravel::Error::msg(
+                "proposal_invalid_status: only unapproved pending_review proposals can be rejected",
+            ));
+        }
+        let active_payload_version_id = proposal.active_payload_version_id;
+        transition_open_proposal_terminal(
+            workspace_id,
+            proposal_id,
+            active_payload_version_id,
+            proposal.status.as_str(),
+            "rejected",
+            actor,
+            reason,
+            Some("rejected_by_user"),
+        )
+        .await?;
+        Ok(active_payload_version_id)
+    }
+
     /// Recomputes the live low-risk staging base state for the active payload and detects staleness.
     /// Must run inside `with_workspace_context`; this performs no mutation.
     pub async fn validate_base_state_fresh(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<()> {
@@ -2724,6 +2753,7 @@ async fn recompute_review_states_after_proposal_close(
     )
     .select_as()
     .await?;
+    lock_assignment_advisory_in_canonical_order(workspace_id, &item_ids).await?;
     for item_id in item_ids {
         #[derive(db::FromRow)]
         struct ReviewRecomputeRow {
@@ -3224,7 +3254,7 @@ async fn insert_operation(
     Ok(())
 }
 
-async fn lock_proposal(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<Proposal> {
+pub(crate) async fn lock_proposal(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<Proposal> {
     db::query!("SELECT * FROM proposals WHERE workspace_id = {workspace_id} AND id = {proposal_id} FOR UPDATE")
         .select_one_as()
         .await?
@@ -3374,6 +3404,11 @@ async fn transition_open_proposal_terminal(
         _ => "proposal_terminal_transition",
     };
     let outcome_reason = item_outcome_reason.unwrap_or(default_outcome_reason);
+    let item_outcome_status = if next_status == "rejected" {
+        "rejected_by_user"
+    } else {
+        next_status
+    };
     let affected_item_count: i64 = db::query!(
         "SELECT COUNT(*) FROM proposal_items
          WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id}
@@ -3384,7 +3419,7 @@ async fn transition_open_proposal_terminal(
     .unwrap_or(0);
     db::query!(
         "UPDATE proposal_items
-         SET open_status = NULL, outcome_status = {next_status}, outcome_reason = {outcome_reason}, updated_at = now()
+         SET open_status = NULL, outcome_status = {item_outcome_status}, outcome_reason = {outcome_reason}, updated_at = now()
          WHERE workspace_id = {workspace_id} AND proposal_id = {proposal_id} AND payload_version_id = {active_payload_version_id}
            AND outcome_status IS NULL"
     )
@@ -3399,6 +3434,7 @@ async fn transition_open_proposal_terminal(
         match next_status {
             "expired" => "proposal.expired",
             "cancelled" => "proposal.cancelled",
+            "rejected" => "proposal.rejected",
             _ => "proposal.terminal_transition",
         },
         Some(previous_status),
@@ -3407,7 +3443,7 @@ async fn transition_open_proposal_terminal(
         json!({
             "affected_item_count": affected_item_count,
             "terminal_outcome_reason": outcome_reason,
-            "terminal_outcome_status": next_status,
+            "terminal_outcome_status": item_outcome_status,
         }),
     )
     .await?;

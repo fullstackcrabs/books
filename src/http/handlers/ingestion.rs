@@ -16,7 +16,9 @@ use crate::ingestion::bank_import_commit::{StagedBankImportCommitInput, StagedBa
 use crate::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use crate::ingestion::manual_csv::{ManualCsvStagingService, ManualCsvUploadInput};
 use crate::ingestion::reconciliation_commit::{StagedReconciliationCommitInput, StagedReconciliationCommitService};
-use crate::models::{IngestionEnvelope, IngestionEvent, IngestionItem, User, WorkspacePolicy};
+use crate::models::{
+    IngestionEnvelope, IngestionEvent, IngestionItem, IngestionItemStagingAssignment, User, WorkspacePolicy,
+};
 use crate::tenancy::with_workspace_context;
 
 #[derive(Deserialize)]
@@ -76,6 +78,16 @@ pub struct WorkspaceIngestionParam {
     #[allow(dead_code)]
     slug: String,
     id: Uuid,
+}
+
+#[derive(Debug, Serialize, db::FromRow)]
+pub struct OpenProposalEffectProjection {
+    pub proposal_item_id: Uuid,
+    pub proposal_id: Uuid,
+    pub payload_version_id: Uuid,
+    pub proposal_status: String,
+    pub action_family: String,
+    pub effect: Value,
 }
 
 #[derive(Serialize, db::FromRow)]
@@ -588,15 +600,47 @@ pub async fn items_show(
         )
         .select_as()
         .await?;
+        let staging_assignment: Option<IngestionItemStagingAssignment> = db::query!(
+            "SELECT * FROM ingestion_item_staging_assignments
+             WHERE workspace_id = {ws_id} AND item_id = {item_id}"
+        )
+        .select_one_as()
+        .await?;
+        let open_proposal_effects: Vec<OpenProposalEffectProjection> = db::query!(
+            "SELECT pi.id AS proposal_item_id, pi.proposal_id, pi.payload_version_id,
+                    p.status AS proposal_status, pi.action_family, pi.effect
+             FROM proposal_items pi
+             JOIN proposals p
+               ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
+             WHERE pi.workspace_id = {ws_id}
+               AND pi.ingestion_item_id = {item_id}
+               AND pi.payload_version_id = p.active_payload_version_id
+               AND pi.outcome_status IS NULL
+               AND p.status IN ('draft', 'pending_review', 'approved', 'applying')
+             ORDER BY pi.proposal_id ASC, pi.action_family ASC
+             LIMIT 50"
+        )
+        .select_as()
+        .await?;
         let extraction_provenance = match envelope.as_ref() {
             Some(envelope) => extraction_provenance_payload(ws_id, envelope, &artifacts).await?,
             None => Value::Null,
         };
-        Ok(Some((item, envelope, artifacts, events, extraction_provenance)))
+        Ok(Some((
+            item,
+            envelope,
+            artifacts,
+            events,
+            staging_assignment,
+            open_proposal_effects,
+            extraction_provenance,
+        )))
     })
     .await?;
 
-    let Some((item, envelope, artifacts, events, extraction_provenance)) = result else {
+    let Some((item, envelope, artifacts, events, staging_assignment, open_proposal_effects, extraction_provenance)) =
+        result
+    else {
         laravel::abort!(404, "Ingestion item not found");
     };
     Ok(Json(json!({
@@ -604,6 +648,8 @@ pub async fn items_show(
         "envelope": envelope,
         "artifacts": artifacts,
         "events": events,
+        "staging_assignment": staging_assignment,
+        "open_proposal_effects": open_proposal_effects,
         "extraction_provenance": extraction_provenance,
     })))
 }

@@ -133,13 +133,15 @@ impl RuleProposalService {
         validate_generation_actor(&actor, role)?;
 
         let workspace_id = input.workspace_id;
-        let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+        crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
+        let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id}")
             .select_one_as()
             .await?;
         let workspace = workspace.ok_or_else(|| laravel::Error::msg("workspace not found"))?;
         let item_ids = sorted_ids(&input.ingestion_item_ids);
         let versions = load_enabled_versions(workspace_id, input.rule_version_ids.as_deref()).await?;
         let generated_proposal_states = lock_rule_generated_proposals(workspace_id, &item_ids).await?;
+        lock_generation_envelopes(workspace_id, &item_ids).await?;
         lock_assignment_advisory_in_canonical_order(workspace_id, &item_ids).await?;
         let rows = lock_and_load_generation_items(workspace_id, &item_ids).await?;
         let unlocked_assignments = load_generation_assignments(workspace_id, &item_ids).await?;
@@ -902,10 +904,7 @@ async fn load_enabled_versions(
     .await
 }
 
-async fn lock_and_load_generation_items(
-    workspace_id: Uuid,
-    item_ids: &[Uuid],
-) -> laravel::Result<Vec<GenerationItemRow>> {
+async fn lock_generation_envelopes(workspace_id: Uuid, item_ids: &[Uuid]) -> laravel::Result<()> {
     let mut envelope_ids = BTreeSet::new();
     for item_id in item_ids {
         let envelope_id: Option<Uuid> = db::query!(
@@ -927,6 +926,13 @@ async fn lock_and_load_generation_items(
         .statement()
         .await?;
     }
+    Ok(())
+}
+
+async fn lock_and_load_generation_items(
+    workspace_id: Uuid,
+    item_ids: &[Uuid],
+) -> laravel::Result<Vec<GenerationItemRow>> {
     lock_items_in_canonical_order(workspace_id, item_ids.iter().copied()).await?;
     let mut rows = Vec::new();
     for item_id in item_ids {
