@@ -19,6 +19,7 @@ use crate::accounting::{
     detect_statement_metadata, parse_strict_decimal,
 };
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
+use crate::lock_order::lock_financial_account_scope;
 use crate::models::{AiCapabilities, User, WorkspacePolicy, WorkspaceRole};
 use crate::statement_reading::extraction::StatementExtraction;
 use crate::statement_reading::pdf::{prepare_pdf, read_text_layer_for_manual_metadata};
@@ -1821,10 +1822,10 @@ async fn commit_extraction_upload(input: ExtractionCommitInput) -> laravel::Resu
             laravel::Error::msg("Could not detect statement end date from statement; provide statement_end_date")
         })?;
 
+        lock_financial_account_scope(ws_id, fa_id).await?;
         let locked_fa: Option<Uuid> = db::query!(
             "SELECT id FROM financial_accounts
-             WHERE id = {fa_id} AND workspace_id = {ws_id}
-             FOR UPDATE"
+             WHERE id = {fa_id} AND workspace_id = {ws_id}"
         )
         .scalar()
         .await?;
@@ -2308,10 +2309,10 @@ pub async fn smart_upload(auth: Auth<User>, input: ValidRequest<SmartUploadForm>
                 laravel::Error::msg("Could not detect statement end date from statement; provide statement_end_date")
             })?;
 
+        lock_financial_account_scope(ws_id, fa_id).await?;
         let locked_fa: Option<Uuid> = db::query!(
             "SELECT id FROM financial_accounts
-             WHERE id = {fa_id} AND workspace_id = {ws_id}
-             FOR UPDATE"
+             WHERE id = {fa_id} AND workspace_id = {ws_id}"
         )
         .scalar()
         .await?;

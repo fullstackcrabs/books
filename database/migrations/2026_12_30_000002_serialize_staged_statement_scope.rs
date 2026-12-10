@@ -51,9 +51,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                     AND id = NEW.committed_reconciliation_id
                   FOR UPDATE;
 
-                 -- Scope rows are locked in the same order as the staged bridge:
-                 -- reconciliation, then envelope. This is revalidated after both locks so a
-                 -- committed concurrent correction cannot be masked by a stale pre-lock read.
+                 -- Scope rows are locked in the canonical child-edge order used after the
+                 -- bridge's financial-account scope token: reconciliation, then envelope.
+                 -- This is revalidated after both locks so a committed concurrent correction
+                 -- cannot be masked by a stale pre-lock read.
                  SELECT target_kind, financial_account_id
                    INTO envelope_target, envelope_financial_account_id
                    FROM public.ingestion_envelopes

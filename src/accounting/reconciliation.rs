@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::accounting::money::normalize_currency;
 use crate::accounting::period_close::PeriodCloseService;
 use crate::events::{ReconciliationFinalized, ReconciliationUpdated, now_iso8601};
+use crate::lock_order::lock_financial_account_scope;
 use crate::models::{FinancialAccount, Reconciliation, ReconciliationMatch, StatementLine};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -292,6 +293,7 @@ impl FinancialAccountService {
         financial_account_id: Uuid,
         input: UpdateFinancialAccountInput,
     ) -> laravel::Result<FinancialAccount> {
+        lock_financial_account_scope(workspace_id, financial_account_id).await?;
         let existing: Option<FinancialAccount> = db::query!(
             "SELECT id, workspace_id, account_id, name, institution_name, account_mask,
                     account_kind, currency_code, is_active, created_at, updated_at
@@ -512,6 +514,9 @@ impl ReconciliationService {
             ));
         }
 
+        // New reconciliations have no existing row to lock. Cooperative writers serialize
+        // creation for this account on the canonical financial-account scope token instead.
+        lock_financial_account_scope(workspace_id, input.financial_account_id).await?;
         let fa = Self::fetch_financial_account(workspace_id, input.financial_account_id).await?;
         if !fa.is_active {
             return Err(laravel::Error::msg(
@@ -1243,8 +1248,9 @@ impl ReconciliationService {
         .ok_or_else(|| laravel::Error::msg("Reconciliation not found"))
     }
 
-    // Canonical reconciliation writers lock this row before the workspace period guard or child
-    // statement-line rows. Do not invert that order in callers.
+    // Canonical writers acquire the financial-account scope token before this row, then lock
+    // workspace/envelope/child rows in the order documented in crate::lock_order.
+    // Do not invert that order in callers.
     async fn fetch_reconciliation_for_update(workspace_id: Uuid, id: Uuid) -> laravel::Result<Reconciliation> {
         db::query!(
             "SELECT id, workspace_id, financial_account_id, statement_start_date, statement_end_date,

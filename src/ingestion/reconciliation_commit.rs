@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use laravel::db;
 use laravel::numeric::Decimal;
-use laravel::str::Uuid;
+use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -11,12 +11,14 @@ use sha2::{Digest, Sha256};
 use crate::accounting::reconciliation::{
     ExtractedStatementLineDisposition, ExtractedStatementLineInput, ReconciliationService,
 };
+use crate::events::{ReconciliationUpdated, now_iso8601};
 use crate::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use crate::ingestion::{
     CommitLinkage, CommitSource, CommitState, EventAxis, EventInput, IngestionActor, IngestionTargetKind,
     ItemDedupeHashInput, ItemDirection, ItemIngestionState, ReviewState, insert_event, item_dedupe_hash,
     lock_items_in_canonical_order,
 };
+use crate::lock_order::lock_financial_account_scope;
 use crate::statement_reading::extraction::valid_bbox;
 
 #[derive(Debug, Clone)]
@@ -63,7 +65,7 @@ pub struct StagedReconciliationCommitResult {
     pub results: Vec<StagedReconciliationCommitRowResult>,
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, PartialEq, Eq)]
 struct EnvelopeRow {
     target_kind: String,
     ingestion_state: String,
@@ -79,6 +81,16 @@ struct FinancialAccountRow {
 #[derive(db::FromRow)]
 struct ReconciliationRow {
     financial_account_id: Uuid,
+    status: String,
+    statement_start_date: Date,
+    statement_end_date: Date,
+}
+
+#[derive(db::FromRow)]
+struct WorkspaceLockRow {
+    #[allow(dead_code)]
+    id: Uuid,
+    books_closed_through: Option<Date>,
 }
 
 #[derive(db::FromRow)]
@@ -165,39 +177,74 @@ impl StagedReconciliationCommitService {
 
         let workspace_id = input.workspace_id;
         let reconciliation_id = input.reconciliation_id;
-        // Canonical reconciliation-writer order is reconciliation first, workspace period guard
-        // second, then ingestion scope rows. Legacy finalize/reconfigure/document paths already use
-        // that order; keeping it here prevents inverse workspace/reconciliation lock cycles.
+        let envelope_id = input.envelope_id;
+
+        // Discover the account scope without taking row locks, then enter the canonical order:
+        // extraction -> financial-account scope token -> reconciliation -> workspace ->
+        // compatibility/envelope -> items/statement lines. The envelope is locked and compared after serialization;
+        // a concurrent repoint during discovery fails closed rather than locking a stale scope.
+        let workspace_exists_unlocked: Option<Uuid> = db::query!("SELECT id FROM workspaces WHERE id = {workspace_id}")
+            .scalar()
+            .await?;
+        if workspace_exists_unlocked.is_none() {
+            return Err(laravel::Error::msg("Workspace not found"));
+        }
+        let envelope_shape: Option<EnvelopeRow> = db::query!(
+            "SELECT target_kind, ingestion_state, financial_account_id, source_extraction_id
+             FROM ingestion_envelopes
+             WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(envelope_shape) = envelope_shape else {
+            return Err(laravel::Error::msg("Ingestion envelope not found"));
+        };
+        let Some(financial_account_id) = envelope_shape.financial_account_id else {
+            return Err(laravel::Error::msg(
+                "staged reconciliation commit requires an assigned financial account",
+            ));
+        };
+        let Some(extraction_id) = envelope_shape.source_extraction_id else {
+            return Err(laravel::Error::msg(
+                "staged reconciliation commit requires an extraction-origin envelope",
+            ));
+        };
+
+        // Legacy extraction commit locks its extraction row before the account-scope token.
+        // Take the minimum child-reference lock in that same position; otherwise the late
+        // foreign-key check on statement_lines.extraction_id would invert token/extraction order.
+        db::query!(
+            "SELECT id FROM statement_extractions
+             WHERE workspace_id = {workspace_id} AND id = {extraction_id}
+             FOR KEY SHARE"
+        )
+        .statement()
+        .await?;
+        lock_financial_account_scope(workspace_id, financial_account_id).await?;
         let reconciliation: Option<ReconciliationRow> = db::query!(
-            "SELECT financial_account_id FROM reconciliations
+            "SELECT financial_account_id, status, statement_start_date, statement_end_date
+             FROM reconciliations
              WHERE workspace_id = {workspace_id} AND id = {reconciliation_id}
              FOR UPDATE"
         )
         .select_one_as()
         .await?;
         let Some(reconciliation) = reconciliation else {
-            let workspace_exists: Option<Uuid> = db::query!("SELECT id FROM workspaces WHERE id = {workspace_id}")
-                .scalar()
-                .await?;
-            return Err(laravel::Error::msg(if workspace_exists.is_some() {
-                "Reconciliation not found in workspace"
-            } else {
-                "Workspace not found"
-            }));
+            return Err(laravel::Error::msg("Reconciliation not found in workspace"));
         };
 
-        let workspace_exists: Option<Uuid> =
-            db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR SHARE")
-                .scalar()
+        let workspace_row: Option<WorkspaceLockRow> =
+            db::query!("SELECT id, books_closed_through FROM workspaces WHERE id = {workspace_id} FOR SHARE")
+                .select_one_as()
                 .await?;
-        if workspace_exists.is_none() {
+        let Some(workspace_row) = workspace_row else {
             return Err(laravel::Error::msg("Workspace not found"));
-        }
+        };
 
         let mode_text: Option<String> = db::query!(
             "SELECT mode FROM ingestion_compatibility_modes
              WHERE workspace_id = {workspace_id}
-             FOR UPDATE"
+             FOR SHARE"
         )
         .scalar()
         .await?;
@@ -212,7 +259,6 @@ impl StagedReconciliationCommitService {
             ));
         }
 
-        let envelope_id = input.envelope_id;
         let envelope: Option<EnvelopeRow> = db::query!(
             "SELECT target_kind, ingestion_state, financial_account_id, source_extraction_id
              FROM ingestion_envelopes
@@ -224,6 +270,11 @@ impl StagedReconciliationCommitService {
         let Some(envelope) = envelope else {
             return Err(laravel::Error::msg("Ingestion envelope not found"));
         };
+        if envelope != envelope_shape {
+            return Err(laravel::Error::msg(
+                "ingestion envelope scope changed while acquiring canonical locks; retry the commit",
+            ));
+        }
         if envelope.target_kind != IngestionTargetKind::ReconciliationStatementCandidate.as_str() {
             return Err(laravel::Error::msg(
                 "staged reconciliation commit requires a reconciliation statement candidate envelope",
@@ -234,21 +285,9 @@ impl StagedReconciliationCommitService {
                 "staged reconciliation commit requires a normalized ingestion envelope",
             ));
         }
-        let Some(financial_account_id) = envelope.financial_account_id else {
-            return Err(laravel::Error::msg(
-                "staged reconciliation commit requires an assigned financial account",
-            ));
-        };
-        let Some(extraction_id) = envelope.source_extraction_id else {
-            return Err(laravel::Error::msg(
-                "staged reconciliation commit requires an extraction-origin envelope",
-            ));
-        };
-
         let account: Option<FinancialAccountRow> = db::query!(
             "SELECT currency_code FROM financial_accounts
-             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}
-             FOR NO KEY UPDATE"
+             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}"
         )
         .select_one_as()
         .await?;
@@ -256,8 +295,8 @@ impl StagedReconciliationCommitService {
             return Err(laravel::Error::msg("Financial account not found in workspace"));
         };
 
-        // The reconciliation lock is already held before envelope/account validation and remains
-        // held through every row write. Concurrent repoint/reconfigure/finalize transactions then
+        // The reconciliation lock is held before envelope/account validation and remains held
+        // through every row write. Concurrent repoint/reconfigure/finalize transactions then
         // serialize either before validation (and are re-read here) or after the commit outcome
         // becomes visible.
         if reconciliation.financial_account_id != financial_account_id {
@@ -384,36 +423,25 @@ impl StagedReconciliationCommitService {
                 )));
             }
 
-            super::transition_commit_state_inner(
-                workspace_id,
-                row.id,
-                CommitState::CommitInProgress,
-                actor,
-                Some("staged reconciliation commit authorized".to_string()),
-                false,
-            )
-            .await?;
             retry_rows.push((row, bbox, commit_key));
         }
 
         retry_rows.sort_by_key(|(row, _, _)| row.row_index);
-        let mut committed_results = Vec::new();
-        for (row, bbox, commit_key) in retry_rows {
-            let result = commit_one_row(
-                CommitRowContext {
-                    workspace_id,
-                    envelope_id,
-                    reconciliation_id,
-                    extraction_id,
-                },
-                row,
-                bbox,
-                commit_key,
-                actor,
-            )
-            .await?;
-            committed_results.push(result);
-        }
+        transition_rows_to_commit_in_progress(workspace_id, envelope_id, &retry_rows, actor).await?;
+        let context = CommitRowContext {
+            workspace_id,
+            envelope_id,
+            reconciliation_id,
+            extraction_id,
+        };
+        let committed_results = commit_rows_batched(
+            context,
+            &reconciliation,
+            workspace_row.books_closed_through,
+            retry_rows,
+            actor,
+        )
+        .await?;
 
         let mut results = replay_results;
         results.extend(committed_results);
@@ -542,6 +570,415 @@ fn statement_line_matches_terminal_replay(
         && line.page == expected.page
         && line.confidence == Some(expected.confidence)
         && line.extraction_id == Some(extraction_id)
+}
+
+type RetryRow = (BridgeItemRow, Option<[i32; 4]>, String);
+
+struct StatementLineInsertRow {
+    id: Uuid,
+    workspace_id: Uuid,
+    reconciliation_id: Uuid,
+    transaction_date: Date,
+    description: String,
+    reference: Option<String>,
+    amount: Decimal,
+    external_id: Option<String>,
+    bbox: Option<Value>,
+    page: Option<i32>,
+    confidence: Decimal,
+    extraction_id: Uuid,
+}
+
+#[derive(db::FromRow)]
+struct InsertedStatementLineRow {
+    id: Uuid,
+    external_id: Option<String>,
+}
+
+struct StatementLinkRow {
+    item_id: Uuid,
+    statement_line_id: Uuid,
+    reconciliation_id: Uuid,
+    commit_key: String,
+}
+
+async fn transition_rows_to_commit_in_progress(
+    workspace_id: Uuid,
+    envelope_id: Uuid,
+    retry_rows: &[RetryRow],
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    if retry_rows.is_empty() {
+        return Ok(());
+    }
+    let item_ids = retry_rows.iter().map(|(row, _, _)| row.id).collect::<Vec<_>>();
+    let next_state = CommitState::CommitInProgress.as_str();
+    let updated = db::query!(
+        "UPDATE ingestion_items
+         SET commit_state = {next_state},
+             committed_journal_id = NULL,
+             committed_journal_status = NULL,
+             committed_entry_number = NULL,
+             committed_statement_line_id = NULL,
+             committed_reconciliation_id = NULL,
+             commit_applied_at = NULL,
+             version = version + 1,
+             updated_at = now()
+         WHERE workspace_id = {workspace_id}
+           AND id IN ({...item_ids})
+           AND commit_state IN ('ready_to_commit', 'commit_failed')"
+    )
+    .update()
+    .await?;
+    if updated as usize != retry_rows.len() {
+        return Err(laravel::Error::msg(
+            "locked ingestion item rows changed before staged reconciliation commit",
+        ));
+    }
+
+    let reason = Some("staged reconciliation commit authorized".to_string());
+    let rows = retry_rows
+        .iter()
+        .map(|(row, _, _)| json!({ "item_id": row.id, "previous_state": row.commit_state }))
+        .collect::<Vec<_>>();
+    let actor_type = actor.actor_type.as_str();
+    let actor_user_id = actor.user_id;
+    let axis = EventAxis::Commit.as_str();
+    let correlation_id = actor.correlation_id;
+    for chunk in rows.chunks(500) {
+        db::query!(
+            "INSERT INTO ingestion_events (
+                 id, workspace_id, envelope_id, item_id, artifact_id, actor_type, actor_user_id,
+                 axis, event_type, previous_state, next_state, reason, metadata, correlation_id
+             )
+             SELECT gen_random_uuid(), {workspace_id}, {envelope_id}, source.item_id, NULL,
+                    {actor_type}, {actor_user_id}, {axis}, 'item.commit_state_changed',
+                    source.previous_state, {next_state}, {reason}, '{{}}'::jsonb, {correlation_id}
+             FROM jsonb_to_recordset({chunk})
+               AS source(item_id uuid, previous_state text)"
+        )
+        .insert()
+        .await?;
+    }
+    Ok(())
+}
+
+fn validate_batch_reconciliation_status(reconciliation: &ReconciliationRow) -> laravel::Result<()> {
+    if reconciliation.status != "in_progress" {
+        return Err(laravel::Error::msg(
+            "Statement lines can only be added to an in-progress reconciliation",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_batch_service_shape(
+    reconciliation: &ReconciliationRow,
+    books_closed_through: Option<Date>,
+    retry_rows: &[RetryRow],
+) -> laravel::Result<()> {
+    validate_batch_reconciliation_status(reconciliation)?;
+    for (row, _, _) in retry_rows {
+        if let Some(closed) = books_closed_through
+            && row.transaction_date <= closed
+        {
+            return Err(laravel::Error::msg(format!(
+                "Period locked: date {} is on or before books_closed_through ({closed})",
+                row.transaction_date
+            )));
+        }
+        if row.description.trim().is_empty() {
+            return Err(laravel::Error::msg("Statement line description cannot be empty"));
+        }
+        if row.amount == Decimal::from(0) {
+            return Err(laravel::Error::msg("Statement line amount cannot be zero"));
+        }
+        if row.transaction_date < reconciliation.statement_start_date
+            || row.transaction_date > reconciliation.statement_end_date
+        {
+            return Err(laravel::Error::msg(
+                "Extracted statement line date is outside the reconciliation statement period",
+            ));
+        }
+        let confidence = row.confidence.clone().expect("validated extraction confidence");
+        if confidence < Decimal::from(0) || confidence > Decimal::from(1) {
+            return Err(laravel::Error::msg(
+                "Extracted statement line confidence must be between 0 and 1",
+            ));
+        }
+        if row.page.is_some_and(|page| page < 0) {
+            return Err(laravel::Error::msg("Statement line page must be >= 0"));
+        }
+    }
+    Ok(())
+}
+
+async fn commit_rows_batched(
+    context: CommitRowContext,
+    reconciliation: &ReconciliationRow,
+    books_closed_through: Option<Date>,
+    retry_rows: Vec<RetryRow>,
+    actor: IngestionActor,
+) -> laravel::Result<Vec<StagedReconciliationCommitRowResult>> {
+    if retry_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    db::query!("SAVEPOINT staged_reconciliation_commit_batch")
+        .statement()
+        .await?;
+    let batch_result = commit_rows_batch_fast(
+        context,
+        &retry_rows,
+        actor,
+        reconciliation.financial_account_id,
+        reconciliation,
+        books_closed_through,
+    )
+    .await;
+    match batch_result {
+        Ok(results) => {
+            db::query!("RELEASE SAVEPOINT staged_reconciliation_commit_batch")
+                .statement()
+                .await?;
+            Ok(results)
+        }
+        Err(_) => {
+            db::query!("ROLLBACK TO SAVEPOINT staged_reconciliation_commit_batch")
+                .statement()
+                .await?;
+            db::query!("RELEASE SAVEPOINT staged_reconciliation_commit_batch")
+                .statement()
+                .await?;
+            let mut results = Vec::new();
+            for (row, bbox, commit_key) in retry_rows {
+                results.push(commit_one_row(context, row, bbox, commit_key, actor).await?);
+            }
+            Ok(results)
+        }
+    }
+}
+
+async fn commit_rows_batch_fast(
+    context: CommitRowContext,
+    retry_rows: &[RetryRow],
+    actor: IngestionActor,
+    financial_account_id: Uuid,
+    reconciliation_shape: &ReconciliationRow,
+    books_closed_through: Option<Date>,
+) -> laravel::Result<Vec<StagedReconciliationCommitRowResult>> {
+    let external_ids = retry_rows
+        .iter()
+        .filter_map(|(row, _, _)| row.external_line_id.clone())
+        .collect::<Vec<_>>();
+    if external_ids.len() != retry_rows.len() {
+        return Err(laravel::Error::msg(
+            "batched statement commit requires external line IDs",
+        ));
+    }
+    let existing_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM statement_lines
+         WHERE workspace_id = {context.workspace_id}
+           AND reconciliation_id = {context.reconciliation_id}
+           AND external_id IN ({...external_ids})"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if existing_count != 0 {
+        return Err(laravel::Error::msg("batched statement commit found existing lines"));
+    }
+    validate_batch_service_shape(reconciliation_shape, books_closed_through, retry_rows)?;
+    let insert_rows = retry_rows
+        .iter()
+        .map(|(row, bbox, _)| StatementLineInsertRow {
+            id: str::uuid(),
+            workspace_id: context.workspace_id,
+            reconciliation_id: context.reconciliation_id,
+            transaction_date: row.transaction_date,
+            description: row.description.trim().to_string(),
+            reference: row.reference.clone(),
+            amount: row.amount.clone(),
+            external_id: row.external_line_id.clone(),
+            bbox: bbox.map(|bbox| json!(bbox)),
+            page: row.page,
+            confidence: row.confidence.clone().expect("validated extraction confidence"),
+            extraction_id: context.extraction_id,
+        })
+        .collect::<Vec<_>>();
+    let mut inserted = Vec::with_capacity(insert_rows.len());
+    for chunk in insert_rows.chunks(500) {
+        let mut chunk_inserted: Vec<InsertedStatementLineRow> = db::query!(
+            "INSERT INTO statement_lines (
+                 id, workspace_id, reconciliation_id, transaction_date, description,
+                 reference, amount, external_id, bbox, page, confidence, extraction_id
+             )
+             VALUES {...chunk(
+                 id, workspace_id, reconciliation_id, transaction_date, description,
+                 reference, amount, external_id, bbox, page, confidence, extraction_id
+             )}
+             RETURNING id, external_id"
+        )
+        .insert_returning_all_as()
+        .await?;
+        inserted.append(&mut chunk_inserted);
+    }
+    if inserted.len() != retry_rows.len() {
+        return Err(laravel::Error::msg(
+            "batched statement-line insert returned an incomplete row set",
+        ));
+    }
+    let mut line_by_external = std::collections::BTreeMap::new();
+    for line in inserted {
+        let external_id = line
+            .external_id
+            .ok_or_else(|| laravel::Error::msg("inserted statement line is missing external ID"))?;
+        if line_by_external.insert(external_id, line.id).is_some() {
+            return Err(laravel::Error::msg(
+                "batched statement-line insert returned duplicate external IDs",
+            ));
+        }
+    }
+
+    let mut results = Vec::with_capacity(retry_rows.len());
+    let mut link_rows = Vec::with_capacity(retry_rows.len());
+    for (row, _, commit_key) in retry_rows {
+        let external_id = row
+            .external_line_id
+            .clone()
+            .ok_or_else(|| laravel::Error::msg("staged row is missing external line ID"))?;
+        let statement_line_id = *line_by_external
+            .get(&external_id)
+            .ok_or_else(|| laravel::Error::msg("inserted statement line could not be matched to its row"))?;
+        let row_index = row_index_usize(row.row_index)?;
+        results.push(StagedReconciliationCommitRowResult {
+            item_id: row.id,
+            row: row_index,
+            outcome: StagedReconciliationRowOutcome::Inserted,
+            replayed: false,
+            statement_line_id: Some(statement_line_id),
+            reconciliation_id: Some(context.reconciliation_id),
+            external_id: Some(external_id),
+            error: None,
+        });
+        link_rows.push(StatementLinkRow {
+            item_id: row.id,
+            statement_line_id,
+            reconciliation_id: context.reconciliation_id,
+            commit_key: commit_key.clone(),
+        });
+    }
+    let next_state = CommitState::StatementLineCommitted.as_str();
+    let source = CommitSource::StagedBridge.as_str();
+    let updated = db::query!(
+        "UPDATE ingestion_items AS item
+         SET commit_state = {next_state},
+             committed_journal_id = NULL,
+             committed_journal_status = NULL,
+             committed_entry_number = NULL,
+             committed_statement_line_id = link.statement_line_id,
+             committed_reconciliation_id = link.reconciliation_id,
+             commit_idempotency_key = link.commit_key,
+             commit_applied_at = now(),
+             commit_failure_reason = NULL,
+             commit_source = {source},
+             version = version + 1,
+             updated_at = now()
+         FROM (VALUES {...link_rows(item_id, statement_line_id, reconciliation_id, commit_key)})
+           AS link(item_id, statement_line_id, reconciliation_id, commit_key)
+         WHERE item.workspace_id = {context.workspace_id}
+           AND item.id = link.item_id
+           AND item.commit_state = 'commit_in_progress'"
+    )
+    .update()
+    .await?;
+    if updated as usize != retry_rows.len() {
+        return Err(laravel::Error::msg(
+            "batched staged reconciliation linkage updated an incomplete row set",
+        ));
+    }
+    insert_batch_success_events(context, &results, actor).await?;
+
+    ReconciliationUpdated {
+        workspace_id: context.workspace_id,
+        reconciliation_id: context.reconciliation_id,
+        financial_account_id,
+        action: "statement_lines_added".into(),
+        occurred_at: now_iso8601(),
+    }
+    .dispatch()
+    .await?;
+    Ok(results)
+}
+
+async fn insert_batch_success_events(
+    context: CommitRowContext,
+    results: &[StagedReconciliationCommitRowResult],
+    actor: IngestionActor,
+) -> laravel::Result<()> {
+    let item_ids = results.iter().map(|result| result.item_id).collect::<Vec<_>>();
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let rows = results
+        .iter()
+        .map(|result| {
+            json!({
+                "item_id": result.item_id,
+                "statement_line_id": result.statement_line_id,
+                "external_id": result.external_id,
+                "row_index": result.row,
+            })
+        })
+        .collect::<Vec<_>>();
+    let actor_type = actor.actor_type.as_str();
+    let actor_user_id = actor.user_id;
+    let axis = EventAxis::Commit.as_str();
+    let correlation_id = actor.correlation_id;
+    let next_state = CommitState::StatementLineCommitted.as_str();
+    let transition_reason = Some("staged reconciliation commit outcome linked".to_string());
+    for chunk in rows.chunks(500) {
+        db::query!(
+            "INSERT INTO ingestion_events (
+                 id, workspace_id, envelope_id, item_id, artifact_id, actor_type, actor_user_id,
+                 axis, event_type, previous_state, next_state, reason, metadata, correlation_id
+             )
+             SELECT gen_random_uuid(), {context.workspace_id}, {context.envelope_id}, source.item_id, NULL,
+                    {actor_type}, {actor_user_id}, {axis}, 'item.commit_state_changed',
+                    'commit_in_progress', {next_state}, {transition_reason}, '{{}}'::jsonb, {correlation_id}
+             FROM jsonb_to_recordset({chunk}) AS source(item_id uuid)"
+        )
+        .insert()
+        .await?;
+    }
+
+    let reconciliation_id = context.reconciliation_id;
+    for chunk in rows.chunks(500) {
+        db::query!(
+            "INSERT INTO ingestion_events (
+                 id, workspace_id, envelope_id, item_id, artifact_id, actor_type, actor_user_id,
+                 axis, event_type, previous_state, next_state, reason, metadata, correlation_id
+             )
+             SELECT gen_random_uuid(), {context.workspace_id}, {context.envelope_id}, source.item_id, NULL,
+                    {actor_type}, {actor_user_id}, {axis}, 'item.reconciliation_commit_outcome',
+                    NULL, NULL, NULL,
+                    jsonb_build_object(
+                        'bridge', 'reconciliation_statement',
+                        'outcome', 'inserted',
+                        'row_index', source.row_index,
+                        'replayed', false,
+                        'statement_line_id', source.statement_line_id,
+                        'reconciliation_id', {reconciliation_id},
+                        'external_id', source.external_id,
+                        'error', NULL
+                    ),
+                    {correlation_id}
+             FROM jsonb_to_recordset({chunk})
+               AS source(item_id uuid, statement_line_id uuid, external_id text, row_index integer)"
+        )
+        .insert()
+        .await?;
+    }
+    Ok(())
 }
 
 async fn commit_one_row(
