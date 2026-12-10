@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
+pub mod compatibility;
 pub mod manual_csv;
 
 const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
@@ -814,6 +815,12 @@ impl IngestionService {
     pub async fn create_artifact(input: NewArtifact, actor: IngestionActor) -> laravel::Result<IngestionArtifact> {
         validate_sha256(&input.sha256, "artifact sha256")?;
         validate_required_text(&input.content_type, "content_type")?;
+        if let Some(renderer_name) = input.renderer_name.as_deref() {
+            validate_required_text(renderer_name, "renderer_name")?;
+        }
+        if let Some(renderer_version) = input.renderer_version.as_deref() {
+            validate_required_text(renderer_version, "renderer_version")?;
+        }
         if input.byte_size < 0 {
             return Err(laravel::Error::msg("artifact byte_size must be non-negative"));
         }
@@ -1683,6 +1690,40 @@ async fn transition_review_state_inner(
     .await
 }
 
+async fn ensure_statement_evidence_complete(workspace_id: Uuid, envelope_id: Uuid) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct EnvelopeEvidenceShape {
+        source_channel: String,
+        source_extraction_id: Option<Uuid>,
+    }
+
+    let envelope: Option<EnvelopeEvidenceShape> = db::query!(
+        "SELECT source_channel, source_extraction_id
+         FROM ingestion_envelopes
+         WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+    )
+    .select_one_as()
+    .await?;
+    let Some(envelope) = envelope else {
+        return Err(laravel::Error::msg("Ingestion envelope not found"));
+    };
+    let statement_source = matches!(
+        envelope.source_channel.as_str(),
+        x if x == SourceChannel::PdfStatement.as_str() || x == SourceChannel::ImageStatement.as_str()
+    );
+    if !statement_source && envelope.source_extraction_id.is_none() {
+        return Ok(());
+    }
+
+    if envelope.source_extraction_id.is_none() {
+        return Err(laravel::Error::msg("missing_extraction_evidence_provenance"));
+    }
+    db::query!("SELECT assert_ingestion_statement_evidence_complete({workspace_id}, {envelope_id})")
+        .statement()
+        .await?;
+    Ok(())
+}
+
 async fn transition_commit_state_inner(
     workspace_id: Uuid,
     item_id: Uuid,
@@ -1713,6 +1754,7 @@ async fn transition_commit_state_inner(
                 "only normalized ingestion rows can become ready to commit or enter commit",
             ));
         }
+        ensure_statement_evidence_complete(workspace_id, envelope_id).await?;
     }
     let current_str = current.as_str();
     let next_str = next.as_str();

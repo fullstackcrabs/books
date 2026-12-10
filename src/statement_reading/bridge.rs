@@ -20,6 +20,10 @@ pub const EXTRACTION_TEXT_NORMALIZER_VERSION: &str = "books.extraction-text-norm
 const MAX_EVIDENCE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LINE_PROVENANCE: usize = 500;
 const MAX_TEXT_CHARS: usize = 1024;
+const EXTRACTION_EVIDENCE_SCHEMA_VERSION: &str = "books.ingestion.extraction_evidence.v3";
+const LINE_IDENTITY_ALGORITHM: &str = "books.ingestion.extraction-line-sha256-chain.v2";
+const LINE_IDENTITY_DOMAIN: &[u8] = b"books.ingestion.extraction_line_identity.v3|";
+const LINE_CHAIN_DOMAIN: &[u8] = b"books.ingestion.extraction_line_chain.v3|";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeDisposition {
@@ -76,6 +80,15 @@ struct ExistingEnvelopeRow {
 struct LinePlan {
     item: NewItem,
     review_reasons: Vec<String>,
+}
+
+struct ExtractionEvidenceContext<'a> {
+    extraction_row_model: Option<&'a str>,
+    extraction_row_source: &'a str,
+    extraction_row_prompt_version: Option<&'a str>,
+    semantic_input_mode: Option<&'a str>,
+    result_sha256: String,
+    line_identity_chain_sha256: Option<String>,
 }
 
 pub struct StatementExtractionBridge;
@@ -482,18 +495,39 @@ impl StatementExtractionBridge {
         })
         .await?;
 
+        let result_sha256: String = db::query!(
+            "SELECT encode(sha256(convert_to((result)::text, 'UTF8')), 'hex')
+             FROM statement_extractions
+             WHERE workspace_id = {workspace_id} AND id = {extraction_id}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("statement extraction result digest missing"))?;
+        let line_identity_chain_sha256 = if hard_errors.is_empty() {
+            let chain = extraction_line_chain_sha256(&result, &line_plans, extraction_id);
+            if chain.is_none() {
+                hard_errors.push("line_identity_digest_unavailable".to_string());
+            }
+            chain
+        } else {
+            None
+        };
         let evidence = bounded_extraction_evidence_json(
             &result,
             &pages,
             &hard_errors,
-            extraction.model.as_deref(),
-            extraction.source.as_str(),
-            extraction.prompt_version.as_deref(),
-            semantic_input_mode,
+            ExtractionEvidenceContext {
+                extraction_row_model: extraction.model.as_deref(),
+                extraction_row_source: extraction.source.as_str(),
+                extraction_row_prompt_version: extraction.prompt_version.as_deref(),
+                semantic_input_mode,
+                result_sha256,
+                line_identity_chain_sha256,
+            },
         );
         let evidence_bytes = serde_json::to_vec(&evidence)?;
         if evidence_bytes.len() <= MAX_EVIDENCE_JSON_BYTES {
-            IngestionService::create_artifact(
+            let evidence_artifact = IngestionService::create_artifact(
                 NewArtifact {
                     workspace_id,
                     envelope_id: envelope.id,
@@ -518,6 +552,15 @@ impl StatementExtractionBridge {
                 },
                 actor,
             )
+            .await?;
+            let evidence_artifact_id = evidence_artifact.id;
+            let envelope_id = envelope.id;
+            db::query!(
+                "UPDATE ingestion_envelopes
+                 SET extraction_evidence_artifact_id = {evidence_artifact_id}
+                 WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+            )
+            .update()
             .await?;
         } else {
             hard_errors.push("oversized_extraction_evidence_artifact".to_string());
@@ -779,7 +822,7 @@ async fn quarantine_malformed_extraction(input: MalformedExtractionInput<'_>) ->
     let result_bytes = serde_json::to_vec(result_json).unwrap_or_default();
     let line_count = result_json.get("lines").and_then(Value::as_array).map(Vec::len);
     let evidence = json!({
-        "schema_version": "books.ingestion.extraction_evidence.v1",
+        "schema_version": EXTRACTION_EVIDENCE_SCHEMA_VERSION,
         "status": "malformed",
         "extraction_row_source": extraction.source,
         "extraction_row_prompt_version": extraction.prompt_version,
@@ -988,24 +1031,237 @@ fn plan_line(
     })
 }
 
+fn push_identity_text(bytes: &mut Vec<u8>, value: &str) {
+    bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(value.as_bytes());
+}
+
+fn push_identity_bool(bytes: &mut Vec<u8>, value: bool) {
+    bytes.push(u8::from(value));
+}
+
+fn push_identity_i32(bytes: &mut Vec<u8>, value: i32) {
+    bytes.extend_from_slice(&value.to_be_bytes());
+}
+
+fn push_identity_optional_i32(bytes: &mut Vec<u8>, value: Option<i32>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_i32(bytes, value);
+    }
+}
+
+fn push_identity_f64(bytes: &mut Vec<u8>, value: f64) {
+    bytes.extend_from_slice(&value.to_bits().to_be_bytes());
+}
+
+fn push_identity_hash_text(bytes: &mut Vec<u8>, value: &str) {
+    bytes.extend_from_slice(&Sha256::digest(value.as_bytes()));
+}
+
+fn push_identity_optional_hash_text(bytes: &mut Vec<u8>, value: Option<&str>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_hash_text(bytes, value);
+    }
+}
+
+fn push_identity_decimal_text(bytes: &mut Vec<u8>, value: Option<&Decimal>) {
+    push_identity_bool(bytes, value.is_some());
+    if let Some(value) = value {
+        push_identity_text(bytes, &value.normalized().to_string());
+    }
+}
+
+fn push_identity_bbox(bytes: &mut Vec<u8>, bbox: Option<[i32; 4]>) {
+    push_identity_bool(bytes, bbox.is_some());
+    if let Some(bbox) = bbox {
+        for coordinate in bbox {
+            push_identity_i32(bytes, coordinate);
+        }
+    }
+}
+
+fn push_identity_bbox_json(bytes: &mut Vec<u8>, bbox: Option<&Value>) -> Result<(), String> {
+    let Some(value) = bbox else {
+        push_identity_bool(bytes, false);
+        return Ok(());
+    };
+    if value.is_null() {
+        push_identity_bool(bytes, false);
+        return Ok(());
+    }
+    let coordinates = value.as_array().ok_or_else(|| "malformed_bbox_identity".to_string())?;
+    if coordinates.len() != 4 {
+        return Err("malformed_bbox_identity".to_string());
+    }
+    push_identity_bool(bytes, true);
+    for coordinate in coordinates {
+        let coordinate = coordinate
+            .as_i64()
+            .and_then(|coordinate| i32::try_from(coordinate).ok())
+            .ok_or_else(|| "malformed_bbox_identity".to_string())?;
+        push_identity_i32(bytes, coordinate);
+    }
+    Ok(())
+}
+
+fn push_identity_flags(bytes: &mut Vec<u8>, flags: &[String]) {
+    push_identity_i32(bytes, flags.len() as i32);
+    for flag in flags {
+        push_identity_hash_text(bytes, flag);
+    }
+}
+
+fn push_identity_flags_json(bytes: &mut Vec<u8>, value: &Value) -> Result<(), String> {
+    let flags = value.as_array().ok_or_else(|| "malformed_flags_identity".to_string())?;
+    push_identity_i32(bytes, flags.len() as i32);
+    for flag in flags {
+        let flag = flag.as_str().ok_or_else(|| "malformed_flags_identity".to_string())?;
+        push_identity_hash_text(bytes, flag);
+    }
+    Ok(())
+}
+
+fn payload_field<'a>(payload: &'a Value, key: &str) -> Result<&'a Value, String> {
+    payload
+        .get(key)
+        .ok_or_else(|| format!("missing_raw_payload_identity_field:{key}"))
+}
+
+fn payload_text<'a>(payload: &'a Value, key: &str) -> Result<&'a str, String> {
+    payload_field(payload, key)?
+        .as_str()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_optional_text<'a>(payload: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    let value = payload_field(payload, key)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_i32(payload: &Value, key: &str) -> Result<i32, String> {
+    payload_field(payload, key)?
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_f64(payload: &Value, key: &str) -> Result<f64, String> {
+    payload_field(payload, key)?
+        .as_f64()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn payload_bool(payload: &Value, key: &str) -> Result<bool, String> {
+    payload_field(payload, key)?
+        .as_bool()
+        .ok_or_else(|| format!("malformed_raw_payload_identity_field:{key}"))
+}
+
+fn extraction_line_identity_bytes(
+    index: usize,
+    line: &crate::statement_reading::extraction::ExtractedLine,
+    item: &NewItem,
+    extraction_id: Uuid,
+) -> Result<Vec<u8>, String> {
+    let raw_payload = item
+        .raw_payload
+        .as_ref()
+        .ok_or_else(|| "missing_raw_payload_identity".to_string())?;
+    if item.row_index != index as i32 {
+        return Err("line_identity_row_index_mismatch".to_string());
+    }
+    let mut bytes = LINE_IDENTITY_DOMAIN.to_vec();
+    push_identity_text(&mut bytes, &extraction_id.to_string());
+    push_identity_text(
+        &mut bytes,
+        &item
+            .extraction_id
+            .ok_or_else(|| "missing_item_extraction_identity".to_string())?
+            .to_string(),
+    );
+    push_identity_i32(&mut bytes, index as i32);
+    push_identity_text(
+        &mut bytes,
+        item.external_line_id
+            .as_deref()
+            .ok_or_else(|| "missing_external_line_identity".to_string())?,
+    );
+    push_identity_text(&mut bytes, &line.transaction_date.to_string());
+    push_identity_hash_text(&mut bytes, &line.amount);
+    push_identity_text(&mut bytes, &item.transaction_date.to_string());
+    push_identity_text(&mut bytes, &item.amount.normalized().to_string());
+    push_identity_text(&mut bytes, &item.currency_code);
+    push_identity_text(&mut bytes, item.direction.as_str());
+    push_identity_hash_text(&mut bytes, &line.description);
+    push_identity_hash_text(&mut bytes, &item.description);
+    push_identity_hash_text(&mut bytes, &item.description_normalized);
+    push_identity_optional_hash_text(&mut bytes, line.reference.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.reference.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.reference_normalized.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.strong_reference.as_deref());
+    push_identity_optional_hash_text(&mut bytes, line.running_balance.as_deref());
+    push_identity_optional_hash_text(&mut bytes, payload_optional_text(raw_payload, "running_balance")?);
+    push_identity_f64(&mut bytes, line.confidence);
+    push_identity_decimal_text(&mut bytes, item.confidence.as_ref());
+    push_identity_f64(&mut bytes, payload_f64(raw_payload, "confidence")?);
+    push_identity_i32(&mut bytes, line.page);
+    push_identity_optional_i32(&mut bytes, item.page);
+    push_identity_i32(&mut bytes, payload_i32(raw_payload, "page")?);
+    push_identity_bbox(&mut bytes, line.bbox);
+    push_identity_bbox_json(&mut bytes, item.bbox.as_ref())?;
+    push_identity_bbox_json(&mut bytes, Some(payload_field(raw_payload, "bbox")?))?;
+    push_identity_flags(&mut bytes, &line.flags);
+    push_identity_flags_json(&mut bytes, payload_field(raw_payload, "flags")?)?;
+    push_identity_text(&mut bytes, payload_text(raw_payload, "schema_version")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "extraction_id")?);
+    push_identity_i32(&mut bytes, payload_i32(raw_payload, "line_index")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "transaction_date")?);
+    push_identity_hash_text(&mut bytes, payload_text(raw_payload, "amount")?);
+    push_identity_hash_text(&mut bytes, payload_text(raw_payload, "description")?);
+    push_identity_bool(&mut bytes, payload_bool(raw_payload, "description_truncated")?);
+    push_identity_optional_hash_text(&mut bytes, payload_optional_text(raw_payload, "reference")?);
+    push_identity_bool(&mut bytes, payload_bool(raw_payload, "reference_truncated")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "coordinate_space")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "text_normalization_version")?);
+    push_identity_text(&mut bytes, payload_text(raw_payload, "semantic_input_mode")?);
+    Ok(bytes)
+}
+
+fn extraction_line_chain_sha256(
+    result: &StatementExtraction,
+    line_plans: &[LinePlan],
+    extraction_id: Uuid,
+) -> Option<String> {
+    if result.lines.len() != line_plans.len() || result.lines.len() > i32::MAX as usize {
+        return None;
+    }
+    let mut seed = LINE_CHAIN_DOMAIN.to_vec();
+    seed.extend_from_slice(&(result.lines.len() as i32).to_be_bytes());
+    let mut chain = Sha256::digest(seed).to_vec();
+    for ((index, line), plan) in result.lines.iter().enumerate().zip(line_plans.iter()) {
+        let identity = extraction_line_identity_bytes(index, line, &plan.item, extraction_id).ok()?;
+        let line_hash = Sha256::digest(identity);
+        chain.extend_from_slice(&line_hash);
+        chain = Sha256::digest(chain).to_vec();
+    }
+    Some(hex::encode(chain))
+}
+
 fn bounded_extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
-    extraction_row_model: Option<&str>,
-    extraction_row_source: &str,
-    extraction_row_prompt_version: Option<&str>,
-    semantic_input_mode: Option<&str>,
+    context: ExtractionEvidenceContext<'_>,
 ) -> Value {
-    let mut evidence = extraction_evidence_json(
-        result,
-        pages,
-        hard_errors,
-        extraction_row_model,
-        extraction_row_source,
-        extraction_row_prompt_version,
-        semantic_input_mode,
-    );
+    let mut evidence = extraction_evidence_json(result, pages, hard_errors, context);
     let mut omissions = Vec::new();
     if serde_json::to_vec(&evidence)
         .map(|bytes| bytes.len())
@@ -1062,10 +1318,7 @@ fn extraction_evidence_json(
     result: &StatementExtraction,
     pages: &[ExtractionPageBridgeRow],
     hard_errors: &[String],
-    extraction_row_model: Option<&str>,
-    extraction_row_source: &str,
-    extraction_row_prompt_version: Option<&str>,
-    semantic_input_mode: Option<&str>,
+    context: ExtractionEvidenceContext<'_>,
 ) -> Value {
     let truncated = result.lines.len() > MAX_LINE_PROVENANCE;
     let line_provenance: Vec<Value> = result
@@ -1087,7 +1340,7 @@ fn extraction_evidence_json(
         })
         .collect();
     json!({
-        "schema_version": "books.ingestion.extraction_evidence.v1",
+        "schema_version": EXTRACTION_EVIDENCE_SCHEMA_VERSION,
         "status": result.status,
         "confidence": result.confidence,
         "classification": result.classification,
@@ -1102,12 +1355,12 @@ fn extraction_evidence_json(
         "period": result.period,
         "balances": result.balances,
         "model": result.model,
-        "extraction_row_model": extraction_row_model,
-        "extraction_row_source": extraction_row_source,
+        "extraction_row_model": context.extraction_row_model,
+        "extraction_row_source": context.extraction_row_source,
         "source": result.source,
-        "extraction_row_prompt_version": extraction_row_prompt_version,
+        "extraction_row_prompt_version": context.extraction_row_prompt_version,
         "prompt_version": result.prompt_version,
-        "semantic_input_mode": semantic_input_mode,
+        "semantic_input_mode": context.semantic_input_mode,
         "text_normalization": {
             "version": EXTRACTION_TEXT_NORMALIZER_VERSION,
             "transform": "nfkc_lowercase_control_to_space_collapse_whitespace",
@@ -1127,6 +1380,7 @@ fn extraction_evidence_json(
             "model": page.model,
         })).collect::<Vec<_>>(),
         "result_pages": result.pages,
+        "result_sha256": context.result_sha256,
         "checks": result.checks.iter().map(|check| json!({
             "name": cap_text(&check.name),
             "passed": check.passed,
@@ -1135,6 +1389,8 @@ fn extraction_evidence_json(
         })).collect::<Vec<_>>(),
         "reasons": result.reasons.iter().map(|reason| cap_text(reason)).collect::<Vec<_>>(),
         "line_count": result.lines.len(),
+        "line_identity_algorithm": LINE_IDENTITY_ALGORITHM,
+        "line_identity_chain_sha256": context.line_identity_chain_sha256.as_deref(),
         "line_provenance": line_provenance,
         "line_provenance_truncated": truncated,
         "hard_validation_errors": hard_errors,

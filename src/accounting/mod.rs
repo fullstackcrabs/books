@@ -62,8 +62,8 @@ pub use period_close::PeriodCloseService;
 pub use reconciliation::{
     AutoMatchResult, CreateFinancialAccountInput, CreateReconciliationInput, ExtractedStatementLineInput,
     FinancialAccountService, ReconciliationCommentView, ReconciliationDetail, ReconciliationIndexStats,
-    ReconciliationService, ReconfigureReconciliationInput, StatementDocumentMeta, StatementDocumentRecord,
-    StatementLineInput, UpdateFinancialAccountInput,
+    ReconciliationService, ReconfigureReconciliationInput, StatementDocumentInput, StatementDocumentMeta,
+    StatementDocumentRecord, StatementLineInput, UpdateFinancialAccountInput,
 };
 pub use reconciliation_smart::{
     LedgerCandidate, MatchSuggestion, MatchSuggestionReason, PriorMatchHistory, ReconciliationException,

@@ -65,6 +65,52 @@ pub struct ExtractedStatementLineInput {
     pub confidence: Decimal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractedStatementLineDisposition {
+    Inserted,
+    Existing,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtractedStatementLineOutcome {
+    pub line: StatementLine,
+    pub disposition: ExtractedStatementLineDisposition,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatementDocumentInput {
+    pub reconciliation_id: Uuid,
+    pub filename: String,
+    pub content_type: String,
+    pub file_data: Vec<u8>,
+    pub rendered_pages: Vec<(String, Vec<u8>)>,
+    pub preserved_extraction_id: Option<Uuid>,
+}
+
+impl StatementDocumentInput {
+    pub fn new(
+        reconciliation_id: Uuid,
+        filename: String,
+        content_type: String,
+        file_data: Vec<u8>,
+        rendered_pages: Vec<(String, Vec<u8>)>,
+    ) -> Self {
+        Self {
+            reconciliation_id,
+            filename,
+            content_type,
+            file_data,
+            rendered_pages,
+            preserved_extraction_id: None,
+        }
+    }
+
+    pub fn preserving_extraction(mut self, extraction_id: Uuid) -> Self {
+        self.preserved_extraction_id = Some(extraction_id);
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StatementPageImage {
     pub page_index: i32,
@@ -611,6 +657,18 @@ impl ReconciliationService {
         extraction_id: Uuid,
         lines: Vec<ExtractedStatementLineInput>,
     ) -> laravel::Result<Vec<StatementLine>> {
+        let outcomes =
+            Self::add_extracted_statement_lines_with_outcomes(workspace_id, reconciliation_id, extraction_id, lines)
+                .await?;
+        Ok(outcomes.into_iter().map(|outcome| outcome.line).collect())
+    }
+
+    pub async fn add_extracted_statement_lines_with_outcomes(
+        workspace_id: Uuid,
+        reconciliation_id: Uuid,
+        extraction_id: Uuid,
+        lines: Vec<ExtractedStatementLineInput>,
+    ) -> laravel::Result<Vec<ExtractedStatementLineOutcome>> {
         if lines.is_empty() {
             return Err(laravel::Error::msg("At least one statement line is required"));
         }
@@ -622,7 +680,7 @@ impl ReconciliationService {
             ));
         }
 
-        let mut inserted = Vec::with_capacity(lines.len());
+        let mut outcomes = Vec::with_capacity(lines.len());
         for line in lines {
             PeriodCloseService::assert_date_open(workspace_id, line.transaction_date).await?;
             let description = line.description.trim().to_string();
@@ -656,6 +714,71 @@ impl ReconciliationService {
             let bbox = line.bbox.map(|b| json!(b));
             let page = line.page;
             let confidence = line.confidence;
+
+            if let Some(external_id) = external_id.as_deref() {
+                #[derive(db::FromRow)]
+                struct ExistingExtractedLine {
+                    id: Uuid,
+                    transaction_date: Date,
+                    description: String,
+                    reference: Option<String>,
+                    amount: Decimal,
+                    bbox: Option<serde_json::Value>,
+                    page: Option<i32>,
+                    confidence: Option<Decimal>,
+                    extraction_id: Option<Uuid>,
+                }
+
+                let existing_rows: Vec<ExistingExtractedLine> = db::query!(
+                    "SELECT id, transaction_date, description, reference, amount,
+                            bbox, page, confidence, extraction_id
+                     FROM statement_lines
+                     WHERE workspace_id = {workspace_id}
+                       AND reconciliation_id = {reconciliation_id}
+                       AND external_id = {external_id}
+                     ORDER BY id
+                     LIMIT 2
+                     FOR UPDATE"
+                )
+                .select_as()
+                .await?;
+                if existing_rows.len() > 1 {
+                    return Err(laravel::Error::msg(format!(
+                        "statement_line_external_id_conflict:{external_id}"
+                    )));
+                }
+                if let Some(existing) = existing_rows.into_iter().next() {
+                    let same_semantics = existing.transaction_date == tx_date
+                        && existing.description == description
+                        && existing.reference == reference
+                        && existing.amount == amount
+                        && existing.bbox == bbox
+                        && existing.page == page
+                        && existing.confidence == Some(confidence.clone())
+                        && existing.extraction_id == Some(extraction_id);
+                    if !same_semantics {
+                        return Err(laravel::Error::msg(format!(
+                            "statement_line_external_id_conflict:{external_id}"
+                        )));
+                    }
+                    let existing_id = existing.id;
+                    let line: StatementLine = db::query!(
+                        "SELECT id, workspace_id, reconciliation_id, transaction_date, description,
+                                reference, amount, external_id, is_ignored, bbox, page, created_at, updated_at
+                         FROM statement_lines
+                         WHERE workspace_id = {workspace_id} AND id = {existing_id}"
+                    )
+                    .select_one_as()
+                    .await?
+                    .ok_or_else(|| laravel::Error::msg("existing statement line disappeared during recognition"))?;
+                    outcomes.push(ExtractedStatementLineOutcome {
+                        line,
+                        disposition: ExtractedStatementLineDisposition::Existing,
+                    });
+                    continue;
+                }
+            }
+
             let row: StatementLine = db::query!(
                 "INSERT INTO statement_lines (
                      id, workspace_id, reconciliation_id, transaction_date, description,
@@ -672,20 +795,31 @@ impl ReconciliationService {
             .await?
             .ok_or_else(|| laravel::Error::msg("Failed to insert statement line"))?;
 
-            inserted.push(row);
+            outcomes.push(ExtractedStatementLineOutcome {
+                line: row,
+                disposition: ExtractedStatementLineDisposition::Inserted,
+            });
         }
 
+        let action = if outcomes
+            .iter()
+            .any(|outcome| outcome.disposition == ExtractedStatementLineDisposition::Inserted)
+        {
+            "statement_lines_added"
+        } else {
+            "statement_lines_recognized"
+        };
         ReconciliationUpdated {
             workspace_id,
             reconciliation_id: rec.id,
             financial_account_id: rec.financial_account_id,
-            action: "statement_lines_added".into(),
+            action: action.into(),
             occurred_at: now_iso8601(),
         }
         .dispatch()
         .await?;
 
-        Ok(inserted)
+        Ok(outcomes)
     }
 
     /// Matches a statement line to 1 (1:1) or N (split) posted journal lines on the linked
@@ -1418,12 +1552,16 @@ impl ReconciliationService {
     pub async fn upsert_statement_document(
         workspace_id: Uuid,
         actor_user_id: i64,
-        reconciliation_id: Uuid,
-        filename: String,
-        content_type: String,
-        file_data: Vec<u8>,
-        rendered_pages: Vec<(String, Vec<u8>)>,
+        input: StatementDocumentInput,
     ) -> laravel::Result<StatementDocumentMeta> {
+        let StatementDocumentInput {
+            reconciliation_id,
+            filename,
+            content_type,
+            file_data,
+            rendered_pages,
+            preserved_extraction_id,
+        } = input;
         let rec = Self::fetch_reconciliation_for_update(workspace_id, reconciliation_id).await?;
         if rec.status != "in_progress" {
             return Err(laravel::Error::msg(
@@ -1469,17 +1607,32 @@ impl ReconciliationService {
         .delete()
         .await?;
 
-        db::query!(
-            "UPDATE statement_lines
-             SET bbox = NULL,
-                 page = NULL,
-                 updated_at = now()
-             WHERE workspace_id = {workspace_id}
-               AND reconciliation_id = {reconciliation_id}
-               AND (bbox IS NOT NULL OR page IS NOT NULL)"
-        )
-        .update()
-        .await?;
+        if let Some(extraction_id) = preserved_extraction_id {
+            db::query!(
+                "UPDATE statement_lines
+                 SET bbox = NULL,
+                     page = NULL,
+                     updated_at = now()
+                 WHERE workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}
+                   AND (bbox IS NOT NULL OR page IS NOT NULL)
+                   AND (extraction_id IS NULL OR extraction_id <> {extraction_id})"
+            )
+            .update()
+            .await?;
+        } else {
+            db::query!(
+                "UPDATE statement_lines
+                 SET bbox = NULL,
+                     page = NULL,
+                     updated_at = now()
+                 WHERE workspace_id = {workspace_id}
+                   AND reconciliation_id = {reconciliation_id}
+                   AND (bbox IS NOT NULL OR page IS NOT NULL)"
+            )
+            .update()
+            .await?;
+        }
 
         let page_count = rendered_pages.len();
         for (idx, (page_ct, page_bytes)) in rendered_pages.into_iter().enumerate() {

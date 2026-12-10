@@ -4,8 +4,8 @@ use std::str::FromStr;
 
 use app::accounting::{CoaPreset, apply_coa_preset};
 use app::ingestion::{
-    IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem, ReviewState,
-    SourceChannel,
+    EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDirection, NewEnvelope, NewItem,
+    ReviewState, SourceChannel,
 };
 use app::jobs::{ApplyProposalJob, sweep_stale_apply_proposals};
 use app::models::WorkspaceRole;
@@ -643,7 +643,7 @@ async fn validation_failures_are_explicit_per_row_without_hidden_partial_effects
     let (_, category_item) = create_item(ws_id, user_id, "validation-category").await?;
     let (_, party_item) = create_item(ws_id, user_id, "validation-party").await?;
     let (_, review_item) = create_item(ws_id, user_id, "validation-review").await?;
-    let (_, commit_item) = create_item(ws_id, user_id, "validation-commit").await?;
+    let (commit_envelope, commit_item) = create_item(ws_id, user_id, "validation-commit").await?;
     let account_id = expense_account_id(ws_id).await?;
     let party_id = party_id(ws_id, "Inactive Vendor").await?;
     with_workspace_context(ws_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
@@ -662,6 +662,28 @@ async fn validation_failures_are_explicit_per_row_without_hidden_partial_effects
         db::query!(
             "UPDATE ingestion_items SET review_state = 'rejected', updated_at = now()
              WHERE workspace_id = {ws_id} AND id = {review_item}"
+        )
+        .update()
+        .await?;
+        IngestionService::transition_envelope_ingestion_state(
+            ws_id,
+            commit_envelope,
+            EnvelopeIngestionState::Normalizing,
+            actor(user_id),
+            None,
+        )
+        .await?;
+        IngestionService::transition_envelope_ingestion_state(
+            ws_id,
+            commit_envelope,
+            EnvelopeIngestionState::Normalized,
+            actor(user_id),
+            None,
+        )
+        .await?;
+        db::query!(
+            "UPDATE ingestion_items SET commit_state = 'ready_to_commit', updated_at = now()
+             WHERE workspace_id = {ws_id} AND id = {commit_item}"
         )
         .update()
         .await?;
