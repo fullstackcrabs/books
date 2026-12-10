@@ -43,6 +43,8 @@ C. Both in v1. File import establishes history; API handles delta/parallel-run r
 
 **Recommendation:** A for the first production lane, with schema and connectors designed so C can be added without rework. Do not make API approval a blocker for the pilot.
 
+**Uncertainty the user must adjudicate with Q2:** file exports are not assumed to provide stable object IDs, versions/timestamps, tombstones, or complete repeatable extracts. PR20a is a mandatory evidence spike before file-based parallel-run/delta semantics are approved. If identity is absent or incomplete, the user must accept degraded review-only semantics for file deltas, require the API lane for those object families, or narrow the parallel-run promise.
+
 ### Q3. How much history must migrate?
 
 **Options:**
@@ -103,6 +105,26 @@ C. No rollback plan.
 
 **Recommendation:** A. Bidirectional sync/rollback is explicitly out of scope.
 
+### Q9. May migration target workspaces that already contain Books data?
+
+**Options:**
+
+A. Empty/new workspaces only.
+B. **Existing setup/reference data allowed, but no posted journals or committed bank/reconciliation rows — recommended.** Seeded chart-of-accounts, party, tax, dimension, and financial-account rows may be reused only through explicit collision review; the workspace must not already contain production ledger history.
+C. Populated workspaces with existing journals. Requires overlapping-history conflict semantics and is not safe for v1.
+
+**Recommendation:** B. Completely empty workspaces are unrealistic because workspace setup normally seeds reference data, but migration into a populated ledger is a separate conflict-resolution product.
+
+### Q10. Are migrated operations read-only in Books during parallel run?
+
+**Options:**
+
+A. **Hard read-only for migrated scope — recommended.** Books blocks migration-scope commits/edits/reconciliation mutations while QuickBooks is authoritative; exceptions are explicit operational incidents, not normal workflow.
+B. Operational writes allowed and reported as drift.
+C. Unrestricted writes with post-hoc comparison.
+
+**Recommendation:** A. Drift reporting is a safety net, not the primary control. The exact enforcement scope must be represented in workspace authority state and reviewed at cutover.
+
 ## 2. Binding invariants
 
 1. Every new table is workspace-scoped, FORCE-RLS protected, and uses tenant-composite foreign keys wherever it references tenant rows.
@@ -124,6 +146,7 @@ Names are design targets, not final migration filenames. Every table includes `w
 
 `migration_batches`
 
+- `batch_kind` (`initial_migration`, `delta_refresh`, `final_archive`, `cutover`) and nullable tenant-composite `parent_batch_id`; initial batches are roots, repeated file/API deltas are child batches, and a cutover batch references the final verified parent chain;
 - `source_system` (`quickbooks_online` initially), `source_product_region`, `import_lane` (`file_export`, `qbo_api`), `migration_mode` (`full_history`, `opening_balance_plus_archive`, `opening_balance_only`);
 - `source_company_id` or redacted company fingerprint when available;
 - `cutoff_date`, `functional_currency`, `timezone` snapshot fields;
@@ -132,9 +155,13 @@ Names are design targets, not final migration filenames. Every table includes `w
 - deterministic `idempotency_key`, `correlation_id`;
 - versioned mutable control state with `version` and optimistic transition checks.
 
+The batch status is truthful only for that batch. A batch never re-enters `normalizing` or `committing` after reaching `parallel_running`; a later delta is a child batch with its own linear lifecycle. `committing` means executing the operations belonging to that batch, and `committed` means all required operations for that batch kind completed. It does not mean the workspace has cut over.
+
+`migration_operations` represents phase-level resumable work inside a batch: operation type (`normalize`, `apply_reference_data`, `commit_journal_history`, `stage_bank_transactions`, `verify`, `refresh_delta`, `compare_parallel_period`, `cutover`), status, ordering dependencies, attempt count, resume token/cursor, immutable request hash, result hash, failure reason, and version. Retry resumes a named operation rather than overloading the batch status with partial progress. Events record attempts and transitions.
+
 `migration_batch_events` is append-only evidence for every transition, approval, exception-state change, verification run, retry, cancellation, and cutover acknowledgment. It stores previous/next state, reason, bounded metadata, actor, and correlation id.
 
-`migration_source_artifacts` stores immutable source-file/API evidence metadata: artifact kind, filename/content type/byte size, storage reference or content hash, payload hash, parser/extractor version, encryption/redaction state, and retention class. Raw artifacts follow the same caps and retention posture as ingestion artifacts; secrets are never stored in artifact metadata.
+`migration_source_artifacts` stores immutable source-file/API evidence metadata: artifact kind, filename/content type/byte size, storage reference or content hash, payload hash, parser/extractor version, encryption/redaction state, and retention class. ZIP/XLSX support is a required extension to current ingestion artifact handling, not reuse: existing ingestion caps cover CSV/text, PDF/images, and JSON-like payloads, while migration needs bounded archive/workbook member limits, expansion-ratio limits, per-member caps, and parser-specific quarantine. Secrets are never stored in artifact metadata.
 
 ### 3.2 Source objects and provenance
 
@@ -151,9 +178,11 @@ Names are design targets, not final migration filenames. Every table includes `w
 
 `migration_target_links`
 
-- links one migration object to a target (`account`, `party`, `tax_code`, `dimension`, `financial_account`, `journal_header`, `journal_line`, `ingestion_envelope`, `ingestion_item`, `reconciliation`, `statement_line`, `migration_exception`);
-- stores target id, target hash/version at commit time, action (`created`, `reused_existing`, `linked_existing`, `skipped`, `quarantined`), reason, actor, and idempotency operation identity;
-- unique on `(workspace_id, batch_id, migration_object_id, target_type)` for the primary target and unique target-link identity where reuse must be exclusive.
+- links one migration object to a target using typed nullable composite-FK column groups, not a polymorphic bare `(target_type,target_id)` pair: `account_id`, `party_id`, `tax_code_id`, `dimension_id`, `financial_account_id`, `journal_header_id`, `journal_line_id`, `ingestion_envelope_id`, `ingestion_item_id`, `reconciliation_id`, `statement_line_id`, `migration_exception_id` as applicable;
+- exactly one typed target column group is non-null, enforced by a database check, and every non-null group uses a composite `(workspace_id, target_id)` foreign key against the target table's tenant-aware unique key;
+- stores target type as a consistency check, target hash/version at commit time, action (`created`, `reused_existing`, `linked_existing`, `skipped`, `quarantined`), reason, actor, approved mapping id/version/hash when applicable, and idempotency operation identity;
+- is versioned rather than rewritten: `(workspace_id, batch_id, migration_object_id, target_type, link_version)` is unique, each row is immutable after insertion, and correction creates a higher `link_version` row naming `supersedes_link_id`. The current link is the highest non-error version; unique active-target reuse is enforced on current rows through database constraints/triggers rather than by rewriting immutable history;
+- a superseded mapping may therefore replace a wrong same-type target without violating immutability, while the prior incorrect linkage remains auditable.
 
 This table is mandatory even when the target table has an idempotency key: `journal_headers.source='import'` and a journal idempotency key do not prove which QuickBooks object produced the row.
 
@@ -177,19 +206,33 @@ This table is mandatory even when the target table has an idempotency key: `jour
 - source/report kind (`trial_balance`, `balance_sheet`, `profit_and_loss`, `journal_count`, `bank_transaction_count`, `tax_summary`, `reconciliation_summary`, custom control);
 - exact scale-8 expected/actual/delta values, count values, canonical comparison hash, tolerance policy, result (`matched`, `documented_difference`, `unresolved`, `not_applicable`).
 
+`migration_verification_input_snapshots` stores immutable canonical verification inputs, not merely their hashes: canonical source-object/control-total payloads or immutable artifact references, exact approved mapping decision versions/hashes, relevant target identifiers/versions, period/currency scope, verifier/rule/schema versions, and a canonical snapshot hash. Large canonical payloads may live in artifact storage, but the row must enumerate the complete bounded input set and artifact hashes so a report can be reproduced without depending on mutable reference data, mappings, drafts, or current ledger state.
+
 `migration_verification_reports`
 
-- immutable verification run metadata: input snapshot hash, rules/version, verifier version, started/finished timestamps, overall result, critical/blocking counts, bounded summary JSON;
+- immutable verification run metadata linked to one or more verification input snapshots;
+- rules/verifier versions, started/finished timestamps, overall result, critical/blocking counts, bounded summary JSON;
 - `migration_exceptions` stores unresolved rows with severity (`info`, `warning`, `critical`), reason code, subject object/control total, status, owner-facing explanation, resolution evidence link.
 
 `migration_parallel_run_comparisons`
 
 - comparison period/currency/financial-account scope;
-- source-control snapshot hash, Books snapshot hash, compared-at timestamps;
+- immutable QuickBooks input snapshot artifact/reference and immutable Books snapshot artifact/reference, plus their canonical hashes and compared-at timestamps;
 - exact balance/count/tax/reconciliation deltas, drift classification, exception links;
 - immutable once created. A new comparison period creates a new row rather than rewriting history.
 
-### 3.5 Connector/connection identity
+### 3.5 Workspace authority and cutover state
+
+`workspace_migration_states` is one row per workspace and stores:
+
+- current authoritative system (`books`, `quickbooks_online`) and migration interaction mode (`normal`, `migration_trial`, `quickbooks_authoritative_shadow`, `cutover_frozen`, `books_authoritative`);
+- nullable active cutover candidate root batch id using a tenant-composite FK;
+- nullable current final archive/cutover batch id, last completed verification report id, and last parallel comparison id;
+- versioned mutable state, deterministic operation identity, actor, correlation id, and timestamps.
+
+The state row is unique per workspace, so the single nullable active-candidate reference itself enforces at most one active cutover candidate; selecting a different candidate is a versioned state transition. The nullable reference uses a tenant-composite FK and may additionally be constrained to batches whose kind/status are valid cutover candidates. `workspace_migration_state_events` is append-only evidence for authority transitions, candidate selection/cancellation, read-only enforcement changes, cutover acknowledgment, and post-cutover archive completion. This state is what makes Q10 enforceable.
+
+### 3.6 Connector/connection identity
 
 `provider_connections`
 
@@ -201,11 +244,11 @@ This table is mandatory even when the target table has an idempotency key: `jour
 
 `provider_connection_events` is immutable setup/auth/refresh/revoke/quarantine evidence. `provider_connection_cursors` stores versioned sync cursors/watermarks per object family, last successful fetch, and retry state. `ingestion_envelopes.source_connection_id` should gain a tenant-composite FK to this table when the first connector lane lands; until then it remains an unbound placeholder and must not be trusted as identity.
 
-### 3.6 Relational and security requirements
+### 3.7 Relational and security requirements
 
 - Every target link to tenant data uses composite `(workspace_id, target_id)` foreign keys where the target supports them; otherwise the migration adds the missing target unique index first.
-- Events/artifacts/reports/comparisons/target links have insert-only application grants and database immutability triggers after insertion.
-- Batch/object/mapping state transitions use optimistic versions and append-only events in the same transaction.
+- Events/artifacts/reports/comparisons/verification input snapshots/target links have insert-only application grants and database immutability triggers after insertion. Target-link correction creates a new versioned immutable link instead of updating or deleting the prior row.
+- Batch/object/mapping/workspace-authority state transitions use optimistic versions and append-only events in the same transaction.
 - All JSON payloads have type/size caps; raw source payloads are bounded and large files live in artifact storage with hashes.
 - Idempotency records are immutable and non-expiring for migration commits, following the journal/business-rule precedent.
 - No table stores OAuth access tokens, client secrets, or webhook secrets in plaintext.
@@ -217,7 +260,7 @@ This table is mandatory even when the target table has an idempotency key: `jour
 | `accounts`, `tax_codes`, `dimensions`, `parties`, `financial_accounts` | Direct target models for reference data | Source-object provenance through `migration_target_links`; collision/reuse review UI; possibly additional metadata only where accounting semantics require it |
 | `journal_headers`/`journal_lines` and `JournalService` | Exact ledger representation, balance validation, period locks, reversal semantics, scale-8 arithmetic, `source='import'` | Batch-aware import path that preserves source lineage and idempotency without bypassing posting validation; no duplicated ledger logic |
 | `workspaces.books_closed_through` and period-close service | Binding control for historical posting | Explicit migration mode/cutoff policy; close periods in order or controlled opening-balance policy |
-| `ingestion_envelopes`/`ingestion_items` | Canonical bank-transaction staging, dedupe, review state, provenance, external IDs, payload hashes, commit linkage | Connector connection FK/identity; QBO parser/normalizer; migration batch linkage; object-version/superseded semantics for API deltas |
+| `ingestion_envelopes`/`ingestion_items` | Canonical bank-transaction staging, dedupe, review state, provenance, external IDs, payload hashes, commit linkage | Connector connection FK/identity; QBO parser/normalizer; migration batch linkage; object-version/superseded semantics for API/file deltas where identity is proven |
 | `ingestion_item_staging_assignments` | Category/party/tag staging before commit | No structural change expected |
 | Proposal payload/approval/application machinery | Human approval of sensitive effects where appropriate | Migration batch mapping approvals are control-plane decisions; do not force them through staged-row proposals unless they affect ingestion rows |
 | Business rules, simulations, feedback | Post-import categorization/review of bank rows | No migration-specific rule semantics in v1 |
@@ -227,6 +270,7 @@ This table is mandatory even when the target table has an idempotency key: `jour
 | `activity_logs` | User-visible operational audit | Not a substitute for immutable migration events/provenance |
 | `ingestion_migration_preflight_reports` | Pattern for preflight evidence | Generalize concept into migration verification reports; do not overload the current single-kind table |
 | Inbound webhook prototype | Later QBO API event trigger research only | Provider-native verification, per-connection secrets, refetch-before-truth, and connection binding are required before use |
+| Existing ingestion artifact storage/caps | Artifact hash/retention posture and bounded raw evidence pattern | ZIP/XLSX ingestion is a required extension: archive expansion limits, member/type allowlists, workbook parser caps, and quarantine semantics are not covered by current CSV/text/PDF/image/JSON caps |
 
 ## 5. Lane decomposition
 
@@ -234,16 +278,17 @@ Ownership is role-based. “Backend” means Laravel-for-Rust/domain/database; �
 
 | Order | PR slice | Primary owner | Dependencies | Acceptance evidence |
 |---|---|---|---|---|
-| 20 | **Migration control-plane schema/domain** — batches, source artifacts, objects, events, target links, mapping records, verification/exception tables, FORCE RLS, immutable evidence, operation idempotency | Backend | adjudicated scope decisions | migration/RLS/composite-FK/immutability/idempotency transition tests; no ledger writes proof |
-| 21 | **QBO file-export intake and normalization** — ZIP/CSV/XLSX artifact ingestion, bounded parsers, object inventory, hashes, duplicates, quarantine, parser-versioned replay | Backend | PR20 | golden fixture tests, exact decimal/date/Unicode tests, malformed/zip-bomb/quarantine tests, replay/idempotency tests |
+| 20 | **Migration control-plane schema/domain** — batches/child batches/operations, workspace authority state, source artifacts, objects, events, typed target links, mapping records, verification input snapshots/reports/exceptions, FORCE RLS, immutable evidence, operation idempotency | Backend | adjudicated scope decisions | migration/RLS/composite-FK/immutability/idempotency transition tests; exactly-one typed-link tests; authority uniqueness tests; no ledger writes proof |
+| 20a | **File-export identity spike** — prove which QBO export formats/regions provide stable object IDs, versions/timestamps, tombstones, complete repeatable extracts, and bank-row identity; produce a written evidence matrix and degraded-semantics decision before file-based parallel run is approved | Backend + Reviewer | PR20 schema direction, Q2/Q4 adjudication | export fixture/API documentation evidence matrix, repeat-export identity comparison, explicit stable-identity vs hash-only degraded semantics decision, no production migration implementation |
+| 21 | **QBO file-export intake and normalization** — ZIP/CSV/XLSX artifact ingestion, bounded parsers, object inventory, hashes, duplicates, quarantine, parser-versioned replay | Backend | PR20, PR20a identity evidence for delta-capable object families | golden fixture tests, exact decimal/date/Unicode tests, malformed/zip-bomb/quarantine tests, archive/workbook cap tests, replay/idempotency tests |
 | 22 | **Mapping review backend** — account/party/tax/dimension/currency mapping proposals, collision/reuse detection, explicit signoff, immutable decisions | Backend | PR21 | mapping version/hash/signoff tests, cross-tenant collision tests, superseded approval failure tests |
 | 23 | **Migration onboarding and mapping frontend** — batch creation, source inventory, mapping review, exception explanations, signoff UX | Frontend | PR22 read/write APIs | browser evidence at required widths, accessible diff/mapping tables, no hidden auto-approve copy |
 | 24 | **Reference-data application backend** — create/reuse CoA, tax codes, dimensions, parties, financial accounts through existing services with target links | Backend | PR22 | exact replay/reuse tests, source lineage tests, no duplicate active reference rows, no journal writes proof |
 | 25 | **Journal/history/opening-balance import backend** — controlled generation/posting of migration journals, exact scale-8 lines, period-lock policy, source links, batch commit/retry semantics | Backend | PR24 | balanced/unbalanced/reversal/voided-state tests, period-close tests, exact replay tests, immutable provenance tests |
-| 26 | **Bank-transaction migration staging bridge** — QBO bank rows become canonical ingestion envelopes/items exactly once, with external IDs/version hashes and batch links | Backend | PR20, PR21 | canonical ingestion lifecycle tests, dedupe/replay tests, financial-account scope tests, no auto-posting proof |
+| 26 | **Bank-transaction migration staging bridge** — QBO bank rows become canonical ingestion envelopes/items exactly once, with external IDs/version hashes and batch links | Backend | PR21, PR24 financial-account mapping/application completion | canonical ingestion lifecycle tests, dedupe/replay tests, financial-account scope tests, no auto-posting proof |
 | 27 | **Verification/control-total backend** — trial balance, balance sheet, P&L, journal/bank counts, tax and reconciliation comparison run generation | Backend | PR25, PR26 | exact scale-8 comparison fixtures, documented-difference semantics, critical exception tests, immutable report tests |
 | 28 | **Migration verification frontend** — control totals, exceptions, object lineage, quarantine resolution, ready/not-ready truthfulness | Frontend | PR27 APIs | browser evidence, exact delta rendering, exception filtering/accessibility evidence |
-| 29 | **Shadow parallel-run comparison loop** — repeated file-based delta imports/comparison periods, drift reports, no write-back | Backend | PR27 | delta idempotency/watermark tests, drift classification tests, QuickBooks-authoritative copy review |
+| 29 | **Shadow parallel-run comparison loop** — repeated child-batch file delta imports/comparison periods using only identity semantics proven in PR20a, drift reports, no write-back | Backend | PR27, PR20a | delta idempotency/watermark tests, missing/changed-object semantics tests, drift classification tests, QuickBooks-authoritative copy review |
 | 30 | **Parallel-run dashboard and exception workflow frontend** — comparison trends, unresolved exception aging, cutoff checklist | Frontend | PR29 APIs | browser evidence, truthful QuickBooks-authoritative/Books-shadow labels |
 | 31 | **Cutover/freeze/archive backend** — final export inventory, cutoff acknowledgment, final control verification, Books-authoritative flip record, archive completion proof | Backend | PR29 | one-time nonce/replay tests, critical-exception blocking tests, immutable acknowledgment tests, no write-back proof |
 | 32 | **Cutover frontend** — owner/accountant checklist, explicit consequences, final signoff, post-cutover archive/verification links | Frontend | PR31 APIs | browser evidence, no ambiguous one-click cutover copy |
@@ -252,19 +297,26 @@ Ownership is role-based. “Backend” means Laravel-for-Rust/domain/database; �
 
 Sequencing notes:
 
-- PR20 through PR22 are mandatory foundations; no import UI or ledger import may bypass them.
+- PR20 is a mandatory implementation foundation; no import UI or ledger import may bypass it. PR20a may run in parallel as a time-boxed evidence spike, but its result gates file-based delta/parallel-run claims and PR29, not the initial one-time migration proof.
 - PR23/24 may overlap once read APIs stabilize, but reference application still requires signed mapping decisions.
-- PR26 intentionally creates staging rows only; journal/statement commit remains the existing ingestion commit path and explicit user review.
-- PR33 is conditional. File-based migration must remain viable if the user defers or rejects QBO API integration.
+- PR26 intentionally creates staging rows only; journal/statement commit remains the existing ingestion commit path and explicit user review. PR26 cannot start until the financial-account mapping subset of PR24 is complete.
+- PR29 uses child batches for repeated deltas; it does not mutate an already-parallel-running parent batch back into normalization/committing.
+- PR33 is conditional. File-based migration must remain viable if the user defers or rejects QBO API integration, but file-based parallel-run granularity depends on the PR20a evidence.
 - Frontend lanes may be re-sliced by the frontend orchestrator, but their backend dependencies and acceptance evidence remain binding.
 
 ## 6. Import and commit semantics
 
 ### 6.1 Batch lifecycle
 
-`received → normalizing → mapping_review → ready_for_verification → verified → committing → committed → parallel_running → cutover_ready → cutover_committed`
+Each batch has one linear lifecycle:
 
-Failure branches: `failed`, `quarantined`, `cancelled`. Every transition is version-checked, permission-checked, idempotent, and evented. `verified` is truthful only when all critical exceptions are either absent or explicitly documented as accepted differences.
+`received → normalizing → mapping_review → ready_for_verification → verified → committing → committed`
+
+Only an initial migration batch that is selected for shadow operation continues to `parallel_running`; only a dedicated cutover batch continues to `cutover_ready → cutover_committed`. Failure branches are `failed`, `quarantined`, and `cancelled`. Every transition is version-checked, permission-checked, idempotent, and evented. `verified` is truthful only when all critical exceptions are either absent or explicitly documented as accepted differences.
+
+Phase progress inside `committing` is represented by `migration_operations`, never by overloading status text. Retry/resume inspects the incomplete operation and its immutable request hash. Reference-data application, journal/history commit, bank staging, verification, delta normalization, and comparison are separate operations with explicit dependencies and result links.
+
+Repeated parallel-run refreshes are child `delta_refresh` batches linked to the root batch. Each child has its own source artifacts, objects, mappings where needed, operations, verification, and lifecycle. The parent remains `parallel_running`; it does not re-enter normalization/committing. A dedicated final archive/cutover batch performs the last inventory and authority transition so cutover evidence does not depend on mutable parent state.
 
 ### 6.2 Reference-data application
 
@@ -291,7 +343,7 @@ QBO bank rows normalize into the existing ledger-transaction candidate shape. Re
 
 ### 6.5 Delta and mutable objects
 
-File deltas use explicit date windows plus object/row hashes. API deltas use object IDs, versions, update timestamps, cursors, and provider deletions/tombstones where exposed. Mutable provider states supersede prior migration object versions truthfully; they never rewrite immutable evidence or committed financial history. If a provider mutates an object already committed to Books, the result is an exception requiring human resolution.
+File-delta identity is not assumed. PR20a must prove whether the relevant QuickBooks export formats provide stable object IDs, object versions/timestamps, tombstones/deletion evidence, complete repeatable extracts, and stable bank-row identity. If stable identity exists, child delta batches use it for exactly-once supersession. If it does not, degraded semantics are explicit: row hashes are duplicate-detection evidence only, edits appear as missing-plus-new candidates, missing rows are never auto-removed, and bank rows route to review rather than silently superseding. API deltas use object IDs, versions, update timestamps, cursors, and provider deletions/tombstones where exposed. Mutable provider states supersede prior migration object versions truthfully; they never rewrite immutable evidence or committed financial history. If a provider mutates an object already committed to Books, the result is an exception requiring human resolution.
 
 ## 7. Verification strategy
 
@@ -300,10 +352,12 @@ File deltas use explicit date windows plus object/row hashes. API deltas use obj
 - schema/RLS/composite-FK/immutability tests for every new table;
 - exact replay/conflict idempotency tests for batch intake, mapping application, journal generation, bank staging, verification, delta import, and cutover;
 - golden QBO export fixtures with exact scale-8 totals, Unicode names, malformed rows, duplicate object IDs, missing fields, timezone/date-boundary cases, and multicurrency cases;
-- adversarial ZIP/XLSX/CSV tests for archive bombs, oversized cells, formula-injection text, invalid dates, negative/zero amounts, inconsistent debit/credit totals, and encoding ambiguity;
+- adversarial ZIP/XLSX/CSV tests for archive bombs, expansion-ratio/member-count violations, oversized cells, formula-injection text, invalid dates, negative/zero amounts, inconsistent debit/credit totals, and encoding ambiguity;
 - cross-workspace isolation tests under `app_runtime` FORCE RLS;
+- exactly-one typed target-link, immutable superseding-link, and active-target uniqueness tests;
+- workspace authority transition/read-only enforcement and at-most-one active cutover candidate tests;
 - no-direct-ledger proof before mapping signoff and batch verification;
-- genuine two-connection serialization tests for concurrent batch commit, mapping amendment, delta refresh, and cutover;
+- genuine two-connection serialization tests for concurrent batch commit, mapping amendment, child-batch delta refresh, authority transition, and cutover;
 - frontend browser evidence for all user-visible lanes.
 
 ### 7.2 Control totals
@@ -323,7 +377,7 @@ Results are `matched`, `documented_difference`, or `unresolved`. A documented di
 
 ### 7.3 Parallel-run comparison reports
 
-Each comparison period reports QuickBooks-authoritative versus Books-shadow balances/counts, exact deltas, drift since prior period, unresolved exception aging, and missing/extra object lists. Reports are immutable and reproducible from stored input hashes. The UI must label the authoritative system truthfully before and after cutoff.
+Each comparison period reports QuickBooks-authoritative versus Books-shadow balances/counts, exact deltas, drift since prior period, unresolved exception aging, and missing/extra object lists. Reports are immutable and reproducible because they link immutable canonical input snapshot artifacts/rows, exact mapping versions, verifier versions, and the complete bounded input set—not merely mutable rows plus hashes. The UI must label the authoritative system truthfully before and after cutoff.
 
 ### 7.4 Cutover criteria
 
@@ -336,7 +390,7 @@ Cutover is blocked until:
 - tax/BIR mappings are signed off;
 - owner/accountant cutoff acknowledgment is recorded with exact batch/report hashes;
 - fallback/archive runbook is present;
-- no background commit/delta job for the batch is still running.
+- no background commit/delta job for the batch or any linked child batch is still running.
 
 ## 8. Rollout strategy
 
@@ -347,7 +401,7 @@ Cutover is blocked until:
 5. **Cutover:** final archive, verification, acknowledgment, Books-authoritative flip.
 6. **Post-cutover:** QuickBooks read-only/archive only; monitor exceptions; no write-back sync.
 
-Feature rollout should use explicit workspace migration state rather than a global flag. A workspace can have multiple trial batches but at most one active cutover candidate.
+Feature rollout uses `workspace_migration_states` rather than a global flag. A workspace can have multiple trial batches and multiple child delta batches, but at most one active cutover candidate. Q10 read-only enforcement is part of that state transition, not UI copy alone.
 
 ## 9. Trust boundaries and threat model
 
@@ -385,4 +439,4 @@ The design assumes QuickBooks is authoritative before cutoff and Books is shadow
 
 ## 11. Implementation gates
 
-Before PR20 implementation starts, the user must answer Q1-Q8. The implementation orchestrator should record the answers in this document or a linked decision record. If Q2 selects API-first or both, PR33 requires a separate OAuth/security design review before any provider credential flow is implemented.
+Before PR20 implementation starts, the user must answer Q1-Q10. The implementation orchestrator should record the answers in this document or a linked decision record. PR20a is a required evidence spike before claiming file-based delta/parallel-run semantics; if stable file identity is absent, the implementation must use the documented degraded review semantics or require the API lane for that object family. If Q2 selects API-first or both, PR33 requires a separate OAuth/security design review before any provider credential flow is implemented.
