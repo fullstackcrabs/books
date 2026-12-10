@@ -1648,6 +1648,21 @@ impl IngestionService {
             ));
         }
 
+        let scope_changed = envelope.financial_account_id != Some(financial_account_id);
+        let actor_type = actor.actor_type.as_str();
+        let actor_user_id_text = actor.user_id.map(|id| id.to_string()).unwrap_or_default();
+        let actor_correlation_id_text = actor.correlation_id.to_string();
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_type', {actor_type}, true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_user_id', {actor_user_id_text}, true)")
+            .statement()
+            .await?;
+        db::query!(
+            "SELECT set_config('app.ingestion_scope_correction_correlation_id', {actor_correlation_id_text}, true)"
+        )
+        .statement()
+        .await?;
         db::query!(
             "UPDATE ingestion_envelopes
              SET financial_account_id = {financial_account_id}, envelope_version = envelope_version + 1, updated_at = now()
@@ -1655,6 +1670,15 @@ impl IngestionService {
         )
         .update()
         .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_type', '', true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_user_id', '', true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_correlation_id', '', true)")
+            .statement()
+            .await?;
 
         for row in rows {
             let hash = item_dedupe_hash(ItemDedupeHashInput {
@@ -1682,40 +1706,26 @@ impl IngestionService {
                 )
                 .scalar()
                 .await?;
-                let reason = "financial account change invalidated commit readiness".to_string();
-                match current_commit_state.as_deref() {
-                    Some(state) if state == CommitState::ReadyToCommit.as_str() => {
-                        transition_commit_state_inner(
-                            workspace_id,
-                            item_id,
-                            CommitState::NotReady,
-                            actor,
-                            Some(reason),
-                            false,
-                        )
-                        .await?;
-                    }
-                    Some(state) if state == CommitState::NotReady.as_str() => {
-                        insert_event(EventInput {
-                            workspace_id,
-                            envelope_id,
-                            item_id: Some(item_id),
-                            artifact_id: None,
-                            actor,
-                            axis: EventAxis::Commit,
-                            event_type: "item.commit_state_changed",
-                            previous_state: Some(CommitState::ReadyToCommit.as_str()),
-                            next_state: Some(CommitState::NotReady.as_str()),
-                            reason: Some(reason),
-                            metadata: json!({}),
-                        })
-                        .await?;
-                    }
-                    other => {
+                if scope_changed {
+                    if current_commit_state.as_deref() != Some(CommitState::NotReady.as_str()) {
                         return Err(laravel::Error::msg(format!(
-                            "financial account correction left unexpected commit state for item {item_id}: {other:?}"
+                            "financial account correction left unexpected commit state for item {item_id}: {current_commit_state:?}"
                         )));
                     }
+                } else if current_commit_state.as_deref() == Some(CommitState::ReadyToCommit.as_str()) {
+                    transition_commit_state_inner(
+                        workspace_id,
+                        item_id,
+                        CommitState::NotReady,
+                        actor,
+                        Some("financial account change invalidated commit readiness".to_string()),
+                        false,
+                    )
+                    .await?;
+                } else {
+                    return Err(laravel::Error::msg(format!(
+                        "financial account correction left unexpected commit state for item {item_id}: {current_commit_state:?}"
+                    )));
                 }
             }
         }

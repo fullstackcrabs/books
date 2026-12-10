@@ -992,6 +992,16 @@ async fn financial_account_change_resets_stale_ready_to_commit(_app: Application
     .await?
     .unwrap_or(0);
     assert_eq!(invalidation_events, 1);
+    let actor_metadata_source: Option<String> = db::query!(
+        "SELECT metadata->>'actor_metadata_source' FROM ingestion_events
+         WHERE workspace_id = {ws_id}
+           AND item_id = {item.id}
+           AND axis = 'commit'
+           AND next_state = 'not_ready'"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(actor_metadata_source.as_deref(), Some("service_scope_correction_guc"));
 
     Ok(())
 }

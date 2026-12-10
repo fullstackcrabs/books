@@ -218,8 +218,36 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          DECLARE
              locked_item RECORD;
              expected_hash TEXT;
+             event_actor_type TEXT;
+             event_actor_user_id BIGINT;
+             event_correlation_id UUID;
+             actor_metadata_source TEXT;
          BEGIN
              IF NEW.financial_account_id IS DISTINCT FROM OLD.financial_account_id THEN
+                 event_actor_type := NULLIF(current_setting('app.ingestion_scope_correction_actor_type', true), '');
+                 IF event_actor_type IS NULL THEN
+                     event_actor_user_id := (NULLIF(current_setting('app.current_user_id', true), ''))::bigint;
+                 ELSE
+                     event_actor_user_id := (NULLIF(current_setting('app.ingestion_scope_correction_actor_user_id', true), ''))::bigint;
+                 END IF;
+                 event_correlation_id := COALESCE(
+                     (NULLIF(current_setting('app.ingestion_scope_correction_correlation_id', true), ''))::uuid,
+                     gen_random_uuid()
+                 );
+                 actor_metadata_source := CASE
+                     WHEN NULLIF(current_setting('app.ingestion_scope_correction_actor_type', true), '') IS NOT NULL
+                       OR NULLIF(current_setting('app.ingestion_scope_correction_actor_user_id', true), '') IS NOT NULL
+                       OR NULLIF(current_setting('app.ingestion_scope_correction_correlation_id', true), '') IS NOT NULL
+                     THEN 'service_scope_correction_guc'
+                     ELSE 'tenant_context_fallback'
+                 END;
+                 IF event_actor_type IS NULL THEN
+                     event_actor_type := CASE WHEN event_actor_user_id IS NULL THEN 'system' ELSE 'user' END;
+                 END IF;
+                 IF event_actor_type = 'user' AND event_actor_user_id IS NULL THEN
+                     RAISE EXCEPTION 'ingestion_scope_invalidation_user_event_requires_actor_user_id';
+                 END IF;
+
                  FOR locked_item IN
                      SELECT item.id, item.transaction_date, item.amount, item.direction,
                             item.description_normalized, item.strong_reference, item.dedupe_hash,
@@ -252,6 +280,26 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                                 updated_at = now()
                           WHERE workspace_id = NEW.workspace_id
                             AND id = locked_item.id;
+
+                         IF locked_item.commit_state = 'ready_to_commit' THEN
+                             INSERT INTO public.ingestion_events (
+                                 id, workspace_id, envelope_id, item_id, artifact_id,
+                                 actor_type, actor_user_id, axis, event_type,
+                                 previous_state, next_state, reason, metadata, correlation_id
+                             ) VALUES (
+                                 gen_random_uuid(), NEW.workspace_id, NEW.id, locked_item.id, NULL,
+                                 event_actor_type, event_actor_user_id, 'commit', 'item.commit_state_changed',
+                                 'ready_to_commit', 'not_ready',
+                                 'financial account change invalidated commit readiness',
+                                 jsonb_build_object(
+                                     'origin', 'ingestion_envelope_scope_sync',
+                                     'actor_metadata_source', actor_metadata_source,
+                                     'previous_financial_account_id', OLD.financial_account_id,
+                                     'next_financial_account_id', NEW.financial_account_id
+                                 ),
+                                 event_correlation_id
+                             );
+                         END IF;
                      END IF;
                  END LOOP;
              END IF;

@@ -1878,6 +1878,45 @@ async fn direct_sql_committed_envelope_relink_fails_closed_and_precommit_scope_r
         Some("not_ready"),
         "lawful direct-SQL scope correction must invalidate stale readiness atomically"
     );
+    let direct_invalidation_events: i64 = db::query!(
+        "SELECT COUNT(*) FROM ingestion_events
+         WHERE workspace_id = {ws}
+           AND item_id = {precommit_item}
+           AND axis = 'commit'
+           AND previous_state = 'ready_to_commit'
+           AND next_state = 'not_ready'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        direct_invalidation_events, 1,
+        "direct-SQL scope correction must write exactly one commit invalidation audit event"
+    );
+    #[derive(db::FromRow)]
+    struct DirectInvalidationEventRow {
+        actor_type: String,
+        actor_user_id: Option<i64>,
+        actor_metadata_source: Option<String>,
+    }
+    let direct_event: DirectInvalidationEventRow = db::query!(
+        "SELECT actor_type, actor_user_id, metadata->>'actor_metadata_source' AS actor_metadata_source
+         FROM ingestion_events
+         WHERE workspace_id = {ws}
+           AND item_id = {precommit_item}
+           AND axis = 'commit'
+           AND previous_state = 'ready_to_commit'
+           AND next_state = 'not_ready'"
+    )
+    .select_one_as()
+    .await?
+    .expect("direct-SQL invalidation event");
+    assert_eq!(direct_event.actor_type, "user");
+    assert_eq!(direct_event.actor_user_id, Some(user_id));
+    assert_eq!(
+        direct_event.actor_metadata_source.as_deref(),
+        Some("tenant_context_fallback")
+    );
 
     let item_id = item_ids[0];
     let state: Option<String> =
