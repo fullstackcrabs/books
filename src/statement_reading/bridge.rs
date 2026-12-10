@@ -7,8 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::accounting::money::normalize_currency;
 use crate::ingestion::{
-    ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDedupeHashInput,
-    NewArtifact, NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend, item_dedupe_hash,
+    ArtifactKind, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, NewArtifact,
+    NewEnvelope, NewItem, RetentionState, ReviewState, SourceChannel, StorageBackend,
 };
 use crate::statement_reading::extraction::{
     ExtractionSource, ExtractionStatus, Severity, StatementExtraction, parse_money, valid_bbox,
@@ -20,10 +20,10 @@ pub const EXTRACTION_TEXT_NORMALIZER_VERSION: &str = "books.extraction-text-norm
 const MAX_EVIDENCE_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LINE_PROVENANCE: usize = 500;
 const MAX_TEXT_CHARS: usize = 1024;
-const EXTRACTION_EVIDENCE_SCHEMA_VERSION: &str = "books.ingestion.extraction_evidence.v2";
-const LINE_IDENTITY_ALGORITHM: &str = "books.ingestion.extraction-line-sha256-chain.v1";
-const LINE_IDENTITY_DOMAIN: &[u8] = b"books.ingestion.extraction_line_identity.v2|";
-const LINE_CHAIN_DOMAIN: &[u8] = b"books.ingestion.extraction_line_chain.v2|";
+const EXTRACTION_EVIDENCE_SCHEMA_VERSION: &str = "books.ingestion.extraction_evidence.v3";
+const LINE_IDENTITY_ALGORITHM: &str = "books.ingestion.extraction-line-sha256-chain.v2";
+const LINE_IDENTITY_DOMAIN: &[u8] = b"books.ingestion.extraction_line_identity.v3|";
+const LINE_CHAIN_DOMAIN: &[u8] = b"books.ingestion.extraction_line_chain.v3|";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeDisposition {
@@ -87,7 +87,6 @@ struct ExtractionEvidenceContext<'a> {
     extraction_row_source: &'a str,
     extraction_row_prompt_version: Option<&'a str>,
     semantic_input_mode: Option<&'a str>,
-    financial_account_id: Option<Uuid>,
     result_sha256: String,
     line_identity_chain_sha256: Option<String>,
 }
@@ -505,7 +504,7 @@ impl StatementExtractionBridge {
         .await?
         .ok_or_else(|| laravel::Error::msg("statement extraction result digest missing"))?;
         let line_identity_chain_sha256 = if hard_errors.is_empty() {
-            let chain = extraction_line_chain_sha256(&result, &line_plans, extraction_id, financial_account_id);
+            let chain = extraction_line_chain_sha256(&result, &line_plans, extraction_id);
             if chain.is_none() {
                 hard_errors.push("line_identity_digest_unavailable".to_string());
             }
@@ -522,7 +521,6 @@ impl StatementExtractionBridge {
                 extraction_row_source: extraction.source.as_str(),
                 extraction_row_prompt_version: extraction.prompt_version.as_deref(),
                 semantic_input_mode,
-                financial_account_id,
                 result_sha256,
                 line_identity_chain_sha256,
             },
@@ -1172,7 +1170,6 @@ fn extraction_line_identity_bytes(
     line: &crate::statement_reading::extraction::ExtractedLine,
     item: &NewItem,
     extraction_id: Uuid,
-    financial_account_id: Option<Uuid>,
 ) -> Result<Vec<u8>, String> {
     let raw_payload = item
         .raw_payload
@@ -1209,6 +1206,7 @@ fn extraction_line_identity_bytes(
     push_identity_optional_hash_text(&mut bytes, line.reference.as_deref());
     push_identity_optional_hash_text(&mut bytes, item.reference.as_deref());
     push_identity_optional_hash_text(&mut bytes, item.reference_normalized.as_deref());
+    push_identity_optional_hash_text(&mut bytes, item.strong_reference.as_deref());
     push_identity_optional_hash_text(&mut bytes, line.running_balance.as_deref());
     push_identity_optional_hash_text(&mut bytes, payload_optional_text(raw_payload, "running_balance")?);
     push_identity_f64(&mut bytes, line.confidence);
@@ -1222,17 +1220,6 @@ fn extraction_line_identity_bytes(
     push_identity_bbox_json(&mut bytes, Some(payload_field(raw_payload, "bbox")?))?;
     push_identity_flags(&mut bytes, &line.flags);
     push_identity_flags_json(&mut bytes, payload_field(raw_payload, "flags")?)?;
-    let dedupe_hash = item_dedupe_hash(ItemDedupeHashInput {
-        workspace_id: item.workspace_id,
-        target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
-        financial_account_id,
-        transaction_date: item.transaction_date,
-        amount: item.amount.clone(),
-        direction: item.direction.as_str(),
-        description_normalized: &item.description_normalized,
-        strong_reference: item.strong_reference.as_deref(),
-    });
-    push_identity_text(&mut bytes, &dedupe_hash);
     push_identity_text(&mut bytes, payload_text(raw_payload, "schema_version")?);
     push_identity_text(&mut bytes, payload_text(raw_payload, "extraction_id")?);
     push_identity_i32(&mut bytes, payload_i32(raw_payload, "line_index")?);
@@ -1252,7 +1239,6 @@ fn extraction_line_chain_sha256(
     result: &StatementExtraction,
     line_plans: &[LinePlan],
     extraction_id: Uuid,
-    financial_account_id: Option<Uuid>,
 ) -> Option<String> {
     if result.lines.len() != line_plans.len() || result.lines.len() > i32::MAX as usize {
         return None;
@@ -1261,8 +1247,7 @@ fn extraction_line_chain_sha256(
     seed.extend_from_slice(&(result.lines.len() as i32).to_be_bytes());
     let mut chain = Sha256::digest(seed).to_vec();
     for ((index, line), plan) in result.lines.iter().enumerate().zip(line_plans.iter()) {
-        let identity =
-            extraction_line_identity_bytes(index, line, &plan.item, extraction_id, financial_account_id).ok()?;
+        let identity = extraction_line_identity_bytes(index, line, &plan.item, extraction_id).ok()?;
         let line_hash = Sha256::digest(identity);
         chain.extend_from_slice(&line_hash);
         chain = Sha256::digest(chain).to_vec();
@@ -1383,10 +1368,6 @@ fn extraction_evidence_json(
         "evidence_normalization": {
             "coordinate_space": "final_normalized_page_1000",
             "normalization_version": 1,
-        },
-        "dedupe_financial_account_scope": {
-            "present": context.financial_account_id.is_some(),
-            "financial_account_id": context.financial_account_id,
         },
         "pages": pages.iter().map(|page| json!({
             "page_index": page.page_index,

@@ -119,6 +119,40 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE OR REPLACE FUNCTION books_ingestion_item_dedupe_sha256(
+            p_workspace_id UUID,
+            p_target_kind TEXT,
+            p_financial_account_id UUID,
+            p_transaction_date DATE,
+            p_amount NUMERIC,
+            p_direction TEXT,
+            p_description_normalized TEXT,
+            p_strong_reference TEXT
+        ) RETURNS text
+        IMMUTABLE
+        SET search_path = public
+        AS $$
+        DECLARE
+            dedupe_bytes BYTEA;
+        BEGIN
+            dedupe_bytes := convert_to('books.ingestion_item_dedupe.v1', 'UTF8') || decode('00', 'hex');
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_workspace_id::text);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_target_kind);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_financial_account_id::text);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_transaction_date::text);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, public.books_canonical_numeric_text(p_amount));
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_direction);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_description_normalized);
+            dedupe_bytes := public.books_hash_push_text(dedupe_bytes, p_strong_reference);
+            RETURN encode(sha256(dedupe_bytes), 'hex');
+        END;
+        $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE OR REPLACE FUNCTION books_jsonb_required_text(p_object jsonb, p_key text)
          RETURNS text
          IMMUTABLE
@@ -330,7 +364,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_extraction_line_content';
             END IF;
 
-            identity_bytes := convert_to('books.ingestion.extraction_line_identity.v2|', 'UTF8');
+            identity_bytes := convert_to('books.ingestion.extraction_line_identity.v3|', 'UTF8');
             identity_bytes := public.books_hash_push_text(identity_bytes, p_extraction_id::text);
             identity_bytes := public.books_hash_push_text(identity_bytes, p_item.extraction_id::text);
             identity_bytes := identity_bytes || int4send(p_line_index);
@@ -357,6 +391,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             identity_bytes := identity_bytes || boolsend(p_item.reference_normalized IS NOT NULL);
             IF p_item.reference_normalized IS NOT NULL THEN
                 identity_bytes := identity_bytes || sha256(convert_to(p_item.reference_normalized, 'UTF8'));
+            END IF;
+            identity_bytes := identity_bytes || boolsend(p_item.strong_reference IS NOT NULL);
+            IF p_item.strong_reference IS NOT NULL THEN
+                identity_bytes := identity_bytes || sha256(convert_to(p_item.strong_reference, 'UTF8'));
             END IF;
 
             optional_text := public.books_jsonb_optional_text(p_extraction_line, 'running_balance');
@@ -387,7 +425,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             identity_bytes := public.books_append_identity_bbox(identity_bytes, raw_payload->'bbox');
             identity_bytes := public.books_append_identity_string_array_hashes(identity_bytes, p_extraction_line->'flags');
             identity_bytes := public.books_append_identity_string_array_hashes(identity_bytes, raw_payload->'flags');
-            identity_bytes := public.books_hash_push_text(identity_bytes, p_item.dedupe_hash);
             identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'schema_version'));
             identity_bytes := public.books_hash_push_text(identity_bytes, public.books_jsonb_required_text(raw_payload, 'extraction_id'));
             identity_bytes := identity_bytes || int4send(public.books_jsonb_required_i32(raw_payload, 'line_index'));
@@ -435,7 +472,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_extraction_line_membership';
             END IF;
 
-            seed := convert_to('books.ingestion.extraction_line_chain.v2|', 'UTF8') || int4send(p_line_count);
+            seed := convert_to('books.ingestion.extraction_line_chain.v3|', 'UTF8') || int4send(p_line_count);
             chain := sha256(seed);
             FOR line_record IN
                 SELECT (result_line.ordinality - 1)::integer AS line_index, result_line.value AS extraction_line
@@ -477,7 +514,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             page_model TEXT;
             evidence_json JSONB;
         BEGIN
-            SELECT source_channel, source_extraction_id, content_type, semantic_input_mode,
+            SELECT target_kind, source_channel, source_extraction_id, content_type, semantic_input_mode,
                    model_version, prompt_version, extraction_version, payload_sha256, ingestion_state, extraction_evidence_artifact_id,
                    financial_account_id
               INTO envelope_record
@@ -669,7 +706,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'missing_extraction_evidence_provenance';
             END IF;
 
-            IF evidence_json->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_evidence.v2'
+            IF evidence_json->>'schema_version' IS DISTINCT FROM 'books.ingestion.extraction_evidence.v3'
                OR evidence_json->>'status' IS DISTINCT FROM 'completed'
                OR evidence_json->>'source' IS DISTINCT FROM 'vision'
                OR evidence_json->>'extraction_row_source' IS DISTINCT FROM 'vision'
@@ -683,22 +720,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                OR evidence_json->>'prompt_version' IS DISTINCT FROM extraction_record.prompt_version
                OR evidence_json->>'extraction_row_prompt_version' IS DISTINCT FROM extraction_record.prompt_version
                OR evidence_json->'result_pages' IS DISTINCT FROM extraction_record.result->'pages' THEN
-                RAISE EXCEPTION 'untruthful_extraction_provenance';
-            END IF;
-
-            IF jsonb_typeof(evidence_json->'dedupe_financial_account_scope') IS DISTINCT FROM 'object'
-               OR COALESCE(evidence_json->'dedupe_financial_account_scope'->>'present', '') !~ '^(true|false)$'
-               OR (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
-                  IS DISTINCT FROM (envelope_record.financial_account_id IS NOT NULL)
-               OR (
-                    (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
-                    AND evidence_json->'dedupe_financial_account_scope'->>'financial_account_id'
-                        IS DISTINCT FROM envelope_record.financial_account_id::text
-               )
-               OR (
-                    NOT (evidence_json->'dedupe_financial_account_scope'->>'present')::boolean
-                    AND evidence_json->'dedupe_financial_account_scope'->>'financial_account_id' IS NOT NULL
-               ) THEN
                 RAISE EXCEPTION 'untruthful_extraction_provenance';
             END IF;
 
@@ -790,7 +811,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 RAISE EXCEPTION 'untruthful_extraction_line_provenance';
             END IF;
 
-            IF evidence_json->>'line_identity_algorithm' IS DISTINCT FROM 'books.ingestion.extraction-line-sha256-chain.v1'
+            IF evidence_json->>'line_identity_algorithm' IS DISTINCT FROM 'books.ingestion.extraction-line-sha256-chain.v2'
                OR COALESCE(evidence_json->>'line_identity_chain_sha256', '') !~ '^[0-9a-f]{{64}}$' THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_provenance';
             END IF;
@@ -808,6 +829,24 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                     HAVING COUNT(*) > 1
                ) THEN
                 RAISE EXCEPTION 'untruthful_extraction_line_membership';
+            END IF;
+
+            IF EXISTS(
+                SELECT 1 FROM public.ingestion_items item
+                 WHERE item.workspace_id = p_workspace_id
+                   AND item.envelope_id = p_envelope_id
+                   AND item.dedupe_hash IS DISTINCT FROM public.books_ingestion_item_dedupe_sha256(
+                       item.workspace_id,
+                       envelope_record.target_kind,
+                       envelope_record.financial_account_id,
+                       item.transaction_date,
+                       item.amount,
+                       item.direction,
+                       item.description_normalized,
+                       item.strong_reference
+                   )
+            ) THEN
+                RAISE EXCEPTION 'untruthful_extraction_dedupe_state';
             END IF;
 
             IF public.books_extraction_line_chain_sha256(
@@ -987,12 +1026,29 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
          SET search_path = public
          AS $$
          DECLARE
+             envelope_target TEXT;
              envelope_extraction UUID;
+             envelope_financial_account UUID;
          BEGIN
-             SELECT source_extraction_id
-               INTO envelope_extraction
+             SELECT target_kind, source_extraction_id, financial_account_id
+               INTO envelope_target, envelope_extraction, envelope_financial_account
                FROM public.ingestion_envelopes
               WHERE workspace_id = NEW.workspace_id AND id = NEW.envelope_id;
+
+             IF envelope_extraction IS NOT NULL
+                AND NEW.dedupe_hash IS DISTINCT FROM OLD.dedupe_hash
+                AND NEW.dedupe_hash IS DISTINCT FROM public.books_ingestion_item_dedupe_sha256(
+                    NEW.workspace_id,
+                    envelope_target,
+                    envelope_financial_account,
+                    NEW.transaction_date,
+                    NEW.amount,
+                    NEW.direction,
+                    NEW.description_normalized,
+                    NEW.strong_reference
+                ) THEN
+                 RAISE EXCEPTION 'untruthful_extraction_dedupe_state';
+             END IF;
 
              IF envelope_extraction IS NOT NULL AND (
                  NEW.id IS DISTINCT FROM OLD.id
@@ -1013,7 +1069,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  OR NEW.extraction_id IS DISTINCT FROM OLD.extraction_id
                  OR NEW.page IS DISTINCT FROM OLD.page
                  OR NEW.bbox IS DISTINCT FROM OLD.bbox
-                 OR NEW.dedupe_hash IS DISTINCT FROM OLD.dedupe_hash
                  OR NEW.duplicate_metadata IS DISTINCT FROM OLD.duplicate_metadata
                  OR NEW.raw_payload IS DISTINCT FROM OLD.raw_payload
                  OR NEW.created_by IS DISTINCT FROM OLD.created_by

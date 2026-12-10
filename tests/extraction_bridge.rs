@@ -2,7 +2,10 @@ use app::accounting::reconciliation::{
     ExtractedStatementLineDisposition, ExtractedStatementLineInput, ReconciliationService, StatementDocumentInput,
 };
 use app::ingestion::compatibility::CompatibilityService;
-use app::ingestion::{CommitState, IngestionActor, IngestionService, IngestionTargetKind, SourceChannel};
+use app::ingestion::{
+    CommitState, IngestionActor, IngestionService, IngestionTargetKind, ItemDedupeHashInput, SourceChannel,
+    item_dedupe_hash,
+};
 use app::jobs::{NormalizeStatementExtractionJob, recover_completed_extraction_bridges};
 use app::models::{User, WorkspaceRole};
 use app::statement_reading::extraction::{
@@ -18,6 +21,7 @@ use laravel::numeric::Decimal;
 use laravel::queue;
 use laravel::str::{self, Uuid};
 use laravel::testing::prelude::*;
+use laravel::time::civil::Date;
 use serde_json::{Value, json};
 use std::future::Future;
 
@@ -53,7 +57,11 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
 }
 
 async fn financial_account(workspace_id: Uuid, user_id: i64, currency: &str) -> Uuid {
-    let account_number = "10200".to_string();
+    financial_account_on_ledger(workspace_id, user_id, currency, "10200").await
+}
+
+async fn financial_account_on_ledger(workspace_id: Uuid, user_id: i64, currency: &str, account_number: &str) -> Uuid {
+    let account_number = account_number.to_string();
     let ledger_account: Uuid =
         with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
             db::query!(
@@ -1193,7 +1201,7 @@ async fn large_valid_statement_uses_fixed_size_line_membership_evidence(app: App
     );
     assert_eq!(
         evidence.chain_algorithm.as_deref(),
-        Some("books.ingestion.extraction-line-sha256-chain.v1")
+        Some("books.ingestion.extraction-line-sha256-chain.v2")
     );
     assert_eq!(evidence.chain_sha256.as_deref().map(str::len), Some(64));
     assert!(!evidence.has_embedded_line_identities);
@@ -2661,27 +2669,158 @@ async fn completed_extraction_result_line_tampering_is_immutable_and_readiness_f
 }
 
 #[laravel::test]
-async fn extraction_readiness_revalidates_dedupe_financial_account_scope(app: Application) -> laravel::Result<()> {
-    let (ws, user) = workspace(&app, "bridge-dedupe-scope-readiness").await;
+async fn extraction_financial_account_correction_recomputes_live_dedupe_state(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-account-correction").await;
     let user_id = user.id as i64;
-    let fa = financial_account(ws, user_id, "PHP").await;
-    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(fa));
+    let first_account = financial_account(ws, user_id, "PHP").await;
+    let second_account = financial_account_on_ledger(ws, user_id, "PHP", "10100").await;
+    let usd_account = financial_account_on_ledger(ws, user_id, "USD", "40100").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), Some(first_account));
     let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
     bridge(ws, extraction).await?;
+
+    #[derive(db::FromRow)]
+    struct ItemDedupeRow {
+        dedupe_hash: String,
+        transaction_date: Date,
+        amount: Decimal,
+        direction: String,
+        description_normalized: String,
+        strong_reference: Option<String>,
+        version: i32,
+        commit_state: String,
+    }
+
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("extraction envelope missing"))?;
     let item_id: Uuid =
         db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
             .scalar()
             .await?
             .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let initial: ItemDedupeRow = db::query!(
+        "SELECT dedupe_hash, transaction_date, amount, direction, description_normalized, strong_reference, version, commit_state
+         FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("initial dedupe row missing"))?;
 
     with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("initial account readiness".into()),
+        )
+        .await
+    })
+    .await?;
+
+    let mismatched_currency = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(
+            ws,
+            envelope_id,
+            usd_account,
+            IngestionActor::user(user_id, str::uuid()),
+        )
+        .await
+    })
+    .await;
+    assert!(
+        mismatched_currency.is_err(),
+        "currency-mismatched extraction account correction must remain rejected"
+    );
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(
+            ws,
+            envelope_id,
+            second_account,
+            IngestionActor::user(user_id, str::uuid()),
+        )
+        .await
+    })
+    .await?;
+
+    let corrected: ItemDedupeRow = db::query!(
+        "SELECT dedupe_hash, transaction_date, amount, direction, description_normalized, strong_reference, version, commit_state
+         FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("corrected dedupe row missing"))?;
+    assert_ne!(initial.dedupe_hash, corrected.dedupe_hash);
+    assert_eq!(corrected.commit_state, "not_ready");
+    assert!(corrected.version > initial.version);
+    let expected_hash = item_dedupe_hash(ItemDedupeHashInput {
+        workspace_id: ws,
+        target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
+        financial_account_id: Some(second_account),
+        transaction_date: corrected.transaction_date,
+        amount: corrected.amount.clone(),
+        direction: &corrected.direction,
+        description_normalized: &corrected.description_normalized,
+        strong_reference: corrected.strong_reference.as_deref(),
+    });
+    assert_eq!(corrected.dedupe_hash, expected_hash);
+
+    let direct_wrong_hash = format!("{:064x}", 9941_u64);
+    let direct_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         db::query!(
-            "UPDATE ingestion_envelopes
-             SET financial_account_id = NULL
-             WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+            "UPDATE ingestion_items
+             SET dedupe_hash = {direct_wrong_hash}
+             WHERE workspace_id = {ws} AND id = {item_id}"
         )
         .update()
         .await
+    })
+    .await;
+    assert!(
+        direct_update
+            .expect_err("direct SQL must not write an arbitrary extraction dedupe hash")
+            .to_string()
+            .contains("untruthful_extraction_dedupe_state")
+    );
+
+    let direct_content_update = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items
+             SET description = 'mutated extraction content'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await
+    })
+    .await;
+    assert!(
+        direct_content_update
+            .expect_err("raw extraction item content must remain immutable")
+            .to_string()
+            .contains("extraction ingestion item content is immutable")
+    );
+
+    with_admin_context(|| async {
+        db::query!("ALTER TABLE ingestion_items DISABLE TRIGGER extraction_items_content_immutability")
+            .statement()
+            .await?;
+        let tampered = format!("{:064x}", 9942_u64);
+        let update_result = db::query!(
+            "UPDATE ingestion_items
+             SET dedupe_hash = {tampered}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await;
+        db::query!("ALTER TABLE ingestion_items ENABLE TRIGGER extraction_items_content_immutability")
+            .statement()
+            .await?;
+        update_result
     })
     .await?;
 
@@ -2691,24 +2830,135 @@ async fn extraction_readiness_revalidates_dedupe_financial_account_scope(app: Ap
             item_id,
             CommitState::ReadyToCommit,
             IngestionActor::user(user_id, str::uuid()),
-            Some("mutated dedupe financial account scope probe".into()),
+            Some("tampered dedupe readiness probe".into()),
         )
         .await
     })
     .await;
     assert!(
         readiness
-            .unwrap_err()
+            .expect_err("readiness must reject dedupe state inconsistent with live account scope")
             .to_string()
-            .contains("untruthful_extraction_provenance"),
-        "readiness must bind immutable dedupe scope evidence to the live envelope financial account"
+            .contains("untruthful_extraction_dedupe_state")
     );
-    let state: String =
-        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+
+    with_admin_context(|| async {
+        db::query!("ALTER TABLE ingestion_items DISABLE TRIGGER extraction_items_content_immutability")
+            .statement()
+            .await?;
+        let update_result = db::query!(
+            "UPDATE ingestion_items
+             SET dedupe_hash = {expected_hash}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await;
+        db::query!("ALTER TABLE ingestion_items ENABLE TRIGGER extraction_items_content_immutability")
+            .statement()
+            .await?;
+        update_result
+    })
+    .await?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("corrected account readiness".into()),
+        )
+        .await
+    })
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn extraction_missing_financial_account_can_be_assigned_and_recomputed(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "bridge-missing-account-correction").await;
+    let user_id = user.id as i64;
+    let account = financial_account(ws, user_id, "PHP").await;
+    let result = completed_result(vec![line(0, "10.00", 0)], 1, Some("PHP"), None);
+    let extraction = seed_extraction(ws, user_id, "application/pdf", result, 1).await;
+    bridge(ws, extraction).await?;
+
+    let envelope_id: Uuid = db::query!(
+        "SELECT id FROM ingestion_envelopes WHERE workspace_id = {ws} AND source_extraction_id = {extraction}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("extraction envelope missing"))?;
+    let item_id: Uuid =
+        db::query!("SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND extraction_id = {extraction} LIMIT 1")
             .scalar()
             .await?
-            .ok_or_else(|| laravel::Error::msg("item commit state missing"))?;
-    assert_eq!(state, "not_ready");
+            .ok_or_else(|| laravel::Error::msg("bridged item missing"))?;
+    let initial_hash: String =
+        db::query!("SELECT dedupe_hash FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("initial dedupe hash missing"))?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("missing account readiness".into()),
+        )
+        .await
+    })
+    .await?;
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::set_financial_account(ws, envelope_id, account, IngestionActor::user(user_id, str::uuid()))
+            .await
+    })
+    .await?;
+
+    #[derive(db::FromRow)]
+    struct AssignedDedupeRow {
+        dedupe_hash: String,
+        transaction_date: Date,
+        amount: Decimal,
+        direction: String,
+        description_normalized: String,
+        strong_reference: Option<String>,
+    }
+
+    let assigned: AssignedDedupeRow = db::query!(
+        "SELECT dedupe_hash, transaction_date, amount, direction, description_normalized, strong_reference
+         FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("assigned dedupe row missing"))?;
+    assert_ne!(initial_hash, assigned.dedupe_hash);
+    let expected_hash = item_dedupe_hash(ItemDedupeHashInput {
+        workspace_id: ws,
+        target_kind: IngestionTargetKind::ReconciliationStatementCandidate.as_str(),
+        financial_account_id: Some(account),
+        transaction_date: assigned.transaction_date,
+        amount: assigned.amount.clone(),
+        direction: &assigned.direction,
+        description_normalized: &assigned.description_normalized,
+        strong_reference: assigned.strong_reference.as_deref(),
+    });
+    assert_eq!(assigned.dedupe_hash, expected_hash);
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            IngestionActor::user(user_id, str::uuid()),
+            Some("assigned account readiness".into()),
+        )
+        .await
+    })
+    .await?;
     Ok(())
 }
 
