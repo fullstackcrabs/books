@@ -5,11 +5,13 @@ use laravel::time::civil::Date;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::lock_order::lock_financial_account_scopes;
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
 pub mod bank_import_commit;
 pub mod compatibility;
 pub mod manual_csv;
+pub mod reconciliation_commit;
 
 const MAX_BBOX_JSON_BYTES: usize = 16 * 1024;
 const MAX_RAW_PAYLOAD_JSON_BYTES: usize = 64 * 1024;
@@ -1555,11 +1557,35 @@ impl IngestionService {
         financial_account_id: Uuid,
         actor: IngestionActor,
     ) -> laravel::Result<()> {
-        #[derive(db::FromRow)]
+        #[derive(db::FromRow, PartialEq, Eq)]
         struct EnvelopeRow {
             target_kind: String,
             financial_account_id: Option<Uuid>,
             ingestion_state: String,
+        }
+
+        // Discover the current and target scopes first, then acquire cooperative account
+        // tokens in deterministic order before locking the envelope. This composes with the
+        // commit bridges' financial-account -> workspace/envelope order. A concurrent scope
+        // change during discovery fails closed and can be retried.
+        let envelope_shape: Option<EnvelopeRow> = db::query!(
+            "SELECT target_kind, financial_account_id, ingestion_state FROM ingestion_envelopes
+             WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(envelope_shape) = envelope_shape else {
+            return Err(laravel::Error::msg("Ingestion envelope not found"));
+        };
+        let mut scope_ids = vec![financial_account_id];
+        if let Some(current_account_id) = envelope_shape.financial_account_id {
+            scope_ids.push(current_account_id);
+        }
+        lock_financial_account_scopes(workspace_id, scope_ids).await?;
+        if envelope_shape.financial_account_id.is_none() {
+            db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR SHARE")
+                .statement()
+                .await?;
         }
 
         let envelope: Option<EnvelopeRow> = db::query!(
@@ -1572,6 +1598,11 @@ impl IngestionService {
         let Some(envelope) = envelope else {
             return Err(laravel::Error::msg("Ingestion envelope not found"));
         };
+        if envelope != envelope_shape {
+            return Err(laravel::Error::msg(
+                "ingestion envelope scope changed while acquiring canonical locks; retry the correction",
+            ));
+        }
         if matches!(envelope.ingestion_state.as_str(), "superseded" | "removed") {
             return Err(laravel::Error::msg(
                 "financial_account_id cannot change on superseded or removed envelopes",
@@ -1580,8 +1611,7 @@ impl IngestionService {
 
         let account_currency: Option<String> = db::query!(
             "SELECT currency_code FROM financial_accounts
-             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}
-             FOR NO KEY UPDATE"
+             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}"
         )
         .scalar()
         .await?;

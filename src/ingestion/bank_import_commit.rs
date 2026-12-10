@@ -17,6 +17,7 @@ use crate::ingestion::{
     ItemDedupeHashInput, ItemDirection, ItemIngestionState, JournalCommitStatus, ReviewState, insert_event,
     item_dedupe_hash, lock_items_in_canonical_order,
 };
+use crate::lock_order::lock_financial_account_scope;
 use crate::models::WorkspaceRole;
 
 #[derive(Debug, Clone)]
@@ -57,7 +58,7 @@ pub struct StagedBankImportCommitResult {
     pub results: Vec<StagedBankImportCommitRowResult>,
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, PartialEq, Eq)]
 struct EnvelopeRow {
     target_kind: String,
     ingestion_state: String,
@@ -139,8 +140,38 @@ impl StagedBankImportCommitService {
         }
 
         let workspace_id = input.workspace_id;
+        let envelope_id = input.envelope_id;
+
+        // Discover the scope key without taking row locks, then enter the canonical order:
+        // financial-account scope token -> workspace -> compatibility/envelope -> items.
+        // The shape is locked and compared below; any concurrent repoint during discovery fails
+        // closed instead of locking a stale account scope.
+        let workspace_shape: Option<WorkspaceLockRow> =
+            db::query!("SELECT functional_currency FROM workspaces WHERE id = {workspace_id}")
+                .select_one_as()
+                .await?;
+        if workspace_shape.is_none() {
+            return Err(laravel::Error::msg("Workspace not found"));
+        }
+        let envelope_shape: Option<EnvelopeRow> = db::query!(
+            "SELECT target_kind, ingestion_state, financial_account_id
+             FROM ingestion_envelopes
+             WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(envelope_shape) = envelope_shape else {
+            return Err(laravel::Error::msg("Ingestion envelope not found"));
+        };
+        let Some(financial_account_id) = envelope_shape.financial_account_id else {
+            return Err(laravel::Error::msg(
+                "staged bank-import commit requires an assigned financial account",
+            ));
+        };
+
+        lock_financial_account_scope(workspace_id, financial_account_id).await?;
         let workspace_row: Option<WorkspaceLockRow> =
-            db::query!("SELECT functional_currency FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+            db::query!("SELECT functional_currency FROM workspaces WHERE id = {workspace_id} FOR SHARE")
                 .select_one_as()
                 .await?;
         let Some(workspace_row) = workspace_row else {
@@ -151,7 +182,7 @@ impl StagedBankImportCommitService {
         let mode_text: Option<String> = db::query!(
             "SELECT mode FROM ingestion_compatibility_modes
              WHERE workspace_id = {workspace_id}
-             FOR UPDATE"
+             FOR SHARE"
         )
         .scalar()
         .await?;
@@ -166,7 +197,6 @@ impl StagedBankImportCommitService {
             ));
         }
 
-        let envelope_id = input.envelope_id;
         let envelope: Option<EnvelopeRow> = db::query!(
             "SELECT target_kind, ingestion_state, financial_account_id
              FROM ingestion_envelopes
@@ -178,6 +208,11 @@ impl StagedBankImportCommitService {
         let Some(envelope) = envelope else {
             return Err(laravel::Error::msg("Ingestion envelope not found"));
         };
+        if envelope != envelope_shape {
+            return Err(laravel::Error::msg(
+                "ingestion envelope scope changed while acquiring canonical locks; retry the commit",
+            ));
+        }
         if envelope.target_kind != IngestionTargetKind::LedgerTransactionCandidate.as_str() {
             return Err(laravel::Error::msg(
                 "staged bank-import commit requires a ledger transaction candidate envelope",
@@ -188,16 +223,10 @@ impl StagedBankImportCommitService {
                 "staged bank-import commit requires a normalized ingestion envelope",
             ));
         }
-        let Some(financial_account_id) = envelope.financial_account_id else {
-            return Err(laravel::Error::msg(
-                "staged bank-import commit requires an assigned financial account",
-            ));
-        };
 
         let account: Option<FinancialAccountRow> = db::query!(
             "SELECT account_id, currency_code FROM financial_accounts
-             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}
-             FOR NO KEY UPDATE"
+             WHERE workspace_id = {workspace_id} AND id = {financial_account_id}"
         )
         .select_one_as()
         .await?;

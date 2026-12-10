@@ -1,3 +1,4 @@
+use app::accounting::reconciliation::{CreateReconciliationInput, ReconciliationService};
 use app::accounting::{
     BankImportRequest, BankImportRowInput, JournalService, LedgerTransferService, PeriodCloseService,
 };
@@ -16,6 +17,7 @@ use laravel::str::{self, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::civil::Date;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 async fn create_user(email: &str) -> User {
@@ -162,6 +164,333 @@ async fn journal_count(workspace_id: Uuid, user_id: i64) -> laravel::Result<i64>
             .ok_or_else(|| laravel::Error::msg("journal count missing"))
     })
     .await
+}
+
+struct BankExternalFixture {
+    slug: String,
+    workspace_id: Uuid,
+    user: User,
+    financial_account_id: Uuid,
+    reconciliation_id: Uuid,
+    envelope_id: Uuid,
+    item_ids: Vec<Uuid>,
+    category_id: Uuid,
+}
+
+async fn external_test_app() -> laravel::Result<Application> {
+    let outside = db::default_connection()?.outside_transaction();
+    let database: String = db::query!(outside, "SELECT current_database()")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let url = format!("{prefix}/{database}");
+    Ok(app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create())
+}
+
+async fn external_fixture(app: &Application, slug: &str, row_count: usize) -> laravel::Result<BankExternalFixture> {
+    let fixture_app = app.clone();
+    let slug_owned = format!("{slug}-{}", str::uuid().simple());
+    app.scope(async move || {
+        let (ws, user) = workspace(&fixture_app, &slug_owned).await;
+        let user_id = user.id as i64;
+        enable_staging(ws, user_id).await?;
+        let (financial_account_id, _) = financial_account(ws).await?;
+        let category_id = account_number(ws, "40100").await?;
+        let reconciliation_id = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            ReconciliationService::create(
+                ws,
+                CreateReconciliationInput {
+                    financial_account_id,
+                    statement_start_date: "2026-11-01".parse().unwrap(),
+                    statement_end_date: "2026-11-30".parse().unwrap(),
+                    beginning_balance: Some(Decimal::from(0)),
+                    statement_ending_balance: Decimal::from(0),
+                },
+            )
+            .await
+            .map(|reconciliation| reconciliation.id)
+        })
+        .await?;
+        let mut csv = "date,description,amount,reference\n".to_string();
+        for index in 0..row_count {
+            csv.push_str(&format!(
+                "2026-11-03,Bank scale row {index},10.00,BPI-SCALE-{index:05}\n"
+            ));
+        }
+        let (envelope_id, item_ids) = stage_ready_rows(ws, user_id, financial_account_id, &csv).await?;
+        Ok(BankExternalFixture {
+            slug: slug_owned,
+            workspace_id: ws,
+            user,
+            financial_account_id,
+            reconciliation_id,
+            envelope_id,
+            item_ids,
+            category_id,
+        })
+    })
+    .await
+}
+
+async fn cleanup_external_fixture(app: &Application, workspace_id: Uuid, user_id: i64) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        conn.transaction(async move |tx| {
+            db::query!(tx, "DELETE FROM workspaces WHERE id = {workspace_id}")
+                .statement()
+                .await?;
+            db::query!(tx, "DELETE FROM users WHERE id = {user_id}")
+                .statement()
+                .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+async fn wait_for_query_lock_wait(app: &Application, query_fragment: &str) -> laravel::Result<()> {
+    let query_fragment = query_fragment.to_string();
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let needle = query_fragment.clone();
+            let waiting: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                     SELECT 1
+                     FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND position({needle} in query) > 0
+                 )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for query lock wait"))
+    })
+    .await
+}
+
+fn financial_account_scope_key(workspace_id: Uuid, financial_account_id: Uuid) -> i64 {
+    let mut bytes = b"books.financial-account-scope.v1\0".to_vec();
+    bytes.extend_from_slice(workspace_id.as_bytes());
+    bytes.extend_from_slice(financial_account_id.as_bytes());
+    let digest = Sha256::digest(bytes);
+    i64::from_be_bytes(digest[..8].try_into().expect("sha256 digest has eight bytes"))
+}
+
+async fn run_legacy_commit_lock_shape(
+    app: Application,
+    workspace_id: Uuid,
+    financial_account_id: Uuid,
+    reconciliation_id: Uuid,
+    locked_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    release_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        conn.transaction(async move |tx| {
+            let key = financial_account_scope_key(workspace_id, financial_account_id);
+            db::query!(tx, "SELECT pg_advisory_xact_lock({key})")
+                .statement()
+                .await?;
+            db::query!(
+                tx,
+                "SELECT id FROM financial_accounts WHERE id = {financial_account_id} AND workspace_id = {workspace_id}"
+            )
+            .statement()
+            .await?;
+            db::query!(
+                tx,
+                "SELECT id FROM reconciliations WHERE id = {reconciliation_id} AND workspace_id = {workspace_id} FOR UPDATE"
+            )
+            .statement()
+            .await?;
+            if let Some(locked_tx) = locked_tx {
+                let _ = locked_tx.send(());
+            }
+            if let Some(release_rx) = release_rx {
+                let _ = release_rx.await;
+            }
+            db::query!(
+                tx,
+                "SELECT books_closed_through FROM workspaces WHERE id = {workspace_id} FOR SHARE"
+            )
+            .statement()
+            .await?;
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+fn bank_payload(envelope_id: Uuid, item_ids: &[Uuid], category_id: Uuid) -> serde_json::Value {
+    json!({
+        "envelope_id": envelope_id,
+        "item_ids": item_ids,
+        "default_category_id": category_id,
+        "post": false,
+    })
+}
+
+#[laravel::test]
+async fn two_connection_legacy_shape_first_serializes_bank_commit_without_deadlock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "bank-lock-legacy-first", 3).await?;
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let shape = tokio::spawn(run_legacy_commit_lock_shape(
+        external_app.clone(),
+        fixture.workspace_id,
+        fixture.financial_account_id,
+        fixture.reconciliation_id,
+        Some(locked_tx),
+        Some(release_rx),
+    ));
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("legacy-shape lock signal missing"))?;
+
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let payload = bank_payload(fixture.envelope_id, &fixture.item_ids, fixture.category_id);
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/bank-import-commits"))
+                    .acting_as(&user)
+                    .json(payload)
+                    .await
+            })
+            .await
+    });
+    wait_for_query_lock_wait(&external_app, "pg_advisory_xact_lock").await?;
+    let _ = release_tx.send(());
+    shape.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    response.assert_status(200);
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_bank_commit_first_serializes_legacy_shape_without_deadlock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "bank-lock-bank-first", 3).await?;
+    let workspace_id = fixture.workspace_id;
+    let envelope_id = fixture.envelope_id;
+    let (envelope_locked_tx, envelope_locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_envelope_tx, release_envelope_rx) = tokio::sync::oneshot::channel::<()>();
+    let blocker_app = external_app.clone();
+    let blocker = tokio::spawn(async move {
+        blocker_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT id FROM ingestion_envelopes WHERE id = {envelope_id} AND workspace_id = {workspace_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = envelope_locked_tx.send(());
+                    let _ = release_envelope_rx.await;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    envelope_locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("envelope blocker lock signal missing"))?;
+
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let payload = bank_payload(fixture.envelope_id, &fixture.item_ids, fixture.category_id);
+    let bridge = tokio::spawn(async move {
+        let request_app = bridge_app.clone();
+        bridge_app
+            .scope(async move || {
+                request_app
+                    .post(format!("/w/{slug}/ingestion/bank-import-commits"))
+                    .acting_as(&user)
+                    .json(payload)
+                    .await
+            })
+            .await
+    });
+    wait_for_query_lock_wait(&external_app, "FROM ingestion_envelopes").await?;
+
+    let shape = tokio::spawn(run_legacy_commit_lock_shape(
+        external_app.clone(),
+        fixture.workspace_id,
+        fixture.financial_account_id,
+        fixture.reconciliation_id,
+        None,
+        None,
+    ));
+    wait_for_query_lock_wait(&external_app, "pg_advisory_xact_lock").await?;
+    let _ = release_envelope_tx.send(());
+    blocker
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let response = bridge.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    response.assert_status(200);
+    shape.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
+}
+
+#[laravel::test]
+#[ignore]
+async fn ignored_external_bank_scale_probe_100_rows(_app: Application) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture = external_fixture(&external_app, "bank-scale-100", 100).await?;
+    let bridge_app = external_app.clone();
+    let slug = fixture.slug.clone();
+    let user = fixture.user.clone();
+    let payload = bank_payload(fixture.envelope_id, &fixture.item_ids, fixture.category_id);
+    let started = std::time::Instant::now();
+    let response = external_app
+        .scope(async move || {
+            bridge_app
+                .post(format!("/w/{slug}/ingestion/bank-import-commits"))
+                .acting_as(&user)
+                .json(payload)
+                .await
+        })
+        .await;
+    let elapsed = started.elapsed();
+    println!("staged_bank_import_scale_100 commit_ms={}", elapsed.as_millis());
+    response.assert_status(200);
+    assert_eq!(response.json()["commit"]["created"], json!(100));
+    cleanup_external_fixture(&external_app, fixture.workspace_id, fixture.user.id as i64).await?;
+    Ok(())
 }
 
 #[laravel::test]

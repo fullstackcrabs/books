@@ -9,6 +9,7 @@ pub mod http;
 pub mod ingestion;
 pub mod jobs;
 pub mod listeners;
+mod lock_order;
 pub mod mail;
 pub mod models;
 pub mod proposals;

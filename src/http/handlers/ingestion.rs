@@ -15,6 +15,7 @@ use crate::http::json::parse_json;
 use crate::ingestion::bank_import_commit::{StagedBankImportCommitInput, StagedBankImportCommitService};
 use crate::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use crate::ingestion::manual_csv::{ManualCsvStagingService, ManualCsvUploadInput};
+use crate::ingestion::reconciliation_commit::{StagedReconciliationCommitInput, StagedReconciliationCommitService};
 use crate::models::{IngestionEnvelope, IngestionEvent, IngestionItem, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -32,6 +33,13 @@ pub struct CommitStagedBankImportPayload {
     pub default_category_id: Uuid,
     #[serde(default)]
     pub post: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CommitStagedReconciliationPayload {
+    pub envelope_id: Uuid,
+    pub reconciliation_id: Uuid,
+    pub item_ids: Vec<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +346,48 @@ pub async fn store_bank_import_commit(auth: Auth<User>, request: Request) -> lar
             StatusCode::CONFLICT,
             Json(json!({
                 "code": "staged_bank_import_commit_replay_conflict",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response()),
+        Err(err) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "message": err.to_string() })),
+        )
+            .into_response()),
+    }
+}
+
+pub async fn store_reconciliation_commit(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::reconcile, &current.workspace).await?;
+    let payload: CommitStagedReconciliationPayload = parse_json(&request)?;
+
+    let ws_id = current.workspace.id;
+    let actor_id = user.id as i64;
+    let role = current.role;
+    let input = StagedReconciliationCommitInput {
+        workspace_id: ws_id,
+        envelope_id: payload.envelope_id,
+        reconciliation_id: payload.reconciliation_id,
+        item_ids: payload.item_ids,
+    };
+
+    let result = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        StagedReconciliationCommitService::commit(input, crate::ingestion::IngestionActor::user(actor_id, str::uuid()))
+            .await
+    })
+    .await;
+
+    match result {
+        Ok(commit) => Ok((StatusCode::OK, Json(json!({ "commit": commit }))).into_response()),
+        Err(err) if err.status() == StatusCode::CONFLICT => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "staged_reconciliation_commit_replay_conflict",
                 "message": err.to_string(),
             })),
         )
