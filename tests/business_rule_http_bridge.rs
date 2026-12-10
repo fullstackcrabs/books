@@ -210,6 +210,14 @@ async fn rules_index_detail_and_create_enforce_authz_and_workspace_scope(app: Ap
         .await;
     conflict.assert_status(409);
 
+    let reserved = app
+        .post("/w/rules-bridge/rules")
+        .acting_as(&owner)
+        .json(create_payload(&account_id, "learned-feedback:user-squat"))
+        .await;
+    reserved.assert_status(422);
+    assert_eq!(reserved.json()["code"], "business_rule_reserved_idempotency_namespace");
+
     let list = app.get("/w/rules-bridge/rules").acting_as(&viewer).await;
     list.assert_status(200);
     let rules = list.json()["rules"].as_array().expect("rules").clone();
@@ -358,6 +366,20 @@ async fn rule_simulation_bridge_materializes_replays_and_isolates_workspaces(app
         .await;
     viewer_simulation.assert_status(403);
 
+    let second = create_rule(&app, &owner, "rules-simulation", &account_id, "simulation-rule-two").await;
+    let second_version_id = second["version_id"].as_str().expect("second version id").to_string();
+    let cohort = app
+        .post("/w/rules-simulation/rules/simulations")
+        .acting_as(&owner)
+        .json(json!({
+            "rule_version_ids": [version_id, second_version_id],
+            "ingestion_item_ids": [item_id],
+            "expires_in_seconds": 3600,
+            "idempotency_key": "simulation-inert-cohort",
+        }))
+        .await;
+    cohort.assert_status(422);
+
     let payload = json!({
         "rule_version_ids": [version_id],
         "ingestion_item_ids": [item_id],
@@ -371,6 +393,7 @@ async fn rule_simulation_bridge_materializes_replays_and_isolates_workspaces(app
         .await;
     simulation.assert_status(201);
     assert_eq!(simulation.json()["evaluation_count"], 1);
+    assert_eq!(simulation.json()["inert_preview"], true);
     assert_eq!(simulation.json()["idempotent_replay"], false);
     let simulation_id = simulation.json()["simulation_id"]
         .as_str()
@@ -383,6 +406,7 @@ async fn rule_simulation_bridge_materializes_replays_and_isolates_workspaces(app
         .await;
     detail.assert_status(200);
     assert_eq!(detail.json()["freshness"], "fresh");
+    assert_eq!(detail.json()["simulation"]["inert_preview"], true);
     assert_eq!(
         detail.json()["simulation"]["snapshot_sha256"],
         simulation.json()["snapshot_sha256"]

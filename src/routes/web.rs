@@ -129,6 +129,7 @@ pub fn routes(route: &mut Router) {
             route.get("/ingestion/items", ingestion::items_index);
             route.get("/ingestion/items/{id}", ingestion::items_show);
             route.get("/ingestion/items/{id}/feedback", rule_feedback::item_feedback);
+            route.get("/rule-feedback-groups/{group_key}", rule_feedback::feedback_group);
             route.post(
                 "/ingestion/items/{id}/manual-correction",
                 rule_feedback::manual_correction,

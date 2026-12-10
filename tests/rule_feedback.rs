@@ -1,5 +1,6 @@
 use app::business_rules::{
-    BusinessRuleService, BusinessRuleStatus, EditBusinessRuleInput, TransitionBusinessRuleInput,
+    BusinessRuleService, BusinessRuleStatus, EditBusinessRuleInput, NewBusinessRuleInput, NewRuleSimulationInput,
+    TransitionBusinessRuleInput,
 };
 use app::ingestion::{
     CommitState, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDirection,
@@ -8,7 +9,7 @@ use app::ingestion::{
 use app::models::{User, WorkspaceRole};
 use app::proposals::{
     ApprovalRequestInput, NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalService,
-    SubmitProposalInput,
+    ReviseProposalInput, SubmitProposalInput,
 };
 use app::rule_feedback::{ManualCorrectionInput, NotThisInput, RuleFeedbackService};
 use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalService};
@@ -458,6 +459,89 @@ async fn create_manual_submitted(
     .await
 }
 
+async fn create_manual_draft(
+    workspace_id: Uuid,
+    user_id: i64,
+    key: &str,
+    effects: Vec<ProposalEffectInput>,
+) -> laravel::Result<app::proposals::ProposalOperationOutcome> {
+    let input = NewProposalInput {
+        workspace_id,
+        proposal_type: "staged_row_effects".into(),
+        idempotency_key: format!("{key}-create"),
+        effects,
+        agent_provenance: None,
+        rule_version_id: None,
+        simulation_id: None,
+    };
+    with_workspace_context(workspace_id, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::create_draft(input, actor(user_id)).await
+    })
+    .await
+}
+
+async fn create_financial_account(workspace_id: Uuid, number: &str, name: &str) -> laravel::Result<Uuid> {
+    let account_id = custom_account_id(workspace_id, number, &format!("{name} Ledger")).await?;
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+         VALUES ({id}, {workspace_id}, {account_id}, {name}, 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
+async fn scope_item_to_financial_account(
+    workspace_id: Uuid,
+    item_id: Uuid,
+    financial_account_id: Uuid,
+) -> laravel::Result<()> {
+    let envelope_id: Uuid =
+        db::query!("SELECT envelope_id FROM ingestion_items WHERE workspace_id = {workspace_id} AND id = {item_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("item envelope missing"))?;
+    db::query!(
+        "UPDATE ingestion_envelopes
+         SET financial_account_id = {financial_account_id}, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+    )
+    .update()
+    .await?;
+    Ok(())
+}
+
+async fn insert_production_evaluation(workspace_id: Uuid, rule_version_id: Uuid, item_id: Uuid) -> laravel::Result<()> {
+    let id = str::uuid();
+    let input_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    db::query!(
+        "INSERT INTO rule_evaluations (
+             id, workspace_id, simulation_id, rule_version_id, ingestion_item_id,
+             outcome, output_json, schema_version, evaluator_version, normalizer_version,
+             evaluation_input_json, evaluation_input_sha256
+         ) VALUES (
+             {id}, {workspace_id}, NULL, {rule_version_id}, {item_id},
+             'no_match', '{{}}'::jsonb, 1, 1, 1, '{{}}'::jsonb, {input_hash}
+         )"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+async fn add_workspace_member(workspace_id: Uuid, user: &User, role: &str) -> laravel::Result<()> {
+    let id = str::uuid();
+    let user_id = user.id as i64;
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({id}, {workspace_id}, {user_id}, {role})"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
 async fn feedback_count(workspace_id: Uuid) -> laravel::Result<i64> {
     db::query!("SELECT COUNT(*)::bigint FROM rule_feedback_events WHERE workspace_id = {workspace_id}")
         .scalar()
@@ -499,6 +583,7 @@ async fn manual_correction_endpoint_records_feedback_replays_and_resets_readines
         json!("none")
     );
     assert_eq!(response.json()["outcome"]["commit_state_reset"], json!(true));
+    assert_eq!(response.json()["outcome"]["commit_readiness_restored"], json!(true));
 
     let assigned: Option<Uuid> = db::query!(
         "SELECT assigned_account_id FROM ingestion_item_staging_assignments WHERE workspace_id = {ws} AND item_id = {item_id}"
@@ -510,7 +595,7 @@ async fn manual_correction_endpoint_records_feedback_replays_and_resets_readines
         db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
             .scalar()
             .await?;
-    assert_eq!(commit_state.as_deref(), Some("not_ready"));
+    assert_eq!(commit_state.as_deref(), Some("ready_to_commit"));
     assert_eq!(feedback_count(ws).await?, 1);
 
     let replay = app
@@ -776,6 +861,16 @@ async fn aggregation_is_latest_value_deterministic_and_conflicts_do_not_material
         "one immutable candidate snapshot per feedback group"
     );
     assert_eq!(additional.learned_candidate_disposition, "already_exists");
+    assert_eq!(
+        additional
+            .aggregation
+            .candidate
+            .as_ref()
+            .map(|candidate| candidate.rule_id),
+        Some(learned.rule_id)
+    );
+    assert_eq!(additional.aggregation.positive_item_count, 4);
+    assert_eq!(additional.aggregation.threshold, 2);
     assert_eq!(
         db::query!("SELECT COUNT(*)::bigint FROM business_rules WHERE workspace_id = {ws}")
             .scalar()
@@ -1313,5 +1408,984 @@ async fn negative_feedback_on_commit_frozen_row_is_recorded_without_mutation(app
             .scalar()
             .await?;
     assert_eq!(commit_state.as_deref(), Some("commit_in_progress"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn production_evaluations_require_current_enabled_version_and_candidate_simulation_is_inert(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-production-inert-db";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let account_id = expense_account_id(ws).await?;
+    let first_item = create_item(ws, user_id, "inert-db-first").await?;
+    let second_item = create_item(ws, user_id, "inert-db-second").await?;
+    manual_correct(ws, user_id, first_item, account_id, "inert-db-correct-1").await?;
+    let second = manual_correct(ws, user_id, second_item, account_id, "inert-db-correct-2").await?;
+    let learned = second.learned_rule.clone().expect("learned candidate");
+
+    let forged = insert_production_evaluation(ws, learned.version_id, first_item).await;
+    assert!(
+        forged.is_err(),
+        "direct-SQL production evaluation for a learned candidate must fail"
+    );
+    assert!(
+        forged
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("current enabled business rule version")
+    );
+
+    let second_draft = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::create(
+            NewBusinessRuleInput {
+                workspace_id: ws,
+                owner_user_id: Some(user_id),
+                origin: app::rules::RuleOrigin::Workspace,
+                priority: 0,
+                initial_status: BusinessRuleStatus::Draft,
+                ast: json!({
+                    "schema_version": 1,
+                    "evaluator_version": 1,
+                    "normalizer_version": 1,
+                    "condition": {"all": [{"field": "description_normalized", "op": "eq", "value": "other simulation draft"}]},
+                    "actions": [{"family": "assign_category", "target_account_id": account_id.to_string()}],
+                }),
+                provenance_summary: json!({}),
+                agent_provenance: None,
+                idempotency_key: "simulation-second-draft".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await?;
+    let cohort_simulation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::simulate(
+            NewRuleSimulationInput {
+                workspace_id: ws,
+                rule_version_ids: vec![learned.version_id, second_draft.version_id],
+                ingestion_item_ids: vec![first_item],
+                expires_in_seconds: 3600,
+                idempotency_key: "candidate-cohort-forbidden".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await;
+    assert!(
+        cohort_simulation
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("isolated single-version")
+    );
+
+    let simulation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::simulate(
+            NewRuleSimulationInput {
+                workspace_id: ws,
+                rule_version_ids: vec![learned.version_id],
+                ingestion_item_ids: vec![first_item],
+                expires_in_seconds: 3600,
+                idempotency_key: "candidate-inert-preview".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await?;
+    assert!(
+        simulation.inert_preview,
+        "candidate simulation must be labeled inert-preview"
+    );
+    let stored_inert: bool = db::query!(
+        "SELECT inert_preview FROM rule_simulations WHERE workspace_id = {ws} AND id = {simulation.simulation_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    assert!(stored_inert);
+    let tamper_simulation = db::query!(
+        "UPDATE rule_simulations SET inert_preview = FALSE WHERE workspace_id = {ws} AND id = {simulation.simulation_id}"
+    )
+    .statement()
+    .await;
+    assert!(
+        tamper_simulation
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("immutable reproducibility snapshots")
+    );
+
+    let simulation_evaluation_id: Uuid = db::query!(
+        "SELECT id FROM rule_evaluations
+         WHERE workspace_id = {ws} AND simulation_id = {simulation.simulation_id} AND rule_version_id = {learned.version_id}
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("candidate simulation evaluation");
+    let draft = create_manual_draft(
+        ws,
+        user_id,
+        "inert-preview-proposal",
+        vec![category_effect(first_item, account_id)],
+    )
+    .await?;
+    #[derive(db::FromRow)]
+    struct ProposalItemRef {
+        id: Uuid,
+        payload_version_id: Uuid,
+    }
+    let proposal_item: ProposalItemRef = db::query!(
+        "SELECT id, payload_version_id FROM proposal_items
+         WHERE workspace_id = {ws} AND proposal_id = {draft.proposal_id} AND ingestion_item_id = {first_item}
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?
+    .expect("proposal item reference");
+    let forged_link_id = str::uuid();
+    let correlation_id = str::uuid();
+    let provenance_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+    let payload_version_id = proposal_item.payload_version_id;
+    let proposal_item_id = proposal_item.id;
+    let proposal_id = draft.proposal_id;
+    let version_id = learned.version_id;
+    let simulation_proposal_link = db::query!(
+        "INSERT INTO rule_proposal_items (
+             id, workspace_id, rule_evaluation_id, rule_version_id, proposal_id, proposal_item_id,
+             payload_version_id, ingestion_item_id, action_family, intended_diff_json,
+             canonical_provenance_sha256, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {forged_link_id}, {ws}, {simulation_evaluation_id}, {version_id}, {proposal_id}, {proposal_item_id},
+             {payload_version_id}, {first_item}, 'assign_category', '{{}}'::jsonb,
+             {provenance_hash}, 'user', {user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        simulation_proposal_link
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("production rule evaluations"),
+        "candidate simulation output must not seed proposal provenance"
+    );
+
+    transition_rule(
+        ws,
+        user_id,
+        learned.rule_id,
+        BusinessRuleStatus::Suggested,
+        "inert-db-suggest",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        learned.rule_id,
+        BusinessRuleStatus::Draft,
+        "inert-db-draft",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        learned.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "inert-db-submit",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        learned.rule_id,
+        BusinessRuleStatus::Approved,
+        "inert-db-approve",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        learned.rule_id,
+        BusinessRuleStatus::Enabled,
+        "inert-db-enable",
+    )
+    .await?;
+    insert_production_evaluation(ws, learned.version_id, first_item).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn overlapping_draft_corrections_fail_closed_without_arbitrary_prior_attribution(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-overlap-fail-closed";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let item_id = create_item(ws, user_id, "overlap-item").await?;
+    let account_id = expense_account_id(ws).await?;
+    create_manual_draft(
+        ws,
+        user_id,
+        "overlap-draft-a",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+    create_manual_draft(
+        ws,
+        user_id,
+        "overlap-draft-b",
+        vec![category_effect(item_id, account_id)],
+    )
+    .await?;
+
+    let correction = manual_correct(ws, user_id, item_id, account_id, "overlap-correction").await;
+    assert!(
+        correction.is_err(),
+        "multiple overlapping active effects must fail closed"
+    );
+    assert!(
+        correction
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("multiple overlapping active proposal effects")
+    );
+    assert_eq!(feedback_count(ws).await?, 0);
+    let assigned_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_item_staging_assignments WHERE workspace_id = {ws} AND item_id = {item_id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(assigned_count, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn revised_inactive_payload_effects_do_not_cancel_or_supply_prior_provenance(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-inactive-payload";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let original_item = create_item(ws, user_id, "inactive-original").await?;
+    let revised_item = create_item(ws, user_id, "inactive-revised").await?;
+    let account_id = expense_account_id(ws).await?;
+    let draft = create_manual_draft(
+        ws,
+        user_id,
+        "inactive-draft",
+        vec![category_effect(original_item, account_id)],
+    )
+    .await?;
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::revise_draft(
+            ReviseProposalInput {
+                workspace_id: ws,
+                proposal_id: draft.proposal_id,
+                idempotency_key: "inactive-revise".into(),
+                effects: vec![category_effect(revised_item, account_id)],
+            },
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+
+    let correction = manual_correct(ws, user_id, original_item, account_id, "inactive-correction").await?;
+    assert!(correction.cancelled_proposal_ids.is_empty());
+    assert_eq!(correction.feedback.prior_source_type, "none");
+    Ok(())
+}
+
+#[laravel::test]
+async fn long_descriptions_and_idempotency_squatting_do_not_roll_back_valid_corrections(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-nonblocking-candidates";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let account_id = expense_account_id(ws).await?;
+    let long_description = "LONG DESCRIPTION ".repeat(80);
+    let long_normalized = long_description.to_lowercase();
+    let first_long =
+        create_item_with_description(ws, user_id, "long-first", &long_description, &long_normalized).await?;
+    let second_long =
+        create_item_with_description(ws, user_id, "long-second", &long_description, &long_normalized).await?;
+    manual_correct(ws, user_id, first_long, account_id, "long-correct-1").await?;
+    let second = manual_correct(ws, user_id, second_long, account_id, "long-correct-2").await?;
+    assert_eq!(second.learned_candidate_disposition, "unrepresentable");
+    assert!(second.learned_rule.is_none());
+    assert_eq!(feedback_count(ws).await?, 2);
+
+    let first = create_item(ws, user_id, "squat-first").await?;
+    let second_item = create_item(ws, user_id, "squat-second").await?;
+    let first_outcome = manual_correct(ws, user_id, first, account_id, "squat-correct-1").await?;
+    let group_key = first_outcome.feedback.feedback_group_key;
+    let key = format!("learned-feedback:{group_key}");
+    let operation_id = str::uuid();
+    db::query!(
+        "INSERT INTO business_rule_operation_idempotency (
+             id, workspace_id, rule_id, operation, idempotency_key, canonical_request_json, result_json
+         ) VALUES (
+             {operation_id}, {ws}, NULL, 'create', {key}, 'squatted', '{{}}'::jsonb
+         )"
+    )
+    .insert()
+    .await?;
+    let squatted = manual_correct(ws, user_id, second_item, account_id, "squat-correct-2").await?;
+    assert_eq!(squatted.learned_candidate_disposition, "idempotency_conflict");
+    assert!(squatted.learned_rule.is_none());
+    assert_eq!(feedback_count(ws).await?, 4);
+
+    let reserved_user_create = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::create(
+            NewBusinessRuleInput {
+                workspace_id: ws,
+                owner_user_id: Some(user_id),
+                origin: app::rules::RuleOrigin::Workspace,
+                priority: 0,
+                initial_status: BusinessRuleStatus::Draft,
+                ast: json!({
+                    "schema_version": 1,
+                    "evaluator_version": 1,
+                    "normalizer_version": 1,
+                    "condition": {"all": [{"field": "description_normalized", "op": "eq", "value": "never matching"}]},
+                    "actions": [{"family": "assign_category", "target_account_id": account_id.to_string()}],
+                }),
+                provenance_summary: json!({}),
+                agent_provenance: None,
+                idempotency_key: "learned-feedback:user-squat".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await;
+    assert!(
+        reserved_user_create
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+            .contains("reserved")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn financial_account_scopes_feedback_groups_candidates_and_readback_contracts(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-account-scope";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let account_id = expense_account_id(ws).await?;
+    let bank_a = create_financial_account(ws, "51010", "Bank A").await?;
+    let bank_b = create_financial_account(ws, "51020", "Bank B").await?;
+    let first_a = create_item(ws, user_id, "scope-a-first").await?;
+    let second_a = create_item(ws, user_id, "scope-a-second").await?;
+    let first_b = create_item(ws, user_id, "scope-b-first").await?;
+    scope_item_to_financial_account(ws, first_a, bank_a).await?;
+    scope_item_to_financial_account(ws, second_a, bank_a).await?;
+    scope_item_to_financial_account(ws, first_b, bank_b).await?;
+
+    let first = manual_correct(ws, user_id, first_a, account_id, "scope-a-correct-1").await?;
+    let cross_account = manual_correct(ws, user_id, first_b, account_id, "scope-b-correct-1").await?;
+    assert_ne!(
+        first.feedback.feedback_group_key,
+        cross_account.feedback.feedback_group_key
+    );
+    assert_eq!(cross_account.learned_candidate_disposition, "insufficient_consensus");
+    assert_eq!(first.feedback.financial_account_id, Some(bank_a));
+    assert_eq!(cross_account.feedback.financial_account_id, Some(bank_b));
+
+    let second = manual_correct(ws, user_id, second_a, account_id, "scope-a-correct-2").await?;
+    assert_eq!(second.learned_candidate_disposition, "created");
+    let learned = second.learned_rule.clone().expect("account-scoped candidate");
+    let canonical: String = db::query!(
+        "SELECT canonical_ast_json FROM business_rule_versions WHERE workspace_id = {ws} AND id = {learned.version_id}"
+    )
+    .scalar()
+    .await?
+    .expect("candidate canonical AST");
+    assert!(canonical.contains("financial_account_id"));
+    assert!(canonical.contains(&bank_a.to_string()));
+
+    let detail = app
+        .get(format!("/w/{slug}/ingestion/items/{first_a}"))
+        .acting_as(&user)
+        .await;
+    detail.assert_status(200);
+    let detail_json = detail.json();
+    assert_eq!(
+        detail_json["staging_assignment"]["assigned_account_id"],
+        json!(account_id.to_string())
+    );
+    assert!(detail_json["open_proposal_effects"].is_array());
+
+    let group_key = first.feedback.feedback_group_key;
+    let group = app
+        .get(format!("/w/{slug}/rule-feedback-groups/{group_key}"))
+        .acting_as(&user)
+        .await;
+    group.assert_status(200);
+    let group_json = group.json();
+    assert_eq!(group_json["positive_item_count"], json!(2));
+    assert_eq!(group_json["negative_item_count"], json!(0));
+    assert_eq!(
+        group_json["candidate_links"][0]["rule_id"],
+        json!(learned.rule_id.to_string())
+    );
+    assert_eq!(
+        group_json["candidate_provenance_is_as_of_creation_snapshot"],
+        json!(true)
+    );
+    assert_eq!(group_json["item_references"].as_array().map(Vec::len), Some(2));
+
+    let feedback = app
+        .get(format!("/w/{slug}/ingestion/items/{first_a}/feedback"))
+        .acting_as(&user)
+        .await;
+    feedback.assert_status(200);
+    assert_eq!(
+        feedback.json()["events"][0]["financial_account_id"],
+        json!(bank_a.to_string())
+    );
+
+    let rule_detail = app
+        .get(format!("/w/{slug}/rules/{}", learned.rule_id))
+        .acting_as(&user)
+        .await;
+    rule_detail.assert_status(200);
+    assert_eq!(
+        rule_detail.json()["feedback_provenance"][0]["financial_account_id"],
+        json!(bank_a.to_string())
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn feedback_authorization_matrix_matches_viewer_bookkeeper_and_accountant_capabilities(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-role-matrix";
+    let (ws, owner) = workspace(&app, slug).await;
+    let owner_id = owner.id as i64;
+    let item_id = create_item(ws, owner_id, "role-item").await?;
+    let account_id = expense_account_id(ws).await?;
+    let viewer = create_user("feedback-role-viewer@example.com").await;
+    let bookkeeper = create_user("feedback-role-bookkeeper@example.com").await;
+    let accountant = create_user("feedback-role-accountant@example.com").await;
+    add_workspace_member(ws, &viewer, "viewer").await?;
+    add_workspace_member(ws, &bookkeeper, "bookkeeper").await?;
+    add_workspace_member(ws, &accountant, "accountant").await?;
+
+    let viewer_correction = app
+        .post(format!("/w/{slug}/ingestion/items/{item_id}/manual-correction"))
+        .acting_as(&viewer)
+        .json(json!({
+            "action_family": "assign_category",
+            "target_account_id": account_id,
+            "idempotency_key": "viewer-correction",
+        }))
+        .await;
+    viewer_correction.assert_status(403);
+
+    let bookkeeper_correction = app
+        .post(format!("/w/{slug}/ingestion/items/{item_id}/manual-correction"))
+        .acting_as(&bookkeeper)
+        .json(json!({
+            "action_family": "assign_category",
+            "target_account_id": account_id,
+            "idempotency_key": "bookkeeper-correction",
+        }))
+        .await;
+    bookkeeper_correction.assert_status(200);
+
+    let viewer_history = app
+        .get(format!("/w/{slug}/ingestion/items/{item_id}/feedback"))
+        .acting_as(&viewer)
+        .await;
+    viewer_history.assert_status(200);
+    assert_eq!(viewer_history.json()["events"].as_array().map(Vec::len), Some(1));
+
+    let proposal_item = create_item(ws, owner_id, "role-proposal-item").await?;
+    let submitted = create_manual_submitted(
+        ws,
+        owner_id,
+        "role-proposal",
+        vec![category_effect(proposal_item, account_id)],
+    )
+    .await?;
+    let bookkeeper_reject = app
+        .post(format!("/w/{slug}/proposals/{}/reject", submitted.proposal_id))
+        .acting_as(&bookkeeper)
+        .json(json!({"idempotency_key": "bookkeeper-reject"}))
+        .await;
+    bookkeeper_reject.assert_status(403);
+    let accountant_reject = app
+        .post(format!("/w/{slug}/proposals/{}/reject", submitted.proposal_id))
+        .acting_as(&accountant)
+        .json(json!({"idempotency_key": "accountant-reject"}))
+        .await;
+    accountant_reject.assert_status(200);
+    assert_eq!(accountant_reject.json()["outcome"]["status"], json!("rejected"));
+    Ok(())
+}
+
+async fn external_admin_execute(sql: String) -> laravel::Result<()> {
+    use laravel::db::sqlx::{AssertSqlSafe, Connection as _, Executor as _};
+
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let admin_url = format!("{prefix}/postgres");
+    let mut connection = db::sqlx::postgres::PgConnection::connect(&admin_url).await?;
+    connection.execute(db::sqlx::raw_sql(AssertSqlSafe(sql))).await?;
+    Ok(())
+}
+
+fn external_database_url(database: &str) -> laravel::Result<String> {
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    Ok(format!("{prefix}/{database}"))
+}
+
+async fn external_feedback_app() -> laravel::Result<(Application, String)> {
+    let database = format!("feedback_external_{}", str::uuid().simple());
+    external_admin_execute(format!("CREATE DATABASE {database}")).await?;
+    let url = external_database_url(&database)?;
+    let app = app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create();
+    app.command("migrate").await.assert_successful();
+    Ok((app, database))
+}
+
+async fn cleanup_external_feedback_database(database: String) -> laravel::Result<()> {
+    external_admin_execute(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await
+}
+
+async fn external_feedback_fixture(app: &Application, slug: &str) -> laravel::Result<(String, Uuid, User, Uuid, Uuid)> {
+    let fixture_app = app.clone();
+    let slug = format!("{slug}-{}", str::uuid().simple());
+    app.scope(async move || {
+        let (ws, user) = workspace(&fixture_app, &slug).await;
+        let user_id = user.id as i64;
+        let item_id = create_item(ws, user_id, "external-not-this-item").await?;
+        let account_id = expense_account_id(ws).await?;
+        normalize_envelope_for_item(ws, user_id, item_id).await?;
+        manual_correct(ws, user_id, item_id, account_id, "external-fixture-assignment").await?;
+        Ok((slug, ws, user, item_id, account_id))
+    })
+    .await
+}
+
+async fn wait_for_feedback_lock_wait(app: &Application, query_fragment: &str) -> laravel::Result<()> {
+    let query_fragment = query_fragment.to_string();
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let needle = query_fragment.clone();
+            let waiting: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                     SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND position({needle} in query) > 0
+                 )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for feedback lock wait"))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn two_connection_not_this_waits_for_assignment_advisory_before_item_lock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_feedback_app().await?;
+    let (slug, ws, user, item_id, account_id) =
+        external_feedback_fixture(&external_app, "feedback-lock-advisory").await?;
+    let lock_key = format!("proposal-staging-assignment:{ws}:{item_id}");
+    let (advisory_tx, advisory_rx) = tokio::sync::oneshot::channel::<()>();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let holder_app = external_app.clone();
+    let holder = tokio::spawn(async move {
+        holder_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(tx, "SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+                        .statement()
+                        .await?;
+                    let _ = advisory_tx.send(());
+                    let _ = finish_rx.await;
+                    db::query!(
+                        tx,
+                        "SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+
+    advisory_rx
+        .await
+        .map_err(|_| laravel::Error::msg("advisory holder signal missing"))?;
+    let request_app = external_app.clone();
+    let feedback = tokio::spawn(async move {
+        let app_for_request = request_app.clone();
+        request_app
+            .scope(async move || {
+                app_for_request
+                    .post(format!("/w/{slug}/ingestion/items/{item_id}/not-this"))
+                    .acting_as(&user)
+                    .json(json!({
+                        "action_family": "assign_category",
+                        "target_account_id": account_id,
+                        "idempotency_key": "external-not-this-advisory",
+                    }))
+                    .await
+            })
+            .await
+    });
+    wait_for_feedback_lock_wait(&external_app, "pg_advisory_xact_lock").await?;
+    let _ = finish_tx.send(());
+    let response = feedback.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    response.assert_status(200);
+    cleanup_external_feedback_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_application_advisory_order_serializes_inverse_item_first_contention(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_feedback_app().await?;
+    let (slug, ws, user, item_id, account_id) =
+        external_feedback_fixture(&external_app, "feedback-lock-inverse").await?;
+    let lock_key = format!("proposal-staging-assignment:{ws}:{item_id}");
+    let (item_tx, item_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_item_tx, release_item_rx) = tokio::sync::oneshot::channel::<()>();
+    let (advisory_tx, advisory_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let item_holder_app = external_app.clone();
+    let item_holder = tokio::spawn(async move {
+        item_holder_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = item_tx.send(());
+                    let _ = release_item_rx.await;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    item_rx
+        .await
+        .map_err(|_| laravel::Error::msg("item holder signal missing"))?;
+
+    let application_app = external_app.clone();
+    let application_shape = tokio::spawn(async move {
+        application_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(tx, "SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+                        .statement()
+                        .await?;
+                    let _ = advisory_tx.send(());
+                    db::query!(
+                        tx,
+                        "SELECT id FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    advisory_rx
+        .await
+        .map_err(|_| laravel::Error::msg("application advisory signal missing"))?;
+
+    let request_app = external_app.clone();
+    let feedback = tokio::spawn(async move {
+        let app_for_request = request_app.clone();
+        request_app
+            .scope(async move || {
+                app_for_request
+                    .post(format!("/w/{slug}/ingestion/items/{item_id}/not-this"))
+                    .acting_as(&user)
+                    .json(json!({
+                        "action_family": "assign_category",
+                        "target_account_id": account_id,
+                        "idempotency_key": "external-not-this-inverse",
+                    }))
+                    .await
+            })
+            .await
+    });
+    wait_for_feedback_lock_wait(&external_app, "pg_advisory_xact_lock").await?;
+    let _ = release_item_tx.send(());
+    application_shape
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let response = feedback.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    item_holder
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    response.assert_status(200);
+    cleanup_external_feedback_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn not_this_rejects_revised_away_inactive_proposal_item_references(app: Application) -> laravel::Result<()> {
+    let slug = "feedback-not-this-inactive";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let original_item = create_item(ws, user_id, "not-this-inactive-original").await?;
+    let revised_item = create_item(ws, user_id, "not-this-inactive-revised").await?;
+    let account_id = expense_account_id(ws).await?;
+    normalize_envelope_for_item(ws, user_id, original_item).await?;
+    manual_correct(ws, user_id, original_item, account_id, "not-this-inactive-assignment").await?;
+    let draft = create_manual_draft(
+        ws,
+        user_id,
+        "not-this-inactive-draft",
+        vec![category_effect(original_item, account_id)],
+    )
+    .await?;
+    let inactive_item_id: Uuid = db::query!(
+        "SELECT id FROM proposal_items
+         WHERE workspace_id = {ws} AND proposal_id = {draft.proposal_id}
+         ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("inactive proposal item");
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ProposalService::revise_draft(
+            ReviseProposalInput {
+                workspace_id: ws,
+                proposal_id: draft.proposal_id,
+                idempotency_key: "not-this-inactive-revise".into(),
+                effects: vec![category_effect(revised_item, account_id)],
+            },
+            actor(user_id),
+        )
+        .await
+    })
+    .await?;
+
+    let input = NotThisInput {
+        workspace_id: ws,
+        ingestion_item_id: original_item,
+        action_family: "assign_category".into(),
+        target_account_id: Some(account_id),
+        target_party_id: None,
+        tags: None,
+        proposal_item_id: Some(inactive_item_id),
+        reason: Some("stale proposal reference".into()),
+        idempotency_key: "not-this-inactive-feedback".into(),
+    };
+    let outcome = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        RuleFeedbackService::not_this(input, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await;
+    assert!(
+        outcome.is_err(),
+        "inactive revised-away proposal items must not be live feedback references"
+    );
+    Ok(())
+}
+
+async fn wait_for_feedback_lock_waiter_count(
+    app: &Application,
+    query_fragment: &str,
+    minimum: i64,
+) -> laravel::Result<()> {
+    let query_fragment = query_fragment.to_string();
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..400 {
+            let needle = query_fragment.clone();
+            let waiting: i64 = db::query!(
+                conn.clone(),
+                "SELECT COUNT(*)::bigint
+                 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND position({needle} in query) > 0"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if waiting >= minimum {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Err(laravel::Error::msg("timed out waiting for feedback lock waiter count"))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn two_connection_not_this_and_real_proposal_application_serialize_without_deadlock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_feedback_app().await?;
+    let fixture_app = external_app.clone();
+    let slug = format!("feedback-lock-real-{}", str::uuid().simple());
+    let (slug, ws, user, item_id, current_account_id, submitted) = external_app
+        .scope(async move || {
+            let (ws, user) = workspace(&fixture_app, &slug).await;
+            let user_id = user.id as i64;
+            let item_id = create_item(ws, user_id, "external-real-application-item").await?;
+            normalize_envelope_for_item(ws, user_id, item_id).await?;
+            let current_account_id = expense_account_id(ws).await?;
+            manual_correct(
+                ws,
+                user_id,
+                item_id,
+                current_account_id,
+                "external-real-current-assignment",
+            )
+            .await?;
+            let proposal_account_id = custom_account_id(ws, "59995", "External Proposal Expense").await?;
+            let submitted = create_manual_submitted(
+                ws,
+                user_id,
+                "external-real-proposal",
+                vec![category_effect(item_id, proposal_account_id)],
+            )
+            .await?;
+            Ok::<(String, Uuid, User, Uuid, Uuid, app::proposals::ProposalOperationOutcome), laravel::Error>((
+                slug,
+                ws,
+                user,
+                item_id,
+                current_account_id,
+                submitted,
+            ))
+        })
+        .await?;
+    let user_id = user.id as i64;
+    let lock_key = format!("proposal-staging-assignment:{ws}:{item_id}");
+    let (advisory_tx, advisory_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let holder_app = external_app.clone();
+    let holder = tokio::spawn(async move {
+        holder_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(tx, "SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+                        .statement()
+                        .await?;
+                    let _ = advisory_tx.send(());
+                    let _ = release_rx.await;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    advisory_rx
+        .await
+        .map_err(|_| laravel::Error::msg("external advisory signal missing"))?;
+
+    let approval_app = external_app.clone();
+    let approval_submitted = submitted.clone();
+    let approval = tokio::spawn(async move {
+        approval_app
+            .scope(async move || approve_submitted(ws, user_id, &approval_submitted, "external-real-approve").await)
+            .await
+    });
+
+    wait_for_feedback_lock_waiter_count(&external_app, "pg_advisory_xact_lock", 1).await?;
+    let request_app = external_app.clone();
+    let feedback = tokio::spawn(async move {
+        let app_for_request = request_app.clone();
+        request_app
+            .scope(async move || {
+                app_for_request
+                    .post(format!("/w/{slug}/ingestion/items/{item_id}/not-this"))
+                    .acting_as(&user)
+                    .json(json!({
+                        "action_family": "assign_category",
+                        "target_account_id": current_account_id,
+                        "idempotency_key": "external-real-not-this",
+                    }))
+                    .await
+            })
+            .await
+    });
+    wait_for_feedback_lock_waiter_count(&external_app, "pg_advisory_xact_lock", 2).await?;
+    let _ = release_tx.send(());
+
+    let approval_outcome = approval
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    assert_eq!(approval_outcome.status, "applied");
+    let response = feedback.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    response.assert_status(422);
+    assert!(
+        !response.json()["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("deadlock"),
+        "real application and not-this must serialize rather than deadlock"
+    );
+    cleanup_external_feedback_database(external_database).await?;
     Ok(())
 }

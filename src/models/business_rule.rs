@@ -104,6 +104,7 @@ pub struct RuleSimulation {
     pub input_rows_json: Value,
     pub rule_snapshots_json: Value,
     pub target_snapshots_json: Value,
+    pub inert_preview: bool,
     pub expires_at: Timestamp,
     pub actor_type: String,
     pub actor_user_id: Option<i64>,

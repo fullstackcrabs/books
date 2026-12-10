@@ -15,18 +15,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::business_rules::{BusinessRuleOutcome, BusinessRuleService, BusinessRuleStatus, NewBusinessRuleInput};
+use crate::business_rules::{
+    BusinessRuleOutcome, BusinessRuleService, BusinessRuleStatus, LEARNED_FEEDBACK_IDEMPOTENCY_PREFIX,
+    NewBusinessRuleInput,
+};
 use crate::ingestion::{ActorType, IngestionActor};
 use crate::models::{IngestionItemStagingAssignment, WorkspaceRole};
 use crate::proposals::{ProposalService, canonical_json, lock_assignment_advisory_in_canonical_order};
-use crate::rules::{MAX_TAGS_PER_RULE, RuleOrigin, normalize_rule_text};
+use crate::rules::{MAX_TAGS_PER_RULE, MAX_TEXT_CHARS, RuleOrigin, normalize_rule_text};
 
 const MAX_FEEDBACK_ITEMS: usize = 1_000;
 const MAX_TAGS_PER_CORRECTION: usize = MAX_TAGS_PER_RULE;
 const FEEDBACK_GROUP_DOMAIN: &str = "books.rule_feedback.group.v1\0";
 const FEEDBACK_VALUE_DOMAIN: &str = "books.rule_feedback.value.v1\0";
 const FEEDBACK_PROVENANCE_DOMAIN: &str = "books.rule_feedback.provenance.v1\0";
-const LEARNED_CANDIDATE_THRESHOLD: usize = 2;
+pub const LEARNED_CANDIDATE_THRESHOLD: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct ManualCorrectionInput {
@@ -68,6 +71,7 @@ pub struct FeedbackEventOutcome {
     pub feedback_kind: String,
     pub polarity: String,
     pub action_family: String,
+    pub financial_account_id: Option<Uuid>,
     pub prior_value: Value,
     pub new_value: Value,
     pub prior_source_type: String,
@@ -86,12 +90,35 @@ pub struct LearnedRuleCandidateOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnedCandidateReference {
+    pub rule_id: Uuid,
+    pub version_id: Uuid,
+    pub status: String,
+    pub canonical_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnedAggregationSummary {
+    pub feedback_group_key: String,
+    pub threshold: usize,
+    pub positive_item_count: usize,
+    pub negative_item_count: usize,
+    pub consensus_value: Option<Value>,
+    pub conflict_values: Vec<Value>,
+    pub candidate: Option<LearnedCandidateReference>,
+    pub disposition: String,
+    pub disposition_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManualCorrectionOutcome {
     pub feedback: FeedbackEventOutcome,
     pub learned_rule: Option<LearnedRuleCandidateOutcome>,
     pub learned_candidate_disposition: String,
+    pub aggregation: LearnedAggregationSummary,
     pub cancelled_proposal_ids: Vec<Uuid>,
     pub commit_state_reset: bool,
+    pub commit_readiness_restored: bool,
     pub idempotent_replay: bool,
 }
 
@@ -119,6 +146,7 @@ struct ItemContextRow {
     review_state: String,
     commit_state: String,
     target_kind: String,
+    financial_account_id: Option<Uuid>,
 }
 
 #[derive(db::FromRow)]
@@ -244,6 +272,7 @@ impl RuleFeedbackService {
         )
         .await?;
         let mut commit_state_reset = false;
+        let mut commit_readiness_restored = false;
         if matches!(item.commit_state.as_str(), "ready_to_commit" | "commit_failed") {
             crate::ingestion::IngestionService::transition_commit_state(
                 workspace_id,
@@ -254,6 +283,17 @@ impl RuleFeedbackService {
             )
             .await?;
             commit_state_reset = true;
+            if matches!(item.review_state.as_str(), "ready" | "staging_effect_applied") {
+                crate::ingestion::IngestionService::transition_commit_state(
+                    workspace_id,
+                    input.ingestion_item_id,
+                    crate::ingestion::CommitState::ReadyToCommit,
+                    actor,
+                    Some("manual correction synchronously revalidated staged commit readiness".into()),
+                )
+                .await?;
+                commit_readiness_restored = true;
+            }
         }
 
         let feedback = insert_feedback_event(
@@ -270,15 +310,18 @@ impl RuleFeedbackService {
             actor,
         )
         .await?;
-        let (learned_rule, learned_candidate_disposition) =
+        let (learned_rule, aggregation) =
             maybe_create_learned_candidate(workspace_id, &item, action_family, &feedback, actor).await?;
+        let learned_candidate_disposition = aggregation.disposition.clone();
 
         let outcome = ManualCorrectionOutcome {
             feedback,
             learned_rule,
-            learned_candidate_disposition: learned_candidate_disposition.into(),
+            learned_candidate_disposition,
+            aggregation,
             cancelled_proposal_ids,
             commit_state_reset,
+            commit_readiness_restored,
             idempotent_replay: false,
         };
         insert_operation(
@@ -329,15 +372,23 @@ impl RuleFeedbackService {
         }
 
         lock_workspace(workspace_id).await?;
+        lock_assignment_advisory_in_canonical_order(workspace_id, &[input.ingestion_item_id]).await?;
         let item = lock_item_context(workspace_id, input.ingestion_item_id).await?;
         validate_feedback_target_kind(&item)?;
         if item.ingestion_state != "normalized" {
             return Err(laravel::Error::msg("feedback requires a normalized ingestion item"));
         }
-        lock_assignment_advisory_in_canonical_order(workspace_id, &[input.ingestion_item_id]).await?;
 
         let (prior_value, prior_source_type, prior_source) = if let Some(proposal_item_id) = input.proposal_item_id {
             let row = proposal_item_effect(workspace_id, proposal_item_id).await?;
+            if !matches!(
+                row.proposal_status.as_str(),
+                "draft" | "pending_review" | "approved" | "applying"
+            ) {
+                return Err(laravel::Error::msg(
+                    "not_this requires a live unapproved or in-flight proposal effect",
+                ));
+            }
             if row.ingestion_item_id != input.ingestion_item_id || row.action_family != action_family {
                 return Err(laravel::Error::msg(
                     "not_this proposal item does not match the ingestion item and action family",
@@ -577,7 +628,7 @@ fn require_feedback_user(actor: IngestionActor, role: WorkspaceRole) -> laravel:
 }
 
 async fn lock_workspace(workspace_id: Uuid) -> laravel::Result<()> {
-    db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+    db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR NO KEY UPDATE")
         .statement()
         .await?;
     Ok(())
@@ -586,7 +637,7 @@ async fn lock_workspace(workspace_id: Uuid) -> laravel::Result<()> {
 async fn lock_item_context(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<ItemContextRow> {
     db::query!(
         "SELECT i.id, i.description_normalized, i.direction, i.currency_code,
-                i.ingestion_state, i.review_state, i.commit_state, e.target_kind
+                i.ingestion_state, i.review_state, i.commit_state, e.target_kind, e.financial_account_id
          FROM ingestion_items i
          JOIN ingestion_envelopes e ON e.workspace_id = i.workspace_id AND e.id = i.envelope_id
          WHERE i.workspace_id = {workspace_id} AND i.id = {item_id}
@@ -817,11 +868,17 @@ async fn cancel_affected_unapproved_proposals(
            AND pi.ingestion_item_id = {item_id}
            AND pi.action_family = {action_family}
            AND pi.outcome_status IS NULL
+           AND pi.payload_version_id = p.active_payload_version_id
            AND p.status IN ('draft', 'pending_review', 'approved', 'applying')
          ORDER BY pi.proposal_id, pi.id"
     )
     .select_as()
     .await?;
+    if rows.len() > 1 {
+        return Err(laravel::Error::msg(
+            "manual correction cannot choose among multiple overlapping active proposal effects; cancel or revise the overlapping proposals first",
+        ));
+    }
     let invalidated = rows
         .iter()
         .map(|row| InvalidatedProposalEffect {
@@ -859,7 +916,9 @@ async fn proposal_item_effect(workspace_id: Uuid, proposal_item_id: Uuid) -> lar
         "SELECT pi.id, pi.proposal_id, pi.ingestion_item_id, pi.action_family, pi.effect, p.status AS proposal_status
          FROM proposal_items pi
          JOIN proposals p ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
-         WHERE pi.workspace_id = {workspace_id} AND pi.id = {proposal_item_id}"
+         WHERE pi.workspace_id = {workspace_id}
+           AND pi.id = {proposal_item_id}
+           AND pi.payload_version_id = p.active_payload_version_id"
     )
     .select_one_as()
     .await?
@@ -1108,16 +1167,17 @@ async fn insert_feedback_event(
     let direction = item.direction.clone();
     let currency = item.currency_code.clone();
     let target_kind = item.target_kind.clone();
+    let financial_account_id = item.financial_account_id;
     db::query!(
         "INSERT INTO rule_feedback_events (
              id, workspace_id, ingestion_item_id, feedback_kind, polarity, action_family,
-             pattern_description_normalized, direction, currency_code, target_kind,
+             pattern_description_normalized, direction, currency_code, target_kind, financial_account_id,
              prior_value, new_value, prior_source_type, prior_source,
              feedback_group_key, target_value_sha256, reason,
              actor_type, actor_user_id, correlation_id
          ) VALUES (
              {id}, {workspace_id}, {item_id}, {feedback_kind}, {polarity}, {action_family},
-             {pattern}, {direction}, {currency}, {target_kind},
+             {pattern}, {direction}, {currency}, {target_kind}, {financial_account_id},
              {prior_value}, {new_value}, {prior_source_type}, {prior_source},
              {group_key}, {value_key}, {reason}, {actor_type}, {actor_user_id}, {correlation_id}
          )"
@@ -1130,6 +1190,7 @@ async fn insert_feedback_event(
         feedback_kind: feedback_kind.into(),
         polarity: polarity.into(),
         action_family: action_family.into(),
+        financial_account_id,
         prior_value,
         new_value,
         prior_source_type,
@@ -1145,25 +1206,8 @@ async fn maybe_create_learned_candidate(
     action_family: &str,
     triggering: &FeedbackEventOutcome,
     actor: IngestionActor,
-) -> laravel::Result<(Option<LearnedRuleCandidateOutcome>, &'static str)> {
-    if cleared_feedback_value(&triggering.new_value) {
-        return Ok((None, "cleared_value"));
-    }
+) -> laravel::Result<(Option<LearnedRuleCandidateOutcome>, LearnedAggregationSummary)> {
     let group_key = triggering.feedback_group_key.clone();
-    let existing_count: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM business_rule_feedback_provenance p
-         JOIN rule_feedback_events e
-           ON e.workspace_id = p.workspace_id AND e.id = p.feedback_event_id
-         WHERE p.workspace_id = {workspace_id} AND e.feedback_group_key = {group_key}"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if existing_count > 0 {
-        return Ok((None, "already_exists"));
-    }
-
     let rows: Vec<FeedbackEventRow> = db::query!(
         "SELECT id, ingestion_item_id, polarity, new_value
          FROM rule_feedback_events
@@ -1172,28 +1216,67 @@ async fn maybe_create_learned_candidate(
     )
     .select_as()
     .await?;
+
     let mut latest_by_item: BTreeMap<Uuid, &FeedbackEventRow> = BTreeMap::new();
     for row in &rows {
         latest_by_item.insert(row.ingestion_item_id, row);
     }
 
-    let mut positive_value_keys = BTreeMap::new();
+    let mut positive_value_keys: BTreeMap<String, Value> = BTreeMap::new();
     let mut positive_latest_ids = BTreeSet::new();
-    for row in latest_by_item.values().filter(|row| row.polarity == "positive") {
-        let key = canonical_json(&row.new_value)?;
-        positive_value_keys.insert(key, row.new_value.clone());
-        positive_latest_ids.insert(row.id);
+    let mut negative_item_count = 0usize;
+    for row in latest_by_item.values() {
+        if row.polarity == "positive" {
+            let key = canonical_json(&row.new_value)?;
+            positive_value_keys.insert(key, row.new_value.clone());
+            positive_latest_ids.insert(row.id);
+        } else {
+            negative_item_count += 1;
+        }
     }
-    if positive_value_keys.len() != 1 {
-        return Ok((None, "conflicting_latest_values"));
+    let positive_item_count = positive_latest_ids.len();
+    let consensus_value = if positive_value_keys.len() == 1 {
+        positive_value_keys.values().next().cloned()
+    } else {
+        None
+    };
+    let conflict_values = if positive_value_keys.len() > 1 {
+        positive_value_keys.values().cloned().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut summary = LearnedAggregationSummary {
+        feedback_group_key: group_key.clone(),
+        threshold: LEARNED_CANDIDATE_THRESHOLD,
+        positive_item_count,
+        negative_item_count,
+        consensus_value: consensus_value.clone(),
+        conflict_values,
+        candidate: existing_learned_candidate(workspace_id, &group_key).await?,
+        disposition: "insufficient_consensus".into(),
+        disposition_reason: None,
+    };
+
+    if summary.candidate.is_some() {
+        summary.disposition = "already_exists".into();
+        summary.disposition_reason =
+            Some("an immutable learned candidate already exists for this feedback group".into());
+        return Ok((None, summary));
     }
-    let (positive_key, positive_value) = positive_value_keys.into_iter().next().expect("one positive value");
-    if cleared_feedback_value(&positive_value) {
-        return Ok((None, "cleared_value"));
+    if cleared_feedback_value(&triggering.new_value) || consensus_value.as_ref().is_some_and(cleared_feedback_value) {
+        summary.disposition = "cleared_value".into();
+        summary.disposition_reason = Some("explicit clears never become no-op learned actions".into());
+        return Ok((None, summary));
     }
-    // Negative feedback is durable evidence, not a silent filter. Repeat suppression occurs only
-    // because an explicitly rejected recorded rule candidate retains provenance for this group;
-    // the existence check above then prevents duplicate candidate materialization.
+    if positive_value_keys.len() > 1 {
+        summary.disposition = "conflicting_latest_values".into();
+        summary.disposition_reason = Some("latest positive corrections disagree across items".into());
+        return Ok((None, summary));
+    }
+    let Some((positive_key, positive_value)) = positive_value_keys.into_iter().next() else {
+        summary.disposition_reason = Some("no latest positive correction evidence exists".into());
+        return Ok((None, summary));
+    };
     let contributing = rows
         .iter()
         .filter(|row| {
@@ -1202,8 +1285,19 @@ async fn maybe_create_learned_candidate(
         })
         .collect::<Vec<_>>();
     if contributing.len() < LEARNED_CANDIDATE_THRESHOLD {
-        return Ok((None, "insufficient_consensus"));
+        summary.disposition_reason = Some("fewer than two distinct items agree on the latest positive value".into());
+        return Ok((None, summary));
     }
+
+    let pattern = feedback_pattern(item);
+    if pattern.chars().count() > MAX_TEXT_CHARS {
+        summary.disposition = "unrepresentable".into();
+        summary.disposition_reason = Some(format!(
+            "canonical description exceeds the {MAX_TEXT_CHARS}-character rule DSL boundary"
+        ));
+        return Ok((None, summary));
+    }
+
     let feedback_event_ids = contributing.iter().map(|row| row.id).collect::<Vec<_>>();
     let feedback_event_chain_sha256 =
         domain_hash(FEEDBACK_PROVENANCE_DOMAIN, &canonical_json(&json!(feedback_event_ids))?);
@@ -1214,16 +1308,26 @@ async fn maybe_create_learned_candidate(
         "add_tag" => json!({"family": "add_tag", "tags": positive_value.get("tags")}),
         _ => return Err(laravel::Error::msg("unsupported learned action family")),
     };
+    let financial_account_condition = match item.financial_account_id {
+        Some(financial_account_id) => json!({
+            "field": "financial_account_id",
+            "op": "eq",
+            "value": financial_account_id.to_string(),
+        }),
+        None => json!({"field": "financial_account_id", "op": "is_null"}),
+    };
+    let conditions = json!([
+        {"field": "description_normalized", "op": "eq", "value": pattern},
+        {"field": "direction", "op": "eq", "value": item.direction},
+        {"field": "currency_code", "op": "eq", "value": item.currency_code},
+        {"field": "target_kind", "op": "eq", "value": item.target_kind},
+        financial_account_condition,
+    ]);
     let ast = json!({
         "schema_version": 1,
         "evaluator_version": 1,
         "normalizer_version": 1,
-        "condition": {"all": [
-            {"field": "description_normalized", "op": "eq", "value": feedback_pattern(item)},
-            {"field": "direction", "op": "eq", "value": item.direction},
-            {"field": "currency_code", "op": "eq", "value": item.currency_code},
-            {"field": "target_kind", "op": "eq", "value": item.target_kind},
-        ]},
+        "condition": {"all": conditions},
         "actions": [action],
     });
     let provenance_summary = json!({
@@ -1231,16 +1335,17 @@ async fn maybe_create_learned_candidate(
         "name": learned_candidate_name(&feedback_pattern(item)),
         "source": "correction_feedback",
         "feedback_group_key": group_key,
+        "financial_account_id": item.financial_account_id,
         "feedback_event_count": feedback_event_ids.len(),
         "feedback_event_chain_sha256": feedback_event_chain_sha256,
         "aggregation": {
             "threshold": LEARNED_CANDIDATE_THRESHOLD,
-            "pattern": "exact_normalized_description_direction_currency_target_kind",
+            "pattern": "exact_normalized_description_direction_currency_target_kind_financial_account",
             "conflict_semantics": "latest feedback per ingestion item; only latest positive corrections count, contradictory latest values prevent creation, and latest negative rows contribute no positive evidence",
         },
     });
-    let idempotency_key = format!("learned-feedback:{group_key}");
-    let created = BusinessRuleService::create(
+    let idempotency_key = format!("{LEARNED_FEEDBACK_IDEMPOTENCY_PREFIX}{group_key}");
+    let created = match BusinessRuleService::create(
         NewBusinessRuleInput {
             workspace_id,
             owner_user_id: None,
@@ -1255,11 +1360,38 @@ async fn maybe_create_learned_candidate(
         IngestionActor::system(actor.correlation_id),
         WorkspaceRole::Owner,
     )
-    .await?;
+    .await
+    {
+        Ok(created) => created,
+        Err(err) if err.to_string().contains("business_rule_idempotency_conflict") => {
+            if let Some(candidate) = existing_learned_candidate(workspace_id, &group_key).await? {
+                summary.candidate = Some(candidate);
+                summary.disposition = "already_exists".into();
+                summary.disposition_reason =
+                    Some("an immutable learned candidate already exists for this feedback group".into());
+            } else {
+                summary.disposition = "idempotency_conflict".into();
+                summary.disposition_reason = Some(
+                    "the reserved learned-candidate idempotency key is occupied by a different rule request".into(),
+                );
+            }
+            return Ok((None, summary));
+        }
+        Err(err) => return Err(err),
+    };
+    summary.candidate = Some(LearnedCandidateReference {
+        rule_id: created.rule_id,
+        version_id: created.version_id,
+        status: created.status.clone(),
+        canonical_sha256: created.canonical_sha256.clone(),
+    });
     if created.idempotent_replay {
-        return Ok((None, "already_exists"));
+        summary.disposition = "already_exists".into();
+        summary.disposition_reason = Some("the learned candidate creation request replayed exactly".into());
+        return Ok((None, summary));
     }
     insert_feedback_provenance(workspace_id, &created, &feedback_event_ids).await?;
+    summary.disposition = "created".into();
     Ok((
         Some(LearnedRuleCandidateOutcome {
             rule_id: created.rule_id,
@@ -1268,8 +1400,43 @@ async fn maybe_create_learned_candidate(
             canonical_sha256: created.canonical_sha256,
             feedback_event_ids,
         }),
-        "created",
+        summary,
     ))
+}
+
+async fn existing_learned_candidate(
+    workspace_id: Uuid,
+    group_key: &str,
+) -> laravel::Result<Option<LearnedCandidateReference>> {
+    #[derive(db::FromRow)]
+    struct ExistingCandidateRow {
+        rule_id: Uuid,
+        version_id: Uuid,
+        status: String,
+        canonical_sha256: String,
+    }
+
+    let row: Option<ExistingCandidateRow> = db::query!(
+        "SELECT p.rule_id, p.rule_version_id AS version_id, br.status, rv.canonical_sha256
+         FROM business_rule_feedback_provenance p
+         JOIN rule_feedback_events e
+           ON e.workspace_id = p.workspace_id AND e.id = p.feedback_event_id
+         JOIN business_rules br
+           ON br.workspace_id = p.workspace_id AND br.id = p.rule_id
+         JOIN business_rule_versions rv
+           ON rv.workspace_id = p.workspace_id AND rv.id = p.rule_version_id
+         WHERE p.workspace_id = {workspace_id} AND e.feedback_group_key = {group_key}
+         ORDER BY rv.version_number ASC, p.position ASC
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?;
+    Ok(row.map(|row| LearnedCandidateReference {
+        rule_id: row.rule_id,
+        version_id: row.version_id,
+        status: row.status,
+        canonical_sha256: row.canonical_sha256,
+    }))
 }
 
 async fn insert_feedback_provenance(
@@ -1302,6 +1469,7 @@ fn feedback_group_key(workspace_id: Uuid, item: &ItemContextRow, action_family: 
         "direction": item.direction,
         "currency_code": item.currency_code,
         "target_kind": item.target_kind,
+        "financial_account_id": item.financial_account_id,
     }))?;
     Ok(domain_hash(FEEDBACK_GROUP_DOMAIN, &canonical))
 }

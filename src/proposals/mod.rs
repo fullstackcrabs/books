@@ -2751,6 +2751,7 @@ async fn recompute_review_states_after_proposal_close(
     )
     .select_as()
     .await?;
+    lock_assignment_advisory_in_canonical_order(workspace_id, &item_ids).await?;
     for item_id in item_ids {
         #[derive(db::FromRow)]
         struct ReviewRecomputeRow {

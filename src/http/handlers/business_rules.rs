@@ -74,6 +74,7 @@ struct RuleSimulationSummaryRow {
     rule_id: Uuid,
     simulation_id: Uuid,
     snapshot_sha256: String,
+    inert_preview: bool,
     expires_at: Timestamp,
     created_at: Timestamp,
     evaluation_count: i64,
@@ -123,6 +124,7 @@ struct RuleFeedbackProvenanceRow {
     direction: String,
     currency_code: String,
     target_kind: String,
+    financial_account_id: Option<Uuid>,
     prior_value: Value,
     new_value: Value,
     prior_source_type: String,
@@ -455,7 +457,7 @@ async fn load_rule_index_data(
              LIMIT {limit}
          ), latest_simulations AS (
              SELECT DISTINCT ON (rv.rule_id)
-                    rv.rule_id, rs.id AS simulation_id, rs.snapshot_sha256, rs.expires_at, rs.created_at
+                    rv.rule_id, rs.id AS simulation_id, rs.snapshot_sha256, rs.inert_preview, rs.expires_at, rs.created_at
              FROM business_rule_versions rv
              JOIN visible_rules vr ON vr.id = rv.rule_id
              JOIN rule_evaluations re
@@ -467,7 +469,7 @@ async fn load_rule_index_data(
              WHERE rv.workspace_id = {ws_id}
              ORDER BY rv.rule_id, rs.created_at DESC, rs.id DESC
          )
-         SELECT ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.expires_at, ls.created_at,
+         SELECT ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.inert_preview, ls.expires_at, ls.created_at,
                 COUNT(re.id) AS evaluation_count,
                 COUNT(re.id) FILTER (WHERE re.outcome = 'match') AS match_count,
                 COUNT(re.id) FILTER (WHERE re.outcome = 'no_match') AS no_match_count,
@@ -480,7 +482,7 @@ async fn load_rule_index_data(
            ON rv.workspace_id = re.workspace_id
           AND rv.id = re.rule_version_id
           AND rv.rule_id = ls.rule_id
-         GROUP BY ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.expires_at, ls.created_at"
+         GROUP BY ls.rule_id, ls.simulation_id, ls.snapshot_sha256, ls.inert_preview, ls.expires_at, ls.created_at"
     )
     .select_as()
     .await?;
@@ -586,7 +588,7 @@ async fn load_rule_detail_data(
                 e.ingestion_item_id, i.envelope_id, i.row_index, i.external_line_id,
                 i.extraction_id, i.page, i.bbox,
                 e.feedback_kind, e.polarity, e.action_family,
-                e.pattern_description_normalized, e.direction, e.currency_code, e.target_kind,
+                e.pattern_description_normalized, e.direction, e.currency_code, e.target_kind, e.financial_account_id,
                 e.prior_value, e.new_value, e.prior_source_type, e.prior_source,
                 e.reason, e.actor_type, e.actor_user_id, e.correlation_id, e.feedback_sequence, e.created_at
          FROM business_rule_feedback_provenance p
@@ -653,6 +655,7 @@ fn simulation_outcome_json(outcome: &crate::business_rules::RuleSimulationOutcom
         "simulation_id": outcome.simulation_id,
         "snapshot_sha256": outcome.snapshot_sha256,
         "evaluation_count": outcome.evaluation_count,
+        "inert_preview": outcome.inert_preview,
         "idempotent_replay": outcome.idempotent_replay,
     })
 }
@@ -669,6 +672,11 @@ fn business_rule_error_response(err: laravel::Error) -> laravel::Result<Response
     let message = err.to_string();
     let mapped = if message.contains("forbidden") {
         Some((StatusCode::FORBIDDEN, "business_rule_forbidden"))
+    } else if message.contains("reserved_idempotency_namespace") {
+        Some((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "business_rule_reserved_idempotency_namespace",
+        ))
     } else if message.contains("idempotency_conflict") {
         Some((StatusCode::CONFLICT, "business_rule_idempotency_conflict"))
     } else if message.contains("not found") {
@@ -688,6 +696,7 @@ fn business_rule_error_response(err: laravel::Error) -> laravel::Result<Response
         || message.contains("requires at least")
         || message.contains("exceeds maximum")
         || message.contains("duplicate")
+        || message.contains("isolated single-version")
     {
         Some((StatusCode::UNPROCESSABLE_ENTITY, "business_rule_validation_failed"))
     } else {

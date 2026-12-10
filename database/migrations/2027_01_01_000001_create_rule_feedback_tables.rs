@@ -14,6 +14,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             direction TEXT NOT NULL CHECK (direction IN ('inflow', 'outflow')),
             currency_code TEXT NOT NULL,
             target_kind TEXT NOT NULL CHECK (target_kind = 'ledger_transaction_candidate'),
+            financial_account_id UUID,
             prior_value JSONB NOT NULL CHECK (jsonb_typeof(prior_value) = 'object' AND octet_length(prior_value::text) <= 16384),
             new_value JSONB NOT NULL CHECK (jsonb_typeof(new_value) = 'object' AND octet_length(new_value::text) <= 16384),
             prior_source_type TEXT NOT NULL CHECK (prior_source_type IN ('none', 'manual', 'rule', 'agent', 'unattributed')),
@@ -30,6 +31,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             UNIQUE (workspace_id, id),
             FOREIGN KEY (workspace_id, ingestion_item_id)
                 REFERENCES ingestion_items (workspace_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (workspace_id, financial_account_id)
+                REFERENCES financial_accounts (workspace_id, id)
+                ON DELETE NO ACTION DEFERRABLE INITIALLY IMMEDIATE,
             CHECK (
                 (feedback_kind = 'manual_correction' AND polarity = 'positive')
                 OR (feedback_kind IN ('proposal_rejection', 'not_this') AND polarity = 'negative')

@@ -868,6 +868,9 @@ async fn simulations_materialize_reproducible_snapshots_and_exact_replay(_app: A
         create_input(ws_id, user_id, "simulation-nonmatch-rule", nonmatching_tag_ast("fuel")),
     )
     .await?;
+    approve_and_enable(ws_id, user_id, matching.rule_id, "simulation-match-enable").await?;
+    approve_and_enable(ws_id, user_id, party_rule.rule_id, "simulation-party-enable").await?;
+    approve_and_enable(ws_id, user_id, nonmatching.rule_id, "simulation-nonmatch-enable").await?;
 
     let input = NewRuleSimulationInput {
         workspace_id: ws_id,
@@ -878,6 +881,7 @@ async fn simulations_materialize_reproducible_snapshots_and_exact_replay(_app: A
     };
     let outcome = simulate(ws_id, user_id, input.clone()).await?;
     assert_eq!(outcome.evaluation_count, 3);
+    assert!(!outcome.inert_preview);
     assert!(!outcome.idempotent_replay);
 
     let simulation: app::models::RuleSimulation =
@@ -1045,6 +1049,8 @@ async fn simulation_conflicts_immutability_and_cross_workspace_denial_are_exact(
         create_input(ws_id, user_id, "conflict-right", category_ast(right_account)),
     )
     .await?;
+    approve_and_enable(ws_id, user_id, left.rule_id, "conflict-left-enable").await?;
+    approve_and_enable(ws_id, user_id, right.rule_id, "conflict-right-enable").await?;
     let outcome = simulate(
         ws_id,
         user_id,
@@ -1058,6 +1064,7 @@ async fn simulation_conflicts_immutability_and_cross_workspace_denial_are_exact(
     )
     .await?;
     assert_eq!(outcome.evaluation_count, 2);
+    assert!(!outcome.inert_preview);
 
     let evaluations: Vec<app::models::RuleEvaluation> = db::query!(
         "SELECT * FROM rule_evaluations
