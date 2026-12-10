@@ -117,7 +117,7 @@ impl CompatibilityService {
                 mode,
                 CompatibilityMode::StagingOptional | CompatibilityMode::StagingDefault
             ),
-            staging_commit_bridge_available: false,
+            staging_commit_bridge_available: true,
             shadow_comparison_expected: mode != CompatibilityMode::LegacyOnly,
             shadow_comparison_active: false,
         }

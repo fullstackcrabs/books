@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
+pub mod bank_import_commit;
 pub mod compatibility;
 pub mod manual_csv;
 
@@ -493,6 +494,7 @@ impl ItemDirection {
 pub enum JournalCommitStatus {
     Draft,
     Posted,
+    Void,
 }
 
 impl JournalCommitStatus {
@@ -500,6 +502,7 @@ impl JournalCommitStatus {
         match self {
             Self::Draft => "draft",
             Self::Posted => "posted",
+            Self::Void => "void",
         }
     }
 }
@@ -540,6 +543,8 @@ pub enum CommitLinkage {
     },
     Failure {
         failure_reason: String,
+        idempotency_key: Option<String>,
+        source: Option<CommitSource>,
     },
 }
 
@@ -1215,7 +1220,7 @@ impl IngestionService {
             } => {
                 let expected_state = match status {
                     JournalCommitStatus::Draft => CommitState::JournalDraftCommitted,
-                    JournalCommitStatus::Posted => CommitState::JournalPostCommitted,
+                    JournalCommitStatus::Posted | JournalCommitStatus::Void => CommitState::JournalPostCommitted,
                 };
                 if next != expected_state {
                     return Err(laravel::Error::msg(
@@ -1314,15 +1319,28 @@ impl IngestionService {
                 .update()
                 .await?;
             }
-            CommitLinkage::Failure { failure_reason } => {
+            CommitLinkage::Failure {
+                failure_reason,
+                idempotency_key,
+                source,
+            } => {
                 if next != CommitState::CommitFailed {
                     return Err(laravel::Error::msg("failure linkage requires the commit_failed state"));
                 }
                 validate_required_text(&failure_reason, "commit_failure_reason")?;
+                let source_str = source.map(|source| source.as_str());
                 db::query!(
                     "UPDATE ingestion_items
                      SET commit_state = {next_str},
+                         committed_journal_id = NULL,
+                         committed_journal_status = NULL,
+                         committed_entry_number = NULL,
+                         committed_statement_line_id = NULL,
+                         committed_reconciliation_id = NULL,
                          commit_failure_reason = {failure_reason},
+                         commit_idempotency_key = {idempotency_key},
+                         commit_applied_at = NULL,
+                         commit_source = {source_str},
                          version = version + 1,
                          updated_at = now()
                      WHERE workspace_id = {workspace_id} AND id = {item_id}"
@@ -1347,6 +1365,134 @@ impl IngestionService {
             metadata: json!({}),
         })
         .await
+    }
+
+    pub async fn sync_voided_journal_commits(
+        workspace_id: Uuid,
+        journal_id: Uuid,
+        entry_number: &str,
+        actor: IngestionActor,
+    ) -> laravel::Result<Vec<Uuid>> {
+        #[derive(db::FromRow)]
+        struct LinkedRow {
+            id: Uuid,
+            envelope_id: Uuid,
+        }
+        let rows: Vec<LinkedRow> = db::query!(
+            "SELECT id, envelope_id
+             FROM ingestion_items
+             WHERE workspace_id = {workspace_id}
+               AND committed_journal_id = {journal_id}
+               AND commit_state = 'journal_post_committed'
+               AND committed_journal_status = 'posted'
+             ORDER BY id
+             FOR UPDATE"
+        )
+        .select_as()
+        .await?;
+        let mut item_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let void_status = "void";
+            db::query!(
+                "UPDATE ingestion_items
+                 SET committed_journal_status = {void_status},
+                     version = version + 1,
+                     updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND id = {row.id}"
+            )
+            .update()
+            .await?;
+            insert_event(EventInput {
+                workspace_id,
+                envelope_id: row.envelope_id,
+                item_id: Some(row.id),
+                artifact_id: None,
+                actor,
+                axis: EventAxis::Commit,
+                event_type: "item.committed_journal_status_synced",
+                previous_state: Some("posted"),
+                next_state: Some("void"),
+                reason: Some("linked posted journal was voided; terminal commit state is preserved".into()),
+                metadata: json!({ "journal_id": journal_id, "entry_number": entry_number }),
+            })
+            .await?;
+            item_ids.push(row.id);
+        }
+        Ok(item_ids)
+    }
+
+    /// Unlinks rows whose nonterminal committed draft is being deleted. The deletion
+    /// retires active journal linkage, while this event preserves the provenance needed
+    /// to explain why the row returned to pre-commit evaluation.
+    pub async fn reset_deleted_journal_commits(
+        workspace_id: Uuid,
+        journal_id: Uuid,
+        actor: IngestionActor,
+    ) -> laravel::Result<Vec<Uuid>> {
+        #[derive(db::FromRow)]
+        struct LinkedCommitRow {
+            id: Uuid,
+            envelope_id: Uuid,
+            commit_state: String,
+            committed_entry_number: Option<String>,
+        }
+
+        let rows: Vec<LinkedCommitRow> = db::query!(
+            "SELECT id, envelope_id, commit_state, committed_entry_number
+             FROM ingestion_items
+             WHERE workspace_id = {workspace_id}
+               AND committed_journal_id = {journal_id}
+               AND commit_state = 'journal_draft_committed'
+             ORDER BY id
+             FOR UPDATE"
+        )
+        .select_as()
+        .await?;
+
+        let mut item_ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let not_ready = CommitState::NotReady.as_str();
+            db::query!(
+                "UPDATE ingestion_items
+                 SET commit_state = {not_ready},
+                     committed_journal_id = NULL,
+                     committed_journal_status = NULL,
+                     committed_entry_number = NULL,
+                     committed_statement_line_id = NULL,
+                     committed_reconciliation_id = NULL,
+                     commit_idempotency_key = NULL,
+                     commit_applied_at = NULL,
+                     commit_failure_reason = NULL,
+                     commit_source = NULL,
+                     version = version + 1,
+                     updated_at = now()
+                 WHERE workspace_id = {workspace_id} AND id = {row.id}"
+            )
+            .update()
+            .await?;
+            insert_event(EventInput {
+                workspace_id,
+                envelope_id: row.envelope_id,
+                item_id: Some(row.id),
+                artifact_id: None,
+                actor,
+                axis: EventAxis::Commit,
+                event_type: "item.commit_state_changed",
+                previous_state: Some(row.commit_state.as_str()),
+                next_state: Some(not_ready),
+                reason: Some(
+                    "committed draft journal was deleted before posting; row returned for recommit authorization"
+                        .into(),
+                ),
+                metadata: json!({
+                    "deleted_journal_id": journal_id,
+                    "deleted_entry_number": row.committed_entry_number,
+                }),
+            })
+            .await?;
+            item_ids.push(row.id);
+        }
+        Ok(item_ids)
     }
 
     pub async fn reopen_rejected_item(
@@ -1454,6 +1600,7 @@ impl IngestionService {
             strong_reference: Option<String>,
             review_state: String,
             commit_state: String,
+            has_open_proposal: bool,
         }
 
         let item_ids: Vec<Uuid> = db::query!(
@@ -1465,17 +1612,24 @@ impl IngestionService {
         .await?;
         lock_items_in_canonical_order(workspace_id, item_ids).await?;
         let rows: Vec<ItemHashRow> = db::query!(
-            "SELECT id, transaction_date, amount, currency_code, direction, description_normalized, strong_reference,
-                    review_state, commit_state
-             FROM ingestion_items
-             WHERE workspace_id = {workspace_id} AND envelope_id = {envelope_id}
-             ORDER BY id"
+            "SELECT item.id, item.transaction_date, item.amount, item.currency_code, item.direction,
+                    item.description_normalized, item.strong_reference, item.review_state, item.commit_state,
+                    EXISTS(
+                        SELECT 1 FROM proposal_items proposal
+                        WHERE proposal.workspace_id = item.workspace_id
+                          AND proposal.ingestion_item_id = item.id
+                          AND proposal.open_status IS NOT NULL
+                    ) AS has_open_proposal
+             FROM ingestion_items item
+             WHERE item.workspace_id = {workspace_id} AND item.envelope_id = {envelope_id}
+             ORDER BY item.id"
         )
         .select_as()
         .await?;
 
         if rows.iter().any(|row| {
             row.review_state == ReviewState::ProposalOpen.as_str()
+                || row.has_open_proposal
                 || matches!(
                     row.commit_state.as_str(),
                     "commit_in_progress"
@@ -1494,6 +1648,21 @@ impl IngestionService {
             ));
         }
 
+        let scope_changed = envelope.financial_account_id != Some(financial_account_id);
+        let actor_type = actor.actor_type.as_str();
+        let actor_user_id_text = actor.user_id.map(|id| id.to_string()).unwrap_or_default();
+        let actor_correlation_id_text = actor.correlation_id.to_string();
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_type', {actor_type}, true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_user_id', {actor_user_id_text}, true)")
+            .statement()
+            .await?;
+        db::query!(
+            "SELECT set_config('app.ingestion_scope_correction_correlation_id', {actor_correlation_id_text}, true)"
+        )
+        .statement()
+        .await?;
         db::query!(
             "UPDATE ingestion_envelopes
              SET financial_account_id = {financial_account_id}, envelope_version = envelope_version + 1, updated_at = now()
@@ -1501,6 +1670,15 @@ impl IngestionService {
         )
         .update()
         .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_type', '', true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_actor_user_id', '', true)")
+            .statement()
+            .await?;
+        db::query!("SELECT set_config('app.ingestion_scope_correction_correlation_id', '', true)")
+            .statement()
+            .await?;
 
         for row in rows {
             let hash = item_dedupe_hash(ItemDedupeHashInput {
@@ -1517,20 +1695,38 @@ impl IngestionService {
             db::query!(
                 "UPDATE ingestion_items
                  SET dedupe_hash = {hash}, version = version + 1, updated_at = now()
-                 WHERE workspace_id = {workspace_id} AND id = {item_id}"
+                 WHERE workspace_id = {workspace_id} AND id = {item_id} AND dedupe_hash <> {hash}"
             )
             .update()
             .await?;
             if row.commit_state == CommitState::ReadyToCommit.as_str() {
-                transition_commit_state_inner(
-                    workspace_id,
-                    item_id,
-                    CommitState::NotReady,
-                    actor,
-                    Some("financial account change invalidated commit readiness".into()),
-                    false,
+                let current_commit_state: Option<String> = db::query!(
+                    "SELECT commit_state FROM ingestion_items
+                     WHERE workspace_id = {workspace_id} AND id = {item_id}"
                 )
+                .scalar()
                 .await?;
+                if scope_changed {
+                    if current_commit_state.as_deref() != Some(CommitState::NotReady.as_str()) {
+                        return Err(laravel::Error::msg(format!(
+                            "financial account correction left unexpected commit state for item {item_id}: {current_commit_state:?}"
+                        )));
+                    }
+                } else if current_commit_state.as_deref() == Some(CommitState::ReadyToCommit.as_str()) {
+                    transition_commit_state_inner(
+                        workspace_id,
+                        item_id,
+                        CommitState::NotReady,
+                        actor,
+                        Some("financial account change invalidated commit readiness".to_string()),
+                        false,
+                    )
+                    .await?;
+                } else {
+                    return Err(laravel::Error::msg(format!(
+                        "financial account correction left unexpected commit state for item {item_id}: {current_commit_state:?}"
+                    )));
+                }
             }
         }
 
@@ -1761,7 +1957,15 @@ async fn transition_commit_state_inner(
     let next_str = next.as_str();
     db::query!(
         "UPDATE ingestion_items
-         SET commit_state = {next_str}, version = version + 1, updated_at = now()
+         SET commit_state = {next_str},
+             committed_journal_id = NULL,
+             committed_journal_status = NULL,
+             committed_entry_number = NULL,
+             committed_statement_line_id = NULL,
+             committed_reconciliation_id = NULL,
+             commit_applied_at = NULL,
+             version = version + 1,
+             updated_at = now()
          WHERE workspace_id = {workspace_id} AND id = {item_id} AND commit_state = {current_str}"
     )
     .update()
