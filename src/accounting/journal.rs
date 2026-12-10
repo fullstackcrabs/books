@@ -598,6 +598,49 @@ impl JournalService {
         Self::assert_line_accounts_active(workspace_id, &lines).await?;
 
         let header = Self::transition_draft_to_posted(workspace_id, journal_id, actor_user_id).await?;
+
+        #[derive(db::FromRow)]
+        struct StagedCommitLinkRow {
+            id: Uuid,
+            commit_idempotency_key: Option<String>,
+            commit_source: Option<String>,
+        }
+        let linked_rows: Vec<StagedCommitLinkRow> = db::query!(
+            "SELECT id, commit_idempotency_key, commit_source
+             FROM ingestion_items
+             WHERE workspace_id = {workspace_id}
+               AND committed_journal_id = {journal_id}
+               AND commit_state = 'journal_draft_committed'
+             ORDER BY id
+             FOR UPDATE"
+        )
+        .select_as()
+        .await?;
+        for row in linked_rows {
+            let source = match row.commit_source.as_deref() {
+                Some("staged_bridge") => crate::ingestion::CommitSource::StagedBridge,
+                Some("legacy_direct_import") => crate::ingestion::CommitSource::LegacyDirectImport,
+                Some("legacy_smart_upload") => crate::ingestion::CommitSource::LegacySmartUpload,
+                Some("connector") => crate::ingestion::CommitSource::Connector,
+                _ => continue,
+            };
+            crate::ingestion::IngestionService::record_commit_transition(
+                workspace_id,
+                row.id,
+                crate::ingestion::CommitState::JournalPostCommitted,
+                crate::ingestion::CommitLinkage::Journal {
+                    journal_id,
+                    status: crate::ingestion::JournalCommitStatus::Posted,
+                    entry_number: header.entry_number.clone(),
+                    idempotency_key: row.commit_idempotency_key,
+                    source,
+                },
+                crate::ingestion::IngestionActor::user(actor_user_id, laravel::str::uuid()),
+                Some("existing journal posting linked back to staged row".to_string()),
+            )
+            .await?;
+        }
+
         Ok(JournalWithLines { header, lines })
     }
 

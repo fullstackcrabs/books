@@ -117,6 +117,7 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/ingestion/uploads", ingestion::store_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));
+            route.post("/ingestion/bank-import-commits", ingestion::store_bank_import_commit);
             route.get("/ingestion/envelopes", ingestion::envelopes_index);
             route.get("/ingestion/envelopes/{id}", ingestion::envelopes_show);
             route.get("/ingestion/items", ingestion::items_index);

@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::models::{IngestionArtifact, IngestionEnvelope, IngestionItem};
 
+pub mod bank_import_commit;
 pub mod compatibility;
 pub mod manual_csv;
 
@@ -493,6 +494,7 @@ impl ItemDirection {
 pub enum JournalCommitStatus {
     Draft,
     Posted,
+    Void,
 }
 
 impl JournalCommitStatus {
@@ -500,6 +502,7 @@ impl JournalCommitStatus {
         match self {
             Self::Draft => "draft",
             Self::Posted => "posted",
+            Self::Void => "void",
         }
     }
 }
@@ -540,6 +543,8 @@ pub enum CommitLinkage {
     },
     Failure {
         failure_reason: String,
+        idempotency_key: Option<String>,
+        source: Option<CommitSource>,
     },
 }
 
@@ -1215,7 +1220,7 @@ impl IngestionService {
             } => {
                 let expected_state = match status {
                     JournalCommitStatus::Draft => CommitState::JournalDraftCommitted,
-                    JournalCommitStatus::Posted => CommitState::JournalPostCommitted,
+                    JournalCommitStatus::Posted | JournalCommitStatus::Void => CommitState::JournalPostCommitted,
                 };
                 if next != expected_state {
                     return Err(laravel::Error::msg(
@@ -1314,15 +1319,22 @@ impl IngestionService {
                 .update()
                 .await?;
             }
-            CommitLinkage::Failure { failure_reason } => {
+            CommitLinkage::Failure {
+                failure_reason,
+                idempotency_key,
+                source,
+            } => {
                 if next != CommitState::CommitFailed {
                     return Err(laravel::Error::msg("failure linkage requires the commit_failed state"));
                 }
                 validate_required_text(&failure_reason, "commit_failure_reason")?;
+                let source_str = source.map(|source| source.as_str());
                 db::query!(
                     "UPDATE ingestion_items
                      SET commit_state = {next_str},
                          commit_failure_reason = {failure_reason},
+                         commit_idempotency_key = {idempotency_key},
+                         commit_source = {source_str},
                          version = version + 1,
                          updated_at = now()
                      WHERE workspace_id = {workspace_id} AND id = {item_id}"

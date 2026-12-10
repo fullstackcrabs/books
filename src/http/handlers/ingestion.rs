@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
 use crate::http::json::parse_json;
+use crate::ingestion::bank_import_commit::{StagedBankImportCommitInput, StagedBankImportCommitService};
 use crate::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use crate::ingestion::manual_csv::{ManualCsvStagingService, ManualCsvUploadInput};
 use crate::models::{IngestionEnvelope, IngestionEvent, IngestionItem, User, WorkspacePolicy};
@@ -22,6 +23,15 @@ pub struct UpdateCompatibilityModePayload {
     pub mode: String,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CommitStagedBankImportPayload {
+    pub envelope_id: Uuid,
+    pub item_ids: Vec<Uuid>,
+    pub default_category_id: Uuid,
+    #[serde(default)]
+    pub post: bool,
 }
 
 #[derive(Deserialize)]
@@ -285,6 +295,58 @@ pub async fn store_upload(auth: Auth<User>, request: Request) -> laravel::Result
         )
             .into_response()),
         Err(err) => Err(err),
+    }
+}
+
+pub async fn store_bank_import_commit(auth: Auth<User>, request: Request) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::draft_journals, &current.workspace)
+        .await?;
+    let payload: CommitStagedBankImportPayload = parse_json(&request)?;
+    if payload.post {
+        user.authorize(WorkspacePolicy::post_journals, &current.workspace)
+            .await?;
+    }
+
+    let ws_id = current.workspace.id;
+    let actor_id = user.id as i64;
+    let role = current.role;
+    let input = StagedBankImportCommitInput {
+        workspace_id: ws_id,
+        envelope_id: payload.envelope_id,
+        item_ids: payload.item_ids,
+        default_category_id: payload.default_category_id,
+        post: payload.post,
+    };
+
+    let result = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
+        StagedBankImportCommitService::commit(
+            input,
+            role,
+            crate::ingestion::IngestionActor::user(actor_id, str::uuid()),
+        )
+        .await
+    })
+    .await;
+
+    match result {
+        Ok(commit) => Ok((StatusCode::OK, Json(json!({ "commit": commit }))).into_response()),
+        Err(err) if err.status() == StatusCode::CONFLICT => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "staged_bank_import_commit_replay_conflict",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response()),
+        Err(err) => Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "message": err.to_string() })),
+        )
+            .into_response()),
     }
 }
 

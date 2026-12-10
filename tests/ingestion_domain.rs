@@ -474,6 +474,8 @@ async fn commit_not_applicable_reopen_requires_explicit_rejected_row_reopen(_app
             CommitState::CommitFailed,
             CommitLinkage::Failure {
                 failure_reason: "period closed".into(),
+                idempotency_key: None,
+                source: None,
             },
             actor,
             None,
@@ -486,6 +488,8 @@ async fn commit_not_applicable_reopen_requires_explicit_rejected_row_reopen(_app
             CommitState::CommitFailed,
             CommitLinkage::Failure {
                 failure_reason: "period still closed".into(),
+                idempotency_key: None,
+                source: None,
             },
             actor,
             None,

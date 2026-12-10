@@ -321,7 +321,7 @@ async fn compatibility_http_endpoints_expose_default_and_validate_mode_transitio
     );
     assert_eq!(
         show.json()["capabilities"]["staging_commit_bridge_available"],
-        json!(false)
+        json!(true)
     );
     assert_eq!(show.json()["capabilities"]["shadow_comparison_active"], json!(false));
 
