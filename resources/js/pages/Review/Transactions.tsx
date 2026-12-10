@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchWorkspaceJson } from '@/components/review/api';
 import { ExtractionRowBadges } from '@/components/review/ExtractionEvidencePanel';
 import { EnvelopeInspector, ItemInspector } from '@/components/review/IngestionInspectors';
+import type { IngestionCompatibilityState } from '@/components/review/BankCommitPanel';
 import {
     EmptyValue,
     ErrorPanel,
@@ -26,7 +27,7 @@ import {
 import ManualCsvUploadCard from '@/components/review/ManualCsvUploadCard';
 import { AppLayout } from '@/layouts/AppLayout';
 import { formatMoney } from '@/lib/money';
-import type { FinancialAccountOption, IngestionEnvelope, IngestionItem, SharedProps } from '@/types/books';
+import type { AccountItem, FinancialAccountOption, IngestionEnvelope, IngestionItem, SharedProps } from '@/types/books';
 
 interface ReviewTransactionsProps {
     can_upload?: boolean;
@@ -43,6 +44,10 @@ interface ItemsResponse {
 
 interface FinancialAccountsResponse {
     financial_accounts: FinancialAccountOption[];
+}
+
+interface AccountsResponse {
+    accounts: AccountItem[];
 }
 
 function settledError<T>(result: PromiseSettledResult<T>): string | null {
@@ -66,6 +71,10 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
 
     const [financialAccounts, setFinancialAccounts] = useState<FinancialAccountOption[] | null>(null);
     const [accountsError, setAccountsError] = useState<string | null>(null);
+    const [ledgerAccounts, setLedgerAccounts] = useState<AccountItem[] | null>(null);
+    const [ledgerAccountsError, setLedgerAccountsError] = useState<string | null>(null);
+    const [compatibility, setCompatibility] = useState<IngestionCompatibilityState | null>(null);
+    const [compatibilityError, setCompatibilityError] = useState<string | null>(null);
     const [envelopes, setEnvelopes] = useState<IngestionEnvelope[] | null>(null);
     const [items, setItems] = useState<IngestionItem[] | null>(null);
     const [selectedItems, setSelectedItems] = useState<IngestionItem[] | null>(null);
@@ -86,12 +95,23 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
             setRefreshing(true);
             setQueueError(null);
             setAccountsError(null);
+            setLedgerAccountsError(null);
+            setCompatibilityError(null);
             const scopedItemsPath =
                 envelopeScope === 'all'
                     ? null
                     : `/ingestion/items?envelope_id=${encodeURIComponent(envelopeScope)}&limit=500`;
-            const [accountsResult, envelopesResult, itemsResult, scopedItemsResult] = await Promise.all([
+            const [
+                accountsResult,
+                ledgerAccountsResult,
+                compatibilityResult,
+                envelopesResult,
+                itemsResult,
+                scopedItemsResult,
+            ] = await Promise.all([
                 settle(fetchWorkspaceJson<FinancialAccountsResponse>(slug, '/financial-accounts')),
+                settle(fetchWorkspaceJson<AccountsResponse>(slug, '/accounts')),
+                settle(fetchWorkspaceJson<IngestionCompatibilityState>(slug, '/ingestion/compatibility')),
                 settle(fetchWorkspaceJson<EnvelopesResponse>(slug, '/ingestion/envelopes?limit=100')),
                 settle(fetchWorkspaceJson<ItemsResponse>(slug, '/ingestion/items?limit=500')),
                 scopedItemsPath
@@ -107,6 +127,21 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
             } else {
                 setFinancialAccounts([]);
                 setAccountsError(accountsFailure);
+            }
+
+            if (ledgerAccountsResult.status === 'fulfilled') {
+                setLedgerAccounts(ledgerAccountsResult.value.accounts);
+                setLedgerAccountsError(null);
+            } else {
+                setLedgerAccounts([]);
+                setLedgerAccountsError(settledError(ledgerAccountsResult));
+            }
+            if (compatibilityResult.status === 'fulfilled') {
+                setCompatibility(compatibilityResult.value);
+                setCompatibilityError(null);
+            } else {
+                setCompatibility(null);
+                setCompatibilityError(settledError(compatibilityResult));
             }
 
             const queueFailures = [
@@ -199,6 +234,10 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
         setSelectedEnvelopeId(envelopeId);
     }, []);
 
+    const handleQueueChanged = useCallback(() => {
+        void load(false, selectedEnvelopeId);
+    }, [load, selectedEnvelopeId]);
+
     const inspectedItemEnvelope = inspectedItem ? (envelopeById.get(inspectedItem.envelope_id) ?? null) : null;
 
     return (
@@ -211,8 +250,8 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                             Review transactions
                         </h1>
                         <p className="mt-1 max-w-3xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-                            Durable manual CSV staging with source provenance. This queue is read-only: rows cannot be
-                            approved, rejected, committed, posted, or reconciled from this surface.
+                            Durable manual CSV staging with source provenance and explicit bank-import commit handoff.
+                            Commit readiness is advisory; the server revalidates every row at commit time.
                         </p>
                     </div>
                     <button
@@ -439,7 +478,7 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                                 <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-slate-500 dark:text-slate-400">
                                     {selectedEnvelope?.ingestion_state === 'quarantined'
                                         ? 'This upload was quarantined before rows were materialized. Inspect upload provenance for validation errors.'
-                                        : 'Upload a manual CSV to stage rows for review. Rows stay here until later approved workflows are built.'}
+                                        : 'Upload a manual CSV to stage rows for review. Rows stay staged here until explicit review and commit workflows complete.'}
                                 </p>
                                 {selectedEnvelope && (
                                     <button
@@ -640,6 +679,13 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
                 slug={slug}
                 item={inspectedItem}
                 envelope={inspectedItemEnvelope}
+                accounts={ledgerAccounts}
+                financialAccounts={financialAccounts}
+                compatibility={compatibility}
+                compatibilityError={compatibilityError}
+                accountsError={ledgerAccountsError}
+                workspaceRole={workspace?.role}
+                onQueueChanged={handleQueueChanged}
                 onClose={() => setInspectedItem(null)}
             />
         </AppLayout>
