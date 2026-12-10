@@ -210,10 +210,18 @@ pub async fn feedback_group(
                 negative_item_count += 1;
             }
         }
-        let latest_states = latest_by_item
+        let mut latest_events = latest_by_item.values().copied().collect::<Vec<_>>();
+        latest_events.sort_by(|left, right| {
+            right
+                .feedback_sequence
+                .cmp(&left.feedback_sequence)
+                .then_with(|| left.ingestion_item_id.cmp(&right.ingestion_item_id))
+        });
+        let latest_states = latest_events
             .iter()
             .take(100)
-            .map(|(item_id, event)| {
+            .map(|event| {
+                let item_id = event.ingestion_item_id;
                 json!({
                     "ingestion_item_id": item_id,
                     "feedback_event_id": event.id,
@@ -266,12 +274,17 @@ pub async fn feedback_group(
             .collect::<Vec<_>>();
 
         let item_references: Vec<GroupItemReferenceRow> = db::query!(
-            "SELECT DISTINCT ON (i.id) i.id, i.row_index, i.description
-             FROM rule_feedback_events e
-             JOIN ingestion_items i
-               ON i.workspace_id = e.workspace_id AND i.id = e.ingestion_item_id
-             WHERE e.workspace_id = {ws_id} AND e.feedback_group_key = {group_key}
-             ORDER BY i.id ASC, e.feedback_sequence ASC
+            "SELECT id, row_index, description
+             FROM (
+                 SELECT DISTINCT ON (i.id)
+                        i.id, i.row_index, i.description, e.feedback_sequence
+                 FROM rule_feedback_events e
+                 JOIN ingestion_items i
+                   ON i.workspace_id = e.workspace_id AND i.id = e.ingestion_item_id
+                 WHERE e.workspace_id = {ws_id} AND e.feedback_group_key = {group_key}
+                 ORDER BY i.id ASC, e.feedback_sequence DESC
+             ) latest_items
+             ORDER BY feedback_sequence DESC, id ASC
              LIMIT 100"
         )
         .select_as()

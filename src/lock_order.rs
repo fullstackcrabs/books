@@ -6,15 +6,25 @@
 //! 2. financial-account scope advisory token (multiple tokens are acquired in key order),
 //! 3. the financial-account row when the account itself is mutated,
 //! 4. an existing reconciliation row,
-//! 5. the workspace row used by period/currency guards,
-//! 6. ingestion compatibility and envelope rows,
-//! 7. staging-assignment advisory tokens for proposal application/feedback writers,
-//! 8. ingestion item, journal, or statement-line rows.
+//! 5. the workspace row used by period/currency guards or the rule-domain `FOR NO KEY UPDATE` mutex,
+//! 6. business-rule rows, then proposal rows/control-plane payload rows,
+//! 7. ingestion compatibility and envelope rows,
+//! 8. staging-assignment advisory tokens for proposal application/feedback writers,
+//! 9. ingestion item, journal, statement-line, target account, or target party rows.
 //!
 //! Writers may skip levels they do not use, but must not acquire a higher-numbered row before
-//! a lower-numbered one. A new reconciliation cannot be locked before it exists; creation
-//! serializes on the financial-account token first, which is also the token acquired by writers
-//! that later lock an existing reconciliation for the same account.
+//! a lower-numbered one. Rule-proposal generation, simulation materialization, and all
+//! business-rule mutation writers that lock an existing rule (lifecycle transitions and edits) use
+//! workspace-before-business-rule/proposal order, but the workspace lock is always the mutex-strength
+//! `FOR NO KEY UPDATE` form rather than full `FOR UPDATE`. Pure proposal mutation writers lock only
+//! proposal/control-plane rows and do not explicitly lock the workspace; their transient foreign-key
+//! `FOR KEY SHARE` workspace references are compatible with that mutex. That strength still serializes
+//! cooperative cross-domain writers while allowing the workspace references emitted by
+//! proposal/rule/event child-row writes. No rule, proposal, generation, or feedback writer
+//! may hold a full workspace `FOR UPDATE` row lock across child-row writes. A new reconciliation
+//! cannot be locked before it exists; creation serializes on the financial-account token first,
+//! which is also the token acquired by writers that later lock an existing reconciliation for the
+//! same account.
 //!
 //! The token is advisory so validation paths do not take row locks on `financial_accounts`
 //! in an order inverse to another bridge. Cooperative financial-account updates, reconciliation
@@ -25,19 +35,28 @@
 //! ordering. Proposal close/recompute paths use the same tokens before any review-state item
 //! mutation; application paths already hold them reentrantly, while cancellation/rejection paths
 //! acquire them before touching ingestion items. Feedback workspace serialization deliberately
-//! uses FOR NO KEY UPDATE rather than FOR UPDATE: it still serializes feedback writers, but does
-//! not conflict with the transient FOR KEY SHARE workspace references acquired by proposal/event
-//! foreign-key writes after the assignment advisory token. Extraction-scoped commit writers lock
-//! the extraction before that token because legacy extraction commit already uses
-//! extraction-first order and statement-line foreign-key checks otherwise acquire the extraction
-//! key-share lock too late. Database integrity triggers additionally lock the reconciliation
-//! while validating terminal linkage so noncooperative direct SQL serializes fail-closed; those
-//! writers do not participate in advisory-token ordering and can be deadlock-aborted, but they
-//! cannot make the service paths themselves invert this order.
+//! uses the same FOR NO KEY UPDATE workspace mutex as generation and business-rule mutation writers:
+//! it still serializes feedback writers, but does not conflict with the transient FOR KEY SHARE
+//! workspace references acquired by proposal/event foreign-key writes after the assignment advisory
+//! token. Extraction-scoped commit writers lock the extraction before that token because legacy
+//! extraction commit already uses extraction-first order and statement-line foreign-key checks
+//! otherwise acquire the extraction key-share lock too late. Database integrity triggers
+//! additionally lock the reconciliation while validating terminal linkage so noncooperative
+//! direct SQL serializes fail-closed; those writers do not participate in advisory-token ordering
+//! and can be deadlock-aborted, but they cannot make the service paths themselves invert this order.
 
 use laravel::db;
 use laravel::str::Uuid;
 use sha2::{Digest, Sha256};
+
+/// Serializes cooperative rule/proposal/feedback workspace writers without blocking the
+/// foreign-key `FOR KEY SHARE` references emitted by child-row writes.
+pub(crate) async fn lock_workspace_no_key_update(workspace_id: Uuid) -> laravel::Result<()> {
+    db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR NO KEY UPDATE")
+        .statement()
+        .await?;
+    Ok(())
+}
 
 fn scope_lock_key(workspace_id: Uuid, financial_account_id: Uuid) -> i64 {
     let mut bytes = b"books.financial-account-scope.v1\0".to_vec();

@@ -372,6 +372,11 @@ impl RuleFeedbackService {
         }
 
         lock_workspace(workspace_id).await?;
+        let referenced_proposal_effect = if let Some(proposal_item_id) = input.proposal_item_id {
+            Some(lock_proposal_item_effect(workspace_id, proposal_item_id).await?)
+        } else {
+            None
+        };
         lock_assignment_advisory_in_canonical_order(workspace_id, &[input.ingestion_item_id]).await?;
         let item = lock_item_context(workspace_id, input.ingestion_item_id).await?;
         validate_feedback_target_kind(&item)?;
@@ -379,8 +384,8 @@ impl RuleFeedbackService {
             return Err(laravel::Error::msg("feedback requires a normalized ingestion item"));
         }
 
-        let (prior_value, prior_source_type, prior_source) = if let Some(proposal_item_id) = input.proposal_item_id {
-            let row = proposal_item_effect(workspace_id, proposal_item_id).await?;
+        let (prior_value, prior_source_type, prior_source) = if let Some(row) = referenced_proposal_effect {
+            let proposal_item_id = row.id;
             if !matches!(
                 row.proposal_status.as_str(),
                 "draft" | "pending_review" | "approved" | "applying"
@@ -472,7 +477,11 @@ impl RuleFeedbackService {
         }
 
         lock_workspace(workspace_id).await?;
-        let effect_rows = proposal_effects_for_feedback(workspace_id, input.proposal_id).await?;
+        let rejected_payload_version =
+            ProposalService::reject_before_approval(workspace_id, input.proposal_id, actor, input.reason.clone())
+                .await?;
+        let effect_rows =
+            proposal_effects_for_feedback(workspace_id, input.proposal_id, rejected_payload_version).await?;
         if effect_rows.len() > MAX_FEEDBACK_ITEMS {
             return Err(laravel::Error::msg("proposal rejection exceeds feedback item bound"));
         }
@@ -482,7 +491,6 @@ impl RuleFeedbackService {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        ProposalService::reject_before_approval(workspace_id, input.proposal_id, actor, input.reason.clone()).await?;
 
         lock_assignment_advisory_in_canonical_order(workspace_id, &item_ids).await?;
         let mut contexts = BTreeMap::new();
@@ -628,9 +636,7 @@ fn require_feedback_user(actor: IngestionActor, role: WorkspaceRole) -> laravel:
 }
 
 async fn lock_workspace(workspace_id: Uuid) -> laravel::Result<()> {
-    db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR NO KEY UPDATE")
-        .statement()
-        .await?;
+    crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
     Ok(())
 }
 
@@ -860,20 +866,46 @@ async fn cancel_affected_unapproved_proposals(
     actor: IngestionActor,
     reason: Option<String>,
 ) -> laravel::Result<(Vec<Uuid>, Vec<InvalidatedProposalEffect>)> {
-    let rows: Vec<ProposalItemEffectRow> = db::query!(
-        "SELECT pi.id, pi.proposal_id, pi.ingestion_item_id, pi.action_family, pi.effect, p.status AS proposal_status
+    let candidate_proposal_ids: Vec<Uuid> = db::query!(
+        "SELECT DISTINCT p.id
          FROM proposal_items pi
          JOIN proposals p ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
          WHERE pi.workspace_id = {workspace_id}
            AND pi.ingestion_item_id = {item_id}
            AND pi.action_family = {action_family}
-           AND pi.outcome_status IS NULL
-           AND pi.payload_version_id = p.active_payload_version_id
            AND p.status IN ('draft', 'pending_review', 'approved', 'applying')
-         ORDER BY pi.proposal_id, pi.id"
+         ORDER BY p.id"
     )
     .select_as()
     .await?;
+
+    let mut rows = Vec::new();
+    for proposal_id in candidate_proposal_ids {
+        let proposal = crate::proposals::lock_proposal(workspace_id, proposal_id).await?;
+        if !matches!(
+            proposal.status.as_str(),
+            "draft" | "pending_review" | "approved" | "applying"
+        ) {
+            continue;
+        }
+        let active_payload_version_id = proposal.active_payload_version_id;
+        let active_rows: Vec<ProposalItemEffectRow> = db::query!(
+            "SELECT pi.id, pi.proposal_id, pi.ingestion_item_id, pi.action_family, pi.effect, p.status AS proposal_status
+             FROM proposal_items pi
+             JOIN proposals p ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
+             WHERE pi.workspace_id = {workspace_id}
+               AND pi.proposal_id = {proposal_id}
+               AND pi.ingestion_item_id = {item_id}
+               AND pi.action_family = {action_family}
+               AND pi.outcome_status IS NULL
+               AND pi.payload_version_id = {active_payload_version_id}
+             ORDER BY pi.id"
+        )
+        .select_as()
+        .await?;
+        rows.extend(active_rows);
+    }
+
     if rows.len() > 1 {
         return Err(laravel::Error::msg(
             "manual correction cannot choose among multiple overlapping active proposal effects; cancel or revise the overlapping proposals first",
@@ -911,33 +943,43 @@ async fn cancel_affected_unapproved_proposals(
     Ok((cancelled, invalidated))
 }
 
-async fn proposal_item_effect(workspace_id: Uuid, proposal_item_id: Uuid) -> laravel::Result<ProposalItemEffectRow> {
+async fn lock_proposal_item_effect(
+    workspace_id: Uuid,
+    proposal_item_id: Uuid,
+) -> laravel::Result<ProposalItemEffectRow> {
+    let proposal_id: Option<Uuid> = db::query!(
+        "SELECT proposal_id FROM proposal_items WHERE workspace_id = {workspace_id} AND id = {proposal_item_id}"
+    )
+    .scalar()
+    .await?;
+    let proposal_id = proposal_id.ok_or_else(|| laravel::Error::msg("proposal item not found"))?;
+    let proposal = crate::proposals::lock_proposal(workspace_id, proposal_id).await?;
+    let active_payload_version_id = proposal.active_payload_version_id;
     db::query!(
         "SELECT pi.id, pi.proposal_id, pi.ingestion_item_id, pi.action_family, pi.effect, p.status AS proposal_status
          FROM proposal_items pi
          JOIN proposals p ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
          WHERE pi.workspace_id = {workspace_id}
            AND pi.id = {proposal_item_id}
-           AND pi.payload_version_id = p.active_payload_version_id"
+           AND pi.payload_version_id = {active_payload_version_id}"
     )
     .select_one_as()
     .await?
-    .ok_or_else(|| laravel::Error::msg("proposal item not found"))
+    .ok_or_else(|| laravel::Error::msg("proposal item not found in the active payload version"))
 }
 
 async fn proposal_effects_for_feedback(
     workspace_id: Uuid,
     proposal_id: Uuid,
+    active_payload_version_id: Uuid,
 ) -> laravel::Result<Vec<ProposalItemEffectRow>> {
     db::query!(
         "SELECT pi.id, pi.proposal_id, pi.ingestion_item_id, pi.action_family, pi.effect, p.status AS proposal_status
          FROM proposal_items pi
          JOIN proposals p ON p.workspace_id = pi.workspace_id AND p.id = pi.proposal_id
-         JOIN proposal_payload_versions pv
-           ON pv.workspace_id = pi.workspace_id AND pv.proposal_id = pi.proposal_id AND pv.id = pi.payload_version_id
          WHERE pi.workspace_id = {workspace_id}
            AND pi.proposal_id = {proposal_id}
-           AND pi.payload_version_id = p.active_payload_version_id
+           AND pi.payload_version_id = {active_payload_version_id}
            AND pi.action_family IN ('assign_category', 'assign_party', 'add_tag')
          ORDER BY pi.ingestion_item_id, pi.action_family, pi.id"
     )
@@ -1425,7 +1467,14 @@ async fn existing_learned_candidate(
            ON br.workspace_id = p.workspace_id AND br.id = p.rule_id
          JOIN business_rule_versions rv
            ON rv.workspace_id = p.workspace_id AND rv.id = p.rule_version_id
-         WHERE p.workspace_id = {workspace_id} AND e.feedback_group_key = {group_key}
+         JOIN business_rule_operation_idempotency op
+           ON op.workspace_id = br.workspace_id
+          AND op.rule_id = br.id
+          AND op.operation = 'create'
+         WHERE p.workspace_id = {workspace_id}
+           AND e.feedback_group_key = {group_key}
+           AND br.creation_actor_type = 'system'
+           AND op.idempotency_key = 'learned-feedback:' || e.feedback_group_key
          ORDER BY rv.version_number ASC, p.position ASC
          LIMIT 1"
     )

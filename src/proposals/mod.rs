@@ -635,24 +635,26 @@ impl ProposalService {
         proposal_id: Uuid,
         actor: IngestionActor,
         reason: Option<String>,
-    ) -> laravel::Result<()> {
+    ) -> laravel::Result<Uuid> {
         let proposal = lock_proposal(workspace_id, proposal_id).await?;
         if proposal.status != "pending_review" {
             return Err(laravel::Error::msg(
                 "proposal_invalid_status: only unapproved pending_review proposals can be rejected",
             ));
         }
+        let active_payload_version_id = proposal.active_payload_version_id;
         transition_open_proposal_terminal(
             workspace_id,
             proposal_id,
-            proposal.active_payload_version_id,
+            active_payload_version_id,
             proposal.status.as_str(),
             "rejected",
             actor,
             reason,
             Some("rejected_by_user"),
         )
-        .await
+        .await?;
+        Ok(active_payload_version_id)
     }
 
     /// Recomputes the live low-risk staging base state for the active payload and detects staleness.
@@ -3252,7 +3254,7 @@ async fn insert_operation(
     Ok(())
 }
 
-async fn lock_proposal(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<Proposal> {
+pub(crate) async fn lock_proposal(workspace_id: Uuid, proposal_id: Uuid) -> laravel::Result<Proposal> {
     db::query!("SELECT * FROM proposals WHERE workspace_id = {workspace_id} AND id = {proposal_id} FOR UPDATE")
         .select_one_as()
         .await?

@@ -285,6 +285,7 @@ impl BusinessRuleService {
         validate_idempotency_key(&input.idempotency_key)?;
         validate_provenance_summary(&input.provenance_summary)?;
         let workspace_id = input.workspace_id;
+        lock_workspace_for_rule_write(workspace_id).await?;
         let rule = lock_rule(workspace_id, input.rule_id).await?;
         let origin = parse_origin(&rule.rule_origin)?;
         let parsed = parse_rule_ast(&input.ast, origin, input.priority)?;
@@ -439,6 +440,7 @@ impl BusinessRuleService {
             ));
         }
 
+        lock_workspace_for_rule_write(workspace_id).await?;
         let rule = lock_rule(workspace_id, input.rule_id).await?;
         let revision_version_id = rule.revision_version_id;
         let current = if let Some(revision_status) = rule.revision_status.as_deref() {
@@ -1053,7 +1055,8 @@ async fn build_simulation_materialization(
     ingestion_item_ids: &[Uuid],
     expires_in_seconds: i64,
 ) -> laravel::Result<SimulationMaterialization> {
-    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id} FOR UPDATE")
+    crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
+    let workspace: Option<Workspace> = db::query!("SELECT * FROM workspaces WHERE id = {workspace_id}")
         .select_one_as()
         .await?;
     let workspace = workspace.ok_or_else(|| laravel::Error::msg("workspace not found"))?;
@@ -1062,6 +1065,7 @@ async fn build_simulation_materialization(
 
     let mut versions = Vec::new();
     let mut rule_snapshots = Vec::new();
+    let mut parent_rule_ids = BTreeSet::new();
     for version_id in &rule_ids {
         let version: Option<BusinessRuleVersion> = db::query!(
             "SELECT * FROM business_rule_versions
@@ -1074,6 +1078,7 @@ async fn build_simulation_materialization(
                 "business rule version {version_id} not found for simulation"
             )));
         };
+        parent_rule_ids.insert(version.rule_id);
         rule_snapshots.push(json!({
             "canonical_ast_json": version.canonical_ast_json,
             "canonical_sha256": version.canonical_sha256,
@@ -1086,8 +1091,18 @@ async fn build_simulation_materialization(
         versions.push(version);
     }
 
-    // Static simulation lock protocol: workspace, envelope UUIDs, item UUIDs,
-    // financial-account UUIDs, account UUIDs, then party UUIDs. This nests the
+    for rule_id in parent_rule_ids {
+        db::query!(
+            "SELECT id FROM business_rules
+             WHERE workspace_id = {workspace_id} AND id = {rule_id}
+             FOR UPDATE"
+        )
+        .statement()
+        .await?;
+    }
+
+    // Static simulation lock protocol: workspace mutex, business-rule UUIDs, envelope UUIDs,
+    // item UUIDs, financial-account UUIDs, account UUIDs, then party UUIDs. This nests the
     // envelope-before-items correction path and the proposal items-before-targets
     // path without reversing either one.
     let mut envelope_ids = BTreeSet::new();
@@ -1650,6 +1665,11 @@ fn validate_idempotency_key(value: &str) -> laravel::Result<()> {
     } else {
         Ok(())
     }
+}
+
+async fn lock_workspace_for_rule_write(workspace_id: Uuid) -> laravel::Result<()> {
+    crate::lock_order::lock_workspace_no_key_update(workspace_id).await?;
+    Ok(())
 }
 
 async fn lock_rule(workspace_id: Uuid, rule_id: Uuid) -> laravel::Result<BusinessRule> {

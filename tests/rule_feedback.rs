@@ -11,7 +11,7 @@ use app::proposals::{
     ApprovalRequestInput, NewProposalInput, ProposalActionFamily, ProposalEffectInput, ProposalService,
     ReviseProposalInput, SubmitProposalInput,
 };
-use app::rule_feedback::{ManualCorrectionInput, NotThisInput, RuleFeedbackService};
+use app::rule_feedback::{ManualCorrectionInput, NotThisInput, RejectProposalInput, RuleFeedbackService};
 use app::rule_proposals::{GenerateRuleProposalsInput, RuleProposalService};
 use app::tenancy::with_workspace_context;
 use laravel::db;
@@ -1291,6 +1291,37 @@ async fn edited_candidate_versions_inherit_immutable_feedback_provenance(app: Ap
     .select_as()
     .await?;
     assert_eq!(inherited_events, learned.feedback_event_ids);
+
+    let edited_canonical_ast_json: String = db::query!(
+        "SELECT canonical_ast_json FROM business_rule_versions WHERE workspace_id = {ws} AND id = {edited.version_id}"
+    )
+    .scalar()
+    .await?
+    .expect("edited candidate version AST");
+    let mut second_ast: Value = serde_json::from_str(&edited_canonical_ast_json).map_err(laravel::Error::from)?;
+    second_ast["actions"].as_array_mut().expect("actions").push(json!({
+        "family": "add_tag",
+        "tags": ["second-edit"]
+    }));
+    let second_edit_input = EditBusinessRuleInput {
+        workspace_id: ws,
+        rule_id: learned.rule_id,
+        priority: 0,
+        ast: second_ast,
+        provenance_summary: json!({"source": "second human edit of learned candidate"}),
+        idempotency_key: "inherit-edit-second".into(),
+    };
+    let second_edited = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::edit(second_edit_input, actor(user_id), WorkspaceRole::Owner).await
+    })
+    .await?;
+    let second_inherited_events: Vec<Uuid> = db::query!(
+        "SELECT feedback_event_id FROM business_rule_feedback_provenance
+         WHERE workspace_id = {ws} AND rule_version_id = {second_edited.version_id} ORDER BY position"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(second_inherited_events, learned.feedback_event_ids);
     Ok(())
 }
 
@@ -1524,6 +1555,32 @@ async fn production_evaluations_require_current_enabled_version_and_candidate_si
             .unwrap_or_default()
             .contains("immutable reproducibility snapshots")
     );
+    let forged_simulation_id = str::uuid();
+    let source_simulation_id = simulation.simulation_id;
+    let forged_simulation = db::query!(
+        "INSERT INTO rule_simulations (
+             id, workspace_id, schema_version, evaluator_version, normalizer_version,
+             workspace_timezone, workspace_currency, canonical_snapshot_json, snapshot_sha256,
+             input_rows_json, rule_snapshots_json, target_snapshots_json, inert_preview, expires_at,
+             actor_type, actor_user_id, correlation_id
+         )
+         SELECT {forged_simulation_id}, workspace_id, schema_version, evaluator_version, normalizer_version,
+                workspace_timezone, workspace_currency, canonical_snapshot_json, snapshot_sha256,
+                input_rows_json, rule_snapshots_json, target_snapshots_json, FALSE, expires_at,
+                actor_type, actor_user_id, correlation_id
+         FROM rule_simulations
+         WHERE workspace_id = {ws} AND id = {source_simulation_id}"
+    )
+    .insert()
+    .await;
+    let forged_simulation_error = forged_simulation
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        forged_simulation_error.contains("inert_preview marker"),
+        "direct-SQL unmarked candidate simulation must fail: {forged_simulation_error}"
+    );
 
     let simulation_evaluation_id: Uuid = db::query!(
         "SELECT id FROM rule_evaluations
@@ -1623,6 +1680,64 @@ async fn production_evaluations_require_current_enabled_version_and_candidate_si
     )
     .await?;
     insert_production_evaluation(ws, learned.version_id, first_item).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn forged_feedback_provenance_is_rejected_and_cannot_suppress_learning(app: Application) -> laravel::Result<()> {
+    let slug = "feedback-provenance-integrity";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let account_id = expense_account_id(ws).await?;
+    let first_item = create_item(ws, user_id, "provenance-first").await?;
+    let second_item = create_item(ws, user_id, "provenance-second").await?;
+    let first = manual_correct(ws, user_id, first_item, account_id, "provenance-correct-1").await?;
+
+    let unrelated = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::create(
+            NewBusinessRuleInput {
+                workspace_id: ws,
+                owner_user_id: Some(user_id),
+                origin: app::rules::RuleOrigin::Workspace,
+                priority: 0,
+                initial_status: BusinessRuleStatus::Draft,
+                ast: json!({
+                    "schema_version": 1,
+                    "evaluator_version": 1,
+                    "normalizer_version": 1,
+                    "condition": {"all": [{"field": "description_normalized", "op": "eq", "value": "unrelated rule"}]},
+                    "actions": [{"family": "assign_category", "target_account_id": account_id.to_string()}],
+                }),
+                provenance_summary: json!({}),
+                agent_provenance: None,
+                idempotency_key: "unrelated-provenance-rule".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await?;
+    let forged_id = str::uuid();
+    let feedback_event_id = first.feedback.id;
+    let unrelated_rule_id = unrelated.rule_id;
+    let unrelated_version_id = unrelated.version_id;
+    let forged = db::query!(
+        "INSERT INTO business_rule_feedback_provenance (
+             id, workspace_id, rule_id, rule_version_id, feedback_event_id, position
+         ) VALUES ({forged_id}, {ws}, {unrelated_rule_id}, {unrelated_version_id}, {feedback_event_id}, 1)"
+    )
+    .insert()
+    .await;
+    let forged_error = forged.err().map(|error| error.to_string()).unwrap_or_default();
+    assert!(
+        forged_error.contains("system-created correction-feedback candidate"),
+        "forged user-rule provenance must be rejected: {forged_error}"
+    );
+
+    let second = manual_correct(ws, user_id, second_item, account_id, "provenance-correct-2").await?;
+    assert_eq!(second.learned_candidate_disposition, "created");
+    assert!(second.learned_rule.is_some());
     Ok(())
 }
 
@@ -1878,6 +1993,97 @@ async fn financial_account_scopes_feedback_groups_candidates_and_readback_contra
 }
 
 #[laravel::test]
+async fn feedback_group_readback_returns_latest_hundred_items_in_recency_order(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "feedback-group-latest-hundred";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    let first_item = create_item(ws, user_id, "latest-hundred-seed").await?;
+    let envelope_id: Uuid =
+        db::query!("SELECT envelope_id FROM ingestion_items WHERE workspace_id = {ws} AND id = {first_item}")
+            .scalar()
+            .await?
+            .expect("seed item envelope");
+    db::query!(
+        "INSERT INTO ingestion_items (
+             id, workspace_id, envelope_id, row_index, external_line_id, transaction_date,
+             description, description_normalized, reference, reference_normalized, strong_reference,
+             amount, currency_code, direction, payee_name, payee_normalized, confidence,
+             extraction_id, page, bbox, dedupe_hash, duplicate_metadata, raw_payload,
+             ingestion_state, review_state, commit_state, version, created_by, correlation_id
+         )
+         SELECT gen_random_uuid(), workspace_id, envelope_id, series.row_index,
+                'latest-hundred-' || series.row_index, transaction_date,
+                description, description_normalized, reference, reference_normalized,
+                strong_reference || '-' || series.row_index,
+                amount, currency_code, direction, payee_name, payee_normalized, confidence,
+                extraction_id, page, bbox, dedupe_hash, duplicate_metadata, raw_payload,
+                ingestion_state, review_state, commit_state, version, created_by, gen_random_uuid()
+         FROM ingestion_items source
+         CROSS JOIN generate_series(1, 104) AS series(row_index)
+         WHERE workspace_id = {ws} AND id = {first_item}"
+    )
+    .insert()
+    .await?;
+
+    let group_key = "a".repeat(64);
+    let target_hash = "b".repeat(64);
+    let new_value = json!({"account_id": str::uuid().to_string()});
+    let empty_value = json!({});
+    db::query!(
+        "INSERT INTO rule_feedback_events (
+             id, workspace_id, ingestion_item_id, feedback_kind, polarity, action_family,
+             pattern_description_normalized, direction, currency_code, target_kind, financial_account_id,
+             prior_value, new_value, prior_source_type, prior_source, feedback_group_key,
+             target_value_sha256, reason, actor_type, actor_user_id, correlation_id, feedback_sequence
+         )
+         SELECT gen_random_uuid(), workspace_id, id, 'manual_correction', 'positive', 'assign_category',
+                description_normalized, direction, currency_code, 'ledger_transaction_candidate', NULL,
+                {empty_value}, {new_value}, 'none', {empty_value}, {group_key},
+                {target_hash}, NULL, 'user', {user_id}, gen_random_uuid(), 1000 + row_index
+         FROM ingestion_items
+         WHERE workspace_id = {ws} AND envelope_id = {envelope_id}"
+    )
+    .insert()
+    .await?;
+
+    let response = app
+        .get(format!("/w/{slug}/rule-feedback-groups/{group_key}"))
+        .acting_as(&user)
+        .await;
+    response.assert_status(200);
+    let body = response.json();
+    assert_eq!(body["positive_item_count"], json!(105));
+    assert_eq!(body["latest_states"].as_array().map(Vec::len), Some(100));
+    assert_eq!(body["item_references"].as_array().map(Vec::len), Some(100));
+    assert_eq!(body["item_references"][0]["row_index"], json!(104));
+    assert_eq!(body["item_references"][99]["row_index"], json!(5));
+    assert!(
+        body["item_references"]
+            .as_array()
+            .expect("item references")
+            .iter()
+            .all(|item| item["row_index"] != json!(0)),
+        "oldest UUID-first items must not crowd out latest feedback"
+    );
+    let latest_ids = body["latest_states"]
+        .as_array()
+        .expect("latest states")
+        .iter()
+        .map(|state| state["ingestion_item_id"].clone())
+        .collect::<Vec<_>>();
+    let reference_ids = body["item_references"]
+        .as_array()
+        .expect("item references")
+        .iter()
+        .map(|item| item["id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(latest_ids, reference_ids);
+    Ok(())
+}
+
+#[laravel::test]
 async fn feedback_authorization_matrix_matches_viewer_bookkeeper_and_accountant_capabilities(
     app: Application,
 ) -> laravel::Result<()> {
@@ -2000,11 +2206,87 @@ async fn external_feedback_fixture(app: &Application, slug: &str) -> laravel::Re
     .await
 }
 
+struct ActivePayloadRaceFixture {
+    workspace_id: Uuid,
+    user: User,
+    original_item_id: Uuid,
+    revised_item_id: Uuid,
+    correction_account_id: Uuid,
+    proposal_id: Uuid,
+    revised_payload_version_id: Uuid,
+    revised_payload_sha256: String,
+    revised_base_state_sha256: String,
+}
+
+async fn external_active_payload_race_fixture(
+    app: &Application,
+    slug: &str,
+) -> laravel::Result<ActivePayloadRaceFixture> {
+    let fixture_app = app.clone();
+    let slug = format!("{slug}-{}", str::uuid().simple());
+    app.scope(async move || {
+        let (ws, user) = workspace(&fixture_app, &slug).await;
+        let user_id = user.id as i64;
+        let original_item_id = create_item(ws, user_id, "active-race-original").await?;
+        let revised_item_id = create_item(ws, user_id, "active-race-revised").await?;
+        normalize_envelope_for_item(ws, user_id, original_item_id).await?;
+        normalize_envelope_for_item(ws, user_id, revised_item_id).await?;
+        let proposal_account_id = expense_account_id(ws).await?;
+        let correction_account_id = custom_account_id(ws, "59996", "Active Race Correction Expense").await?;
+        let draft = create_manual_draft(
+            ws,
+            user_id,
+            "active-race-draft",
+            vec![category_effect(original_item_id, proposal_account_id)],
+        )
+        .await?;
+        let original_payload_version_id = draft.payload_version_id;
+        let original_payload_sha256 = draft.payload_sha256.clone();
+        let original_base_state_sha256 = draft.base_state_sha256.clone();
+        let revised = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            ProposalService::revise_draft(
+                ReviseProposalInput {
+                    workspace_id: ws,
+                    proposal_id: draft.proposal_id,
+                    idempotency_key: "active-race-revision".into(),
+                    effects: vec![category_effect(revised_item_id, proposal_account_id)],
+                },
+                actor(user_id),
+            )
+            .await
+        })
+        .await?;
+        let proposal_id = draft.proposal_id;
+        let revised_payload_version_id = revised.payload_version_id;
+        db::query!(
+            "UPDATE proposals
+             SET active_payload_version_id = {original_payload_version_id},
+                 active_payload_sha256 = {original_payload_sha256},
+                 base_state_sha256 = {original_base_state_sha256}, updated_at = now()
+             WHERE workspace_id = {ws} AND id = {proposal_id}"
+        )
+        .update()
+        .await?;
+        Ok(ActivePayloadRaceFixture {
+            workspace_id: ws,
+            user,
+            original_item_id,
+            revised_item_id,
+            correction_account_id,
+            proposal_id,
+            revised_payload_version_id,
+            revised_payload_sha256: revised.payload_sha256,
+            revised_base_state_sha256: revised.base_state_sha256,
+        })
+    })
+    .await
+}
+
 async fn wait_for_feedback_lock_wait(app: &Application, query_fragment: &str) -> laravel::Result<()> {
     let query_fragment = query_fragment.to_string();
     app.scope(async move || {
         let conn = db::default_connection()?.outside_transaction();
-        for _ in 0..400 {
+        for _ in 0..2000 {
             let needle = query_fragment.clone();
             let waiting: bool = db::query!(
                 conn.clone(),
@@ -2181,6 +2463,194 @@ async fn two_connection_application_advisory_order_serializes_inverse_item_first
         .await
         .map_err(|error| laravel::Error::msg(error.to_string()))??;
     response.assert_status(200);
+    cleanup_external_feedback_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_manual_correction_rereads_active_payload_after_proposal_lock(
+    _app: Application,
+) -> laravel::Result<()> {
+    let (external_app, external_database) = external_feedback_app().await?;
+    let fixture = external_active_payload_race_fixture(&external_app, "feedback-active-manual").await?;
+    let ws = fixture.workspace_id;
+    let proposal_id = fixture.proposal_id;
+    let revised_payload_version_id = fixture.revised_payload_version_id;
+    let revised_payload_sha256 = fixture.revised_payload_sha256.clone();
+    let revised_base_state_sha256 = fixture.revised_base_state_sha256.clone();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let revision_app = external_app.clone();
+    let revision_shape = tokio::spawn(async move {
+        revision_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT * FROM proposals WHERE workspace_id = {ws} AND id = {proposal_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    db::query!(
+                        tx,
+                        "UPDATE proposals
+                         SET active_payload_version_id = {revised_payload_version_id},
+                             active_payload_sha256 = {revised_payload_sha256},
+                             base_state_sha256 = {revised_base_state_sha256}, updated_at = now()
+                         WHERE workspace_id = {ws} AND id = {proposal_id}"
+                    )
+                    .update()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("proposal revision lock signal missing"))?;
+
+    let correction_app = external_app.clone();
+    let user_id = fixture.user.id as i64;
+    let original_item_id = fixture.original_item_id;
+    let correction_account_id = fixture.correction_account_id;
+    let correction = tokio::spawn(async move {
+        correction_app
+            .scope(async move || {
+                manual_correct(
+                    ws,
+                    user_id,
+                    original_item_id,
+                    correction_account_id,
+                    "active-race-correction",
+                )
+                .await
+            })
+            .await
+    });
+    wait_for_feedback_lock_wait(&external_app, "SELECT * FROM proposals").await?;
+    let _ = release_tx.send(());
+
+    let outcome = correction
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    revision_shape
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    assert!(outcome.cancelled_proposal_ids.is_empty());
+    assert_eq!(outcome.feedback.prior_source_type, "none");
+    let status: String = external_app
+        .scope(async move || {
+            db::query!("SELECT status FROM proposals WHERE workspace_id = {ws} AND id = {proposal_id}")
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("proposal status"))
+        })
+        .await?;
+    assert_eq!(status, "draft");
+    cleanup_external_feedback_database(external_database).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_connection_proposal_rejection_rereads_exact_post_lock_payload(_app: Application) -> laravel::Result<()> {
+    let (external_app, external_database) = external_feedback_app().await?;
+    let fixture = external_active_payload_race_fixture(&external_app, "feedback-active-reject").await?;
+    let ws = fixture.workspace_id;
+    let proposal_id = fixture.proposal_id;
+    let revised_payload_version_id = fixture.revised_payload_version_id;
+    let revised_payload_sha256 = fixture.revised_payload_sha256.clone();
+    let revised_base_state_sha256 = fixture.revised_base_state_sha256.clone();
+    let submission_nonce = str::uuid();
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let revision_app = external_app.clone();
+    let revision_shape = tokio::spawn(async move {
+        revision_app
+            .scope(async move || {
+                let conn = db::default_connection()?.outside_transaction();
+                conn.transaction(async move |tx| {
+                    db::query!(
+                        tx,
+                        "SELECT * FROM proposals WHERE workspace_id = {ws} AND id = {proposal_id} FOR UPDATE"
+                    )
+                    .statement()
+                    .await?;
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.await;
+                    db::query!(
+                        tx,
+                        "UPDATE proposals
+                         SET status = 'pending_review', active_payload_version_id = {revised_payload_version_id},
+                             active_payload_sha256 = {revised_payload_sha256},
+                             base_state_sha256 = {revised_base_state_sha256},
+                             nonce = {submission_nonce}, expires_at = now() + INTERVAL '30 minutes',
+                             submitted_at = now(), updated_at = now()
+                         WHERE workspace_id = {ws} AND id = {proposal_id}"
+                    )
+                    .update()
+                    .await?;
+                    db::query!(
+                        tx,
+                        "UPDATE proposal_items
+                         SET open_status = 'pending_review', updated_at = now()
+                         WHERE workspace_id = {ws} AND proposal_id = {proposal_id}
+                           AND payload_version_id = {revised_payload_version_id} AND outcome_status IS NULL"
+                    )
+                    .update()
+                    .await?;
+                    Ok(())
+                })
+                .await
+            })
+            .await
+    });
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("proposal rejection lock signal missing"))?;
+
+    let rejection_app = external_app.clone();
+    let user_id = fixture.user.id as i64;
+    let rejection = tokio::spawn(async move {
+        rejection_app
+            .scope(async move || {
+                with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+                    RuleFeedbackService::reject_proposal(
+                        RejectProposalInput {
+                            workspace_id: ws,
+                            proposal_id,
+                            reason: Some("active payload rejection race".into()),
+                            idempotency_key: "active-race-rejection".into(),
+                        },
+                        actor(user_id),
+                        WorkspaceRole::Owner,
+                    )
+                    .await
+                })
+                .await
+            })
+            .await
+    });
+    wait_for_feedback_lock_wait(&external_app, "SELECT * FROM proposals").await?;
+    let _ = release_tx.send(());
+
+    let outcome = rejection
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))?;
+    revision_shape
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    let outcome = outcome?;
+    assert_eq!(outcome.status, "rejected");
+    assert_eq!(outcome.feedback.len(), 1);
+    assert_eq!(outcome.feedback[0].ingestion_item_id, fixture.revised_item_id);
+    assert_ne!(outcome.feedback[0].ingestion_item_id, fixture.original_item_id);
     cleanup_external_feedback_database(external_database).await?;
     Ok(())
 }
