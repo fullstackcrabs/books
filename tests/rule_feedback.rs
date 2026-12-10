@@ -1494,6 +1494,30 @@ async fn production_evaluations_require_current_enabled_version_and_candidate_si
         .await
     })
     .await?;
+    transition_rule(
+        ws,
+        user_id,
+        second_draft.rule_id,
+        BusinessRuleStatus::PendingApproval,
+        "production-rule-submit",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        second_draft.rule_id,
+        BusinessRuleStatus::Approved,
+        "production-rule-approve",
+    )
+    .await?;
+    transition_rule(
+        ws,
+        user_id,
+        second_draft.rule_id,
+        BusinessRuleStatus::Enabled,
+        "production-rule-enable",
+    )
+    .await?;
     let cohort_simulation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         BusinessRuleService::simulate(
             NewRuleSimulationInput {
@@ -1516,6 +1540,23 @@ async fn production_evaluations_require_current_enabled_version_and_candidate_si
             .unwrap_or_default()
             .contains("isolated single-version")
     );
+
+    let production_simulation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        BusinessRuleService::simulate(
+            NewRuleSimulationInput {
+                workspace_id: ws,
+                rule_version_ids: vec![second_draft.version_id],
+                ingestion_item_ids: vec![first_item],
+                expires_in_seconds: 3600,
+                idempotency_key: "production-rule-simulation".into(),
+            },
+            actor(user_id),
+            WorkspaceRole::Owner,
+        )
+        .await
+    })
+    .await?;
+    assert!(!production_simulation.inert_preview);
 
     let simulation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
         BusinessRuleService::simulate(
@@ -1580,6 +1621,33 @@ async fn production_evaluations_require_current_enabled_version_and_candidate_si
     assert!(
         forged_simulation_error.contains("inert_preview marker"),
         "direct-SQL unmarked candidate simulation must fail: {forged_simulation_error}"
+    );
+
+    let cross_simulation_evaluation_id = str::uuid();
+    let production_simulation_id = production_simulation.simulation_id;
+    let candidate_version_id = learned.version_id;
+    let cross_simulation_evaluation = db::query!(
+        "INSERT INTO rule_evaluations (
+             id, workspace_id, simulation_id, rule_version_id, ingestion_item_id,
+             outcome, output_json, schema_version, evaluator_version, normalizer_version
+         )
+         SELECT {cross_simulation_evaluation_id}, workspace_id, simulation_id, {candidate_version_id}, ingestion_item_id,
+                outcome, output_json, schema_version, evaluator_version, normalizer_version
+           FROM rule_evaluations
+          WHERE workspace_id = {ws}
+            AND simulation_id = {production_simulation_id}
+            AND rule_version_id = {second_draft.version_id}
+          LIMIT 1"
+    )
+    .insert()
+    .await;
+    let cross_simulation_error = cross_simulation_evaluation
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default();
+    assert!(
+        cross_simulation_error.contains("present in the simulation snapshot"),
+        "candidate evaluation must not attach to a production simulation: {cross_simulation_error}"
     );
 
     let simulation_evaluation_id: Uuid = db::query!(
