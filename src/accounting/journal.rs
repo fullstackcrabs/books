@@ -545,6 +545,13 @@ impl JournalService {
 
         PeriodCloseService::assert_date_open(workspace_id, existing.entry_date).await?;
 
+        let reset_item_ids = crate::ingestion::IngestionService::reset_deleted_journal_commits(
+            workspace_id,
+            journal_id,
+            crate::ingestion::IngestionActor::user(actor_user_id, laravel::str::uuid()),
+        )
+        .await?;
+
         db::query!(
             "DELETE FROM journal_headers
              WHERE id = {journal_id} AND workspace_id = {workspace_id} AND status = 'draft'"
@@ -571,7 +578,10 @@ impl JournalService {
             actor_user_id,
             "journal.draft_deleted",
             journal_id,
-            json!({ "entry_number": existing.entry_number }),
+            json!({
+                "entry_number": existing.entry_number,
+                "reset_ingestion_item_ids": reset_item_ids,
+            }),
         )
         .await?;
 
@@ -685,6 +695,14 @@ impl JournalService {
         .await?
         .ok_or_else(|| laravel::Error::msg("Posted journal not found"))?;
 
+        let synced_item_ids = crate::ingestion::IngestionService::sync_voided_journal_commits(
+            workspace_id,
+            journal_id,
+            &header.entry_number,
+            crate::ingestion::IngestionActor::user(actor_user_id, laravel::str::uuid()),
+        )
+        .await?;
+
         let lines = Self::fetch_lines(journal_id).await?;
 
         Self::log_activity(
@@ -692,7 +710,10 @@ impl JournalService {
             actor_user_id,
             "journal.voided",
             journal_id,
-            json!({ "entry_number": header.entry_number }),
+            json!({
+                "entry_number": header.entry_number,
+                "synced_ingestion_item_ids": synced_item_ids,
+            }),
         )
         .await?;
 

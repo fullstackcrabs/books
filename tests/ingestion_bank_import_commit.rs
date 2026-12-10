@@ -1133,3 +1133,560 @@ async fn exact_replay_of_voided_legacy_journal_links_as_terminal_post_commit(app
     assert_eq!(journal_count(ws, user_id).await?, 1);
     Ok(())
 }
+
+async fn stage_two_and_commit_first(
+    app: &Application,
+    slug: &str,
+) -> laravel::Result<(Uuid, User, Uuid, Vec<Uuid>, Uuid, Uuid)> {
+    let (ws, user) = workspace(app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let (financial_account_id, _bank_account_id) = financial_account(ws).await?;
+    let category_id = account_number(ws, "40100").await?;
+    let (envelope_id, item_ids) = stage_ready_rows(
+        ws,
+        user_id,
+        financial_account_id,
+        "date,description,amount\n2026-11-03,First deposit,10.00\n2026-11-04,Second deposit,20.00\n",
+    )
+    .await?;
+    let input = commit_input(ws, envelope_id, vec![item_ids[0]], category_id, false).await;
+    let result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        StagedBankImportCommitService::commit(input, WorkspaceRole::Owner, actor(user_id)).await
+    })
+    .await?;
+    let journal_id = result.results[0].journal_id.expect("first journal");
+    Ok((ws, user, envelope_id, item_ids, journal_id, category_id))
+}
+
+#[laravel::test]
+async fn direct_sql_cannot_forge_committed_journal_linkage(app: Application) -> laravel::Result<()> {
+    let slug = "bridge-linkage-forgery";
+    let (ws, user, _envelope_id, item_ids, journal_id, _category_id) = stage_two_and_commit_first(&app, slug).await?;
+    let user_id = user.id as i64;
+    let item_id = item_ids[1];
+
+    let wrong_status = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        let posted = "posted";
+        let forged_entry = "FORGED-ENTRY";
+        let source = "staged_bridge";
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'journal_draft_committed',
+                 committed_journal_id = {journal_id},
+                 committed_journal_status = {posted},
+                 committed_entry_number = {forged_entry},
+                 commit_source = {source}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        wrong_status
+            .expect_err("wrong journal status must fail")
+            .to_string()
+            .contains("untruthful_committed_journal_linkage")
+    );
+
+    let actual_entry: Option<String> =
+        db::query!("SELECT entry_number FROM journal_headers WHERE workspace_id = {ws} AND id = {journal_id}")
+            .scalar()
+            .await?;
+    let wrong_entry_base = actual_entry.clone().expect("entry");
+    let wrong_entry = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        let draft = "draft";
+        let forged_entry = format!("{}-FORGED", wrong_entry_base);
+        let source = "staged_bridge";
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'journal_draft_committed',
+                 committed_journal_id = {journal_id},
+                 committed_journal_status = {draft},
+                 committed_entry_number = {forged_entry},
+                 commit_source = {source}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        wrong_entry
+            .expect_err("wrong journal entry must fail")
+            .to_string()
+            .contains("untruthful_committed_journal_linkage")
+    );
+
+    let nonterminal_entry = actual_entry.clone().expect("entry");
+    let nonterminal_linkage = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let draft = "draft";
+        let entry = nonterminal_entry;
+        let source = "staged_bridge";
+        db::query!(
+            "UPDATE ingestion_items
+             SET committed_journal_id = {journal_id},
+                 committed_journal_status = {draft},
+                 committed_entry_number = {entry},
+                 commit_source = {source}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        nonterminal_linkage
+            .expect_err("nonterminal linkage must fail")
+            .to_string()
+            .contains("incoherent_ingestion_commit_linkage")
+    );
+
+    let failure_entry = actual_entry.clone().expect("entry");
+    let failure_linkage = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items SET commit_state = 'commit_in_progress'
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        let draft = "draft";
+        let entry = failure_entry;
+        let source = "staged_bridge";
+        let reason = "forged failure linkage";
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'commit_failed',
+                 committed_journal_id = {journal_id},
+                 committed_journal_status = {draft},
+                 committed_entry_number = {entry},
+                 commit_failure_reason = {reason},
+                 commit_source = {source}
+             WHERE workspace_id = {ws} AND id = {item_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        failure_linkage
+            .expect_err("failure-state journal linkage must fail")
+            .to_string()
+            .contains("incoherent_ingestion_commit_linkage")
+    );
+
+    let committed_item = item_ids[0];
+    let draft_key_tamper = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let forged_key = format!("forged-{}", str::uuid());
+        db::query!(
+            "UPDATE ingestion_items SET commit_idempotency_key = {forged_key}
+             WHERE workspace_id = {ws} AND id = {committed_item}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        draft_key_tamper
+            .expect_err("draft linkage key tampering must fail")
+            .to_string()
+            .contains("committed draft ingestion journal linkage is immutable")
+    );
+
+    let state: Option<String> =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?;
+    assert_eq!(state.as_deref(), Some("ready_to_commit"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn direct_sql_journal_status_mutation_fails_live_linkage_invariant(app: Application) -> laravel::Result<()> {
+    let slug = "bridge-live-journal-invariant";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let (financial_account_id, _bank_account_id) = financial_account(ws).await?;
+    let category_id = account_number(ws, "40100").await?;
+    let (envelope_id, item_ids) = stage_ready_rows(
+        ws,
+        user_id,
+        financial_account_id,
+        "date,description,amount\n2026-11-03,Posted deposit,10.00\n",
+    )
+    .await?;
+    let input = commit_input(ws, envelope_id, item_ids.clone(), category_id, true).await;
+    let result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        StagedBankImportCommitService::commit(input, WorkspaceRole::Owner, actor(user_id)).await
+    })
+    .await?;
+    let journal_id = result.results[0].journal_id.expect("journal");
+    let committed_item = item_ids[0];
+    let terminal_key_tamper = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let forged_key = format!("forged-{}", str::uuid());
+        db::query!(
+            "UPDATE ingestion_items SET commit_idempotency_key = {forged_key}
+             WHERE workspace_id = {ws} AND id = {committed_item}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        terminal_key_tamper
+            .expect_err("terminal linkage key tampering must fail")
+            .to_string()
+            .contains("terminal ingestion journal linkage is immutable")
+    );
+
+    let mutation = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE journal_headers SET status = 'void', updated_at = now()
+             WHERE workspace_id = {ws} AND id = {journal_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        mutation
+            .expect_err("unsynchronized journal status mutation must fail at commit")
+            .to_string()
+            .contains("untruthful_committed_journal_linkage")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_bridge_created_draft_unlinks_row_and_recommit_recreates(app: Application) -> laravel::Result<()> {
+    let slug = "bridge-draft-delete-recovery";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let (financial_account_id, _bank_account_id) = financial_account(ws).await?;
+    let category_id = account_number(ws, "40100").await?;
+    let (envelope_id, item_ids) = stage_ready_rows(
+        ws,
+        user_id,
+        financial_account_id,
+        "date,description,amount\n2026-11-03,Recoverable draft deposit,10.00\n",
+    )
+    .await?;
+    let input = commit_input(ws, envelope_id, item_ids.clone(), category_id, false).await;
+    let result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        StagedBankImportCommitService::commit(input, WorkspaceRole::Owner, actor(user_id)).await
+    })
+    .await?;
+    let first_journal = result.results[0].journal_id.expect("first draft journal");
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        JournalService::delete_draft(ws, user_id, first_journal).await
+    })
+    .await?;
+
+    let item_id = item_ids[0];
+    #[derive(db::FromRow)]
+    struct ResetRow {
+        commit_state: String,
+        committed_journal_id: Option<Uuid>,
+        commit_idempotency_key: Option<String>,
+        commit_source: Option<String>,
+    }
+    let reset: ResetRow = db::query!(
+        "SELECT commit_state, committed_journal_id, commit_idempotency_key, commit_source
+         FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("reset row");
+    assert_eq!(reset.commit_state, "not_ready");
+    assert_eq!(reset.committed_journal_id, None);
+    assert_eq!(reset.commit_idempotency_key, None);
+    assert_eq!(reset.commit_source, None);
+    let first_journal_string = first_journal.to_string();
+    let reset_events: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_events
+         WHERE workspace_id = {ws} AND item_id = {item_id}
+           AND event_type = 'item.commit_state_changed'
+           AND metadata->>'deleted_journal_id' = {first_journal_string}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(reset_events, 1);
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        app::ingestion::IngestionService::transition_commit_state(
+            ws,
+            item_id,
+            CommitState::ReadyToCommit,
+            actor(user_id),
+            Some("revalidated after draft deletion".into()),
+        )
+        .await
+    })
+    .await?;
+    let retry_input = commit_input(ws, envelope_id, item_ids, category_id, false).await;
+    let retry = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        StagedBankImportCommitService::commit(retry_input, WorkspaceRole::Owner, actor(user_id)).await
+    })
+    .await?;
+    assert_eq!(retry.created, 1);
+    let second_journal = retry.results[0].journal_id.expect("recreated draft journal");
+    assert_ne!(second_journal, first_journal);
+    assert_eq!(journal_count(ws, user_id).await?, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn voiding_posted_bridge_journal_syncs_status_without_rewinding_commit(app: Application) -> laravel::Result<()> {
+    let slug = "bridge-void-sync";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let (financial_account_id, _bank_account_id) = financial_account(ws).await?;
+    let category_id = account_number(ws, "40100").await?;
+    let (envelope_id, item_ids) = stage_ready_rows(
+        ws,
+        user_id,
+        financial_account_id,
+        "date,description,amount\n2026-11-03,Void sync deposit,10.00\n",
+    )
+    .await?;
+    let input = commit_input(ws, envelope_id, item_ids.clone(), category_id, true).await;
+    let result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        StagedBankImportCommitService::commit(input, WorkspaceRole::Owner, actor(user_id)).await
+    })
+    .await?;
+    let journal_id = result.results[0].journal_id.expect("posted journal");
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        JournalService::void_journal(ws, user_id, journal_id).await?;
+        Ok(())
+    })
+    .await?;
+
+    let item_id = item_ids[0];
+    #[derive(db::FromRow)]
+    struct VoidRow {
+        commit_state: String,
+        committed_journal_status: Option<String>,
+    }
+    let row: VoidRow = db::query!(
+        "SELECT commit_state, committed_journal_status FROM ingestion_items
+         WHERE workspace_id = {ws} AND id = {item_id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("void sync row");
+    assert_eq!(row.commit_state, "journal_post_committed");
+    assert_eq!(row.committed_journal_status.as_deref(), Some("void"));
+    let events: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM ingestion_events
+         WHERE workspace_id = {ws} AND item_id = {item_id}
+           AND event_type = 'item.committed_journal_status_synced'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(events, 1);
+    Ok(())
+}
+
+async fn second_financial_account(workspace_id: Uuid) -> laravel::Result<Uuid> {
+    let ledger_account = account_number(workspace_id, "10200").await?;
+    let id = str::uuid();
+    db::query!(
+        "INSERT INTO financial_accounts (id, workspace_id, account_id, name, account_kind, currency_code)
+         VALUES ({id}, {workspace_id}, {ledger_account}, 'Bridge Bank Correction', 'bank', 'PHP')"
+    )
+    .insert()
+    .await?;
+    Ok(id)
+}
+
+#[laravel::test]
+async fn direct_sql_committed_envelope_relink_fails_closed_and_precommit_scope_recomputes(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "bridge-envelope-scope-freeze";
+    let (ws, user, envelope_id, item_ids, _journal_id, _category_id) = stage_two_and_commit_first(&app, slug).await?;
+    let user_id = user.id as i64;
+    let correction_account = second_financial_account(ws).await?;
+
+    let committed_relink = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes SET financial_account_id = {correction_account}
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        committed_relink
+            .expect_err("post-commit account relink must fail")
+            .to_string()
+            .contains("ingestion_envelope_account_scope_committed_frozen")
+    );
+    let unchanged_account: Option<Uuid> = db::query!(
+        "SELECT financial_account_id FROM ingestion_envelopes WHERE workspace_id = {ws} AND id = {envelope_id}"
+    )
+    .scalar()
+    .await?;
+    assert_ne!(unchanged_account, Some(correction_account));
+
+    let washed_item = item_ids[0];
+    let state_washed_relink = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_items
+             SET commit_state = 'not_ready',
+                 committed_journal_id = NULL,
+                 committed_journal_status = NULL,
+                 committed_entry_number = NULL,
+                 commit_idempotency_key = NULL,
+                 commit_applied_at = NULL,
+                 commit_source = NULL
+             WHERE workspace_id = {ws} AND id = {washed_item}"
+        )
+        .update()
+        .await?;
+        db::query!(
+            "UPDATE ingestion_envelopes SET financial_account_id = {correction_account}
+             WHERE workspace_id = {ws} AND id = {envelope_id}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        state_washed_relink
+            .expect_err("state washing must not bypass committed-envelope freeze")
+            .to_string()
+            .contains("committed_journal_linkage_unlink_requires_journal_deletion")
+    );
+    let washed_state: Option<String> =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {washed_item}")
+            .scalar()
+            .await?;
+    assert_eq!(washed_state.as_deref(), Some("journal_draft_committed"));
+
+    let (in_progress_envelope, in_progress_items) = stage_ready_rows(
+        ws,
+        user_id,
+        unchanged_account.expect("original account"),
+        "date,description,amount\n2026-11-05,In progress correction row,30.00\n",
+    )
+    .await?;
+    let in_progress_item = in_progress_items[0];
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        app::ingestion::IngestionService::transition_commit_state(
+            ws,
+            in_progress_item,
+            CommitState::CommitInProgress,
+            actor(user_id),
+            Some("commit attempt started for freeze probe".into()),
+        )
+        .await
+    })
+    .await?;
+    let in_progress_relink = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes SET financial_account_id = {correction_account}
+             WHERE workspace_id = {ws} AND id = {in_progress_envelope}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(
+        in_progress_relink
+            .expect_err("in-progress account relink must fail")
+            .to_string()
+            .contains("ingestion_envelope_account_scope_committed_frozen")
+    );
+
+    let (precommit_envelope, precommit_items) = stage_ready_rows(
+        ws,
+        user_id,
+        unchanged_account.expect("original account"),
+        "date,description,amount\n2026-11-06,Precommit correction row,40.00\n",
+    )
+    .await?;
+    let precommit_item = precommit_items[0];
+    let old_hash: Option<String> =
+        db::query!("SELECT dedupe_hash FROM ingestion_items WHERE workspace_id = {ws} AND id = {precommit_item}")
+            .scalar()
+            .await?;
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        db::query!(
+            "UPDATE ingestion_envelopes SET financial_account_id = {correction_account}
+             WHERE workspace_id = {ws} AND id = {precommit_envelope}"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    #[derive(db::FromRow)]
+    struct HashTruthRow {
+        dedupe_hash: String,
+        canonical: bool,
+    }
+    let hash_truth: HashTruthRow = db::query!(
+        "SELECT item.dedupe_hash,
+                item.dedupe_hash = public.books_ingestion_item_dedupe_sha256(
+                    item.workspace_id,
+                    envelope.target_kind,
+                    envelope.financial_account_id,
+                    item.transaction_date,
+                    item.amount,
+                    item.direction,
+                    item.description_normalized,
+                    item.strong_reference
+                ) AS canonical
+         FROM ingestion_items item
+         JOIN ingestion_envelopes envelope
+           ON envelope.workspace_id = item.workspace_id AND envelope.id = item.envelope_id
+         WHERE item.workspace_id = {ws} AND item.id = {precommit_item}"
+    )
+    .select_one_as()
+    .await?
+    .expect("precommit hash row");
+    assert!(
+        hash_truth.canonical,
+        "precommit relink must atomically recompute dedupe scope"
+    );
+    assert_ne!(Some(hash_truth.dedupe_hash), old_hash);
+
+    let item_id = item_ids[0];
+    let state: Option<String> =
+        db::query!("SELECT commit_state FROM ingestion_items WHERE workspace_id = {ws} AND id = {item_id}")
+            .scalar()
+            .await?;
+    assert_eq!(state.as_deref(), Some("journal_draft_committed"));
+    Ok(())
+}
