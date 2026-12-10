@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { FileSearch, Landmark, Loader2 } from 'lucide-react';
+import { FileSearch, Loader2 } from 'lucide-react';
 import { fetchWorkspaceJson } from '@/components/review/api';
+import { BankCommitPanel, type IngestionCompatibilityState } from '@/components/review/BankCommitPanel';
 import { ExtractionEvidencePanel, ExtractionProvenanceOverview } from '@/components/review/ExtractionEvidencePanel';
 import {
     EmptyValue,
@@ -18,12 +19,15 @@ import {
 import { Modal } from '@/components/ui/Modal';
 import { formatMoney } from '@/lib/money';
 import type {
+    AccountItem,
+    FinancialAccountOption,
     IngestionEnvelope,
     IngestionEnvelopeDetail,
     IngestionEvent,
     IngestionItem,
     IngestionItemDetail,
     JsonValue,
+    WorkspaceRole,
 } from '@/types/books';
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -263,41 +267,54 @@ export function ItemInspector({
     slug,
     item,
     envelope,
+    accounts,
+    financialAccounts,
+    compatibility,
+    compatibilityError,
+    accountsError,
+    workspaceRole,
+    onQueueChanged,
     onClose,
 }: {
     slug: string;
     item: IngestionItem | null;
     envelope: IngestionEnvelope | null;
+    accounts: AccountItem[] | null;
+    financialAccounts: FinancialAccountOption[] | null;
+    compatibility: IngestionCompatibilityState | null;
+    compatibilityError: string | null;
+    accountsError: string | null;
+    workspaceRole: WorkspaceRole | undefined;
+    onQueueChanged: () => void;
     onClose: () => void;
 }) {
     const [detail, setDetail] = useState<IngestionItemDetail | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
+    const itemId = item?.id ?? null;
+    const detailSequenceRef = useRef(0);
 
-    useEffect(() => {
-        if (!item) {
-            setDetail(null);
-            setError(null);
-            return;
-        }
-        let cancelled = false;
+    const loadDetail = useCallback(async () => {
+        if (!itemId) return;
+        const sequence = ++detailSequenceRef.current;
         setLoading(true);
         setError(null);
+        try {
+            const data = await fetchWorkspaceJson<IngestionItemDetail>(slug, `/ingestion/items/${itemId}`);
+            if (sequence === detailSequenceRef.current) setDetail(data);
+        } catch (err) {
+            if (sequence === detailSequenceRef.current) setError(err instanceof Error ? err.message : String(err));
+        } finally {
+            if (sequence === detailSequenceRef.current) setLoading(false);
+        }
+    }, [slug, itemId]);
+
+    useEffect(() => {
         setDetail(null);
-        fetchWorkspaceJson<IngestionItemDetail>(slug, `/ingestion/items/${item.id}`)
-            .then((data) => {
-                if (!cancelled) setDetail(data);
-            })
-            .catch((err: Error) => {
-                if (!cancelled) setError(err.message);
-            })
-            .finally(() => {
-                if (!cancelled) setLoading(false);
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, [slug, item]);
+        setError(null);
+        if (!itemId) return;
+        void loadDetail();
+    }, [itemId, loadDetail]);
 
     const detailForCurrent = detail?.item.id === item?.id ? detail : null;
     const current = detailForCurrent?.item ?? item;
@@ -310,7 +327,7 @@ export function ItemInspector({
             open={Boolean(item)}
             onClose={onClose}
             title={current ? current.description : 'Row detail'}
-            description="Read-only normalized row, provenance, duplicate metadata, commit linkage, and audit history."
+            description="Normalized row, provenance, duplicate metadata, explicit commit status, and audit history."
             size="xl"
         >
             {!current ? null : (
@@ -425,30 +442,21 @@ export function ItemInspector({
                         </div>
                     </Section>
 
-                    <Section title="Commit linkage">
-                        <div className="mb-3 flex gap-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:bg-slate-950/60 dark:text-slate-300">
-                            <Landmark className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                            This queue is read-only. Links below are metadata returned by the backend; no journal or
-                            reconciliation action is available here.
-                        </div>
-                        <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                            <Field label="Journal link" mono>
-                                {current.committed_journal_id ?? 'No journal link recorded'}
-                            </Field>
-                            <Field label="Journal status">{current.committed_journal_status ?? <EmptyValue />}</Field>
-                            <Field label="Entry number">{current.committed_entry_number ?? <EmptyValue />}</Field>
-                            <Field label="Statement line link" mono>
-                                {current.committed_statement_line_id ?? 'No statement line link recorded'}
-                            </Field>
-                            <Field label="Reconciliation link" mono>
-                                {current.committed_reconciliation_id ?? 'No reconciliation link recorded'}
-                            </Field>
-                            <Field label="Commit source">{current.commit_source ?? <EmptyValue />}</Field>
-                            <Field label="Commit failure">
-                                {current.commit_failure_reason ?? 'No failure recorded'}
-                            </Field>
-                            <Field label="Commit applied">{formatDateTime(current.commit_applied_at)}</Field>
-                        </dl>
+                    <Section title="Commit status and bank-import handoff">
+                        <BankCommitPanel
+                            slug={slug}
+                            item={current}
+                            envelope={detailForCurrent?.envelope ?? envelope}
+                            events={detailForCurrent?.events ?? []}
+                            accounts={accounts}
+                            financialAccounts={financialAccounts}
+                            compatibility={compatibility}
+                            compatibilityError={compatibilityError}
+                            accountsError={accountsError}
+                            workspaceRole={workspaceRole}
+                            onDetailReload={loadDetail}
+                            onQueueChanged={onQueueChanged}
+                        />
                     </Section>
 
                     <Section title={`Audit history${detail ? ` · ${detail.events.length}` : ''}`}>

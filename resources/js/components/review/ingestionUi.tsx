@@ -40,7 +40,27 @@ export function StateBadge({
     const state = value ?? 'unavailable';
     let classes =
         'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300';
-    if (state.includes('quarantined') || state.includes('failed') || state.includes('rejected')) {
+    if (axis === 'commit') {
+        if (state === 'ready_to_commit') {
+            classes =
+                'border-teal-200 bg-teal-50 text-teal-800 dark:border-teal-900/70 dark:bg-teal-950/40 dark:text-teal-200';
+        } else if (state === 'commit_in_progress') {
+            classes =
+                'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200';
+        } else if (state === 'journal_draft_committed') {
+            classes =
+                'border-sky-200 bg-sky-50 text-sky-800 dark:border-sky-900/70 dark:bg-sky-950/40 dark:text-sky-200';
+        } else if (state === 'journal_post_committed') {
+            classes =
+                'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/70 dark:bg-emerald-950/40 dark:text-emerald-200';
+        } else if (state === 'statement_line_committed') {
+            classes =
+                'border-violet-200 bg-violet-50 text-violet-800 dark:border-violet-900/70 dark:bg-violet-950/40 dark:text-violet-200';
+        } else if (state === 'commit_failed') {
+            classes =
+                'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200';
+        }
+    } else if (state.includes('quarantined') || state.includes('failed') || state.includes('rejected')) {
         classes =
             'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200';
     } else if (
