@@ -1,7 +1,7 @@
 # QuickBooks migration and parallel-run implementation blueprint
 
-Revised: 2026-12-11  
-Status: decision-oriented implementation blueprint only; no production implementation approved by this document.  
+Revised: 2026-12-11
+Status: decision-oriented implementation blueprint only; no production implementation approved by this document.
 Repository baseline inspected: `fullstackcrabs/books` `main` at `ab709e4` after the ingestion/rules/approval lanes through PR19.
 
 ## 0. Positioning
@@ -27,8 +27,8 @@ Each question must be answered before implementation starts. Recommendations are
 
 **Options:**
 
-A. **GL/history migration only — recommended.** v1 imports chart of accounts, tax codes, dimensions/classes/locations, customers/vendors/employees as parties, opening balances, journal entries, and bank transactions into staging/review. Invoices, bills, payment applications, items/products, payroll/time, attachments, recurring transactions, estimates, purchase orders, users/permissions, and QuickBooks audit history are quarantined/non-goals.  
-B. GL/history plus lossy operational documents. Invoice/bill/payment-like objects become reviewed journals with explicit loss of source-document semantics.  
+A. **GL/history migration only — recommended.** v1 imports chart of accounts, tax codes, dimensions/classes/locations, customers/vendors/employees as parties, opening balances, journal entries, and bank transactions into staging/review. Invoices, bills, payment applications, items/products, payroll/time, attachments, recurring transactions, estimates, purchase orders, users/permissions, and QuickBooks audit history are quarantined/non-goals.
+B. GL/history plus lossy operational documents. Invoice/bill/payment-like objects become reviewed journals with explicit loss of source-document semantics.
 C. Full object parity. Requires new AR/AP/item/payment/attachment models before migration; not achievable as a safe v1 lane.
 
 **Recommendation:** A. It can make trial balances tie without falsely claiming operational parity. Payment applications and source-document states must be reported as unresolved source objects rather than flattened silently.
@@ -37,8 +37,8 @@ C. Full object parity. Requires new AR/AP/item/payment/attachment models before 
 
 **Options:**
 
-A. **File-based export import first; QBO API connection deferred — recommended.** Lower integration friction and no Intuit app approval dependency; acceptable for migration pilots and cutoff archives.  
-B. QBO API first. Better object identity, metadata, and incremental deltas, but requires Intuit OAuth/app approval/rate-limit/security review before implementation.  
+A. **File-based export import first; QBO API connection deferred — recommended.** Lower integration friction and no Intuit app approval dependency; acceptable for migration pilots and cutoff archives.
+B. QBO API first. Better object identity, metadata, and incremental deltas, but requires Intuit OAuth/app approval/rate-limit/security review before implementation.
 C. Both in v1. File import establishes history; API handles delta/parallel-run refresh.
 
 **Recommendation:** A for the first production lane, with schema and connectors designed so C can be added without rework. Do not make API approval a blocker for the pilot.
@@ -47,8 +47,8 @@ C. Both in v1. File import establishes history; API handles delta/parallel-run r
 
 **Options:**
 
-A. **Hybrid — recommended.** Import complete journal history when the export is complete and internally consistent; otherwise use approved opening-balance journals at cutoff plus immutable archived detail for drilldown.  
-B. Full journal history always. Best drilldown but highest export inconsistency/period-lock/multicurrency risk.  
+A. **Hybrid — recommended.** Import complete journal history when the export is complete and internally consistent; otherwise use approved opening-balance journals at cutoff plus immutable archived detail for drilldown.
+B. Full journal history always. Best drilldown but highest export inconsistency/period-lock/multicurrency risk.
 C. Opening balances only. Fastest cutover but weak audit drilldown and weak parallel-run comparison.
 
 **Recommendation:** A. The batch must declare which mode was used; verification reports must not pretend opening-balance-only migration preserves transaction-level history.
@@ -57,8 +57,8 @@ C. Opening balances only. Fastest cutover but weak audit drilldown and weak para
 
 **Options:**
 
-A. **One full monthly close plus at least four weekly comparison cycles, whichever is longer — recommended.** QuickBooks remains authoritative until cutoff; Books is read-only/shadow for migrated operations.  
-B. Fixed 30 days. Simple but may miss month-close defects.  
+A. **One full monthly close plus at least four weekly comparison cycles, whichever is longer — recommended.** QuickBooks remains authoritative until cutoff; Books is read-only/shadow for migrated operations.
+B. Fixed 30 days. Simple but may miss month-close defects.
 C. User-selected duration. Flexible but weakens cutover discipline.
 
 **Recommendation:** A. Cutover requires zero unresolved critical exceptions and explicit owner/accountant signoff, not merely elapsed time.
@@ -67,8 +67,8 @@ C. User-selected duration. Flexible but weakens cutover discipline.
 
 **Options:**
 
-A. **Report-only reconstruction — recommended.** Preserve source reconciliation evidence where available, compare closing balances and matched counts, but do not fabricate `reconciliation_matches` when source linkage cannot be proven.  
-B. Best-effort reconstruction. Create matches by amount/date/reference inference.  
+A. **Report-only reconstruction — recommended.** Preserve source reconciliation evidence where available, compare closing balances and matched counts, but do not fabricate `reconciliation_matches` when source linkage cannot be proven.
+B. Best-effort reconstruction. Create matches by amount/date/reference inference.
 C. Ignore reconciliation history entirely.
 
 **Recommendation:** A. Fabricated matches corrupt accounting evidence. Post-cutoff reconciliation can use the existing reconciliation machinery truthfully.
@@ -77,8 +77,8 @@ C. Ignore reconciliation history entirely.
 
 **Options:**
 
-A. **Accountant or owner explicit signoff required — recommended.** Unknown QuickBooks tax treatments route to review; no silent US-sales-tax-to-BIR mapping.  
-B. Automatic mapping with post-import review.  
+A. **Accountant or owner explicit signoff required — recommended.** Unknown QuickBooks tax treatments route to review; no silent US-sales-tax-to-BIR mapping.
+B. Automatic mapping with post-import review.
 C. Exclude tax/mapping data.
 
 **Recommendation:** A. Currency rates, source/home amounts, rounding policy, and BIR tax treatment must be explicit batch evidence.
@@ -87,8 +87,8 @@ C. Exclude tax/mapping data.
 
 **Options:**
 
-A. **Quarantined/non-goal — recommended.** Preserve source references/metadata when available, but do not claim document migration.  
-B. Migrate attachments into a new general document model.  
+A. **Quarantined/non-goal — recommended.** Preserve source references/metadata when available, but do not claim document migration.
+B. Migrate attachments into a new general document model.
 C. Migrate only statement attachments into existing reconciliation documents.
 
 **Recommendation:** A. A general attachment model is a separate product lane.
@@ -97,8 +97,8 @@ C. Migrate only statement attachments into existing reconciliation documents.
 
 **Options:**
 
-A. **Archive-and-restore runbook, not automated reverse sync — recommended.** Pre-cutoff QuickBooks archive/final export is immutable evidence; rollback is a controlled operational migration back, not a sync feature.  
-B. Automated bidirectional rollback.  
+A. **Archive-and-restore runbook, not automated reverse sync — recommended.** Pre-cutoff QuickBooks archive/final export is immutable evidence; rollback is a controlled operational migration back, not a sync feature.
+B. Automated bidirectional rollback.
 C. No rollback plan.
 
 **Recommendation:** A. Bidirectional sync/rollback is explicitly out of scope.
