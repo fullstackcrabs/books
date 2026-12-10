@@ -1616,7 +1616,14 @@ impl ReconciliationService {
                  WHERE workspace_id = {workspace_id}
                    AND reconciliation_id = {reconciliation_id}
                    AND (bbox IS NOT NULL OR page IS NOT NULL)
-                   AND (extraction_id IS NULL OR extraction_id <> {extraction_id})"
+                   AND (extraction_id IS NULL OR extraction_id <> {extraction_id})
+                   AND NOT EXISTS (
+                       SELECT 1
+                         FROM ingestion_items committed_item
+                        WHERE committed_item.workspace_id = statement_lines.workspace_id
+                          AND committed_item.committed_statement_line_id = statement_lines.id
+                          AND committed_item.commit_state = 'statement_line_committed'
+                   )"
             )
             .update()
             .await?;
@@ -1628,7 +1635,14 @@ impl ReconciliationService {
                      updated_at = now()
                  WHERE workspace_id = {workspace_id}
                    AND reconciliation_id = {reconciliation_id}
-                   AND (bbox IS NOT NULL OR page IS NOT NULL)"
+                   AND (bbox IS NOT NULL OR page IS NOT NULL)
+                   AND NOT EXISTS (
+                       SELECT 1
+                         FROM ingestion_items committed_item
+                        WHERE committed_item.workspace_id = statement_lines.workspace_id
+                          AND committed_item.committed_statement_line_id = statement_lines.id
+                          AND committed_item.commit_state = 'statement_line_committed'
+                   )"
             )
             .update()
             .await?;
@@ -1662,6 +1676,32 @@ impl ReconciliationService {
         PeriodCloseService::assert_date_open(workspace_id, rec.statement_end_date).await?;
 
         if clear_lines {
+            let committed_clear_candidates: i64 = db::query!(
+                "SELECT COUNT(*)::bigint
+                 FROM ingestion_items committed_item
+                 JOIN statement_lines line
+                   ON line.workspace_id = committed_item.workspace_id
+                  AND line.id = committed_item.committed_statement_line_id
+                 WHERE committed_item.workspace_id = {workspace_id}
+                   AND committed_item.commit_state = 'statement_line_committed'
+                   AND line.reconciliation_id = {reconciliation_id}
+                   AND line.is_ignored = FALSE
+                   AND line.id NOT IN (
+                       SELECT statement_line_id
+                       FROM reconciliation_matches
+                       WHERE workspace_id = {workspace_id}
+                         AND reconciliation_id = {reconciliation_id}
+                   )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if committed_clear_candidates > 0 {
+                return Err(laravel::Error::msg(
+                    "Committed staged statement lines cannot be removed by clearing the statement document",
+                ));
+            }
+
             let earliest_candidate: Option<Date> = db::query!(
                 "SELECT transaction_date
                  FROM statement_lines
@@ -1727,7 +1767,14 @@ impl ReconciliationService {
                  updated_at = now()
              WHERE workspace_id = {workspace_id}
                AND reconciliation_id = {reconciliation_id}
-               AND (bbox IS NOT NULL OR page IS NOT NULL)"
+               AND (bbox IS NOT NULL OR page IS NOT NULL)
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM ingestion_items committed_item
+                    WHERE committed_item.workspace_id = statement_lines.workspace_id
+                      AND committed_item.committed_statement_line_id = statement_lines.id
+                      AND committed_item.commit_state = 'statement_line_committed'
+               )"
         )
         .update()
         .await?;

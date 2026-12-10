@@ -84,7 +84,15 @@ struct ReconciliationRow {
 #[derive(db::FromRow)]
 struct StatementLineReplayRow {
     reconciliation_id: Uuid,
+    transaction_date: Date,
+    description: String,
+    reference: Option<String>,
+    amount: Decimal,
     external_id: Option<String>,
+    bbox: Option<Value>,
+    page: Option<i32>,
+    confidence: Option<Decimal>,
+    extraction_id: Option<Uuid>,
 }
 
 #[derive(db::FromRow)]
@@ -307,7 +315,9 @@ impl StagedReconciliationCommitService {
                     && let Some(statement_line_id) = row.committed_statement_line_id
                 {
                     let line: Option<StatementLineReplayRow> = db::query!(
-                        "SELECT reconciliation_id, external_id FROM statement_lines
+                        "SELECT reconciliation_id, transaction_date, description, reference, amount,
+                                external_id, bbox, page, confidence, extraction_id
+                         FROM statement_lines
                          WHERE workspace_id = {workspace_id} AND id = {statement_line_id}"
                     )
                     .select_one_as()
@@ -317,24 +327,7 @@ impl StagedReconciliationCommitService {
                             "staged reconciliation commit replay statement-line linkage is missing",
                         ));
                     };
-                    if line.reconciliation_id != reconciliation_id
-                        || line.external_id.as_deref() != row.external_line_id.as_deref()
-                    {
-                        return Err(laravel::Error::msg(
-                            "staged reconciliation commit replay statement-line linkage diverged",
-                        ));
-                    }
-                    let mut replay_outcomes = ReconciliationService::add_extracted_statement_lines_with_outcomes(
-                        workspace_id,
-                        reconciliation_id,
-                        extraction_id,
-                        vec![extracted_statement_input(&row, bbox)],
-                    )
-                    .await?;
-                    if replay_outcomes.len() != 1
-                        || replay_outcomes[0].disposition != ExtractedStatementLineDisposition::Existing
-                        || replay_outcomes.remove(0).line.id != statement_line_id
-                    {
+                    if !statement_line_matches_terminal_replay(&line, &row, bbox, reconciliation_id, extraction_id) {
                         return Err(laravel::Error::msg(
                             "staged reconciliation commit replay statement-line linkage diverged",
                         ));
@@ -513,6 +506,26 @@ fn extracted_statement_input(row: &BridgeItemRow, bbox: Option<[i32; 4]>) -> Ext
             .clone()
             .expect("validated extraction confidence provenance"),
     }
+}
+
+fn statement_line_matches_terminal_replay(
+    line: &StatementLineReplayRow,
+    row: &BridgeItemRow,
+    bbox: Option<[i32; 4]>,
+    reconciliation_id: Uuid,
+    extraction_id: Uuid,
+) -> bool {
+    let expected = extracted_statement_input(row, bbox);
+    line.reconciliation_id == reconciliation_id
+        && line.transaction_date == expected.transaction_date
+        && line.description == expected.description.trim()
+        && line.reference == expected.reference
+        && line.amount == expected.amount
+        && line.external_id == expected.external_id
+        && line.bbox == expected.bbox.map(|bbox| json!(bbox))
+        && line.page == expected.page
+        && line.confidence == Some(expected.confidence)
+        && line.extraction_id == Some(extraction_id)
 }
 
 async fn commit_one_row(

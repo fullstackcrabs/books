@@ -1,5 +1,7 @@
+use app::accounting::PeriodCloseService;
 use app::accounting::reconciliation::{
     ExtractedStatementLineDisposition, ExtractedStatementLineInput, ReconciliationService,
+    ReconfigureReconciliationInput,
 };
 use app::ingestion::compatibility::{CompatibilityMode, CompatibilityService};
 use app::ingestion::reconciliation_commit::{StagedReconciliationCommitInput, StagedReconciliationCommitService};
@@ -714,7 +716,7 @@ async fn exact_replay_revalidates_live_reconciliation_and_statement_line(app: Ap
         tampered_replay.json()["message"]
             .as_str()
             .expect("tamper message")
-            .contains("statement_line_external_id_conflict")
+            .contains("linkage diverged")
     );
 
     let original_amount = "10.00".to_string();
@@ -735,14 +737,131 @@ async fn exact_replay_revalidates_live_reconciliation_and_statement_line(app: Ap
         .acting_as(&user)
         .json(payload(envelope_id, reconciliation_id, &item_ids))
         .await;
-    finalized_replay.assert_status(422);
+    finalized_replay.assert_status(200);
+    assert_eq!(finalized_replay.json()["commit"]["existing"], json!(1));
+    assert_eq!(finalized_replay.json()["commit"]["replayed"], json!(1));
+    assert_eq!(line_count(ws, reconciliation_id).await?, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_replay_survives_period_close_while_new_writes_still_fail_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "recon-commit-closed-period-replay";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let fa = financial_account(ws, user_id).await?;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let mut second = line(1, "20.00");
+    second.transaction_date = "2025-11-04".parse().unwrap();
+    let (_extraction, envelope_id, item_ids) =
+        stage_ready_rows(ws, user_id, fa, vec![line(0, "10.00"), second]).await?;
+
+    let first_item = vec![item_ids[0]];
+    let first = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &first_item))
+        .await;
+    first.assert_status(200);
+    assert_eq!(first.json()["commit"]["inserted"], json!(1));
+
+    with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        PeriodCloseService::close_period(ws, "2025-11-30".parse().unwrap(), user_id).await?;
+        Ok(())
+    })
+    .await?;
+
+    let replay = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &first_item))
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["commit"]["existing"], json!(1));
+    assert_eq!(replay.json()["commit"]["replayed"], json!(1));
+    assert_eq!(line_count(ws, reconciliation_id).await?, 1);
+
+    let second_item = vec![item_ids[1]];
+    let new_write = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &second_item))
+        .await;
+    new_write.assert_status(200);
+    assert_eq!(new_write.json()["commit"]["failed"], json!(1));
     assert!(
-        finalized_replay.json()["message"]
+        new_write.json()["commit"]["results"][0]["error"]
             .as_str()
-            .expect("finalized message")
-            .contains("in-progress")
+            .expect("closed period error")
+            .contains("Period locked")
     );
     assert_eq!(line_count(ws, reconciliation_id).await?, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_replay_fails_when_statement_line_moves_or_content_diverges(app: Application) -> laravel::Result<()> {
+    let slug = "recon-commit-replay-divergence";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let fa = financial_account(ws, user_id).await?;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let other_reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let (_extraction, envelope_id, item_ids) = stage_ready_rows(ws, user_id, fa, vec![line(0, "10.00")]).await?;
+
+    let first = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    first.assert_status(200);
+    let line_id = first.json()["commit"]["results"][0]["statement_line_id"]
+        .as_str()
+        .expect("statement line")
+        .parse::<Uuid>()
+        .unwrap();
+
+    db::query!(
+        "UPDATE statement_lines SET reconciliation_id = {other_reconciliation_id}, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {line_id}"
+    )
+    .update()
+    .await?;
+    let moved = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    moved.assert_status(422);
+    assert!(
+        moved.json()["message"]
+            .as_str()
+            .expect("moved message")
+            .contains("linkage diverged")
+    );
+
+    db::query!(
+        "UPDATE statement_lines SET reconciliation_id = {reconciliation_id}, confidence = 0.5, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {line_id}"
+    )
+    .update()
+    .await?;
+    let content_diverged = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    content_diverged.assert_status(422);
+    assert!(
+        content_diverged.json()["message"]
+            .as_str()
+            .expect("content divergence message")
+            .contains("linkage diverged")
+    );
     Ok(())
 }
 
@@ -940,6 +1059,163 @@ async fn unicode_whitespace_description_canonically_links_without_truthfulness_f
             .scalar()
             .await?;
     assert_eq!(description.as_deref(), Some("Unicode Canonical Description"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn committed_reconciliation_account_scope_cannot_be_repointed(app: Application) -> laravel::Result<()> {
+    let slug = "recon-commit-account-scope-freeze";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let fa = financial_account(ws, user_id).await?;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let (_extraction, envelope_id, item_ids) = stage_ready_rows(ws, user_id, fa, vec![line(0, "10.00")]).await?;
+
+    let first = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    first.assert_status(200);
+
+    let second_fa = financial_account_on_ledger(ws, "10100").await?;
+    let repoint = db::query!(
+        "UPDATE reconciliations SET financial_account_id = {second_fa}, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {reconciliation_id}"
+    )
+    .update()
+    .await;
+    assert!(
+        repoint.is_err(),
+        "committed reconciliation account repoint unexpectedly succeeded"
+    );
+    let persisted: Option<Uuid> = db::query!(
+        "SELECT financial_account_id FROM reconciliations WHERE workspace_id = {ws} AND id = {reconciliation_id}"
+    )
+    .scalar()
+    .await?;
+    assert_eq!(persisted, Some(fa));
+
+    let replay = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["commit"]["replayed"], json!(1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn reconfigure_cannot_move_committed_lines_outside_statement_period(app: Application) -> laravel::Result<()> {
+    let slug = "recon-commit-reconfigure-period";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let fa = financial_account(ws, user_id).await?;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let (_extraction, envelope_id, item_ids) = stage_ready_rows(ws, user_id, fa, vec![line(0, "10.00")]).await?;
+
+    let first = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    first.assert_status(200);
+
+    let invalid = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::reconfigure(
+            ws,
+            user_id,
+            reconciliation_id,
+            ReconfigureReconciliationInput {
+                statement_start_date: None,
+                statement_end_date: Some("2025-11-02".parse().unwrap()),
+                beginning_balance: None,
+                statement_ending_balance: None,
+            },
+        )
+        .await
+    })
+    .await;
+    assert!(
+        invalid.is_err(),
+        "reconfigure outside committed line period unexpectedly succeeded"
+    );
+
+    let valid = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::reconfigure(
+            ws,
+            user_id,
+            reconciliation_id,
+            ReconfigureReconciliationInput {
+                statement_start_date: None,
+                statement_end_date: Some("2025-11-03".parse().unwrap()),
+                beginning_balance: None,
+                statement_ending_balance: None,
+            },
+        )
+        .await
+    })
+    .await?;
+    assert_eq!(valid.statement_end_date, "2025-11-03".parse().unwrap());
+    Ok(())
+}
+
+#[laravel::test]
+async fn document_removal_preserves_committed_line_provenance_and_clear_fails_truthfully(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "recon-commit-document-removal";
+    let (ws, user) = workspace(&app, slug).await;
+    let user_id = user.id as i64;
+    enable_staging(ws, user_id).await?;
+    let fa = financial_account(ws, user_id).await?;
+    let reconciliation_id = reconciliation(ws, user_id, fa).await?;
+    let (_extraction, envelope_id, item_ids) = stage_ready_rows(ws, user_id, fa, vec![line(0, "10.00")]).await?;
+
+    let first = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    first.assert_status(200);
+    let line_id = first.json()["commit"]["results"][0]["statement_line_id"]
+        .as_str()
+        .expect("statement line")
+        .parse::<Uuid>()
+        .unwrap();
+
+    let clear = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::remove_statement_document(ws, reconciliation_id, true).await
+    })
+    .await;
+    assert!(clear.is_err(), "clearing committed lines unexpectedly succeeded");
+
+    let removed = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+        ReconciliationService::remove_statement_document(ws, reconciliation_id, false).await
+    })
+    .await?;
+    assert_eq!(removed, 0);
+    let page: Option<Option<i32>> =
+        db::query!("SELECT page FROM statement_lines WHERE workspace_id = {ws} AND id = {line_id}")
+            .scalar()
+            .await?;
+    assert_eq!(page, Some(Some(0)));
+    let bbox: Option<Option<Value>> =
+        db::query!("SELECT bbox FROM statement_lines WHERE workspace_id = {ws} AND id = {line_id}")
+            .scalar()
+            .await?;
+    assert!(bbox.flatten().is_some(), "committed line bbox provenance was blanked");
+
+    let replay = app
+        .post(format!("/w/{slug}/ingestion/reconciliation-commits"))
+        .acting_as(&user)
+        .json(payload(envelope_id, reconciliation_id, &item_ids))
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["commit"]["replayed"], json!(1));
     Ok(())
 }
 
