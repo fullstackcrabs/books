@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
-use crate::migration::mapping_review::load_reference_target_snapshot;
+use crate::migration::mapping_review::load_reference_target_snapshot_for_read;
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -65,7 +65,7 @@ pub async fn target_snapshot(
     let target_id = params.target_id;
 
     let snapshot = with_workspace_context(workspace_id, actor_user_id, role, async move |_ctx| {
-        load_reference_target_snapshot(workspace_id, &target_type, target_id).await
+        load_reference_target_snapshot_for_read(workspace_id, &target_type, target_id).await
     })
     .await?;
     let Some((snapshot, active)) = snapshot else {

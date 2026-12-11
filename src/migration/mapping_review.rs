@@ -2809,6 +2809,14 @@ pub(crate) async fn load_reference_target_snapshot(
     target_type: &str,
     target_id: Uuid,
 ) -> laravel::Result<Option<(Value, bool)>> {
+    load_target_snapshot_with_lock(workspace_id, target_type, target_id, true).await
+}
+
+pub(crate) async fn load_reference_target_snapshot_for_read(
+    workspace_id: Uuid,
+    target_type: &str,
+    target_id: Uuid,
+) -> laravel::Result<Option<(Value, bool)>> {
     load_target_snapshot_with_lock(workspace_id, target_type, target_id, false).await
 }
 
