@@ -334,7 +334,23 @@ async fn migration_batch_operations_preserve_lineage_idempotency_and_immutable_r
         .scalar()
         .await?
         .unwrap_or(0);
-    assert_eq!(journals, 0, "control-plane schema must not write ledger rows");
+    let journal_lines: i64 = db::query!("SELECT COUNT(*)::bigint FROM journal_lines WHERE workspace_id = {ws}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    let reconciliations: i64 = db::query!("SELECT COUNT(*)::bigint FROM reconciliations WHERE workspace_id = {ws}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    let statement_lines: i64 = db::query!("SELECT COUNT(*)::bigint FROM statement_lines WHERE workspace_id = {ws}")
+        .scalar()
+        .await?
+        .unwrap_or(0);
+    assert_eq!(
+        (journals, journal_lines, reconciliations, statement_lines),
+        (0, 0, 0, 0),
+        "control-plane schema must not write ledger or reconciliation rows"
+    );
     Ok(())
 }
 
