@@ -5,6 +5,7 @@ use laravel::db;
 use laravel::http::StatusCode;
 use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
+use laravel::time::civil::Date;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -91,7 +92,7 @@ impl MigrationMappingReviewService {
         let objects = load_current_root_objects(workspace_id, batch.root_batch_id).await?;
         let targets = load_collision_targets(workspace_id).await?;
         let functional_currency = load_functional_currency(workspace_id).await?;
-        let subjects = extract_mapping_subjects(&objects, &functional_currency);
+        let subjects = extract_mapping_subjects(&objects, &functional_currency, batch.cutoff_date);
         let mut created = 0_i64;
         let mut unchanged = 0_i64;
         let mut refreshed = 0_i64;
@@ -497,11 +498,12 @@ impl MigrationMappingReviewService {
 struct BatchRow {
     root_batch_id: Uuid,
     status: String,
+    cutoff_date: Date,
 }
 
 async fn load_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
     db::query!(
-        "SELECT root_batch_id, status FROM migration_batches
+        "SELECT root_batch_id, status, cutoff_date FROM migration_batches
          WHERE workspace_id = {workspace_id} AND id = {batch_id}"
     )
     .select_one_as()
@@ -511,7 +513,7 @@ async fn load_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Batch
 
 async fn lock_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
     db::query!(
-        "SELECT root_batch_id, status FROM migration_batches
+        "SELECT root_batch_id, status, cutoff_date FROM migration_batches
          WHERE workspace_id = {workspace_id} AND id = {batch_id}
          FOR NO KEY UPDATE"
     )
@@ -577,7 +579,7 @@ async fn load_current_root_objects(workspace_id: Uuid, root_batch_id: Uuid) -> l
           AND identities.id = states.object_identity_id
          WHERE states.workspace_id = {workspace_id}
            AND identities.root_batch_id = {root_batch_id}
-           AND states.disposition IN ('pending', 'mapped', 'approved')
+           AND states.disposition IN ('pending', 'mapped', 'approved', 'committed', 'reused_existing')
          ORDER BY identities.id ASC, objects.id ASC
          LIMIT {limit}"
     )
@@ -610,7 +612,7 @@ struct MappingSubject {
     duplicate_subject_keys: Vec<String>,
 }
 
-fn canonical_mapping_text(value: &str) -> String {
+pub(crate) fn canonical_mapping_text(value: &str) -> String {
     value
         .to_lowercase()
         .nfc()
@@ -618,6 +620,34 @@ fn canonical_mapping_text(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub(crate) async fn active_party_duplicate_exists(
+    workspace_id: Uuid,
+    party_type: &str,
+    name: &str,
+    tax_id: Option<&str>,
+) -> laravel::Result<bool> {
+    let name = canonical_mapping_text(name);
+    let tax_id = tax_id.map(canonical_mapping_text);
+    let rows: Vec<PartyDuplicateRow> = db::query!(
+        "SELECT name, tax_id FROM parties
+         WHERE workspace_id = {workspace_id} AND party_type = {party_type} AND is_active = TRUE"
+    )
+    .select_as()
+    .await?;
+    Ok(rows.into_iter().any(|row| {
+        canonical_mapping_text(&row.name) == name
+            || tax_id.as_deref().is_some_and(|source| {
+                !source.is_empty() && row.tax_id.as_deref().map(canonical_mapping_text).as_deref() == Some(source)
+            })
+    }))
+}
+
+#[derive(db::FromRow)]
+struct PartyDuplicateRow {
+    name: String,
+    tax_id: Option<String>,
 }
 
 fn canonical_optional(value: Option<String>) -> Value {
@@ -711,9 +741,113 @@ fn display_currency_field(payload: &Value, aliases: &[&str]) -> Value {
     display_transformed_field(payload, aliases, canonical_currency_text)
 }
 
+fn canonical_financial_account_kind_text(value: &str) -> String {
+    let normalized = canonical_mapping_text(value).replace(['-', ' '], "_");
+    match normalized.as_str() {
+        "e_wallet" | "e_wallet_account" | "ewallet" => "ewallet".to_string(),
+        "creditcard" | "credit_card_account" => "credit_card".to_string(),
+        "cash_on_hand" | "petty_cash" => "cash".to_string(),
+        "checking" | "savings" | "money_market" => "bank".to_string(),
+        _ => normalized,
+    }
+}
+
+fn inferred_financial_account_kind(payload: &Value) -> Option<String> {
+    if let Some(explicit) = text_field(payload, &["financial_account_kind", "account_kind"]) {
+        return Some(canonical_financial_account_kind_text(&explicit));
+    }
+    let subtype = text_field(payload, &["subtype", "account_subtype", "detail_type"])
+        .map(|value| canonical_financial_account_kind_text(&value));
+    if subtype
+        .as_deref()
+        .is_some_and(|kind| matches!(kind, "bank" | "cash" | "credit_card" | "ewallet"))
+    {
+        return subtype;
+    }
+    let account_type =
+        text_field(payload, &["account_type", "type"]).map(|value| canonical_financial_account_kind_text(&value));
+    if account_type
+        .as_deref()
+        .is_some_and(|kind| matches!(kind, "bank" | "cash" | "credit_card" | "ewallet"))
+    {
+        return account_type;
+    }
+    None
+}
+
+pub(crate) fn mapping_dependency_input(
+    subject_type: &str,
+    object_type: &str,
+    payload: &Value,
+    presence_state: &str,
+) -> Option<Value> {
+    let mut dependency = match subject_type {
+        "account" if object_type == "account" => json!({
+            "account_number": dependency_value(text_field(payload, &["account_number", "account_no", "number", "num", "acctnum"])),
+            "currency": dependency_value(text_field(payload, &["currency", "currency_code"])),
+            "name": dependency_value(text_field(payload, &["name", "account", "account_name"])),
+            "subtype": dependency_value(text_field(payload, &["subtype", "account_subtype", "detail_type"])),
+            "type": dependency_value(text_field(payload, &["account_type", "type"])),
+        }),
+        "party" if matches!(object_type, "customer" | "vendor" | "employee") => json!({
+            "contact_identity": {
+                "email": dependency_value(text_field(payload, &["email", "contact_email", "billing_email"])),
+                "phone": dependency_value(text_field(payload, &["phone", "contact_phone", "primary_phone"])),
+            },
+            "name": dependency_value(text_field(payload, &[
+                "legal_name", "display_name", "name", "customer", "vendor", "employee",
+            ])),
+            "party_type": object_type,
+            "tax_id": dependency_value(text_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"])),
+        }),
+        "tax_code" if object_type == "tax_code" => {
+            let bir_classification = dependency_value(text_field(payload, &["bir_classification"]));
+            let explicit_atc_code = dependency_value(text_field(payload, &["atc_code", "atc"]));
+            let atc_code = if explicit_atc_code.is_null() {
+                bir_classification.clone()
+            } else {
+                explicit_atc_code
+            };
+            json!({
+                "atc_code": atc_code,
+                "bir_classification": bir_classification,
+                "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
+                "effective_from": dependency_date_value(text_field(payload, &["effective_from", "effective_date"])),
+                "effective_to": dependency_date_value(text_field(payload, &["effective_to", "end_date"])),
+                "name": dependency_value(text_field(payload, &["name", "tax_name"])),
+                "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
+                "type": dependency_value(text_field(payload, &["tax_type", "type"])),
+                "vat_classification": dependency_value(text_field(payload, &["vat_classification"])),
+            })
+        }
+        "dimension" if matches!(object_type, "class" | "location") => json!({
+            "code": dependency_value(text_field(payload, &["code", "dimension_code"])),
+            "dimension_type": object_type,
+            "name": dependency_value(text_field(payload, &["name", "class", "location"])),
+        }),
+        "financial_account" if object_type == "account" => {
+            inferred_financial_account_kind(payload)?;
+            json!({
+                "account_kind": dependency_value(inferred_financial_account_kind(payload)),
+                "currency": dependency_value(text_field(payload, &["currency", "currency_code"])),
+                "institution_name": dependency_value(text_field(payload, &["institution_name", "institution", "bank_name", "bank"])),
+                "account_mask": dependency_value(text_field(payload, &["account_mask", "mask", "account_number_last4", "last4"])),
+                "ledger_account_key": dependency_value(text_field(payload, &[
+                    "ledger_account_key", "ledger_account_number", "account_number", "account_no", "number", "num", "acctnum",
+                ])),
+                "name": dependency_value(text_field(payload, &["name", "account", "account_name"])),
+            })
+        }
+        _ => return None,
+    };
+    dependency["presence_state"] = json!(presence_state);
+    Some(dependency)
+}
+
 fn extract_mapping_subjects(
     objects: &[CurrentObjectRow],
     functional_currency: &str,
+    cutoff_date: Date,
 ) -> BTreeMap<(String, String), MappingSubject> {
     let mut subjects = BTreeMap::<(String, String), MappingSubject>::new();
     let mut currency_evidence: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -735,83 +869,43 @@ fn extract_mapping_subjects(
                 "sheet_name": payload["source"]["sheet_name"].clone(),
             }));
         }
-        let Some(subject_type) = (match object_type {
-            "account" => Some("account"),
-            "customer" | "vendor" | "employee" => Some("party"),
-            "tax_code" => Some("tax_code"),
-            "class" | "location" => Some("dimension"),
-            _ => None,
-        }) else {
-            continue;
+        let mut subject_types = match object_type {
+            "account" => vec!["account"],
+            "customer" | "vendor" | "employee" => vec!["party"],
+            "tax_code" => vec!["tax_code"],
+            "class" | "location" => vec!["dimension"],
+            _ => Vec::new(),
         };
-        let mut dependency = match subject_type {
-            "account" => json!({
-                "account_number": dependency_value(text_field(payload, &["account_number", "account_no", "number", "num", "acctnum"])),
-                "currency": dependency_value(text_field(payload, &["currency", "currency_code"])),
-                "name": dependency_value(text_field(payload, &["name", "account", "account_name"])),
-                "subtype": dependency_value(text_field(payload, &["subtype", "account_subtype", "detail_type"])),
-                "type": dependency_value(text_field(payload, &["account_type", "type"])),
-            }),
-            "party" => json!({
-                "contact_identity": {
-                    "email": dependency_value(text_field(payload, &["email", "contact_email", "billing_email"])),
-                    "phone": dependency_value(text_field(payload, &["phone", "contact_phone", "primary_phone"])),
+        if object_type == "account" && inferred_financial_account_kind(payload).is_some() {
+            subject_types.push("financial_account");
+        }
+        for subject_type in subject_types {
+            let Some(dependency) = mapping_dependency_input(subject_type, object_type, payload, &object.presence_state)
+            else {
+                continue;
+            };
+            let display = json!({
+                "migration_object_id": object.migration_object_id,
+                "object_identity_id": object.object_identity_id,
+                "object_type": object_type,
+                "presence_state": object.presence_state,
+                "proposed_target_attributes": display_attributes(subject_type, object_type, payload, cutoff_date),
+                "source": payload["source"].clone(),
+            });
+            let identity_key = object.object_identity_id.to_string();
+            subjects.insert(
+                (subject_type.to_string(), identity_key.clone()),
+                MappingSubject {
+                    subject_type: subject_type.to_string(),
+                    subject_key: identity_key,
+                    subject_object_identity_id: Some(object.object_identity_id),
+                    dependency_input_sha256: dependency_input_sha256(&dependency),
+                    dependency_input_json: dependency,
+                    source_display_metadata: display,
+                    duplicate_subject_keys: Vec::new(),
                 },
-                "name": dependency_value(text_field(payload, &[
-                    "legal_name", "display_name", "name", "customer", "vendor", "employee",
-                ])),
-                "party_type": object_type,
-                "tax_id": dependency_value(text_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"])),
-            }),
-            "tax_code" => {
-                let bir_classification = dependency_value(text_field(payload, &["bir_classification"]));
-                let explicit_atc_code = dependency_value(text_field(payload, &["atc_code", "atc"]));
-                let atc_code = if explicit_atc_code.is_null() {
-                    bir_classification.clone()
-                } else {
-                    explicit_atc_code
-                };
-                json!({
-                    "atc_code": atc_code,
-                    "bir_classification": bir_classification,
-                    "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
-                    "effective_from": dependency_date_value(text_field(payload, &["effective_from", "effective_date"])),
-                    "effective_to": dependency_date_value(text_field(payload, &["effective_to", "end_date"])),
-                    "name": dependency_value(text_field(payload, &["name", "tax_name"])),
-                    "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
-                    "type": dependency_value(text_field(payload, &["tax_type", "type"])),
-                    "vat_classification": dependency_value(text_field(payload, &["vat_classification"])),
-                })
-            }
-            "dimension" => json!({
-                "code": dependency_value(text_field(payload, &["code", "dimension_code"])),
-                "dimension_type": object_type,
-                "name": dependency_value(text_field(payload, &["name", "class", "location"])),
-            }),
-            _ => unreachable!(),
-        };
-        dependency["presence_state"] = json!(object.presence_state);
-        let display = json!({
-            "migration_object_id": object.migration_object_id,
-            "object_identity_id": object.object_identity_id,
-            "object_type": object_type,
-            "presence_state": object.presence_state,
-            "proposed_target_attributes": display_attributes(subject_type, object_type, payload),
-            "source": payload["source"].clone(),
-        });
-        let identity_key = object.object_identity_id.to_string();
-        subjects.insert(
-            (subject_type.to_string(), identity_key.clone()),
-            MappingSubject {
-                subject_type: subject_type.to_string(),
-                subject_key: identity_key,
-                subject_object_identity_id: Some(object.object_identity_id),
-                dependency_input_sha256: dependency_input_sha256(&dependency),
-                dependency_input_json: dependency,
-                source_display_metadata: display,
-                duplicate_subject_keys: Vec::new(),
-            },
-        );
+            );
+        }
     }
 
     for (currency, references) in currency_evidence {
@@ -887,7 +981,7 @@ fn tax_atc_code_field(payload: &Value) -> Option<String> {
     text_field(payload, &["atc_code", "atc"]).or_else(|| text_field(payload, &["bir_classification"]))
 }
 
-fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) -> Value {
+fn display_attributes(subject_type: &str, object_type: &str, payload: &Value, cutoff_date: Date) -> Value {
     match subject_type {
         "account" => json!({
             "account_number": display_field(payload, &["account_number", "account_no", "number", "num", "acctnum"]),
@@ -903,20 +997,38 @@ fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) ->
             "phone": display_field(payload, &["phone", "contact_phone", "primary_phone"]),
             "tax_id": display_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"]),
         }),
-        "tax_code" => json!({
-            "atc_code": tax_atc_code_field(payload).map(Value::String).unwrap_or(Value::Null),
-            "code": display_field(payload, &["code", "tax_code", "tax_code_id"]),
-            "effective_from": display_date_field(payload, &["effective_from", "effective_date"]),
-            "effective_to": display_date_field(payload, &["effective_to", "end_date"]),
-            "name": display_field(payload, &["name", "tax_name"]),
-            "rate": display_decimal_field(payload, &["rate", "tax_rate"]),
-            "tax_type": display_canonical_field(payload, &["tax_type", "type"]),
-            "vat_classification": display_canonical_field(payload, &["vat_classification"]),
-        }),
+        "tax_code" => {
+            let explicit_effective_from = display_date_field(payload, &["effective_from", "effective_date"]);
+            let effective_from = if explicit_effective_from.is_null() {
+                json!(cutoff_date.to_string())
+            } else {
+                explicit_effective_from
+            };
+            json!({
+                "atc_code": tax_atc_code_field(payload).map(Value::String).unwrap_or(Value::Null),
+                "code": display_field(payload, &["code", "tax_code", "tax_code_id"]),
+                "effective_from": effective_from,
+                "effective_to": display_date_field(payload, &["effective_to", "end_date"]),
+                "name": display_field(payload, &["name", "tax_name"]),
+                "rate": display_decimal_field(payload, &["rate", "tax_rate"]),
+                "tax_type": display_canonical_field(payload, &["tax_type", "type"]),
+                "vat_classification": display_canonical_field(payload, &["vat_classification"]),
+            })
+        }
         "dimension" => json!({
             "code": display_field(payload, &["code", "dimension_code"]),
             "dimension_type": object_type,
             "name": display_field(payload, &["name", "class", "location"]),
+        }),
+        "financial_account" => json!({
+            "account_kind": inferred_financial_account_kind(payload).map(Value::String).unwrap_or(Value::Null),
+            "account_mask": display_field(payload, &["account_mask", "mask", "account_number_last4", "last4"]),
+            "currency_code": display_currency_field(payload, &["currency", "currency_code"]),
+            "institution_name": display_field(payload, &["institution_name", "institution", "bank_name", "bank"]),
+            "ledger_account_key": display_field(payload, &[
+                "ledger_account_key", "ledger_account_number", "account_number", "account_no", "number", "num", "acctnum",
+            ]),
+            "name": display_field(payload, &["name", "account", "account_name"]),
         }),
         _ => json!({}),
     }
@@ -1117,6 +1229,12 @@ fn missing_creation_required_fields(subject_type: &str, dependency: &Value) -> V
             require("code");
             require("name");
         }
+        "financial_account" => {
+            require("account_kind");
+            require("currency");
+            require("ledger_account_key");
+            require("name");
+        }
         _ => {}
     }
     missing.sort_unstable();
@@ -1219,6 +1337,30 @@ fn invalid_target_copied_attributes(subject_type: &str, attrs: &Value) -> Vec<&'
                 invalid.push("name");
             }
         }
+        "financial_account" => {
+            if !required_target_text_valid(attrs, "name", None) {
+                invalid.push("name");
+            }
+            if !target_enum_valid(
+                attrs,
+                "account_kind",
+                &["bank", "cash", "credit_card", "ewallet", "other"],
+            ) {
+                invalid.push("account_kind");
+            }
+            if !target_currency_valid(attrs, "currency_code") {
+                invalid.push("currency_code");
+            }
+            if !optional_target_text_valid(attrs, "institution_name", None) {
+                invalid.push("institution_name");
+            }
+            if !optional_target_text_valid(attrs, "account_mask", Some(16)) {
+                invalid.push("account_mask");
+            }
+            if !required_target_text_valid(attrs, "ledger_account_key", Some(20)) {
+                invalid.push("ledger_account_key");
+            }
+        }
         "currency" if !target_currency_valid(attrs, "currency_code") => {
             invalid.push("currency_code");
         }
@@ -1319,6 +1461,12 @@ fn missing_required_dependency_fields(subject_type: &str, dependency: &Value) ->
             require("code");
             require("name");
         }
+        "financial_account" => {
+            require("account_kind");
+            require("currency");
+            require("ledger_account_key");
+            require("name");
+        }
         _ => {}
     }
     missing.sort_unstable();
@@ -1383,6 +1531,10 @@ struct CollisionTargets {
     dimensions: Vec<DimensionTargetRow>,
     dimension_code_index: BTreeMap<String, Vec<usize>>,
     dimension_name_index: BTreeMap<String, Vec<usize>>,
+    financial_accounts: Vec<FinancialAccountTargetRow>,
+    financial_mask_index: BTreeMap<String, Vec<usize>>,
+    financial_ledger_index: BTreeMap<String, Vec<usize>>,
+    financial_name_index: BTreeMap<String, Vec<usize>>,
 }
 
 async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<CollisionTargets> {
@@ -1404,7 +1556,8 @@ async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<Collision
     .select_as()
     .await?;
     let tax_codes: Vec<TaxCodeTargetRow> = db::query!(
-        "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification, is_active
+        "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification,
+                effective_from, effective_to, is_active
          FROM tax_codes WHERE workspace_id = {workspace_id}
          ORDER BY code ASC, id ASC
          LIMIT {target_limit}"
@@ -1419,10 +1572,26 @@ async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<Collision
     )
     .select_as()
     .await?;
+    let financial_accounts: Vec<FinancialAccountTargetRow> = db::query!(
+        "SELECT financial.id, financial.account_id, financial.name, financial.institution_name,
+                financial.account_mask, financial.account_kind, financial.currency_code, financial.is_active,
+                ledger.account_number AS ledger_account_key,
+                ledger.is_active AS ledger_account_is_active
+         FROM financial_accounts financial
+         JOIN accounts ledger
+           ON ledger.workspace_id = financial.workspace_id
+          AND ledger.id = financial.account_id
+         WHERE financial.workspace_id = {workspace_id}
+         ORDER BY financial.name ASC, financial.id ASC
+         LIMIT {target_limit}"
+    )
+    .select_as()
+    .await?;
     if accounts.len() > MAX_COLLISION_TARGET_ROWS
         || parties.len() > MAX_COLLISION_TARGET_ROWS
         || tax_codes.len() > MAX_COLLISION_TARGET_ROWS
         || dimensions.len() > MAX_COLLISION_TARGET_ROWS
+        || financial_accounts.len() > MAX_COLLISION_TARGET_ROWS
     {
         return Err(laravel::abort_with(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1491,6 +1660,28 @@ async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<Collision
             index,
         );
     }
+    let mut financial_mask_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut financial_ledger_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut financial_name_index = BTreeMap::<String, Vec<usize>>::new();
+    for (index, target) in financial_accounts.iter().enumerate() {
+        if let Some(mask) = target.account_mask.as_deref() {
+            push_collision_index(&mut financial_mask_index, canonical_mapping_text(mask), index);
+        }
+        push_collision_index(
+            &mut financial_ledger_index,
+            canonical_mapping_text(&target.ledger_account_key),
+            index,
+        );
+        push_collision_index(
+            &mut financial_name_index,
+            format!(
+                "{}\u{0}{}",
+                canonical_mapping_text(target.institution_name.as_deref().unwrap_or_default()),
+                canonical_mapping_text(&target.name)
+            ),
+            index,
+        );
+    }
     Ok(CollisionTargets {
         accounts,
         account_number_index,
@@ -1504,6 +1695,10 @@ async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<Collision
         dimensions,
         dimension_code_index,
         dimension_name_index,
+        financial_accounts,
+        financial_mask_index,
+        financial_ledger_index,
+        financial_name_index,
     })
 }
 
@@ -1538,6 +1733,8 @@ struct TaxCodeTargetRow {
     atc_code: Option<String>,
     rate: String,
     vat_classification: Option<String>,
+    effective_from: Date,
+    effective_to: Option<Date>,
     is_active: bool,
 }
 
@@ -1548,6 +1745,20 @@ struct DimensionTargetRow {
     code: String,
     name: String,
     is_active: bool,
+}
+
+#[derive(db::FromRow)]
+struct FinancialAccountTargetRow {
+    id: Uuid,
+    account_id: Uuid,
+    name: String,
+    institution_name: Option<String>,
+    account_mask: Option<String>,
+    account_kind: String,
+    currency_code: String,
+    is_active: bool,
+    ledger_account_key: String,
+    ledger_account_is_active: bool,
 }
 
 fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) -> (Vec<CollisionCandidate>, bool) {
@@ -1681,6 +1892,14 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                     && optional_text_matches(
                         dependency["vat_classification"].as_str().unwrap_or_default(),
                         target.vat_classification.as_deref(),
+                    )
+                    && optional_text_matches(
+                        dependency["effective_from"].as_str().unwrap_or_default(),
+                        Some(target.effective_from.to_string()).as_deref(),
+                    )
+                    && optional_text_matches(
+                        dependency["effective_to"].as_str().unwrap_or_default(),
+                        target.effective_to.map(|date| date.to_string()).as_deref(),
                     );
                 candidates.push(CollisionCandidate {
                     id: target.id,
@@ -1733,6 +1952,71 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                     summary: bounded_summary_text(&format!(
                         "{} · {} · {}",
                         target.dimension_type, target.code, target.name
+                    )),
+                });
+            }
+        }
+        "financial_account" => {
+            let source_mask = dependency["account_mask"].as_str().unwrap_or_default();
+            let source_ledger = dependency["ledger_account_key"].as_str().unwrap_or_default();
+            let source_name = dependency["name"].as_str().unwrap_or_default();
+            let source_institution = dependency["institution_name"].as_str().unwrap_or_default();
+            let name_key = format!("{}\u{0}{}", source_institution, source_name);
+            let (ledger_or_mask_indices, was_truncated) = collision_row_indices(
+                (!source_mask.is_empty())
+                    .then(|| targets.financial_mask_index.get(source_mask))
+                    .flatten(),
+                (!source_ledger.is_empty())
+                    .then(|| targets.financial_ledger_index.get(source_ledger))
+                    .flatten(),
+            );
+            truncated |= was_truncated;
+            let (name_indices, was_truncated) = collision_row_indices(
+                (!source_name.is_empty())
+                    .then(|| targets.financial_name_index.get(&name_key))
+                    .flatten(),
+                None,
+            );
+            truncated |= was_truncated;
+            let mut indices = BTreeSet::new();
+            indices.extend(ledger_or_mask_indices);
+            indices.extend(name_indices);
+            for index in indices {
+                let target = &targets.financial_accounts[index];
+                let target_mask = canonical_mapping_text(target.account_mask.as_deref().unwrap_or_default());
+                let target_ledger = canonical_mapping_text(&target.ledger_account_key);
+                let target_name = canonical_mapping_text(&target.name);
+                let target_institution = canonical_mapping_text(target.institution_name.as_deref().unwrap_or_default());
+                let mut matched = Vec::new();
+                if !source_mask.is_empty() && source_mask == target_mask {
+                    matched.push("account_mask");
+                }
+                if !source_ledger.is_empty() && source_ledger == target_ledger {
+                    matched.push("ledger_account_key");
+                }
+                if !source_name.is_empty() && source_name == target_name {
+                    matched.push("name");
+                }
+                let exact = (!source_ledger.is_empty() || !source_mask.is_empty())
+                    && (source_ledger.is_empty() || source_ledger == target_ledger)
+                    && (source_mask.is_empty() || source_mask == target_mask)
+                    && source_name == target_name
+                    && (source_institution.is_empty() || source_institution == target_institution)
+                    && dependency["account_kind"].as_str().unwrap_or_default()
+                        == canonical_mapping_text(&target.account_kind)
+                    && dependency["currency"].as_str().unwrap_or_default()
+                        == canonical_mapping_text(&target.currency_code);
+                candidates.push(CollisionCandidate {
+                    id: target.id,
+                    exact,
+                    strong_key: (!source_mask.is_empty() && source_mask == target_mask)
+                        || (!source_ledger.is_empty() && source_ledger == target_ledger),
+                    active: target.is_active,
+                    matched_fields: matched,
+                    summary: bounded_summary_text(&format!(
+                        "{} · {}",
+                        target.institution_name.as_deref().unwrap_or("financial account"),
+                        target.name
                     )),
                 });
             }
@@ -2157,7 +2441,7 @@ async fn validate_signoff_decision(
                     ),
                 ));
             }
-            validate_create_target_unique_key(input.workspace_id, mapping).await?;
+            validate_create_target_applicability(input.workspace_id, mapping).await?;
         }
         "reuse_existing" => {
             if mapping.subject_type == "currency" {
@@ -2354,7 +2638,8 @@ async fn load_target_snapshot(
         }
         "tax_code" => {
             let row: Option<TaxCodeTargetRow> = db::query!(
-                "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification, is_active
+                "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification,
+                        effective_from, effective_to, is_active
                  FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {target_id}
                  FOR NO KEY UPDATE"
             )
@@ -2366,6 +2651,8 @@ async fn load_target_snapshot(
                     json!({
                         "atc_code": row.atc_code,
                         "code": row.code,
+                        "effective_from": row.effective_from.to_string(),
+                        "effective_to": row.effective_to.map(|date| date.to_string()),
                         "id": row.id,
                         "is_active": row.is_active,
                         "name": row.name,
@@ -2399,12 +2686,67 @@ async fn load_target_snapshot(
                 )
             }))
         }
+        "financial_account" => {
+            let row: Option<FinancialAccountTargetRow> = db::query!(
+                "SELECT financial.id, financial.account_id, financial.name, financial.institution_name,
+                        financial.account_mask, financial.account_kind, financial.currency_code, financial.is_active,
+                        ledger.account_number AS ledger_account_key,
+                        ledger.is_active AS ledger_account_is_active
+                 FROM financial_accounts financial
+                 JOIN accounts ledger
+                   ON ledger.workspace_id = financial.workspace_id
+                  AND ledger.id = financial.account_id
+                 WHERE financial.workspace_id = {workspace_id} AND financial.id = {target_id}
+                 FOR NO KEY UPDATE"
+            )
+            .select_one_as()
+            .await?;
+            Ok(row.map(|row| {
+                let active = row.is_active;
+                (
+                    json!({
+                        "account_id": row.account_id,
+                        "account_kind": row.account_kind,
+                        "account_mask": row.account_mask,
+                        "currency_code": row.currency_code,
+                        "id": row.id,
+                        "institution_name": row.institution_name,
+                        "is_active": row.is_active,
+                        "ledger_account_is_active": row.ledger_account_is_active,
+                        "ledger_account_key": row.ledger_account_key,
+                        "name": row.name,
+                    }),
+                    active,
+                )
+            }))
+        }
         _ => Ok(None),
     }
 }
 
-async fn validate_create_target_unique_key(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {
+pub(crate) async fn load_reference_target_snapshot(
+    workspace_id: Uuid,
+    target_type: &str,
+    target_id: Uuid,
+) -> laravel::Result<Option<(Value, bool)>> {
+    load_target_snapshot(workspace_id, target_type, target_id).await
+}
+
+async fn validate_create_target_applicability(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {
     let attrs = &mapping.source_display_metadata["proposed_target_attributes"];
+    if mapping.subject_type == "party" {
+        let (Some(party_type), Some(name)) = (target_attr_text(attrs, "party_type"), target_attr_text(attrs, "name"))
+        else {
+            return Ok(());
+        };
+        if active_party_duplicate_exists(workspace_id, party_type, name, target_attr_text(attrs, "tax_id")).await? {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "create_new signoff cannot apply duplicate active party target evidence",
+            ));
+        }
+        return Ok(());
+    }
     let (exists, key) = match mapping.subject_type.as_str() {
         "account" => {
             let Some(account_number) = target_attr_text(attrs, "account_number") else {
@@ -2460,6 +2802,15 @@ async fn validate_create_target_unique_key(workspace_id: Uuid, mapping: &Mapping
                 "dimension_type+code",
             )
         }
+        "financial_account" => {
+            let Some(ledger_account_key) = target_attr_text(attrs, "ledger_account_key") else {
+                return Ok(());
+            };
+            (
+                financial_account_exists_for_canonical_ledger_key(workspace_id, ledger_account_key).await?,
+                "ledger_account_key",
+            )
+        }
         _ => return Ok(()),
     };
     if exists {
@@ -2471,6 +2822,31 @@ async fn validate_create_target_unique_key(workspace_id: Uuid, mapping: &Mapping
         ));
     }
     Ok(())
+}
+
+async fn financial_account_exists_for_canonical_ledger_key(
+    workspace_id: Uuid,
+    ledger_account_key: &str,
+) -> laravel::Result<bool> {
+    let canonical_key = canonical_mapping_text(ledger_account_key);
+    let rows: Vec<FinancialLedgerAccountNumberRow> = db::query!(
+        "SELECT ledger.account_number
+         FROM financial_accounts financial
+         JOIN accounts ledger
+           ON ledger.workspace_id = financial.workspace_id
+          AND ledger.id = financial.account_id
+         WHERE financial.workspace_id = {workspace_id}"
+    )
+    .select_as()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .any(|row| canonical_mapping_text(&row.account_number) == canonical_key))
+}
+
+#[derive(db::FromRow)]
+struct FinancialLedgerAccountNumberRow {
+    account_number: String,
 }
 
 fn validate_target_compatibility(mapping: &MappingRow, target: &Value) -> laravel::Result<()> {
@@ -2505,6 +2881,38 @@ fn validate_target_compatibility(mapping: &MappingRow, target: &Value) -> larave
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dimension reuse target type does not match the source dimension dependency evidence",
             ));
+        }
+        "financial_account" => {
+            if dependency["currency"].as_str().unwrap_or_default()
+                != canonical_mapping_text(target["currency_code"].as_str().unwrap_or_default())
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "financial-account reuse target currency does not match the source dependency evidence",
+                ));
+            }
+            if dependency["account_kind"].as_str().unwrap_or_default()
+                != canonical_mapping_text(target["account_kind"].as_str().unwrap_or_default())
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "financial-account reuse target kind does not match the source dependency evidence",
+                ));
+            }
+            if dependency["ledger_account_key"].as_str().unwrap_or_default()
+                != canonical_mapping_text(target["ledger_account_key"].as_str().unwrap_or_default())
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "financial-account reuse target ledger account does not match the source dependency evidence",
+                ));
+            }
+            if target["ledger_account_is_active"].as_bool() != Some(true) {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "financial-account reuse target ledger account must be active",
+                ));
+            }
         }
         _ => {}
     }

@@ -221,10 +221,10 @@ struct ClearedLineRow {
 
 fn expected_account_type_for_kind(account_kind: &str) -> laravel::Result<&'static str> {
     match account_kind {
-        "bank" | "cash" | "e_wallet" | "other" => Ok("asset"),
+        "bank" | "cash" | "ewallet" | "other" => Ok("asset"),
         "credit_card" => Ok("liability"),
         other => Err(laravel::Error::msg(format!(
-            "Invalid financial account_kind '{other}'; expected bank, cash, credit_card, e_wallet, or other"
+            "Invalid financial account_kind '{other}'; expected bank, cash, credit_card, ewallet, or other"
         ))),
     }
 }
