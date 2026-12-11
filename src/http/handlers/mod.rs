@@ -14,6 +14,7 @@ pub mod ledger_batch;
 pub mod ledger_transfer;
 pub mod migration_imports;
 pub mod migration_mappings;
+pub mod migration_reference_data;
 pub mod periods;
 pub mod proposals;
 pub mod reconciliations;

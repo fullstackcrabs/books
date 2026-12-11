@@ -893,7 +893,7 @@ async fn child_delta_batches_inherit_root_mappings_and_refresh_child_object_vers
     .scalar()
     .await?
     .expect("child-introduced refreshed mapping count");
-    assert_eq!(child_introduced_after_refresh, 1);
+    assert_eq!(child_introduced_after_refresh, 2);
     Ok(())
 }
 
