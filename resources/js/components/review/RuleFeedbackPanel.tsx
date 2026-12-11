@@ -133,8 +133,10 @@ function FeedbackTimeline({
                                 {rejectedFeedbackValueLabel(event.prior_value, labels)}
                             </p>
                             <p className="text-slate-600 dark:text-slate-300">
-                                <span className="font-semibold">Result:</span> negative evidence only; assignment and
-                                proposal remain unchanged.
+                                <span className="font-semibold">Result:</span>{' '}
+                                {event.feedback_kind === 'proposal_rejection'
+                                    ? 'the whole proposal was rejected; no row-level mutation or selective suppression occurred.'
+                                    : 'negative evidence only; assignment and proposal remain unchanged.'}
                             </p>
                         </div>
                     ) : (

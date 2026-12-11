@@ -93,6 +93,7 @@ export interface RuleSimulation {
     input_rows_json: JsonValue;
     rule_snapshots_json: JsonValue;
     target_snapshots_json: JsonValue;
+    inert_preview: boolean;
     expires_at: string;
     actor_type: string;
     actor_user_id: number | null;
@@ -226,5 +227,6 @@ export interface RuleSimulationOutcome {
     simulation_id: string;
     snapshot_sha256: string;
     evaluation_count: number;
+    inert_preview: boolean;
     idempotent_replay: boolean;
 }

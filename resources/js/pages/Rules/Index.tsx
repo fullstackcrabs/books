@@ -245,6 +245,10 @@ function versionStatus(version: BusinessRuleVersion, rule: BusinessRule): string
     return 'immutable version';
 }
 
+function isCurrentEnabledVersion(rule: BusinessRule | null | undefined, version: BusinessRuleVersion): boolean {
+    return rule?.status === 'enabled' && rule.current_enabled_version_id === version.id;
+}
+
 function targetVersion(rule: BusinessRule | null, versions: BusinessRuleVersion[]): BusinessRuleVersion | undefined {
     if (!rule) return undefined;
     return (
@@ -938,14 +942,20 @@ export default function RulesIndex() {
                 if (detailRequestRef.current === requestId) setDetail(response);
             } catch (error) {
                 if (detailRequestRef.current === requestId) {
+                    const queryIndex = page.url.indexOf('?');
+                    const deepLinkedRuleId =
+                        queryIndex >= 0 ? new URLSearchParams(page.url.slice(queryIndex + 1)).get('rule') : null;
+                    const message = errorMessage(error);
                     setDetail(null);
-                    setDetailError(errorMessage(error));
+                    setDetailError(
+                        deepLinkedRuleId === ruleId ? `Deep-linked rule is unavailable: ${message}` : message,
+                    );
                 }
             } finally {
                 if (detailRequestRef.current === requestId) setLoadingDetail(false);
             }
         },
-        [slug],
+        [page.url, slug],
     );
 
     const loadSimulation = useCallback(
@@ -978,10 +988,10 @@ export default function RulesIndex() {
 
     useEffect(() => {
         if (!requestedRuleId || appliedRuleQueryRef.current === `${page.url}:${requestedRuleId}`) return;
-        if (!indexData?.rules.some((rule) => rule.id === requestedRuleId)) return;
+        if (!indexData) return;
         appliedRuleQueryRef.current = `${page.url}:${requestedRuleId}`;
         setSelectedRuleId(requestedRuleId);
-    }, [indexData?.rules, page.url, requestedRuleId]);
+    }, [indexData, page.url, requestedRuleId]);
 
     useEffect(() => {
         if (!slug) return;
@@ -1042,15 +1052,62 @@ export default function RulesIndex() {
         return map;
     }, [indexData]);
 
-    const otherCandidateVersions = useMemo(() => {
-        if (!indexData || !selectedRuleId) return [];
-        return indexData.versions
+    const simulationRulesById = useMemo(() => {
+        const map = new Map((indexData?.rules ?? []).map((rule) => [rule.id, rule]));
+        if (selectedRule) map.set(selectedRule.id, selectedRule);
+        return map;
+    }, [indexData?.rules, selectedRule]);
+
+    const simulationVersionsById = useMemo(() => {
+        const map = new Map<string, BusinessRuleVersion>();
+        for (const version of indexData?.versions ?? []) map.set(version.id, version);
+        for (const version of selectedVersions) map.set(version.id, version);
+        return map;
+    }, [indexData?.versions, selectedVersions]);
+
+    const versionIsInert = useCallback(
+        (version: BusinessRuleVersion) => !isCurrentEnabledVersion(simulationRulesById.get(version.rule_id), version),
+        [simulationRulesById],
+    );
+
+    const otherSimulationVersions = useMemo(() => {
+        if (!indexData || !selectedRuleId) return { currentEnabled: [], inert: [] };
+        const latestVersions = indexData.versions
             .filter(
                 (version) =>
                     version.rule_id !== selectedRuleId && latestVersionByRule.get(version.rule_id)?.id === version.id,
             )
             .sort((a, b) => a.rule_id.localeCompare(b.rule_id));
-    }, [indexData, latestVersionByRule, selectedRuleId]);
+        return {
+            currentEnabled: indexData.versions
+                .filter((version) => version.rule_id !== selectedRuleId && !versionIsInert(version))
+                .sort((a, b) => a.rule_id.localeCompare(b.rule_id)),
+            inert: latestVersions.filter(versionIsInert),
+        };
+    }, [indexData, latestVersionByRule, selectedRuleId, versionIsInert]);
+
+    const selectedInertVersionIds = useMemo(
+        () =>
+            selectedSimulationVersionIds.filter((versionId) => {
+                const version = simulationVersionsById.get(versionId);
+                return !version || versionIsInert(version);
+            }),
+        [selectedSimulationVersionIds, simulationVersionsById, versionIsInert],
+    );
+    const hasIsolatedInertSelection = selectedInertVersionIds.length > 0;
+    const subjectIsCurrentEnabled = subjectVersion ? isCurrentEnabledVersion(selectedRule, subjectVersion) : false;
+
+    const toggleCurrentSimulationVersion = useCallback((version: BusinessRuleVersion, checked: boolean) => {
+        setSelectedSimulationVersionIds((current) =>
+            checked ? [...new Set([...current, version.id])] : current.filter((id) => id !== version.id),
+        );
+    }, []);
+
+    const toggleInertSimulationVersion = useCallback((version: BusinessRuleVersion, checked: boolean) => {
+        setSelectedSimulationVersionIds((current) =>
+            checked ? [version.id] : current.filter((id) => id !== version.id),
+        );
+    }, []);
 
     const approvalEvidence = useMemo(() => {
         if (!subjectVersion || !simulationDetail)
@@ -1739,61 +1796,163 @@ export default function RulesIndex() {
                                                                 subjectVersion.id,
                                                             )}
                                                             onChange={(event) =>
-                                                                setSelectedSimulationVersionIds((current) =>
-                                                                    event.target.checked
-                                                                        ? [...new Set([...current, subjectVersion.id])]
-                                                                        : current.filter(
-                                                                              (id) => id !== subjectVersion.id,
-                                                                          ),
-                                                                )
+                                                                subjectIsCurrentEnabled
+                                                                    ? toggleCurrentSimulationVersion(
+                                                                          subjectVersion,
+                                                                          event.target.checked,
+                                                                      )
+                                                                    : toggleInertSimulationVersion(
+                                                                          subjectVersion,
+                                                                          event.target.checked,
+                                                                      )
                                                             }
-                                                            className="mt-1 h-4 w-4 rounded border-slate-300 text-[#2a9d8f] focus:ring-[#2a9d8f]"
+                                                            disabled={
+                                                                subjectIsCurrentEnabled && hasIsolatedInertSelection
+                                                            }
+                                                            className="mt-1 h-4 w-4 rounded border-slate-300 text-[#2a9d8f] focus:ring-[#2a9d8f] disabled:cursor-not-allowed disabled:opacity-50"
                                                         />
                                                         <span className="min-w-0">
                                                             <span className="font-semibold">
                                                                 This rule v{subjectVersion.version_number}
                                                             </span>
-                                                            <span className="block font-mono text-[11px] wrap-anywhere text-slate-500 dark:text-slate-400">
+                                                            <span
+                                                                className={`mt-1 inline-flex rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${
+                                                                    subjectIsCurrentEnabled
+                                                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/35 dark:text-emerald-300'
+                                                                        : 'border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-900/70 dark:bg-amber-950/35 dark:text-amber-200'
+                                                                }`}
+                                                            >
+                                                                {subjectIsCurrentEnabled
+                                                                    ? 'current enabled production version'
+                                                                    : 'isolated inert preview · not active in production'}
+                                                            </span>
+                                                            <span className="mt-1 block font-mono text-[11px] wrap-anywhere text-slate-500 dark:text-slate-400">
                                                                 {subjectVersion.canonical_sha256}
                                                             </span>
                                                         </span>
                                                     </label>
                                                 )}
-                                                {otherCandidateVersions.map((version) => {
-                                                    const rule = indexData?.rules.find(
-                                                        (candidate) => candidate.id === version.rule_id,
-                                                    );
-                                                    return (
-                                                        <label
-                                                            key={version.id}
-                                                            className="flex items-start gap-2 rounded-md bg-slate-50 p-2 text-sm dark:bg-slate-950/50"
-                                                        >
-                                                            <input
-                                                                type="checkbox"
-                                                                checked={selectedSimulationVersionIds.includes(
-                                                                    version.id,
-                                                                )}
-                                                                onChange={(event) =>
-                                                                    setSelectedSimulationVersionIds((current) =>
-                                                                        event.target.checked
-                                                                            ? [...new Set([...current, version.id])]
-                                                                            : current.filter((id) => id !== version.id),
-                                                                    )
-                                                                }
-                                                                className="mt-1 h-4 w-4 rounded border-slate-300 text-[#2a9d8f] focus:ring-[#2a9d8f]"
-                                                            />
-                                                            <span className="min-w-0">
-                                                                <span className="font-semibold">
-                                                                    {ruleName(rule)} v{version.version_number}
-                                                                </span>
-                                                                <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                                                                    priority {version.priority} · hash{' '}
-                                                                    {shortHash(version.canonical_sha256, 10)}
-                                                                </span>
-                                                            </span>
-                                                        </label>
-                                                    );
-                                                })}
+                                                <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                                                    <div>
+                                                        <p className="text-xs font-bold tracking-wide text-slate-600 uppercase dark:text-slate-300">
+                                                            Current enabled production versions
+                                                        </p>
+                                                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                                            These versions may be combined in one production-rule
+                                                            simulation cohort.
+                                                        </p>
+                                                    </div>
+                                                    {otherSimulationVersions.currentEnabled.length === 0 ? (
+                                                        <p className="rounded-md bg-slate-50 px-2 py-2 text-xs text-slate-500 dark:bg-slate-950/50 dark:text-slate-400">
+                                                            No other current enabled versions are available in the
+                                                            newest-100 index window.
+                                                        </p>
+                                                    ) : (
+                                                        otherSimulationVersions.currentEnabled.map((version) => {
+                                                            const rule = simulationRulesById.get(version.rule_id);
+                                                            return (
+                                                                <label
+                                                                    key={version.id}
+                                                                    className="flex items-start gap-2 rounded-md bg-slate-50 p-2 text-sm dark:bg-slate-950/50"
+                                                                >
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={selectedSimulationVersionIds.includes(
+                                                                            version.id,
+                                                                        )}
+                                                                        onChange={(event) =>
+                                                                            toggleCurrentSimulationVersion(
+                                                                                version,
+                                                                                event.target.checked,
+                                                                            )
+                                                                        }
+                                                                        disabled={hasIsolatedInertSelection}
+                                                                        className="mt-1 h-4 w-4 rounded border-slate-300 text-[#2a9d8f] focus:ring-[#2a9d8f] disabled:cursor-not-allowed disabled:opacity-50"
+                                                                    />
+                                                                    <span className="min-w-0">
+                                                                        <span className="font-semibold">
+                                                                            {ruleName(rule)} v{version.version_number}
+                                                                        </span>
+                                                                        <span className="ml-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/35 dark:text-emerald-300">
+                                                                            current enabled
+                                                                        </span>
+                                                                        <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                                                                            priority {version.priority} · hash{' '}
+                                                                            {shortHash(version.canonical_sha256, 10)}
+                                                                        </span>
+                                                                    </span>
+                                                                </label>
+                                                            );
+                                                        })
+                                                    )}
+                                                </div>
+
+                                                <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                                                    <div>
+                                                        <p className="text-xs font-bold tracking-wide text-amber-700 uppercase dark:text-amber-300">
+                                                            Isolated inert previews
+                                                        </p>
+                                                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                                                            Candidate or non-current versions are never presented as
+                                                            active production rules. Selecting one replaces every other
+                                                            version and runs as a single-version isolated preview.
+                                                        </p>
+                                                    </div>
+                                                    {otherSimulationVersions.inert.length === 0 ? (
+                                                        <p className="rounded-md bg-amber-50 px-2 py-2 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                                                            No candidate or non-current latest versions are available in
+                                                            the newest-100 index window.
+                                                        </p>
+                                                    ) : (
+                                                        otherSimulationVersions.inert.map((version) => {
+                                                            const rule = simulationRulesById.get(version.rule_id);
+                                                            const nonCurrentEnabledRule = rule?.status === 'enabled';
+                                                            return (
+                                                                <label
+                                                                    key={version.id}
+                                                                    className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-sm dark:border-amber-900/60 dark:bg-amber-950/20"
+                                                                >
+                                                                    <input
+                                                                        type="checkbox"
+                                                                        checked={selectedSimulationVersionIds.includes(
+                                                                            version.id,
+                                                                        )}
+                                                                        onChange={(event) =>
+                                                                            toggleInertSimulationVersion(
+                                                                                version,
+                                                                                event.target.checked,
+                                                                            )
+                                                                        }
+                                                                        className="mt-1 h-4 w-4 rounded border-amber-300 text-amber-600 focus:ring-amber-500"
+                                                                    />
+                                                                    <span className="min-w-0">
+                                                                        <span className="font-semibold">
+                                                                            {ruleName(rule)} v{version.version_number}
+                                                                        </span>
+                                                                        <span className="ml-1 rounded-md border border-amber-300 bg-white px-1.5 py-0.5 text-[10px] font-bold text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+                                                                            isolated inert preview
+                                                                        </span>
+                                                                        <span className="block text-[11px] text-amber-800 dark:text-amber-200">
+                                                                            {nonCurrentEnabledRule
+                                                                                ? 'non-current immutable version · not active in production'
+                                                                                : `${stateLabel(rule?.status ?? 'unknown')} lifecycle · not active in production`}
+                                                                        </span>
+                                                                        <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                                                                            priority {version.priority} · hash{' '}
+                                                                            {shortHash(version.canonical_sha256, 10)}
+                                                                        </span>
+                                                                    </span>
+                                                                </label>
+                                                            );
+                                                        })
+                                                    )}
+                                                    {hasIsolatedInertSelection && (
+                                                        <p className="rounded-md border border-amber-300 bg-amber-100 px-2 py-2 text-xs font-semibold text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+                                                            An isolated inert preview is selected. Current production
+                                                            versions are disabled until that selection is cleared.
+                                                        </p>
+                                                    )}
+                                                </div>
                                             </div>
                                         </div>
                                         <div className="min-w-0 rounded-lg border border-slate-200 p-3 dark:border-slate-800">
@@ -1854,10 +2013,15 @@ export default function RulesIndex() {
                                                 className={`rounded-xl border px-3 py-3 ${freshnessClasses(simulationDetail.freshness)}`}
                                             >
                                                 <div className="flex flex-wrap items-center justify-between gap-2">
-                                                    <div className="flex items-center gap-2 font-semibold">
+                                                    <div className="flex flex-wrap items-center gap-2 font-semibold">
                                                         <Fingerprint className="h-4 w-4" /> Snapshot{' '}
                                                         {shortHash(simulationDetail.simulation.snapshot_sha256, 16)} ·{' '}
                                                         {stateLabel(simulationDetail.freshness)}
+                                                        {simulationDetail.simulation.inert_preview && (
+                                                            <span className="rounded-md border border-amber-300 bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-100">
+                                                                inert_preview
+                                                            </span>
+                                                        )}
                                                     </div>
                                                     <div className="text-xs">
                                                         expires {formatDateTime(simulationDetail.simulation.expires_at)}{' '}
@@ -1865,6 +2029,13 @@ export default function RulesIndex() {
                                                         {formatDateTime(simulationDetail.simulation.created_at)}
                                                     </div>
                                                 </div>
+                                                {simulationDetail.simulation.inert_preview && (
+                                                    <p className="mt-2 rounded-md border border-amber-300 bg-amber-100 px-2.5 py-2 text-sm font-semibold text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+                                                        Isolated inert preview: this snapshot evaluated a candidate or
+                                                        non-current immutable version by itself. It is non-production
+                                                        evidence and does not represent enabled-rule behavior.
+                                                    </p>
+                                                )}
                                                 <p className="mt-1 text-sm">
                                                     {simulationDetail.freshness === 'fresh'
                                                         ? 'The immutable item, target, rule, evaluator, timezone, and currency snapshots still match live state.'

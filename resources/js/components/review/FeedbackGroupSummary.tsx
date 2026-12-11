@@ -163,7 +163,9 @@ export function FeedbackGroupSummary({
                                 </Link>{' '}
                                 · {item?.description ?? 'description unavailable'} ·{' '}
                                 <span className="font-semibold">{state.polarity}</span> ·{' '}
-                                {feedbackValueLabel(state.new_value, labelers)}
+                                {state.polarity === 'negative'
+                                    ? 'negative evidence recorded; no row assignment changed'
+                                    : feedbackValueLabel(state.new_value, labelers)}
                             </p>
                         );
                     })}
