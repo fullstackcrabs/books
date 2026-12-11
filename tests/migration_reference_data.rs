@@ -606,14 +606,14 @@ async fn reference_data_application_fails_closed_for_duplicate_active_party_crea
         mapping_id_for_dependency(workspace_id, "financial_account", "ledger_account_key", "10100").await?;
     signoff(workspace_id, &user, financial_mapping, "create_new", None, None, None).await?;
 
+    let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
+    signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None).await?;
     db::query!(
         "INSERT INTO parties (id, workspace_id, name, party_type, tax_id, email)
          VALUES (gen_random_uuid(), {workspace_id}, 'Supplier Co', 'vendor', '789-012', 'supplier@example.com')"
     )
     .insert()
     .await?;
-    let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
-    signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None).await?;
     advance_to_committing(workspace_id, batch_id).await?;
 
     let error = apply_reference_data(workspace_id, batch_id, &user)
@@ -1372,5 +1372,121 @@ async fn reference_data_application_fails_closed_when_financial_ledger_account_i
         "unexpected error: {error:?}"
     );
     assert_eq!(ownership_link_count_for_batch_objects(workspace_id, batch_id).await?, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_probe_duplicate_active_party_create_signoff_fails_closed(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "probe-party-collision-signoff").await;
+    let batch_id = import_fixture(workspace_id, &user, "probe-party-collision-import").await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    db::query!(
+        "INSERT INTO parties (id, workspace_id, name, party_type, tax_id, email)
+         VALUES (gen_random_uuid(), {workspace_id}, 'Supplier Co', 'vendor', '789-012', 'supplier@example.com')"
+    )
+    .insert()
+    .await?;
+
+    let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
+    let outcome = signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None).await;
+
+    assert!(
+        outcome.is_err(),
+        "create_new party signoff unexpectedly succeeded despite an exact active duplicate: {outcome:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_party_signoff_fails_closed_for_canonical_tax_id_duplicate(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "party-tax-collision-signoff").await;
+    let batch_id = import_fixture(workspace_id, &user, "party-tax-collision-import").await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    db::query!(
+        "INSERT INTO parties (id, workspace_id, name, party_type, tax_id)
+         VALUES (gen_random_uuid(), {workspace_id}, 'Different Supplier Co', 'vendor', ' 789-012  ')"
+    )
+    .insert()
+    .await?;
+
+    let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
+    let error = signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None)
+        .await
+        .expect_err("canonical active tax-id duplicate must fail closed");
+    assert!(
+        format!("{error:?}").contains("duplicate active party target evidence"),
+        "unexpected error: {error:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_party_signoff_allows_duplicate_in_a_different_party_type(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "party-type-collision-signoff").await;
+    let batch_id = import_fixture(workspace_id, &user, "party-type-collision-import").await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    db::query!(
+        "INSERT INTO parties (id, workspace_id, name, party_type, tax_id)
+         VALUES (gen_random_uuid(), {workspace_id}, 'Supplier Co', 'customer', '789-012')"
+    )
+    .insert()
+    .await?;
+
+    let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
+    signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None).await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_probe_case_canonical_ledger_account_reuse_applies_financial_create(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "probe-fa-case-reuse").await;
+    let ledger_account_id = str::uuid();
+    db::query!(
+        "INSERT INTO accounts (
+             id, workspace_id, account_number, name, account_type, subtype,
+             normal_balance, currency_code, is_system, is_active
+         ) VALUES (
+             {ledger_account_id}, {workspace_id}, 'X100', 'Case Target Cash', 'asset', 'cash',
+             'debit', 'PHP', FALSE, TRUE
+         )"
+    )
+    .insert()
+    .await?;
+    let bytes = zip_files(vec![(
+        "Accounts.csv",
+        concat!(
+            "QuickBooks Accounts Export\n",
+            "name,account_number,account_type,subtype,currency,institution_name,account_mask\n",
+            "Case Target Cash,x100,asset,cash,php,Test Bank,4321\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "probe-fa-case-import", bytes).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    let account_mapping = mapping_id_for_dependency(workspace_id, "account", "account_number", "x100").await?;
+    signoff(
+        workspace_id,
+        &user,
+        account_mapping,
+        "reuse_existing",
+        Some("account".to_string()),
+        Some(ledger_account_id),
+        None,
+    )
+    .await?;
+    let financial_mapping =
+        mapping_id_for_dependency(workspace_id, "financial_account", "ledger_account_key", "x100").await?;
+    signoff(workspace_id, &user, financial_mapping, "create_new", None, None, None).await?;
+    advance_to_committing(workspace_id, batch_id).await?;
+
+    let outcome = apply_reference_data(workspace_id, batch_id, &user).await;
+    assert!(
+        outcome.is_ok(),
+        "canonically matching ledger account reuse should satisfy financial-account creation: {outcome:?}"
+    );
     Ok(())
 }

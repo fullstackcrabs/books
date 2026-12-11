@@ -7,13 +7,14 @@ use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use unicode_normalization::UnicodeNormalization;
 
 use crate::accounting::accounts_service::{AccountService, CreateAccountInput};
 use crate::accounting::reconciliation::{CreateFinancialAccountInput, FinancialAccountService};
 use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::parse_migration_date;
-use crate::migration::mapping_review::{load_reference_target_snapshot, mapping_dependency_input};
+use crate::migration::mapping_review::{
+    active_party_duplicate_exists, canonical_mapping_text, load_reference_target_snapshot, mapping_dependency_input,
+};
 
 const REFERENCE_DATA_APPLICATION_VERSION: &str = "reference-data-application-v1";
 const APPLY_OPERATION_KEY: &str = "apply-reference-data";
@@ -715,7 +716,12 @@ async fn ensure_create_unique_key_available(
             .await?
             .unwrap_or(false)
         }
-        "party" => party_duplicate_exists(workspace_id, attrs).await?,
+        "party" => {
+            let party_type = required_attr(attrs, "party_type")?;
+            let name = required_attr(attrs, "name")?;
+            let tax_id = optional_attr(attrs, "tax_id");
+            active_party_duplicate_exists(workspace_id, &party_type, &name, tax_id.as_deref()).await?
+        }
         "financial_account" => false,
         _ => false,
     };
@@ -729,40 +735,6 @@ async fn ensure_create_unique_key_available(
         ));
     }
     Ok(())
-}
-
-async fn party_duplicate_exists(workspace_id: Uuid, attrs: &Value) -> laravel::Result<bool> {
-    let party_type = required_attr(attrs, "party_type")?;
-    let name = canonical_reference_text(&required_attr(attrs, "name")?);
-    let tax_id = optional_attr(attrs, "tax_id").map(|value| canonical_reference_text(&value));
-    let rows: Vec<PartyDuplicateRow> = db::query!(
-        "SELECT name, tax_id FROM parties
-         WHERE workspace_id = {workspace_id} AND party_type = {party_type} AND is_active = TRUE"
-    )
-    .select_as()
-    .await?;
-    Ok(rows.into_iter().any(|row| {
-        canonical_reference_text(&row.name) == name
-            || tax_id.as_deref().is_some_and(|source| {
-                !source.is_empty() && row.tax_id.as_deref().map(canonical_reference_text).as_deref() == Some(source)
-            })
-    }))
-}
-
-#[derive(db::FromRow)]
-struct PartyDuplicateRow {
-    name: String,
-    tax_id: Option<String>,
-}
-
-fn canonical_reference_text(value: &str) -> String {
-    value
-        .to_lowercase()
-        .nfc()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 async fn resolve_financial_ledger_account(
@@ -789,7 +761,7 @@ async fn resolve_financial_ledger_account(
             "financial-account ledger account does not exist in this workspace",
         ));
     };
-    if !active || account_number != ledger_key {
+    if !active || canonical_mapping_text(&account_number) != canonical_mapping_text(&ledger_key) {
         return Err(laravel::abort_with(
             StatusCode::CONFLICT,
             "financial-account ledger account no longer matches the approved ledger-account key evidence",

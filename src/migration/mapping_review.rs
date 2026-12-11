@@ -612,7 +612,7 @@ struct MappingSubject {
     duplicate_subject_keys: Vec<String>,
 }
 
-fn canonical_mapping_text(value: &str) -> String {
+pub(crate) fn canonical_mapping_text(value: &str) -> String {
     value
         .to_lowercase()
         .nfc()
@@ -620,6 +620,34 @@ fn canonical_mapping_text(value: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+pub(crate) async fn active_party_duplicate_exists(
+    workspace_id: Uuid,
+    party_type: &str,
+    name: &str,
+    tax_id: Option<&str>,
+) -> laravel::Result<bool> {
+    let name = canonical_mapping_text(name);
+    let tax_id = tax_id.map(canonical_mapping_text);
+    let rows: Vec<PartyDuplicateRow> = db::query!(
+        "SELECT name, tax_id FROM parties
+         WHERE workspace_id = {workspace_id} AND party_type = {party_type} AND is_active = TRUE"
+    )
+    .select_as()
+    .await?;
+    Ok(rows.into_iter().any(|row| {
+        canonical_mapping_text(&row.name) == name
+            || tax_id.as_deref().is_some_and(|source| {
+                !source.is_empty() && row.tax_id.as_deref().map(canonical_mapping_text).as_deref() == Some(source)
+            })
+    }))
+}
+
+#[derive(db::FromRow)]
+struct PartyDuplicateRow {
+    name: String,
+    tax_id: Option<String>,
 }
 
 fn canonical_optional(value: Option<String>) -> Value {
@@ -2413,7 +2441,7 @@ async fn validate_signoff_decision(
                     ),
                 ));
             }
-            validate_create_target_unique_key(input.workspace_id, mapping).await?;
+            validate_create_target_applicability(input.workspace_id, mapping).await?;
         }
         "reuse_existing" => {
             if mapping.subject_type == "currency" {
@@ -2704,8 +2732,21 @@ pub(crate) async fn load_reference_target_snapshot(
     load_target_snapshot(workspace_id, target_type, target_id).await
 }
 
-async fn validate_create_target_unique_key(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {
+async fn validate_create_target_applicability(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {
     let attrs = &mapping.source_display_metadata["proposed_target_attributes"];
+    if mapping.subject_type == "party" {
+        let (Some(party_type), Some(name)) = (target_attr_text(attrs, "party_type"), target_attr_text(attrs, "name"))
+        else {
+            return Ok(());
+        };
+        if active_party_duplicate_exists(workspace_id, party_type, name, target_attr_text(attrs, "tax_id")).await? {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "create_new signoff cannot apply duplicate active party target evidence",
+            ));
+        }
+        return Ok(());
+    }
     let (exists, key) = match mapping.subject_type.as_str() {
         "account" => {
             let Some(account_number) = target_attr_text(attrs, "account_number") else {
