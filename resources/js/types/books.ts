@@ -515,11 +515,34 @@ export interface IngestionEnvelopeDetail {
     extraction_provenance: ExtractionProvenanceDetail | null;
 }
 
+export interface IngestionItemStagingAssignment {
+    id: string;
+    workspace_id: string;
+    item_id: string;
+    assigned_account_id: string | null;
+    assigned_party_id: string | null;
+    tags: JsonValue;
+    assignment_version: number;
+    created_at: string;
+    updated_at: string;
+}
+
+export interface OpenProposalEffectProjection {
+    proposal_item_id: string;
+    proposal_id: string;
+    payload_version_id: string;
+    proposal_status: string;
+    action_family: ProposalActionFamily;
+    effect: Record<string, JsonValue>;
+}
+
 export interface IngestionItemDetail {
     item: IngestionItem;
     envelope: IngestionEnvelope | null;
     artifacts: IngestionArtifactSummary[];
     events: IngestionEvent[];
+    staging_assignment: IngestionItemStagingAssignment | null;
+    open_proposal_effects: OpenProposalEffectProjection[];
     extraction_provenance: ExtractionProvenanceDetail | null;
 }
 
@@ -542,6 +565,139 @@ export interface ManualCsvUploadResult {
     normalized_payload_sha256: string | null;
     parser_version: string;
     normalization_version: string;
+}
+
+export type RuleFeedbackActionFamily = 'assign_category' | 'assign_party' | 'add_tag';
+export type RuleFeedbackPolarity = 'positive' | 'negative' | (string & {});
+export type RuleFeedbackValue = Record<string, JsonValue>;
+
+export interface RuleFeedbackEvent {
+    id: string;
+    ingestion_item_id: string;
+    feedback_kind: 'manual_correction' | 'not_this' | 'proposal_rejection' | (string & {});
+    polarity: RuleFeedbackPolarity;
+    action_family: RuleFeedbackActionFamily;
+    pattern_description_normalized?: string;
+    direction?: string;
+    currency_code?: string;
+    target_kind?: string;
+    financial_account_id: string | null;
+    prior_value: RuleFeedbackValue;
+    new_value: RuleFeedbackValue;
+    prior_source_type: 'manual' | 'rule' | 'agent' | 'none' | (string & {});
+    prior_source: JsonValue;
+    feedback_group_key: string;
+    target_value_sha256: string;
+    reason?: string | null;
+    actor_type?: string;
+    actor_user_id?: number | null;
+    correlation_id?: string;
+    feedback_sequence?: number;
+    created_at?: string;
+}
+
+export interface ItemFeedbackResponse {
+    events: RuleFeedbackEvent[];
+}
+
+export interface LearnedRuleCandidateOutcome {
+    rule_id: string;
+    version_id: string;
+    status: string;
+    canonical_sha256: string;
+    feedback_event_ids: string[];
+}
+
+export interface LearnedCandidateReference {
+    rule_id: string;
+    version_id: string;
+    status: string;
+    canonical_sha256: string;
+}
+
+export interface LearnedAggregationSummary {
+    feedback_group_key: string;
+    threshold: number;
+    positive_item_count: number;
+    negative_item_count: number;
+    consensus_value: RuleFeedbackValue | null;
+    conflict_values: RuleFeedbackValue[];
+    candidate: LearnedCandidateReference | null;
+    disposition: string;
+    disposition_reason: string | null;
+}
+
+export interface ManualCorrectionOutcome {
+    feedback: RuleFeedbackEvent;
+    learned_rule: LearnedRuleCandidateOutcome | null;
+    learned_candidate_disposition: string;
+    aggregation: LearnedAggregationSummary;
+    cancelled_proposal_ids: string[];
+    commit_state_reset: boolean;
+    commit_readiness_restored: boolean;
+    idempotent_replay: boolean;
+}
+
+export interface ManualCorrectionResponse {
+    outcome: ManualCorrectionOutcome;
+}
+
+export interface NegativeFeedbackOutcome {
+    feedback: RuleFeedbackEvent;
+    idempotent_replay: boolean;
+}
+
+export interface NegativeFeedbackResponse {
+    outcome: NegativeFeedbackOutcome;
+}
+
+export interface RuleFeedbackGroupState {
+    ingestion_item_id: string;
+    feedback_event_id: string;
+    polarity: RuleFeedbackPolarity;
+    new_value: RuleFeedbackValue;
+    feedback_sequence: number;
+}
+
+export interface RuleFeedbackGroupCandidateLink {
+    rule_id: string;
+    rule_version_id: string;
+    version_number: number;
+    status: string;
+    canonical_sha256: string;
+    feedback_event_count: number;
+}
+
+export interface RuleFeedbackGroupItemReference {
+    id: string;
+    row_index: number;
+    description: string;
+}
+
+export interface RuleFeedbackGroupResponse {
+    feedback_group_key: string;
+    threshold: number;
+    positive_item_count: number;
+    negative_item_count: number;
+    consensus_value: RuleFeedbackValue | null;
+    conflict_values: RuleFeedbackValue[];
+    latest_states: RuleFeedbackGroupState[];
+    candidate_links: RuleFeedbackGroupCandidateLink[];
+    item_references: RuleFeedbackGroupItemReference[];
+    item_references_bounded: boolean;
+    candidate_provenance_is_as_of_creation_snapshot: boolean;
+    candidate_provenance_note: string;
+}
+
+export interface RejectProposalOutcome {
+    proposal_id: string;
+    status: string;
+    feedback: RuleFeedbackEvent[];
+    idempotent_replay: boolean;
+}
+
+export interface RejectProposalResponse {
+    outcome: RejectProposalOutcome;
 }
 
 export type ProposalStatus =

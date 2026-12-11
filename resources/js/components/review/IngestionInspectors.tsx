@@ -4,6 +4,7 @@ import { FileSearch, Loader2 } from 'lucide-react';
 import { fetchWorkspaceJson } from '@/components/review/api';
 import { BankCommitPanel, type IngestionCompatibilityState } from '@/components/review/BankCommitPanel';
 import { ReconciliationCommitPanel } from '@/components/review/ReconciliationCommitPanel';
+import { RuleFeedbackPanel } from '@/components/review/RuleFeedbackPanel';
 import { ExtractionEvidencePanel, ExtractionProvenanceOverview } from '@/components/review/ExtractionEvidencePanel';
 import {
     EmptyValue,
@@ -443,6 +444,21 @@ export function ItemInspector({
                             <JsonDetails label="Duplicate metadata" value={duplicate ?? null} />
                             <JsonDetails label="Raw source row payload" value={rawPayload} />
                         </div>
+                    </Section>
+
+                    <Section title="Correction feedback and learning provenance">
+                        <RuleFeedbackPanel
+                            slug={slug}
+                            item={current}
+                            envelope={detailForCurrent?.envelope ?? envelope}
+                            detail={detailForCurrent}
+                            detailLoading={loading}
+                            accounts={accounts}
+                            financialAccounts={financialAccounts}
+                            workspaceRole={workspaceRole}
+                            onDetailReload={loadDetail}
+                            onQueueChanged={onQueueChanged}
+                        />
                     </Section>
 
                     {(detailForCurrent?.envelope ?? envelope)?.target_kind === 'reconciliation_statement_candidate' ? (

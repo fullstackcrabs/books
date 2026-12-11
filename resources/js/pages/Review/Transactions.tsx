@@ -27,7 +27,14 @@ import {
 import ManualCsvUploadCard from '@/components/review/ManualCsvUploadCard';
 import { AppLayout } from '@/layouts/AppLayout';
 import { formatMoney } from '@/lib/money';
-import type { AccountItem, FinancialAccountOption, IngestionEnvelope, IngestionItem, SharedProps } from '@/types/books';
+import type {
+    AccountItem,
+    FinancialAccountOption,
+    IngestionEnvelope,
+    IngestionItem,
+    IngestionItemDetail,
+    SharedProps,
+} from '@/types/books';
 
 interface ReviewTransactionsProps {
     can_upload?: boolean;
@@ -66,7 +73,8 @@ function settle<T>(promise: Promise<T>): Promise<PromiseSettledResult<T>> {
 }
 
 export default function ReviewTransactions({ can_upload: canUpload = false }: ReviewTransactionsProps) {
-    const { workspace } = usePage<SharedProps>().props;
+    const page = usePage<SharedProps>();
+    const workspace = page.props.workspace;
     const slug = workspace?.slug ?? '';
 
     const [financialAccounts, setFinancialAccounts] = useState<FinancialAccountOption[] | null>(null);
@@ -207,6 +215,39 @@ export default function ReviewTransactions({ can_upload: canUpload = false }: Re
 
     const selectedRowsLoading = selectedEnvelopeId !== 'all' && selectedItemsScope !== selectedEnvelopeId;
     const rowsLoading = loading || selectedRowsLoading;
+
+    const requestedItemId = useMemo(() => {
+        const queryIndex = page.url.indexOf('?');
+        if (queryIndex < 0) return null;
+        return new URLSearchParams(page.url.slice(queryIndex + 1)).get('item');
+    }, [page.url]);
+    const appliedItemQueryRef = useRef<string | null>(null);
+
+    useEffect(() => {
+        if (!requestedItemId || !slug || appliedItemQueryRef.current === `${page.url}:${requestedItemId}`) return;
+        const inline =
+            items?.find((item) => item.id === requestedItemId) ??
+            selectedItems?.find((item) => item.id === requestedItemId);
+        if (inline) {
+            appliedItemQueryRef.current = `${page.url}:${requestedItemId}`;
+            setInspectedItem(inline);
+            return;
+        }
+        if (loading) return;
+        let cancelled = false;
+        fetchWorkspaceJson<IngestionItemDetail>(slug, `/ingestion/items/${encodeURIComponent(requestedItemId)}`)
+            .then((detail) => {
+                if (cancelled) return;
+                appliedItemQueryRef.current = `${page.url}:${requestedItemId}`;
+                setInspectedItem(detail.item);
+            })
+            .catch(() => {
+                // Deep links are conveniences only; ordinary queue truth remains authoritative if the row is unavailable.
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [items, loading, page.url, requestedItemId, selectedItems, slug]);
 
     const visibleItems = useMemo(() => {
         if (selectedEnvelopeId === 'all') return items ?? [];

@@ -32,6 +32,7 @@ import type {
     ProposalItemSummary,
     ProposalListResponse,
     ProposalParty,
+    RejectProposalResponse,
     ProposalRuleGenerationBatchSummary,
     ProposalRuleProvenance,
     SharedProps,
@@ -362,6 +363,12 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
     const [approvalOutcome, setApprovalOutcome] = useState<ProposalApprovalOutcome | null>(null);
     const [approvalError, setApprovalError] = useState<string | null>(null);
     const [approvalKey, setApprovalKey] = useState(newApprovalKey);
+    const [rejectConfirming, setRejectConfirming] = useState(false);
+    const [rejecting, setRejecting] = useState(false);
+    const [rejectReason, setRejectReason] = useState('');
+    const [rejectOutcome, setRejectOutcome] = useState<RejectProposalResponse['outcome'] | null>(null);
+    const [rejectError, setRejectError] = useState<string | null>(null);
+    const [rejectKey, setRejectKey] = useState(() => `proposal-rejection-${crypto.randomUUID()}`);
     const listSequenceRef = useRef(0);
     const detailSequenceRef = useRef(0);
 
@@ -436,6 +443,12 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
         setApprovalOutcome(null);
         setApprovalError(null);
         setApprovalKey(newApprovalKey());
+        setRejectConfirming(false);
+        setRejecting(false);
+        setRejectReason('');
+        setRejectOutcome(null);
+        setRejectError(null);
+        setRejectKey(`proposal-rejection-${crypto.randomUUID()}`);
         void loadDetail(selectedProposalId);
     }, [loadDetail, selectedProposalId]);
 
@@ -544,6 +557,32 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
             await Promise.all([loadDetail(proposal.id), loadList(false)]);
         } finally {
             setApproving(false);
+        }
+    };
+
+    const rejectProposal = async () => {
+        if (!slug || !proposal || rejecting) return;
+        setRejecting(true);
+        setRejectError(null);
+        setRejectOutcome(null);
+        try {
+            const response = await postWorkspaceJson<RejectProposalResponse>(
+                slug,
+                `/proposals/${encodeURIComponent(proposal.id)}/reject`,
+                {
+                    reason: rejectReason.trim() || null,
+                    idempotency_key: rejectKey,
+                },
+            );
+            setRejectOutcome(response.outcome);
+            setRejectConfirming(false);
+            setRejectKey(`proposal-rejection-${crypto.randomUUID()}`);
+            await Promise.all([loadDetail(proposal.id), loadList(false)]);
+        } catch (error) {
+            setRejectError(errorMessage(error));
+            await Promise.all([loadDetail(proposal.id), loadList(false)]);
+        } finally {
+            setRejecting(false);
         }
     };
 
@@ -865,6 +904,32 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                     </div>
                                 )}
 
+                                {rejectOutcome && (
+                                    <div
+                                        className="border-b border-slate-200 px-4 py-3 dark:border-slate-800"
+                                        role="status"
+                                    >
+                                        <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-3 text-sm text-rose-950 dark:border-rose-900/70 dark:bg-rose-950/35 dark:text-rose-100">
+                                            <p className="font-bold">
+                                                {rejectOutcome.idempotent_replay
+                                                    ? 'Stored proposal rejection outcome replayed'
+                                                    : 'Whole proposal rejected'}
+                                            </p>
+                                            <p className="mt-1">
+                                                {rejectOutcome.feedback.length} negative feedback{' '}
+                                                {rejectOutcome.feedback.length === 1 ? 'event was' : 'events were'}{' '}
+                                                recorded as immutable audit evidence. Rejection applied to the whole
+                                                proposal, not individual rows.
+                                            </p>
+                                        </div>
+                                    </div>
+                                )}
+                                {rejectError && (
+                                    <div className="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+                                        <ErrorPanel title="Proposal rejection was not accepted" message={rejectError} />
+                                    </div>
+                                )}
+
                                 <div className="px-4 py-4">
                                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                                         <div>
@@ -1023,7 +1088,8 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                                     </span>
                                                                                     <div className="min-w-0">
                                                                                         <span className="block text-[10px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
-                                                                                            Exact after · {diff.label}
+                                                                                            Proposed after ·{' '}
+                                                                                            {diff.label}
                                                                                         </span>
                                                                                         <span className="mt-0.5 block text-sm font-semibold wrap-anywhere text-slate-950 dark:text-white">
                                                                                             {diff.after}
@@ -1197,12 +1263,17 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                                         ? ` ${index + 1}`
                                                                                         : ''}
                                                                                     :{' '}
-                                                                                    {ruleLink.rule_name ??
-                                                                                        ruleLink.rule_source ??
-                                                                                        shortHash(
-                                                                                            ruleLink.rule_id,
-                                                                                            8,
-                                                                                        )}{' '}
+                                                                                    <Link
+                                                                                        href={`/w/${slug}/rules?rule=${encodeURIComponent(ruleLink.rule_id)}`}
+                                                                                        className="font-semibold text-[#1f7a6f] underline decoration-emerald-300 underline-offset-2 hover:text-[#176458] focus:outline-none focus:ring-2 focus:ring-[#2a9d8f] dark:text-emerald-300"
+                                                                                    >
+                                                                                        {ruleLink.rule_name ??
+                                                                                            ruleLink.rule_source ??
+                                                                                            shortHash(
+                                                                                                ruleLink.rule_id,
+                                                                                                8,
+                                                                                            )}
+                                                                                    </Link>{' '}
                                                                                     · v{ruleLink.rule_version_number}{' '}
                                                                                     hash{' '}
                                                                                     {shortHash(
@@ -1253,12 +1324,23 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                             <p className="text-sm text-amber-800 dark:text-amber-200">
                                                 Approval controls are hidden because your role cannot post journals.
                                             </p>
-                                        ) : expiry.expired ? (
-                                            <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
-                                                This proposal is expired. Approval is disabled; regenerate a fresh
-                                                proposal from current state.
-                                            </p>
-                                        ) : confirming ? (
+                                        ) : expiry.expired && !rejectConfirming ? (
+                                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                                                <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+                                                    This proposal is expired. Approval is disabled; regenerate a fresh
+                                                    proposal from current state. Whole-proposal rejection remains
+                                                    available and terminally releases its overlap fencing.
+                                                </p>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setRejectConfirming(true)}
+                                                    disabled={approving || rejecting}
+                                                    className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md border border-rose-300 px-4 text-sm font-bold text-rose-700 hover:bg-rose-50 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                                                >
+                                                    Reject whole proposal
+                                                </button>
+                                            </div>
+                                        ) : confirming && !expiry.expired ? (
                                             <div className="rounded-xl border border-[#2a9d8f]/40 bg-[#2a9d8f]/5 p-3 dark:border-[#2a9d8f]/50 dark:bg-[#2a9d8f]/10">
                                                 <h3 className="text-sm font-bold text-slate-950 dark:text-white">
                                                     Confirm exact approval
@@ -1297,20 +1379,79 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                     </button>
                                                 </div>
                                             </div>
+                                        ) : rejectConfirming ? (
+                                            <div className="rounded-xl border border-rose-300 bg-rose-50 p-3 dark:border-rose-800 dark:bg-rose-950/25">
+                                                <h3 className="text-sm font-bold text-rose-950 dark:text-rose-100">
+                                                    Confirm whole-proposal rejection
+                                                </h3>
+                                                <p className="mt-1 text-sm text-rose-900 dark:text-rose-200">
+                                                    This rejects the entire pending proposal and records negative
+                                                    feedback for every staged category, party, and tag effect in it. It
+                                                    is not a per-row rejection or selective suppression.
+                                                </p>
+                                                <label className="mt-3 block text-xs font-semibold text-rose-950 dark:text-rose-100">
+                                                    Optional rejection reason
+                                                    <textarea
+                                                        value={rejectReason}
+                                                        onChange={(event) => setRejectReason(event.target.value)}
+                                                        rows={2}
+                                                        maxLength={1024}
+                                                        disabled={rejecting}
+                                                        className="mt-1 min-h-10 w-full rounded-md border border-rose-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-rose-500 focus:ring-2 focus:ring-rose-300 focus:outline-none disabled:opacity-60 dark:border-rose-800 dark:bg-slate-900 dark:text-slate-100"
+                                                        placeholder="Why is the whole proposal wrong?"
+                                                    />
+                                                </label>
+                                                <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => void rejectProposal()}
+                                                        disabled={rejecting}
+                                                        className="inline-flex min-h-11 flex-1 cursor-pointer items-center justify-center gap-2 rounded-md bg-rose-700 px-4 text-sm font-bold text-white hover:bg-rose-800 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                                                    >
+                                                        {rejecting && <Loader2 className="h-4 w-4 animate-spin" />}
+                                                        {rejecting
+                                                            ? 'Rejecting whole proposal…'
+                                                            : 'Reject whole proposal'}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setRejectConfirming(false)}
+                                                        disabled={rejecting}
+                                                        className="min-h-11 cursor-pointer rounded-md border border-slate-300 px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-55 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                                    >
+                                                        Back to row review
+                                                    </button>
+                                                </div>
+                                            </div>
                                         ) : (
-                                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                            <div className="flex flex-col gap-2 lg:flex-row lg:items-center lg:justify-between">
                                                 <p className="text-sm text-slate-600 dark:text-slate-400">
                                                     {selectedRows.length} selected · {unselectedPendingCount} currently{' '}
                                                     <span className="font-mono">not_selected</span>
                                                 </p>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setConfirming(true)}
-                                                    disabled={selectedRows.length === 0 || approving || !proposal.nonce}
-                                                    className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md bg-[#2a9d8f] px-4 text-sm font-bold text-white hover:bg-[#23867a] focus:ring-2 focus:ring-[#2a9d8f] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
-                                                >
-                                                    {approvalLabel}
-                                                </button>
+                                                <div className="flex flex-col gap-2 sm:flex-row">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setRejectConfirming(true)}
+                                                        disabled={approving || rejecting}
+                                                        className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md border border-rose-300 px-4 text-sm font-bold text-rose-700 hover:bg-rose-50 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                                                    >
+                                                        Reject whole proposal
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setConfirming(true)}
+                                                        disabled={
+                                                            selectedRows.length === 0 ||
+                                                            approving ||
+                                                            rejecting ||
+                                                            !proposal.nonce
+                                                        }
+                                                        className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md bg-[#2a9d8f] px-4 text-sm font-bold text-white hover:bg-[#23867a] focus:ring-2 focus:ring-[#2a9d8f] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
+                                                    >
+                                                        {approvalLabel}
+                                                    </button>
+                                                </div>
                                             </div>
                                         )}
                                     </div>
