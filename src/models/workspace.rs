@@ -75,6 +75,10 @@ impl WorkspaceRole {
         matches!(self, Self::Owner | Self::Admin | Self::Accountant)
     }
 
+    pub fn can_manage_migration(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin | Self::Accountant)
+    }
+
     pub fn can_void_or_reverse_journals(self) -> bool {
         matches!(self, Self::Owner | Self::Admin | Self::Accountant)
     }
@@ -249,6 +253,12 @@ impl WorkspacePolicy {
         Ok(Self::role_for(user, workspace)
             .await?
             .is_some_and(WorkspaceRole::can_post_journals))
+    }
+
+    pub async fn manage_migration(user: &User, workspace: &Workspace) -> laravel::Result<bool> {
+        Ok(Self::role_for(user, workspace)
+            .await?
+            .is_some_and(WorkspaceRole::can_manage_migration))
     }
 
     pub async fn void_or_reverse_journals(user: &User, workspace: &Workspace) -> laravel::Result<bool> {
