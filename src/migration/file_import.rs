@@ -774,6 +774,12 @@ const WORKSHEET_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
 const OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+const PACKAGE_CONTENT_TYPES_NAMESPACE: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+const SPREADSHEET_WORKBOOK_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+const SPREADSHEET_WORKSHEET_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+const MAX_CONTENT_TYPE_ITEMS: usize = 256;
 
 #[derive(Debug)]
 struct WorkbookSheetEntry {
@@ -798,6 +804,19 @@ struct WorkbookPackageIdentity {
     workbook_path: String,
     relationships_path: String,
     base_dir: String,
+}
+
+#[derive(Debug)]
+struct WorkbookContentTypes {
+    defaults: HashMap<String, String>,
+    overrides: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+enum ContentTypesScanElement {
+    Types,
+    Item,
+    Other,
 }
 
 #[derive(Clone, Copy)]
@@ -1136,6 +1155,202 @@ fn workbook_relationship_targets(xml: &str, base_dir: &str) -> Result<HashMap<St
     Ok(relationships)
 }
 
+fn is_package_content_types(resolution: &ResolveResult<'_>) -> bool {
+    match resolution {
+        ResolveResult::Bound(Namespace(namespace)) => *namespace == PACKAGE_CONTENT_TYPES_NAMESPACE,
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => false,
+    }
+}
+
+fn classify_content_types_element(
+    resolution: &ResolveResult<'_>,
+    local_name: &str,
+    stack: &[ContentTypesScanElement],
+    root_seen: bool,
+) -> Result<ContentTypesScanElement, String> {
+    if stack.is_empty() {
+        if root_seen {
+            return Err("markup outside the content-types root element".to_string());
+        }
+        if local_name != "Types" {
+            return Err("content-types XML root is not a Types element".to_string());
+        }
+        if !is_package_content_types(resolution) {
+            return Err("content-types root uses an incorrect namespace".to_string());
+        }
+        return Ok(ContentTypesScanElement::Types);
+    }
+    if local_name == "Types" {
+        return Err("nested content-types root markup".to_string());
+    }
+    if matches!(local_name, "Default" | "Override") {
+        if !matches!(stack.last(), Some(ContentTypesScanElement::Types)) {
+            return Err("content-type item outside the canonical Types root".to_string());
+        }
+        if !is_package_content_types(resolution) {
+            return Err("content-type item uses an incorrect namespace".to_string());
+        }
+        return Ok(ContentTypesScanElement::Item);
+    }
+    if matches!(stack.last(), Some(ContentTypesScanElement::Types)) {
+        return Err("unexpected markup inside workbook content types".to_string());
+    }
+    if matches!(stack.last(), Some(ContentTypesScanElement::Item)) {
+        return Err("unexpected markup inside a workbook content-type item".to_string());
+    }
+    Ok(ContentTypesScanElement::Other)
+}
+
+fn validate_content_type_value(content_type: &str) -> Result<(), String> {
+    if content_type.is_empty()
+        || content_type.len() > 255
+        || !content_type.is_ascii()
+        || content_type
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+        || !content_type.contains('/')
+    {
+        return Err("workbook content type is not a canonical MIME type".to_string());
+    }
+    Ok(())
+}
+
+fn scan_content_type_item(
+    start: &BytesStart<'_>,
+    local_name: &str,
+    defaults: &mut HashMap<String, String>,
+    overrides: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    let content_type = xml_attribute(start, "ContentType")?
+        .ok_or_else(|| "workbook content-type item is missing its content type".to_string())?;
+    validate_content_type_value(&content_type)?;
+    match local_name {
+        "Default" => {
+            let extension = xml_attribute(start, "Extension")?
+                .ok_or_else(|| "workbook default content type is missing its extension".to_string())?;
+            if extension.is_empty()
+                || extension.len() > 64
+                || !extension
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            {
+                return Err("workbook default content-type extension is not canonical lowercase ASCII".to_string());
+            }
+            if defaults.insert(extension.clone(), content_type).is_some() {
+                return Err(format!(
+                    "workbook default content type for extension {extension} is duplicated"
+                ));
+            }
+        }
+        "Override" => {
+            let part_name = xml_attribute(start, "PartName")?
+                .ok_or_else(|| "workbook content-type override is missing its part name".to_string())?;
+            if !part_name.starts_with('/') {
+                return Err("workbook content-type override part name is not package-root absolute".to_string());
+            }
+            let part_name = workbook_target_path(&part_name, "")?;
+            if overrides.insert(part_name.clone(), content_type).is_some() {
+                return Err(format!(
+                    "workbook content-type override for part {part_name} is duplicated"
+                ));
+            }
+        }
+        _ => unreachable!("content type item classifier only accepts Default and Override"),
+    }
+    Ok(())
+}
+
+fn workbook_content_types(xml: &str) -> Result<WorkbookContentTypes, String> {
+    let mut reader = NsReader::from_str(xml);
+    let mut defaults = HashMap::new();
+    let mut overrides = HashMap::new();
+    let mut items = 0_usize;
+    let mut stack = Vec::new();
+    let mut root_seen = false;
+    loop {
+        let (resolution, event) = reader
+            .read_resolved_event()
+            .map_err(|error| format!("invalid workbook content-types XML: {error}"))?;
+        match event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_content_types_element(&resolution, local_name, &stack, root_seen)?;
+                if matches!(element, ContentTypesScanElement::Item) {
+                    items += 1;
+                    if items > MAX_CONTENT_TYPE_ITEMS {
+                        return Err("workbook content-types inventory exceeds the bounded item count".to_string());
+                    }
+                    scan_content_type_item(&start, local_name, &mut defaults, &mut overrides)?;
+                }
+                root_seen |= matches!(element, ContentTypesScanElement::Types);
+                stack.push(element);
+            }
+            Event::Empty(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_content_types_element(&resolution, local_name, &stack, root_seen)?;
+                if matches!(element, ContentTypesScanElement::Item) {
+                    items += 1;
+                    if items > MAX_CONTENT_TYPE_ITEMS {
+                        return Err("workbook content-types inventory exceeds the bounded item count".to_string());
+                    }
+                    scan_content_type_item(&start, local_name, &mut defaults, &mut overrides)?;
+                }
+                root_seen |= matches!(element, ContentTypesScanElement::Types);
+            }
+            Event::Text(text) => {
+                if matches!(
+                    stack.last(),
+                    Some(ContentTypesScanElement::Types | ContentTypesScanElement::Item)
+                ) && !text.as_ref().trim().is_empty()
+                {
+                    return Err("unexpected text in workbook content types".to_string());
+                }
+            }
+            Event::End(_) => {
+                if stack.pop().is_none() {
+                    return Err("unscoped workbook content-types closing markup".to_string());
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !stack.is_empty() {
+        return Err("workbook content-types XML has unclosed structural markup".to_string());
+    }
+    if !root_seen {
+        return Err("workbook content-types XML has no Types root element".to_string());
+    }
+    Ok(WorkbookContentTypes { defaults, overrides })
+}
+
+fn content_type_for_part<'a>(content_types: &'a WorkbookContentTypes, part: &str) -> Option<&'a str> {
+    if let Some(content_type) = content_types.overrides.get(part) {
+        return Some(content_type);
+    }
+    let file_name = part.rsplit('/').next()?;
+    let (_, extension) = file_name.rsplit_once('.')?;
+    content_types.defaults.get(extension).map(String::as_str)
+}
+
+fn require_part_content_type(
+    content_types: &WorkbookContentTypes,
+    part: &str,
+    expected: &str,
+    part_kind: &str,
+) -> Result<(), String> {
+    let actual = content_type_for_part(content_types, part)
+        .ok_or_else(|| format!("workbook {part_kind} part {part} has no OPC content type"))?;
+    if actual != expected {
+        return Err(format!(
+            "workbook {part_kind} part {part} has incoherent OPC content type {actual}"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_cell_coordinate(reference: &str) -> Result<(u32, u32), String> {
     let digit_start = reference
         .find(|ch: char| ch.is_ascii_digit())
@@ -1457,6 +1672,17 @@ fn workbook_package_identity(bytes: &[u8]) -> Result<WorkbookPackageIdentity, St
 
 fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
     let identity = workbook_package_identity(bytes)?;
+    let content_types_xml = read_xlsx_part(bytes, "[Content_Types].xml")?
+        .ok_or_else(|| "workbook is missing required OPC content types".to_string())?;
+    let content_types_xml = String::from_utf8(content_types_xml)
+        .map_err(|_| "workbook content-types XML is not valid UTF-8".to_string())?;
+    let content_types = workbook_content_types(&content_types_xml)?;
+    require_part_content_type(
+        &content_types,
+        &identity.workbook_path,
+        SPREADSHEET_WORKBOOK_CONTENT_TYPE,
+        "workbook",
+    )?;
     let workbook_xml = read_xlsx_part(bytes, &identity.workbook_path)?
         .ok_or_else(|| format!("workbook is missing {}", identity.workbook_path))?;
     let relationships_xml = read_xlsx_part(bytes, &identity.relationships_path)?
@@ -1490,6 +1716,14 @@ fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
             return Err(format!("workbook sheet name {sheet_name} is duplicated"));
         }
         names.push(sheet_name);
+    }
+    for (sheet_name, path) in &paths {
+        require_part_content_type(
+            &content_types,
+            path,
+            SPREADSHEET_WORKSHEET_CONTENT_TYPE,
+            &format!("worksheet {sheet_name}"),
+        )?;
     }
     Ok(WorkbookPackageSheets { names, paths })
 }
