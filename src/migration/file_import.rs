@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use calamine::{Data, DataType, Reader, Xlsx};
+use quick_xml::NsReader;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::name::{Namespace, ResolveResult};
-use quick_xml::{NsReader, Reader as XmlReader};
+use quick_xml::name::{Namespace, NamespaceResolver, ResolveResult};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -534,13 +534,25 @@ fn parse_workbook_member(member: &MemberInput, object_budget: usize) -> (Vec<Par
         );
     }
     let sheet_names = workbook.sheet_names().to_owned();
+    if sheet_names != sheet_paths.names {
+        return (
+            vec![quarantined_member_object(
+                &member.name,
+                None,
+                "workbook_cell_lexemes_invalid",
+                "XLSX exact cell lexical extraction failed: workbook metadata inventory does not match the parsed workbook sheets",
+            )],
+            vec![],
+            false,
+        );
+    }
     let mut objects = Vec::new();
     let mut summaries = Vec::new();
     for sheet_name in sheet_names {
         if objects.len() >= object_budget {
             return (Vec::new(), Vec::new(), true);
         }
-        let numeric_lexemes = match sheet_paths.get(&sheet_name) {
+        let numeric_lexemes = match sheet_paths.paths.get(&sheet_name) {
             Some(path) => match worksheet_numeric_lexemes(&member.bytes, &sheet_name, path) {
                 Ok(lexemes) => lexemes,
                 Err(reason) => {
@@ -669,103 +681,447 @@ fn xml_local_name(name: &str) -> &str {
 }
 
 fn xml_attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, String> {
+    let mut value = None;
     for attribute in start.attributes().with_checks(false) {
         let attribute = attribute.map_err(|error| format!("invalid workbook XML attribute: {error}"))?;
         if attribute.key.as_ref() == name {
-            return attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(|value| Some(value.into_owned()))
-                .map_err(|error| format!("invalid workbook XML attribute {name}: {error}"));
+            if value.is_some() {
+                return Err(format!("workbook XML attribute {name} is duplicated"));
+            }
+            value = Some(
+                attribute
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|value| value.into_owned())
+                    .map_err(|error| format!("invalid workbook XML attribute {name}: {error}"))?,
+            );
         }
     }
-    Ok(None)
+    Ok(value)
 }
 
-fn xml_local_attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, String> {
+fn xml_namespaced_attribute(
+    resolver: &NamespaceResolver,
+    start: &BytesStart<'_>,
+    namespace: &str,
+    local_name: &str,
+) -> Result<Option<String>, String> {
+    let mut value = None;
     for attribute in start.attributes().with_checks(false) {
         let attribute = attribute.map_err(|error| format!("invalid workbook XML attribute: {error}"))?;
-        if xml_local_name(attribute.key.as_ref()) == name {
-            return attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(|value| Some(value.into_owned()))
-                .map_err(|error| format!("invalid workbook XML attribute {name}: {error}"));
+        let (resolution, attribute_local_name) = resolver.resolve_attribute(attribute.key);
+        if attribute_local_name.as_ref() != local_name {
+            continue;
         }
+        let correctly_namespaced = match resolution {
+            ResolveResult::Bound(Namespace(resolved_namespace)) => resolved_namespace == namespace,
+            ResolveResult::Unbound | ResolveResult::Unknown(_) => false,
+        };
+        if !correctly_namespaced {
+            return Err(format!(
+                "workbook XML attribute {local_name} uses an incorrect namespace"
+            ));
+        }
+        if value.is_some() {
+            return Err(format!("workbook XML attribute {local_name} is duplicated"));
+        }
+        value = Some(
+            attribute
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|value| value.into_owned())
+                .map_err(|error| format!("invalid workbook XML attribute {local_name}: {error}"))?,
+        );
     }
-    Ok(None)
+    Ok(value)
 }
 
 fn workbook_target_path(target: &str) -> Result<String, String> {
-    let without_root = target.trim_start_matches('/');
-    let joined = if without_root.starts_with("xl/") {
-        without_root.to_string()
+    let package_path = if let Some(absolute) = target.strip_prefix('/') {
+        if absolute.starts_with('/') || !absolute.starts_with("xl/") {
+            return Err("workbook relationship target is not a canonical workbook package path".to_string());
+        }
+        absolute.to_string()
     } else {
-        format!("xl/{without_root}")
+        if target.starts_with("xl/") {
+            return Err(
+                "workbook relationship target is ambiguously relative to the workbook package root".to_string(),
+            );
+        }
+        format!("xl/{target}")
     };
     let mut parts = Vec::new();
-    for segment in joined.split('/') {
+    for segment in package_path.split('/') {
         match segment {
-            "" | "." => {}
-            ".." if parts.pop().is_none() => {
-                return Err("workbook relationship target escapes its base path".to_string());
+            "" | "." | ".." => {
+                return Err("workbook relationship target is not in canonical normalized form".to_string());
             }
-            ".." => {}
-            part if part.len() <= 128 && !part.chars().any(char::is_control) => parts.push(part),
+            part if part.len() <= 128 && !part.chars().any(char::is_control) && !part.contains('\\') => {
+                parts.push(part)
+            }
             _ => return Err("workbook relationship target contains an invalid path segment".to_string()),
         }
     }
     let normalized = parts.join("/");
-    if !normalized.starts_with("xl/") {
+    if normalized != package_path || !normalized.starts_with("xl/") {
         return Err("workbook relationship target escapes the workbook package root".to_string());
     }
     Ok(normalized)
 }
 
-fn workbook_sheet_entries(xml: &str) -> Result<Vec<(String, String)>, String> {
-    let mut reader = XmlReader::from_str(xml);
+const PACKAGE_RELATIONSHIPS_NAMESPACE: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+const OFFICE_DOCUMENT_RELATIONSHIPS_NAMESPACE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const WORKSHEET_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+
+#[derive(Debug)]
+struct WorkbookSheetEntry {
+    name: String,
+    relationship_id: String,
+}
+
+#[derive(Debug)]
+struct WorkbookRelationship {
+    relationship_type: String,
+    target: Option<String>,
+}
+
+#[derive(Debug)]
+struct WorkbookPackageSheets {
+    names: Vec<String>,
+    paths: HashMap<String, String>,
+}
+
+#[derive(Clone, Copy)]
+enum WorkbookScanElement {
+    Workbook,
+    Sheets,
+    Sheet,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+enum RelationshipScanElement {
+    Relationships,
+    Relationship,
+    Other,
+}
+
+fn is_package_relationships(resolution: &ResolveResult<'_>) -> bool {
+    match resolution {
+        ResolveResult::Bound(Namespace(namespace)) => *namespace == PACKAGE_RELATIONSHIPS_NAMESPACE,
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => false,
+    }
+}
+
+fn classify_workbook_element(
+    resolution: &ResolveResult<'_>,
+    local_name: &str,
+    stack: &[WorkbookScanElement],
+    root_seen: bool,
+    sheets_seen: bool,
+) -> Result<WorkbookScanElement, String> {
+    if stack.is_empty() {
+        if root_seen {
+            return Err("markup outside the workbook root element".to_string());
+        }
+        if local_name != "workbook" {
+            return Err("workbook XML root is not a workbook element".to_string());
+        }
+        if !is_spreadsheetml_main(resolution) {
+            return Err("workbook root uses an incorrect namespace".to_string());
+        }
+        return Ok(WorkbookScanElement::Workbook);
+    }
+    if local_name == "workbook" {
+        return Err("nested workbook markup".to_string());
+    }
+    if local_name == "sheet" {
+        if !matches!(stack.last(), Some(WorkbookScanElement::Sheets)) {
+            return Err("workbook sheet markup outside the canonical sheets element".to_string());
+        }
+        if !is_spreadsheetml_main(resolution) {
+            return Err("workbook sheet uses an incorrect namespace".to_string());
+        }
+        return Ok(WorkbookScanElement::Sheet);
+    }
+    if local_name == "sheets" {
+        if sheets_seen || !matches!(stack.last(), Some(WorkbookScanElement::Workbook)) {
+            return Err("workbook sheets markup outside the workbook root".to_string());
+        }
+        if !is_spreadsheetml_main(resolution) {
+            return Err("workbook sheets uses an incorrect namespace".to_string());
+        }
+        return Ok(WorkbookScanElement::Sheets);
+    }
+    if matches!(stack.last(), Some(WorkbookScanElement::Sheets)) {
+        return Err("unexpected markup inside workbook sheets".to_string());
+    }
+    if matches!(stack.last(), Some(WorkbookScanElement::Sheet)) {
+        return Err("unexpected markup inside workbook sheet".to_string());
+    }
+    Ok(WorkbookScanElement::Other)
+}
+
+fn scan_workbook_sheet(
+    resolver: &NamespaceResolver,
+    start: &BytesStart<'_>,
+    seen_names: &mut HashSet<String>,
+    seen_sheet_ids: &mut HashSet<u32>,
+    seen_relationship_ids: &mut HashSet<String>,
+) -> Result<WorkbookSheetEntry, String> {
+    let name = xml_attribute(start, "name")?.ok_or_else(|| "workbook sheet is missing its name".to_string())?;
+    if name.is_empty() || name.len() > MAX_MEMBER_NAME_BYTES || name.chars().any(char::is_control) {
+        return Err("workbook sheet name is empty, oversized, or contains control characters".to_string());
+    }
+    if !seen_names.insert(name.clone()) {
+        return Err(format!("workbook sheet name {name} is duplicated"));
+    }
+    let sheet_id = xml_attribute(start, "sheetId")?
+        .ok_or_else(|| "workbook sheet is missing its sheet id".to_string())?
+        .parse::<u32>()
+        .map_err(|_| "workbook sheet id is not an unsigned integer".to_string())?;
+    if sheet_id == 0 {
+        return Err("workbook sheet id must be positive".to_string());
+    }
+    if !seen_sheet_ids.insert(sheet_id) {
+        return Err(format!("workbook sheet id {sheet_id} is duplicated"));
+    }
+    let relationship_id = xml_namespaced_attribute(resolver, start, OFFICE_DOCUMENT_RELATIONSHIPS_NAMESPACE, "id")?
+        .ok_or_else(|| "workbook sheet is missing its relationship id".to_string())?;
+    if relationship_id.is_empty() || relationship_id.chars().any(char::is_whitespace) {
+        return Err("workbook sheet relationship id is empty or contains whitespace".to_string());
+    }
+    if !seen_relationship_ids.insert(relationship_id.clone()) {
+        return Err(format!(
+            "workbook sheet relationship id {relationship_id} is duplicated"
+        ));
+    }
+    Ok(WorkbookSheetEntry { name, relationship_id })
+}
+
+fn workbook_sheet_entries(xml: &str) -> Result<Vec<WorkbookSheetEntry>, String> {
+    let mut reader = NsReader::from_str(xml);
     let mut entries = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut seen_sheet_ids = HashSet::new();
+    let mut seen_relationship_ids = HashSet::new();
+    let mut stack = Vec::new();
+    let mut root_seen = false;
+    let mut sheets_seen = false;
     loop {
-        match reader
-            .read_event()
-            .map_err(|error| format!("invalid workbook XML: {error}"))?
-        {
-            Event::Start(start) | Event::Empty(start) if xml_local_name(start.name().as_ref()) == "sheet" => {
-                let name =
-                    xml_attribute(&start, "name")?.ok_or_else(|| "workbook sheet is missing its name".to_string())?;
-                let relationship_id = match xml_attribute(&start, "r:id")? {
-                    Some(relationship_id) => Some(relationship_id),
-                    None => xml_local_attribute(&start, "id")?,
+        let (resolution, event) = reader
+            .read_resolved_event()
+            .map_err(|error| format!("invalid workbook XML: {error}"))?;
+        match event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_workbook_element(&resolution, local_name, &stack, root_seen, sheets_seen)?;
+                if local_name == "sheet" {
+                    entries.push(scan_workbook_sheet(
+                        reader.resolver(),
+                        &start,
+                        &mut seen_names,
+                        &mut seen_sheet_ids,
+                        &mut seen_relationship_ids,
+                    )?);
                 }
-                .ok_or_else(|| "workbook sheet is missing its relationship id".to_string())?;
-                entries.push((name, relationship_id));
+                root_seen |= matches!(element, WorkbookScanElement::Workbook);
+                sheets_seen |= matches!(element, WorkbookScanElement::Sheets);
+                stack.push(element);
+            }
+            Event::Empty(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_workbook_element(&resolution, local_name, &stack, root_seen, sheets_seen)?;
+                if local_name == "sheet" {
+                    entries.push(scan_workbook_sheet(
+                        reader.resolver(),
+                        &start,
+                        &mut seen_names,
+                        &mut seen_sheet_ids,
+                        &mut seen_relationship_ids,
+                    )?);
+                }
+                root_seen |= matches!(element, WorkbookScanElement::Workbook);
+                sheets_seen |= matches!(element, WorkbookScanElement::Sheets);
+            }
+            Event::Text(text) => {
+                if matches!(
+                    stack.last(),
+                    Some(WorkbookScanElement::Sheets | WorkbookScanElement::Sheet)
+                ) && !text.as_ref().trim().is_empty()
+                {
+                    return Err("unexpected text in workbook sheets inventory".to_string());
+                }
+            }
+            Event::End(_) => {
+                if stack.pop().is_none() {
+                    return Err("unscoped workbook closing markup".to_string());
+                }
             }
             Event::Eof => break,
             _ => {}
         }
     }
+    if !stack.is_empty() {
+        return Err("workbook XML has unclosed structural markup".to_string());
+    }
+    if !root_seen {
+        return Err("workbook XML has no workbook root element".to_string());
+    }
+    if !sheets_seen {
+        return Err("workbook XML has no canonical sheets element".to_string());
+    }
+    if entries.is_empty() {
+        return Err("workbook sheets inventory is empty".to_string());
+    }
     Ok(entries)
 }
 
-fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, String>, String> {
-    let mut reader = XmlReader::from_str(xml);
+fn classify_relationship_element(
+    resolution: &ResolveResult<'_>,
+    local_name: &str,
+    stack: &[RelationshipScanElement],
+    root_seen: bool,
+) -> Result<RelationshipScanElement, String> {
+    if stack.is_empty() {
+        if root_seen {
+            return Err("markup outside the relationships root element".to_string());
+        }
+        if local_name != "Relationships" {
+            return Err("relationships XML root is not a Relationships element".to_string());
+        }
+        if !is_package_relationships(resolution) {
+            return Err("relationships root uses an incorrect namespace".to_string());
+        }
+        return Ok(RelationshipScanElement::Relationships);
+    }
+    if local_name == "Relationships" {
+        return Err("nested relationships root markup".to_string());
+    }
+    if local_name == "Relationship" {
+        if !matches!(stack.last(), Some(RelationshipScanElement::Relationships)) {
+            return Err("relationship markup outside the canonical relationships root".to_string());
+        }
+        if !is_package_relationships(resolution) {
+            return Err("relationship uses an incorrect namespace".to_string());
+        }
+        return Ok(RelationshipScanElement::Relationship);
+    }
+    if matches!(stack.last(), Some(RelationshipScanElement::Relationships)) {
+        return Err("unexpected markup inside workbook relationships".to_string());
+    }
+    if matches!(stack.last(), Some(RelationshipScanElement::Relationship)) {
+        return Err("unexpected markup inside a workbook relationship".to_string());
+    }
+    Ok(RelationshipScanElement::Other)
+}
+
+fn scan_workbook_relationship(
+    start: &BytesStart<'_>,
+    seen_ids: &mut HashSet<String>,
+    seen_internal_targets: &mut HashSet<String>,
+) -> Result<(String, WorkbookRelationship), String> {
+    let id = xml_attribute(start, "Id")?.ok_or_else(|| "workbook relationship is missing its id".to_string())?;
+    if id.is_empty() || id.chars().any(char::is_whitespace) {
+        return Err("workbook relationship id is empty or contains whitespace".to_string());
+    }
+    if !seen_ids.insert(id.clone()) {
+        return Err(format!("workbook relationship id {id} is duplicated"));
+    }
+    let relationship_type =
+        xml_attribute(start, "Type")?.ok_or_else(|| "workbook relationship is missing its type".to_string())?;
+    if relationship_type.is_empty() || relationship_type.chars().any(char::is_whitespace) {
+        return Err("workbook relationship type is empty or contains whitespace".to_string());
+    }
+    let target =
+        xml_attribute(start, "Target")?.ok_or_else(|| "workbook relationship is missing its target".to_string())?;
+    if target.is_empty() || target.chars().any(char::is_control) {
+        return Err("workbook relationship target is empty or contains control characters".to_string());
+    }
+    let target_mode = xml_attribute(start, "TargetMode")?;
+    let external = match target_mode.as_deref() {
+        None => false,
+        Some("External") => true,
+        Some(_) => return Err("workbook relationship target mode is invalid".to_string()),
+    };
+    let target = if external {
+        None
+    } else {
+        let normalized = workbook_target_path(&target)?;
+        if !seen_internal_targets.insert(normalized.clone()) {
+            return Err(format!("workbook relationship target {normalized} is duplicated"));
+        }
+        Some(normalized)
+    };
+    Ok((
+        id,
+        WorkbookRelationship {
+            relationship_type,
+            target,
+        },
+    ))
+}
+
+fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, WorkbookRelationship>, String> {
+    let mut reader = NsReader::from_str(xml);
     let mut relationships = HashMap::new();
+    let mut seen_ids = HashSet::new();
+    let mut seen_internal_targets = HashSet::new();
+    let mut stack = Vec::new();
+    let mut root_seen = false;
     loop {
-        match reader
-            .read_event()
-            .map_err(|error| format!("invalid workbook relationships XML: {error}"))?
-        {
-            Event::Start(start) | Event::Empty(start) if xml_local_name(start.name().as_ref()) == "Relationship" => {
-                if xml_attribute(&start, "TargetMode")?.as_deref() == Some("External") {
-                    continue;
+        let (resolution, event) = reader
+            .read_resolved_event()
+            .map_err(|error| format!("invalid workbook relationships XML: {error}"))?;
+        match event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_relationship_element(&resolution, local_name, &stack, root_seen)?;
+                if local_name == "Relationship" {
+                    let (id, relationship) =
+                        scan_workbook_relationship(&start, &mut seen_ids, &mut seen_internal_targets)?;
+                    relationships.insert(id, relationship);
                 }
-                let id = xml_attribute(&start, "Id")?
-                    .ok_or_else(|| "workbook relationship is missing its id".to_string())?;
-                let target = xml_attribute(&start, "Target")?
-                    .ok_or_else(|| "workbook relationship is missing its target".to_string())?;
-                relationships.insert(id, workbook_target_path(&target)?);
+                root_seen |= matches!(element, RelationshipScanElement::Relationships);
+                stack.push(element);
+            }
+            Event::Empty(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_relationship_element(&resolution, local_name, &stack, root_seen)?;
+                if local_name == "Relationship" {
+                    let (id, relationship) =
+                        scan_workbook_relationship(&start, &mut seen_ids, &mut seen_internal_targets)?;
+                    relationships.insert(id, relationship);
+                }
+                root_seen |= matches!(element, RelationshipScanElement::Relationships);
+            }
+            Event::Text(text) => {
+                if matches!(
+                    stack.last(),
+                    Some(RelationshipScanElement::Relationships | RelationshipScanElement::Relationship)
+                ) && !text.as_ref().trim().is_empty()
+                {
+                    return Err("unexpected text in workbook relationships".to_string());
+                }
+            }
+            Event::End(_) => {
+                if stack.pop().is_none() {
+                    return Err("unscoped workbook relationships closing markup".to_string());
+                }
             }
             Event::Eof => break,
             _ => {}
         }
+    }
+    if !stack.is_empty() {
+        return Err("workbook relationships XML has unclosed structural markup".to_string());
+    }
+    if !root_seen {
+        return Err("workbook relationships XML has no relationships root element".to_string());
     }
     Ok(relationships)
 }
@@ -1044,7 +1400,7 @@ fn scan_worksheet_numeric_lexemes(xml: &str) -> Result<WorksheetLexicalCells, St
     Ok(WorksheetLexicalCells { numeric_cells })
 }
 
-fn workbook_sheet_paths(bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
     let workbook_xml =
         read_xlsx_part(bytes, "xl/workbook.xml")?.ok_or_else(|| "workbook is missing xl/workbook.xml".to_string())?;
     let relationships_xml = read_xlsx_part(bytes, "xl/_rels/workbook.xml.rels")?
@@ -1054,14 +1410,32 @@ fn workbook_sheet_paths(bytes: &[u8]) -> Result<HashMap<String, String>, String>
         .map_err(|_| "workbook relationships XML is not valid UTF-8".to_string())?;
     let sheets = workbook_sheet_entries(&workbook_xml)?;
     let relationships = workbook_relationship_targets(&relationships_xml)?;
-    let mut output = HashMap::new();
-    for (sheet_name, relationship_id) in sheets {
-        let path = relationships
-            .get(&relationship_id)
+    let mut names = Vec::new();
+    let mut paths = HashMap::new();
+    let mut worksheet_targets = HashSet::new();
+    for sheet in sheets {
+        let sheet_name = sheet.name;
+        let relationship = relationships
+            .get(&sheet.relationship_id)
             .ok_or_else(|| format!("workbook sheet {sheet_name} has no worksheet relationship target"))?;
-        output.insert(sheet_name, path.clone());
+        if relationship.relationship_type != WORKSHEET_RELATIONSHIP_TYPE {
+            return Err(format!(
+                "workbook sheet {sheet_name} relationship is not a worksheet relationship"
+            ));
+        }
+        let path = relationship
+            .target
+            .as_ref()
+            .ok_or_else(|| format!("workbook sheet {sheet_name} uses an external relationship target"))?;
+        if !worksheet_targets.insert(path.clone()) {
+            return Err(format!("workbook worksheet target {path} is shared by multiple sheets"));
+        }
+        if paths.insert(sheet_name.clone(), path.clone()).is_some() {
+            return Err(format!("workbook sheet name {sheet_name} is duplicated"));
+        }
+        names.push(sheet_name);
     }
-    Ok(output)
+    Ok(WorkbookPackageSheets { names, paths })
 }
 
 fn worksheet_numeric_lexemes(bytes: &[u8], sheet_name: &str, path: &str) -> Result<WorksheetLexicalCells, String> {
@@ -1119,7 +1493,89 @@ fn worksheet_rows_with_formula_text(
         .collect()
 }
 
+fn zip_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn zip_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]])
+}
+
+fn validate_unique_zip_central_directory_names(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 22 {
+        return Err("workbook ZIP central directory is missing".to_string());
+    }
+    let search_start = bytes.len().saturating_sub(22 + 65_535);
+    let mut end_of_central_directory = None;
+    for position in (search_start..=bytes.len() - 22).rev() {
+        if bytes[position..position + 4] == [0x50, 0x4b, 0x05, 0x06]
+            && position + 22 + usize::from(zip_u16(bytes, position + 20)) == bytes.len()
+        {
+            end_of_central_directory = Some(position);
+            break;
+        }
+    }
+    let eocd = end_of_central_directory.ok_or_else(|| "workbook ZIP central directory is missing".to_string())?;
+    if zip_u16(bytes, eocd + 4) != 0
+        || zip_u16(bytes, eocd + 6) != 0
+        || zip_u16(bytes, eocd + 8) != zip_u16(bytes, eocd + 10)
+    {
+        return Err("workbook ZIP central directory spans multiple disks".to_string());
+    }
+    if zip_u16(bytes, eocd + 10) == u16::MAX
+        || zip_u32(bytes, eocd + 12) == u32::MAX
+        || zip_u32(bytes, eocd + 16) == u32::MAX
+    {
+        return Err("workbook ZIP64 central directory is not accepted for package identity validation".to_string());
+    }
+    let entry_count = usize::from(zip_u16(bytes, eocd + 10));
+    let directory_size = usize::try_from(zip_u32(bytes, eocd + 12))
+        .map_err(|_| "workbook ZIP central directory size is invalid".to_string())?;
+    let directory_offset = usize::try_from(zip_u32(bytes, eocd + 16))
+        .map_err(|_| "workbook ZIP central directory offset is invalid".to_string())?;
+    let directory_end = directory_offset
+        .checked_add(directory_size)
+        .ok_or_else(|| "workbook ZIP central directory bounds overflow".to_string())?;
+    if directory_end > eocd || directory_end > bytes.len() {
+        return Err("workbook ZIP central directory bounds are invalid".to_string());
+    }
+    let mut position = directory_offset;
+    let mut names = HashSet::new();
+    for _ in 0..entry_count {
+        if position.checked_add(46).is_none_or(|end| end > directory_end)
+            || bytes[position..position + 4] != [0x50, 0x4b, 0x01, 0x02]
+        {
+            return Err("workbook ZIP central directory entry is malformed".to_string());
+        }
+        let name_len = usize::from(zip_u16(bytes, position + 28));
+        let extra_len = usize::from(zip_u16(bytes, position + 30));
+        let comment_len = usize::from(zip_u16(bytes, position + 32));
+        let entry_len = 46_usize
+            .checked_add(name_len)
+            .and_then(|length| length.checked_add(extra_len))
+            .and_then(|length| length.checked_add(comment_len))
+            .ok_or_else(|| "workbook ZIP central directory entry bounds overflow".to_string())?;
+        if position
+            .checked_add(entry_len)
+            .is_none_or(|end| end > directory_end || end > bytes.len())
+        {
+            return Err("workbook ZIP central directory entry exceeds its bounds".to_string());
+        }
+        let name_start = position + 46;
+        let name = bytes[name_start..name_start + name_len].to_vec();
+        if !names.insert(name) {
+            return Err("workbook ZIP central directory contains a duplicate package member name".to_string());
+        }
+        position += entry_len;
+    }
+    if position != directory_end {
+        return Err("workbook ZIP central directory has unaccounted inventory bytes".to_string());
+    }
+    Ok(())
+}
+
 fn validate_workbook_archive_bounds(bytes: &[u8]) -> Result<(), String> {
+    validate_unique_zip_central_directory_names(bytes)?;
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("invalid workbook ZIP container: {error}"))?;
     if archive.len() > MAX_ARCHIVE_MEMBERS * 4 {
@@ -1127,10 +1583,14 @@ fn validate_workbook_archive_bounds(bytes: &[u8]) -> Result<(), String> {
     }
     let mut uncompressed = 0_u64;
     let mut compressed = 0_u64;
+    let mut member_names = HashSet::new();
     for index in 0..archive.len() {
         let file = archive
             .by_index(index)
             .map_err(|error| format!("invalid workbook member: {error}"))?;
+        if !member_names.insert(file.name_raw().to_vec()) {
+            return Err(format!("workbook package member {:?} is duplicated", file.name_raw()));
+        }
         if file.encrypted() {
             return Err("workbook contains an encrypted archive member".to_string());
         }

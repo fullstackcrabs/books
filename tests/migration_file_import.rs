@@ -57,6 +57,24 @@ fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     cursor.into_inner()
 }
 
+fn tamper_second_workbook_member_name(mut bytes: Vec<u8>) -> Vec<u8> {
+    let needle = b"xl/workbook.xmL";
+    let positions = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == needle).then_some(index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        positions.len(),
+        2,
+        "test ZIP must contain local and central second-workbook names"
+    );
+    for position in positions {
+        bytes[position + needle.len() - 1] = b'l';
+    }
+    bytes
+}
+
 fn numeric_xlsx_money_fixture(amount_xml: &str) -> Vec<u8> {
     numeric_xlsx_money_fixture_with_suffix(amount_xml, "")
 }
@@ -97,6 +115,27 @@ fn numeric_xlsx_money_zip(sheet: String) -> Vec<u8> {
             br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
         ),
         ("xl/worksheets/sheet1.xml", sheet.into_bytes()),
+    ])
+}
+
+fn workbook_metadata_probe_fixture(workbook_xml: &str, relationships_xml: &str) -> Vec<u8> {
+    let sheet = |amount: &str, label: &str| {
+        let cell = format!(r#"<c r="C2"><v>{amount}</v></c>"#);
+        numeric_xlsx_sheet_with_cell(&cell, "").replace("large exact money", label)
+    };
+    zip_files(vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        ("xl/workbook.xml", workbook_xml.as_bytes().to_vec()),
+        ("xl/_rels/workbook.xml.rels", relationships_xml.as_bytes().to_vec()),
+        ("xl/worksheets/sheet1.xml", sheet("1234.12345678", "real sheet").into_bytes()),
+        ("xl/worksheets/sheet2.xml", sheet("1", "poison sheet").into_bytes()),
     ])
 }
 
@@ -531,6 +570,106 @@ async fn parser_rejects_scoped_cell_markup_poisoning_and_exponent_money_lexemes(
             "unexpected rejection reason for {amount_xml}"
         );
     }
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_rejects_workbook_metadata_poisoning_and_non_unique_inventory() -> laravel::Result<()> {
+    let relationships = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    let extension_poisoned = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets><extLst><ext><x:sheet name="Journal" sheetId="2" r:id="rId2"/></ext></extLst></workbook>"#,
+        relationships,
+        "extension sheet metadata",
+    );
+    let duplicate_names = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/><sheet name="Journal" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        relationships,
+        "duplicate sheet names",
+    );
+    let duplicate_sheet_ids = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/><sheet name="JournalCopy" sheetId="1" r:id="rId2"/></sheets></workbook>"#,
+        relationships,
+        "duplicate sheet ids",
+    );
+    let foreign_sheet = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/><x:sheet xmlns:x="urn:not-spreadsheetml" name="JournalCopy" sheetId="2" r:id="rId2"/></sheets></workbook>"#,
+        relationships,
+        "foreign sheet markup",
+    );
+    let duplicate_relationship_ids = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#,
+        "duplicate relationship ids",
+    );
+    let duplicate_targets = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/../worksheets/sheet1.xml"/></Relationships>"#,
+        "duplicate normalized targets",
+    );
+    let ambiguous_relative_target = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="xl/worksheets/sheet1.xml"/></Relationships>"#,
+        "ambiguous xl-prefixed relative target",
+    );
+    let noncanonical_dot_target = (
+        r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/../worksheets/sheet1.xml"/></Relationships>"#,
+        "noncanonical dot-segment target",
+    );
+
+    for (workbook_xml, relationships_xml, label) in [
+        extension_poisoned,
+        duplicate_names,
+        duplicate_sheet_ids,
+        foreign_sheet,
+        duplicate_relationship_ids,
+        duplicate_targets,
+        ambiguous_relative_target,
+        noncanonical_dot_target,
+    ] {
+        let xlsx = workbook_metadata_probe_fixture(workbook_xml, relationships_xml);
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("metadata probe xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {label}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "metadata poisoning must fail closed for {label}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("workbook_cell_lexemes_invalid"),
+            "unexpected metadata rejection reason for {label}"
+        );
+    }
+
+    let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec();
+    let duplicate_member_xlsx = tamper_second_workbook_member_name(zip_files(vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        ("xl/workbook.xml", workbook_xml.clone()),
+        ("xl/workbook.xmL", workbook_xml),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            numeric_xlsx_sheet_with_cell(r#"<c r="C2"><v>1234.12345678</v></c>"#, "").into_bytes(),
+        ),
+    ]));
+    let duplicate_member =
+        parse_qbo_export("journal.xlsx", None, &duplicate_member_xlsx).expect("duplicate-member xlsx parses");
+    assert_eq!(duplicate_member.object_count, 1);
+    assert_eq!(duplicate_member.quarantined_count, 1);
+    assert_eq!(
+        duplicate_member.objects[0].disposition_reason.as_deref(),
+        Some("workbook_cap_violation")
+    );
     Ok(())
 }
 
