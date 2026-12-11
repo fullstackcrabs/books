@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod listeners;
 mod lock_order;
 pub mod mail;
+pub mod migration;
 pub mod models;
 pub mod proposals;
 pub mod routes;
