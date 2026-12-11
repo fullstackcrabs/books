@@ -1,4 +1,5 @@
 pub mod file_import;
+pub mod mapping_review;
 pub mod snapshot_import;
 
 use serde_json::Value;

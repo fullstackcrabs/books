@@ -1,0 +1,2206 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+
+use laravel::db;
+use laravel::http::StatusCode;
+use laravel::numeric::Decimal;
+use laravel::str::{self, Uuid};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+use crate::migration::dependency_input_sha256;
+use crate::migration::file_import::MAX_SNAPSHOT_OBJECTS;
+
+const MAPPING_REVIEW_VERSION: &str = "mapping-review-v1";
+const MAX_COLLISION_CANDIDATES: usize = 20;
+const MAX_ACCOUNTANT_NOTE_BYTES: usize = 8192;
+const MAX_COLLISION_TARGET_ROWS: usize = 50_000;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MappingProposalGenerationResult {
+    pub batch_id: Uuid,
+    pub root_batch_id: Uuid,
+    pub created_count: i64,
+    pub unchanged_count: i64,
+    pub refreshed_count: i64,
+    pub mapping_count: i64,
+    pub idempotent_replay: bool,
+    pub review_version: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MappingSignoffInput {
+    pub workspace_id: Uuid,
+    pub actor_user_id: i64,
+    pub mapping_id: Uuid,
+    pub expected_mapping_version: i32,
+    pub expected_dependency_input_sha256: String,
+    pub decision_type: String,
+    pub decision_target_type: Option<String>,
+    pub decision_target_id: Option<Uuid>,
+    pub resolution_reason: Option<String>,
+    pub accountant_note: Option<String>,
+    pub decision_evidence_json: Option<Value>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct MappingSignoffResult {
+    pub mapping_id: Uuid,
+    pub decision_id: Uuid,
+    pub state_id: Uuid,
+    pub subject_type: String,
+    pub subject_key: String,
+    pub status: String,
+    pub mapping_version: i32,
+    pub decision_sha256: String,
+    pub dependency_input_sha256: String,
+    pub idempotent_replay: bool,
+}
+
+pub struct MigrationMappingReviewService;
+
+impl MigrationMappingReviewService {
+    /// Must run inside `with_workspace_context`: generation is one tenant transaction,
+    /// and its advisory lock is transaction-scoped.
+    pub async fn generate_proposals(
+        workspace_id: Uuid,
+        batch_id: Uuid,
+        actor_user_id: i64,
+    ) -> laravel::Result<MappingProposalGenerationResult> {
+        revalidate_mapping_actor(workspace_id, actor_user_id, None).await?;
+        let batch = load_batch(workspace_id, batch_id).await?;
+        let lock_key = format!("migration-mapping-proposals:{workspace_id}:{}", batch.root_batch_id);
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+            .statement()
+            .await?;
+        let batch = lock_batch(workspace_id, batch_id).await?;
+        if batch.status != "mapping_review" {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "mapping proposals can be generated only while the batch is in mapping_review",
+            ));
+        }
+
+        let objects = load_current_root_objects(workspace_id, batch.root_batch_id).await?;
+        let targets = load_collision_targets(workspace_id).await?;
+        let functional_currency = load_functional_currency(workspace_id).await?;
+        let subjects = extract_mapping_subjects(&objects, &functional_currency);
+        let mut created = 0_i64;
+        let mut unchanged = 0_i64;
+        let mut refreshed = 0_i64;
+
+        for subject in subjects.values() {
+            let proposal = propose_mapping(subject, &targets, &functional_currency);
+            match load_mapping_state(
+                workspace_id,
+                batch.root_batch_id,
+                &subject.subject_type,
+                &subject.subject_key,
+            )
+            .await?
+            {
+                None => {
+                    insert_mapping_version(MappingVersionInsert {
+                        workspace_id,
+                        root_batch_id: batch.root_batch_id,
+                        introduced_batch_id: batch_id,
+                        subject,
+                        proposal: &proposal,
+                        mapping_version: 1,
+                        supersedes_mapping_id: None,
+                        actor_user_id,
+                        existing_state_id: None,
+                    })
+                    .await?;
+                    created += 1;
+                }
+                Some(state) => {
+                    if state.current_dependency_input_sha256 == subject.dependency_input_sha256 {
+                        unchanged += 1;
+                        continue;
+                    }
+                    let next_version = state.current_mapping_version + 1;
+                    let mut refreshed_proposal = proposal.clone();
+                    if state.status == "approved" {
+                        refreshed_proposal.status = "stale_requires_reapproval".to_string();
+                        refreshed_proposal.resolution_reason = Some(
+                            "source mapping dependency input changed materially; explicit reapproval is required"
+                                .to_string(),
+                        );
+                    }
+                    insert_mapping_version(MappingVersionInsert {
+                        workspace_id,
+                        root_batch_id: batch.root_batch_id,
+                        introduced_batch_id: batch_id,
+                        subject,
+                        proposal: &refreshed_proposal,
+                        mapping_version: next_version,
+                        supersedes_mapping_id: Some(state.current_mapping_id),
+                        actor_user_id,
+                        existing_state_id: Some(state.id),
+                    })
+                    .await?;
+                    refreshed += 1;
+                }
+            }
+        }
+
+        let mapping_count: i64 = db::query!(
+            "SELECT COUNT(*) FROM migration_mapping_states
+             WHERE workspace_id = {workspace_id} AND root_batch_id = {batch.root_batch_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        let changed = created + refreshed;
+        Ok(MappingProposalGenerationResult {
+            batch_id,
+            root_batch_id: batch.root_batch_id,
+            created_count: created,
+            unchanged_count: unchanged,
+            refreshed_count: refreshed,
+            mapping_count,
+            idempotent_replay: changed == 0,
+            review_version: MAPPING_REVIEW_VERSION.to_string(),
+        })
+    }
+
+    /// Must run inside `with_workspace_context`: signoff is one tenant transaction,
+    /// and its advisory lock is transaction-scoped.
+    pub async fn signoff(input: MappingSignoffInput) -> laravel::Result<MappingSignoffResult> {
+        validate_signoff_input(&input)?;
+        let base_mapping = load_mapping(input.workspace_id, input.mapping_id).await?;
+        if dependency_input_sha256(&base_mapping.dependency_input_json) != base_mapping.dependency_input_sha256 {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "immutable mapping dependency-input hash does not match its canonical dependency evidence",
+            ));
+        }
+        let subject_type = base_mapping.subject_type.clone();
+        let actor_capability =
+            revalidate_mapping_actor(input.workspace_id, input.actor_user_id, Some(&subject_type)).await?;
+        let root_lock_key = format!(
+            "migration-mapping-proposals:{}:{}",
+            input.workspace_id, base_mapping.root_batch_id
+        );
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({root_lock_key}, 0))")
+            .statement()
+            .await?;
+        let lock_key = format!(
+            "migration-mapping-signoff:{}:{}:{}:{}",
+            input.workspace_id, base_mapping.root_batch_id, base_mapping.subject_type, base_mapping.subject_key
+        );
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+            .statement()
+            .await?;
+
+        let note_hash = input
+            .accountant_note
+            .as_deref()
+            .map(|note| hex::encode(Sha256::digest(note.as_bytes())));
+        let request_hash = signoff_request_sha256(&input, &base_mapping, note_hash.as_deref(), &actor_capability);
+        if let Some(replay) =
+            find_signoff_replay(input.workspace_id, &base_mapping, &input.idempotency_key, &request_hash).await?
+        {
+            return match replay {
+                SignoffReplay::Exact(result) => Ok(result),
+                SignoffReplay::Conflict => Err(laravel::abort_with(
+                    StatusCode::CONFLICT,
+                    "migration_mapping_signoff_idempotency_conflict: idempotency key was already used with different signoff input",
+                )),
+            };
+        }
+
+        let state = load_mapping_state(
+            input.workspace_id,
+            base_mapping.root_batch_id,
+            &base_mapping.subject_type,
+            &base_mapping.subject_key,
+        )
+        .await?
+        .ok_or_else(|| laravel::abort_with(StatusCode::CONFLICT, "migration mapping state missing"))?;
+        if state.current_mapping_id != input.mapping_id {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "migration mapping has been superseded; sign off the current mapping version",
+            ));
+        }
+        if base_mapping.mapping_version != input.expected_mapping_version
+            || base_mapping.dependency_input_sha256 != input.expected_dependency_input_sha256
+            || state.current_dependency_input_sha256 != input.expected_dependency_input_sha256
+        {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "mapping version or dependency-input hash does not match the immutable mapping evidence",
+            ));
+        }
+        if !matches!(
+            state.status.as_str(),
+            "proposed" | "needs_review" | "stale_requires_reapproval"
+        ) {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "mapping is already approved, rejected, or superseded",
+            ));
+        }
+        let validated_reuse_target = validate_signoff_decision(&input, &base_mapping).await?;
+
+        let next_version = base_mapping.mapping_version + 1;
+        let status = if matches!(input.decision_type.as_str(), "create_new" | "reuse_existing") {
+            "approved"
+        } else {
+            "rejected"
+        };
+        let target_diff = build_target_diff(&input, &base_mapping, validated_reuse_target)?;
+        let decision_action = match input.decision_type.as_str() {
+            "create_new" | "reuse_existing" | "quarantine" => Some(input.decision_type.as_str()),
+            _ => None,
+        };
+        let new_mapping_id = str::uuid();
+        let correlation_id = str::uuid();
+        let mut evidence_metadata = base_mapping.evidence_metadata.clone();
+        evidence_metadata["signoff_idempotency_key"] = json!(input.idempotency_key);
+        evidence_metadata["signoff_request_sha256"] = json!(request_hash);
+        evidence_metadata["signoff_review_version"] = json!(MAPPING_REVIEW_VERSION);
+        let proposed_target_type = if input.decision_type == "reuse_existing" {
+            input.decision_target_type.as_deref()
+        } else if input.decision_type == "create_new" {
+            base_mapping.proposed_target_type.as_deref()
+        } else {
+            None
+        };
+        let proposed_target_id = if input.decision_type == "reuse_existing" {
+            input.decision_target_id
+        } else {
+            None
+        };
+        let resolution_reason = input.resolution_reason.clone();
+        let dependency_input = base_mapping.dependency_input_json.clone();
+        let dependency_hash = base_mapping.dependency_input_sha256.clone();
+        let source_display_metadata = base_mapping.source_display_metadata.clone();
+        let subject_object_identity_id = base_mapping.subject_object_identity_id;
+        let introduced_batch_id = base_mapping.introduced_batch_id;
+        let root_batch_id = base_mapping.root_batch_id;
+        let subject_key = base_mapping.subject_key.clone();
+        let actor_user_id = input.actor_user_id;
+        db::query!(
+            "INSERT INTO migration_mappings (
+                 id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+                 subject_object_identity_id, source_display_metadata, dependency_input_json, dependency_input_sha256,
+                 proposed_target_type, proposed_target_id, decision_action, status, confidence_basis_points,
+                 evidence_metadata, resolution_reason, mapping_version, supersedes_mapping_id,
+                 actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {new_mapping_id}, {input.workspace_id}, {root_batch_id}, {introduced_batch_id}, {subject_type}, {subject_key},
+                 {subject_object_identity_id}, {source_display_metadata}, {dependency_input}, {dependency_hash},
+                 {proposed_target_type}, {proposed_target_id}, {decision_action}, {status}, {base_mapping.confidence_basis_points},
+                 {evidence_metadata}, {resolution_reason}, {next_version}, {input.mapping_id},
+                 'user', {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+
+        let decision_id = str::uuid();
+        let signed_off_at = laravel::now();
+        let decision_hash_input = json!({
+            "actor_capability": actor_capability,
+            "accountant_note_sha256": note_hash,
+            "decision_target_id": input.decision_target_id,
+            "decision_target_type": input.decision_target_type,
+            "decision_type": input.decision_type,
+            "dependency_input_sha256": dependency_hash,
+            "mapping_id": new_mapping_id,
+            "mapping_version": next_version,
+            "signed_off_at": signed_off_at.to_string(),
+            "signed_off_by": input.actor_user_id,
+            "target_diff_json": target_diff,
+        });
+        let decision_sha256 = dependency_input_sha256(&decision_hash_input);
+        let decision_type = input.decision_type.as_str();
+        let decision_target_type = input.decision_target_type.as_deref();
+        let decision_target_id = input.decision_target_id;
+        let signed_off_by = input.actor_user_id;
+        let accountant_note_sha256 = note_hash.as_deref();
+        db::query!(
+            "INSERT INTO migration_mapping_decisions (
+                 id, workspace_id, mapping_id, mapping_version, decision_sha256, dependency_input_sha256,
+                 decision_type, decision_target_type, decision_target_id, target_diff_json,
+                 actor_capability, signed_off_by, signed_off_at, accountant_note_sha256, correlation_id
+             ) VALUES (
+                 {decision_id}, {input.workspace_id}, {new_mapping_id}, {next_version}, {decision_sha256}, {dependency_hash},
+                 {decision_type}, {decision_target_type}, {decision_target_id}, {target_diff},
+                 {actor_capability}, {signed_off_by}, {signed_off_at}, {accountant_note_sha256}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+
+        let updated_state_id: Option<Uuid> = db::query!(
+            "UPDATE migration_mapping_states
+             SET current_mapping_id = {new_mapping_id}, status = {status},
+                 current_dependency_input_sha256 = {dependency_hash}, version = version + 1,
+                 actor_type = 'user', actor_user_id = {actor_user_id}, correlation_id = {correlation_id}, updated_at = now()
+             WHERE workspace_id = {input.workspace_id} AND id = {state.id} AND current_mapping_id = {input.mapping_id}
+             RETURNING id"
+        )
+        .scalar()
+        .await?;
+        let state_id = updated_state_id.ok_or_else(|| {
+            laravel::abort_with(
+                StatusCode::CONFLICT,
+                "migration mapping state changed concurrently; signoff was not applied",
+            )
+        })?;
+
+        Ok(MappingSignoffResult {
+            mapping_id: new_mapping_id,
+            decision_id,
+            state_id,
+            subject_type: base_mapping.subject_type,
+            subject_key: base_mapping.subject_key,
+            status: status.to_string(),
+            mapping_version: next_version,
+            decision_sha256,
+            dependency_input_sha256: dependency_hash,
+            idempotent_replay: false,
+        })
+    }
+
+    pub async fn list_mappings(workspace_id: Uuid, batch_id: Uuid, limit: i64, offset: i64) -> laravel::Result<Value> {
+        let batch = load_batch(workspace_id, batch_id).await?;
+        let rows: Vec<MappingListRow> = db::query!(
+            "SELECT state.id AS state_id,
+                    current.id AS mapping_id,
+                    state.root_batch_id,
+                    current.introduced_batch_id,
+                    state.subject_type,
+                    state.subject_key,
+                    current.subject_object_identity_id,
+                    current.source_display_metadata,
+                    current.dependency_input_json,
+                    current.dependency_input_sha256,
+                    current.proposed_target_type,
+                    current.proposed_target_id,
+                    current.decision_action,
+                    state.status,
+                    current.mapping_version,
+                    current.confidence_basis_points,
+                    current.evidence_metadata,
+                    current.resolution_reason,
+                    decision.id AS decision_id,
+                    decision.decision_sha256,
+                    decision.decision_type,
+                    decision.decision_target_type,
+                    decision.decision_target_id,
+                    decision.target_diff_json,
+                    decision.actor_capability,
+                    decision.signed_off_by,
+                    decision.signed_off_at,
+                    decision.accountant_note_sha256
+             FROM migration_mapping_states state
+             JOIN migration_mappings current
+               ON current.workspace_id = state.workspace_id
+              AND current.id = state.current_mapping_id
+             LEFT JOIN migration_mapping_decisions decision
+               ON decision.workspace_id = state.workspace_id
+              AND decision.mapping_id = current.id
+             WHERE state.workspace_id = {workspace_id}
+               AND state.root_batch_id = {batch.root_batch_id}
+             ORDER BY state.subject_type ASC, state.subject_key ASC, decision.id ASC
+             LIMIT {limit} OFFSET {offset}"
+        )
+        .select_as()
+        .await?;
+
+        let mut grouped: BTreeMap<(String, String), Vec<MappingListRow>> = BTreeMap::new();
+        for row in rows {
+            grouped
+                .entry((row.subject_type.clone(), row.subject_key.clone()))
+                .or_default()
+                .push(row);
+        }
+        let mappings = grouped
+            .into_values()
+            .map(|versions| {
+                let first = versions.first().expect("grouped mapping rows are never empty");
+                let decisions = versions
+                    .iter()
+                    .filter(|row| row.decision_id.is_some())
+                    .map(|row| {
+                        json!({
+                            "id": row.decision_id,
+                            "decision_sha256": row.decision_sha256,
+                            "decision_type": row.decision_type,
+                            "decision_target_type": row.decision_target_type,
+                            "decision_target_id": row.decision_target_id,
+                            "target_diff_json": row.target_diff_json,
+                            "actor_capability": row.actor_capability,
+                            "signed_off_by": row.signed_off_by,
+                            "signed_off_at": row.signed_off_at.map(|value| value.to_string()),
+                            "accountant_note_sha256": row.accountant_note_sha256,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({
+                    "state_id": first.state_id,
+                    "mapping_id": first.mapping_id,
+                    "root_batch_id": first.root_batch_id,
+                    "introduced_batch_id": first.introduced_batch_id,
+                    "subject_type": first.subject_type,
+                    "subject_key": first.subject_key,
+                    "subject_object_identity_id": first.subject_object_identity_id,
+                    "source_display_metadata": first.source_display_metadata,
+                    "dependency_input_json": first.dependency_input_json,
+                    "dependency_input_sha256": first.dependency_input_sha256,
+                    "proposed_target_type": first.proposed_target_type,
+                    "proposed_target_id": first.proposed_target_id,
+                    "decision_action": first.decision_action,
+                    "status": first.status,
+                    "mapping_version": first.mapping_version,
+                    "confidence_basis_points": first.confidence_basis_points,
+                    "evidence_metadata": first.evidence_metadata,
+                    "resolution_reason": first.resolution_reason,
+                    "decisions": decisions,
+                })
+            })
+            .collect::<Vec<_>>();
+        let total_count: i64 = db::query!(
+            "SELECT COUNT(*) FROM migration_mapping_states
+             WHERE workspace_id = {workspace_id} AND root_batch_id = {batch.root_batch_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        Ok(json!({
+            "batch_id": batch_id,
+            "root_batch_id": batch.root_batch_id,
+            "mappings": mappings,
+            "pagination": {
+                "limit": limit,
+                "offset": offset,
+                "total_count": total_count,
+            },
+            "review_version": MAPPING_REVIEW_VERSION,
+        }))
+    }
+}
+
+#[derive(db::FromRow)]
+struct BatchRow {
+    root_batch_id: Uuid,
+    status: String,
+}
+
+async fn load_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
+    db::query!(
+        "SELECT root_batch_id, status FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {batch_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration batch not found"))
+}
+
+async fn lock_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
+    db::query!(
+        "SELECT root_batch_id, status FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {batch_id}
+         FOR NO KEY UPDATE"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration batch not found"))
+}
+
+async fn revalidate_mapping_actor(
+    workspace_id: Uuid,
+    actor_user_id: i64,
+    subject_type: Option<&str>,
+) -> laravel::Result<String> {
+    let role: Option<String> = db::query!(
+        "SELECT role FROM workspace_members WHERE workspace_id = {workspace_id} AND user_id = {actor_user_id}"
+    )
+    .scalar()
+    .await?;
+    let Some(role) = role else {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "only workspace members may review migration mappings",
+        ));
+    };
+    if !matches!(role.as_str(), "owner" | "admin" | "accountant") {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "only owner, admin, or accountant workspace members may review migration mappings",
+        ));
+    }
+    if matches!(subject_type, Some("tax_code" | "currency")) && !matches!(role.as_str(), "owner" | "accountant") {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "tax and currency migration mappings require owner or accountant signoff",
+        ));
+    }
+    Ok(role)
+}
+
+#[derive(db::FromRow)]
+struct CurrentObjectRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    source_object_type: String,
+    canonical_payload_json: Value,
+    presence_state: String,
+}
+
+async fn load_current_root_objects(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Vec<CurrentObjectRow>> {
+    let limit = MAX_SNAPSHOT_OBJECTS as i64 + 1;
+    let rows: Vec<CurrentObjectRow> = db::query!(
+        "SELECT identities.id AS object_identity_id,
+                objects.id AS migration_object_id,
+                objects.source_object_type,
+                objects.canonical_payload_json,
+                objects.presence_state
+         FROM migration_object_states states
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.id = states.current_migration_object_id
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = states.workspace_id
+          AND identities.id = states.object_identity_id
+         WHERE states.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND states.disposition IN ('pending', 'mapped', 'approved')
+         ORDER BY identities.id ASC, objects.id ASC
+         LIMIT {limit}"
+    )
+    .select_as()
+    .await?;
+    if rows.len() > MAX_SNAPSHOT_OBJECTS {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "migration object inventory exceeds the bounded mapping-review object cap",
+        ));
+    }
+    Ok(rows)
+}
+
+async fn load_functional_currency(workspace_id: Uuid) -> laravel::Result<String> {
+    db::query!("SELECT functional_currency FROM workspaces WHERE id = {workspace_id}")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("workspace missing"))
+}
+
+#[derive(Clone)]
+struct MappingSubject {
+    subject_type: String,
+    subject_key: String,
+    subject_object_identity_id: Option<Uuid>,
+    source_display_metadata: Value,
+    dependency_input_json: Value,
+    dependency_input_sha256: String,
+    duplicate_subject_keys: Vec<String>,
+}
+
+fn canonical_mapping_text(value: &str) -> String {
+    value
+        .to_lowercase()
+        .nfc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn canonical_optional(value: Option<String>) -> Value {
+    value
+        .map(|value| canonical_mapping_text(&value))
+        .filter(|value| !value.is_empty())
+        .map(Value::String)
+        .unwrap_or(Value::Null)
+}
+
+fn text_field(payload: &Value, aliases: &[&str]) -> Option<String> {
+    for container in ["normalized", "fields"] {
+        if let Some(object) = payload[container].as_object() {
+            for alias in aliases {
+                if let Some(value) = object.get(*alias).and_then(Value::as_str) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn canonical_decimal_text(value: &str) -> String {
+    let value = canonical_mapping_text(value);
+    if let Ok(decimal) = Decimal::from_str(&value) {
+        return decimal.normalized().to_string();
+    }
+    if !value.contains(".") {
+        return if value == "-0" { "0".to_string() } else { value };
+    }
+    let mut value = value.trim_end_matches('0').trim_end_matches('.').to_string();
+    if value == "-0" || value.is_empty() {
+        value = "0".to_string();
+    }
+    value
+}
+
+fn dependency_value(value: Option<String>) -> Value {
+    canonical_optional(value)
+}
+
+fn dependency_decimal_value(value: Option<String>) -> Value {
+    canonical_optional(value.map(|value| canonical_decimal_text(&value)))
+}
+
+fn display_field(payload: &Value, aliases: &[&str]) -> Value {
+    text_field(payload, aliases).map(Value::String).unwrap_or(Value::Null)
+}
+
+fn extract_mapping_subjects(
+    objects: &[CurrentObjectRow],
+    functional_currency: &str,
+) -> BTreeMap<(String, String), MappingSubject> {
+    let mut subjects = BTreeMap::<(String, String), MappingSubject>::new();
+    let mut currency_evidence: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    currency_evidence
+        .entry(functional_currency.trim().to_ascii_uppercase())
+        .or_default();
+
+    for object in objects {
+        let payload = &object.canonical_payload_json;
+        let object_type = object.source_object_type.as_str();
+        for currency in currency_fields(payload) {
+            currency_evidence.entry(currency).or_default().push(json!({
+                "member_name": payload["source"]["member_name"].clone(),
+                "migration_object_id": object.migration_object_id,
+                "object_identity_id": object.object_identity_id,
+                "object_type": object_type,
+                "row_number": payload["source"]["row_number"].clone(),
+                "section_name": payload["source"]["section_name"].clone(),
+                "sheet_name": payload["source"]["sheet_name"].clone(),
+            }));
+        }
+        let Some(subject_type) = (match object_type {
+            "account" => Some("account"),
+            "customer" | "vendor" | "employee" => Some("party"),
+            "tax_code" => Some("tax_code"),
+            "class" | "location" => Some("dimension"),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let mut dependency = match subject_type {
+            "account" => json!({
+                "account_number": dependency_value(text_field(payload, &["account_number", "account_no", "number", "num", "acctnum"])),
+                "currency": dependency_value(text_field(payload, &["currency", "currency_code"])),
+                "name": dependency_value(text_field(payload, &["name", "account", "account_name"])),
+                "subtype": dependency_value(text_field(payload, &["subtype", "account_subtype", "detail_type"])),
+                "type": dependency_value(text_field(payload, &["account_type", "type"])),
+            }),
+            "party" => json!({
+                "contact_identity": {
+                    "email": dependency_value(text_field(payload, &["email", "contact_email", "billing_email"])),
+                    "phone": dependency_value(text_field(payload, &["phone", "contact_phone", "primary_phone"])),
+                },
+                "name": dependency_value(text_field(payload, &[
+                    "legal_name", "display_name", "name", "customer", "vendor", "employee",
+                ])),
+                "party_type": object_type,
+                "tax_id": dependency_value(text_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"])),
+            }),
+            "tax_code" => json!({
+                "bir_classification": dependency_value(text_field(payload, &[
+                    "bir_classification", "atc_code", "atc",
+                ])),
+                "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
+                "effective_from": dependency_value(text_field(payload, &["effective_from", "effective_date"])),
+                "effective_to": dependency_value(text_field(payload, &["effective_to", "end_date"])),
+                "name": dependency_value(text_field(payload, &["name", "tax_name"])),
+                "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
+                "type": dependency_value(text_field(payload, &["tax_type", "type"])),
+                "vat_classification": dependency_value(text_field(payload, &["vat_classification"])),
+            }),
+            "dimension" => json!({
+                "code": dependency_value(text_field(payload, &["code", "dimension_code"])),
+                "dimension_type": object_type,
+                "name": dependency_value(text_field(payload, &["name", "class", "location"])),
+            }),
+            _ => unreachable!(),
+        };
+        dependency["presence_state"] = json!(object.presence_state);
+        let display = json!({
+            "migration_object_id": object.migration_object_id,
+            "object_identity_id": object.object_identity_id,
+            "object_type": object_type,
+            "presence_state": object.presence_state,
+            "proposed_target_attributes": display_attributes(subject_type, object_type, payload),
+            "source": payload["source"].clone(),
+        });
+        let identity_key = object.object_identity_id.to_string();
+        subjects.insert(
+            (subject_type.to_string(), identity_key.clone()),
+            MappingSubject {
+                subject_type: subject_type.to_string(),
+                subject_key: identity_key,
+                subject_object_identity_id: Some(object.object_identity_id),
+                dependency_input_sha256: dependency_input_sha256(&dependency),
+                dependency_input_json: dependency,
+                source_display_metadata: display,
+                duplicate_subject_keys: Vec::new(),
+            },
+        );
+    }
+
+    for (currency, references) in currency_evidence {
+        let currency = currency.to_ascii_uppercase();
+        let dependency = json!({"currency_code": currency});
+        let subject_key = format!("currency:{currency}");
+        let source_reference_count = references.len();
+        let source_references = references
+            .into_iter()
+            .take(MAX_COLLISION_CANDIDATES)
+            .collect::<Vec<_>>();
+        subjects.insert(
+            ("currency".to_string(), subject_key.clone()),
+            MappingSubject {
+                subject_type: "currency".to_string(),
+                subject_key,
+                subject_object_identity_id: None,
+                dependency_input_sha256: dependency_input_sha256(&dependency),
+                dependency_input_json: dependency,
+                source_display_metadata: json!({
+                    "object_type": "currency",
+                    "proposed_target_attributes": {"currency_code": currency},
+                    "source_reference_count": source_reference_count,
+                    "source_references": source_references,
+                }),
+                duplicate_subject_keys: Vec::new(),
+            },
+        );
+    }
+    let mut dependency_groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for subject in subjects.values() {
+        if subject.subject_object_identity_id.is_some() {
+            dependency_groups
+                .entry((subject.subject_type.clone(), subject.dependency_input_sha256.clone()))
+                .or_default()
+                .push(subject.subject_key.clone());
+        }
+    }
+    let duplicate_groups = dependency_groups
+        .into_iter()
+        .filter_map(|((subject_type, hash), keys)| (keys.len() > 1).then_some(((subject_type, hash), keys)))
+        .collect::<BTreeMap<_, _>>();
+    for subject in subjects.values_mut() {
+        if let Some(keys) =
+            duplicate_groups.get(&(subject.subject_type.clone(), subject.dependency_input_sha256.clone()))
+        {
+            subject.duplicate_subject_keys = keys.clone();
+        }
+    }
+    subjects
+}
+
+fn currency_fields(payload: &Value) -> Vec<String> {
+    let mut currencies = BTreeSet::new();
+    for container in ["normalized", "fields"] {
+        if let Some(object) = payload[container].as_object() {
+            for key in ["currency", "currency_code"] {
+                if let Some(value) = object.get(key).and_then(Value::as_str) {
+                    let value = value.trim().to_ascii_uppercase();
+                    if value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                        currencies.insert(value);
+                    }
+                }
+            }
+        }
+    }
+    currencies.into_iter().collect()
+}
+
+fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) -> Value {
+    match subject_type {
+        "account" => json!({
+            "account_number": display_field(payload, &["account_number", "account_no", "number", "num", "acctnum"]),
+            "account_type": display_field(payload, &["account_type", "type"]),
+            "currency_code": display_field(payload, &["currency", "currency_code"]),
+            "name": display_field(payload, &["name", "account", "account_name"]),
+            "subtype": display_field(payload, &["subtype", "account_subtype", "detail_type"]),
+        }),
+        "party" => json!({
+            "email": display_field(payload, &["email", "contact_email", "billing_email"]),
+            "name": display_field(payload, &["legal_name", "display_name", "name", "customer", "vendor", "employee"]),
+            "party_type": object_type,
+            "phone": display_field(payload, &["phone", "contact_phone", "primary_phone"]),
+            "tax_id": display_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"]),
+        }),
+        "tax_code" => json!({
+            "atc_code": display_field(payload, &["atc_code", "atc"]),
+            "code": display_field(payload, &["code", "tax_code", "tax_code_id"]),
+            "effective_from": display_field(payload, &["effective_from", "effective_date"]),
+            "effective_to": display_field(payload, &["effective_to", "end_date"]),
+            "name": display_field(payload, &["name", "tax_name"]),
+            "rate": display_field(payload, &["rate", "tax_rate"]),
+            "tax_type": display_field(payload, &["tax_type", "type"]),
+            "vat_classification": display_field(payload, &["vat_classification"]),
+        }),
+        "dimension" => json!({
+            "code": display_field(payload, &["code", "dimension_code"]),
+            "dimension_type": object_type,
+            "name": display_field(payload, &["name", "class", "location"]),
+        }),
+        _ => json!({}),
+    }
+}
+
+#[derive(Clone)]
+struct MappingProposal {
+    proposed_target_type: Option<String>,
+    proposed_target_id: Option<Uuid>,
+    decision_action: String,
+    status: String,
+    confidence_basis_points: Option<i32>,
+    evidence_metadata: Value,
+    resolution_reason: Option<String>,
+}
+
+fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functional_currency: &str) -> MappingProposal {
+    if subject.subject_type == "currency" {
+        let code = subject.dependency_input_json["currency_code"]
+            .as_str()
+            .unwrap_or_default();
+        let functional = functional_currency.trim().to_ascii_uppercase();
+        let foreign = code != functional;
+        return MappingProposal {
+            proposed_target_type: Some("policy".to_string()),
+            proposed_target_id: None,
+            decision_action: "create_new".to_string(),
+            status: if foreign { "needs_review" } else { "proposed" }.to_string(),
+            confidence_basis_points: Some(if foreign { 2500 } else { 8000 }),
+            evidence_metadata: json!({
+                "collision_candidates": [],
+                "currency_policy": {
+                    "functional_currency": functional_currency,
+                    "requires_explicit_rate_and_rounding_evidence": foreign,
+                    "source_currency": code,
+                },
+                "proposal_version": MAPPING_REVIEW_VERSION,
+            }),
+            resolution_reason: foreign.then(|| {
+                "foreign currency requires explicit owner/accountant treatment for rates, source/home amounts, and rounding".to_string()
+            }),
+        };
+    }
+
+    let source_present = subject.dependency_input_json["presence_state"].as_str() == Some("present");
+    if !source_present {
+        let create_attributes = &subject.source_display_metadata["proposed_target_attributes"];
+        return MappingProposal {
+            proposed_target_type: Some("no_target".to_string()),
+            proposed_target_id: None,
+            decision_action: "quarantine".to_string(),
+            status: "needs_review".to_string(),
+            confidence_basis_points: Some(0),
+            evidence_metadata: json!({
+                "collision_candidates": [],
+                "missing_required_fields": missing_required_fields(subject),
+                "presence_state": subject.dependency_input_json["presence_state"],
+                "proposal_version": MAPPING_REVIEW_VERSION,
+            }),
+            resolution_reason: Some(
+                "source object is removed, deleted, or absent in the current extract; explicit quarantine/remediation review is required"
+                    .to_string(),
+            ),
+        }
+        .with_create_attributes(create_attributes);
+    }
+
+    let (collisions, collision_candidates_truncated) = collision_candidates(subject, targets);
+    let exact = collisions
+        .iter()
+        .filter(|candidate| candidate.exact && candidate.active)
+        .collect::<Vec<_>>();
+    let create_attributes = &subject.source_display_metadata["proposed_target_attributes"];
+    let missing_required = missing_required_fields(subject);
+    let (decision_action, target_type, target_id, confidence) = if exact.len() == 1 {
+        (
+            "reuse_existing",
+            Some(subject.subject_type.clone()),
+            Some(exact[0].id),
+            if exact[0].strong_key { 9200 } else { 7200 },
+        )
+    } else {
+        ("create_new", Some(subject.subject_type.clone()), None, 7000)
+    };
+    let has_duplicate_sources = !subject.duplicate_subject_keys.is_empty();
+    let needs_review = !missing_required.is_empty()
+        || !collisions.is_empty() && exact.len() != 1
+        || exact.len() > 1
+        || has_duplicate_sources
+        || collision_candidates_truncated;
+    MappingProposal {
+        proposed_target_type: target_type,
+        proposed_target_id: target_id,
+        decision_action: decision_action.to_string(),
+        status: if needs_review { "needs_review" } else { "proposed" }.to_string(),
+        confidence_basis_points: Some(confidence),
+        evidence_metadata: json!({
+            "collision_candidates_truncated": collision_candidates_truncated,
+            "collision_candidates": collisions.iter().take(MAX_COLLISION_CANDIDATES).map(|candidate| {
+                json!({
+                    "active": candidate.active,
+                    "exact": candidate.exact,
+                    "id": candidate.id,
+                    "matched_fields": candidate.matched_fields,
+                    "strong_key": candidate.strong_key,
+                    "summary": candidate.summary,
+                })
+            }).collect::<Vec<_>>(),
+            "duplicate_source_subject_keys": subject.duplicate_subject_keys.iter().take(MAX_COLLISION_CANDIDATES).collect::<Vec<_>>(),
+            "duplicate_source_subject_count": subject.duplicate_subject_keys.len(),
+            "missing_required_fields": missing_required,
+            "proposal_version": MAPPING_REVIEW_VERSION,
+        }),
+        resolution_reason: if needs_review {
+            Some(if has_duplicate_sources {
+                "multiple source objects share identical mapping dependency evidence; explicit duplicate/reuse review is required"
+                    .to_string()
+            } else if !collisions.is_empty() {
+                "existing Books reference-data collision requires explicit reuse/create review".to_string()
+            } else if !missing_required.is_empty() {
+                format!(
+                    "source mapping dependency is missing required field(s): {}",
+                    missing_required.join(",")
+                )
+            } else {
+                "mapping requires explicit review".to_string()
+            })
+        } else {
+            None
+        },
+    }
+    .with_create_attributes(create_attributes)
+}
+
+impl MappingProposal {
+    fn with_create_attributes(mut self, create_attributes: &Value) -> Self {
+        self.evidence_metadata["create_attributes"] = create_attributes.clone();
+        self
+    }
+}
+
+fn missing_required_fields(subject: &MappingSubject) -> Vec<&'static str> {
+    missing_required_dependency_fields(&subject.subject_type, &subject.dependency_input_json)
+}
+
+fn missing_creation_required_fields(subject_type: &str, dependency: &Value) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    let mut require = |key: &'static str| {
+        if dependency[key].is_null() {
+            missing.push(key);
+        }
+    };
+    match subject_type {
+        "account" => {
+            require("account_number");
+            require("currency");
+            require("name");
+            require("type");
+        }
+        "party" => require("name"),
+        "tax_code" => {
+            require("code");
+            require("rate");
+            require("type");
+        }
+        "dimension" => {
+            require("code");
+            require("name");
+        }
+        _ => {}
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+fn missing_required_dependency_fields(subject_type: &str, dependency: &Value) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    let mut require = |key: &'static str| {
+        if dependency[key].is_null() {
+            missing.push(key);
+        }
+    };
+    match subject_type {
+        "account" => {
+            require("account_number");
+            require("currency");
+            require("name");
+            require("type");
+        }
+        "party" => require("name"),
+        "tax_code" => {
+            require("code");
+            require("rate");
+            require("type");
+            if dependency["bir_classification"].is_null() && dependency["vat_classification"].is_null() {
+                missing.push("bir_classification");
+            }
+        }
+        "dimension" => {
+            require("code");
+            require("name");
+        }
+        _ => {}
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+fn bounded_summary_text(value: &str) -> String {
+    const MAX_SUMMARY_BYTES: usize = 256;
+    if value.len() <= MAX_SUMMARY_BYTES {
+        return value.to_string();
+    }
+    let mut end = 0;
+    for (index, ch) in value.char_indices() {
+        let next = index + ch.len_utf8();
+        if next > MAX_SUMMARY_BYTES {
+            break;
+        }
+        end = next;
+    }
+    format!("{}…", &value[..end])
+}
+
+#[derive(Clone)]
+struct CollisionCandidate {
+    id: Uuid,
+    exact: bool,
+    strong_key: bool,
+    active: bool,
+    matched_fields: Vec<&'static str>,
+    summary: String,
+}
+
+fn push_collision_index(index: &mut BTreeMap<String, Vec<usize>>, key: String, row_index: usize) {
+    if !key.is_empty() {
+        index.entry(key).or_default().push(row_index);
+    }
+}
+
+fn collision_row_indices(first: Option<&Vec<usize>>, second: Option<&Vec<usize>>) -> (Vec<usize>, bool) {
+    let mut indices = BTreeSet::new();
+    if let Some(values) = first {
+        indices.extend(values.iter().copied());
+    }
+    if let Some(values) = second {
+        indices.extend(values.iter().copied());
+    }
+    let truncated = indices.len() > MAX_COLLISION_CANDIDATES;
+    (indices.into_iter().take(MAX_COLLISION_CANDIDATES).collect(), truncated)
+}
+
+struct CollisionTargets {
+    accounts: Vec<AccountTargetRow>,
+    account_number_index: BTreeMap<String, Vec<usize>>,
+    account_name_index: BTreeMap<String, Vec<usize>>,
+    parties: Vec<PartyTargetRow>,
+    party_name_index: BTreeMap<String, Vec<usize>>,
+    party_tax_id_index: BTreeMap<String, Vec<usize>>,
+    tax_codes: Vec<TaxCodeTargetRow>,
+    tax_code_index: BTreeMap<String, Vec<usize>>,
+    tax_name_index: BTreeMap<String, Vec<usize>>,
+    dimensions: Vec<DimensionTargetRow>,
+    dimension_code_index: BTreeMap<String, Vec<usize>>,
+    dimension_name_index: BTreeMap<String, Vec<usize>>,
+}
+
+async fn load_collision_targets(workspace_id: Uuid) -> laravel::Result<CollisionTargets> {
+    let target_limit = MAX_COLLISION_TARGET_ROWS as i64 + 1;
+    let accounts: Vec<AccountTargetRow> = db::query!(
+        "SELECT id, account_number, name, account_type, subtype, currency_code, is_active
+         FROM accounts WHERE workspace_id = {workspace_id}
+         ORDER BY account_number ASC, id ASC
+         LIMIT {target_limit}"
+    )
+    .select_as()
+    .await?;
+    let parties: Vec<PartyTargetRow> = db::query!(
+        "SELECT id, name, party_type, tax_id, email, phone, is_active
+         FROM parties WHERE workspace_id = {workspace_id}
+         ORDER BY name ASC, id ASC
+         LIMIT {target_limit}"
+    )
+    .select_as()
+    .await?;
+    let tax_codes: Vec<TaxCodeTargetRow> = db::query!(
+        "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification, is_active
+         FROM tax_codes WHERE workspace_id = {workspace_id}
+         ORDER BY code ASC, id ASC
+         LIMIT {target_limit}"
+    )
+    .select_as()
+    .await?;
+    let dimensions: Vec<DimensionTargetRow> = db::query!(
+        "SELECT id, dimension_type, code, name, is_active
+         FROM dimensions WHERE workspace_id = {workspace_id}
+         ORDER BY dimension_type ASC, code ASC, id ASC
+         LIMIT {target_limit}"
+    )
+    .select_as()
+    .await?;
+    if accounts.len() > MAX_COLLISION_TARGET_ROWS
+        || parties.len() > MAX_COLLISION_TARGET_ROWS
+        || tax_codes.len() > MAX_COLLISION_TARGET_ROWS
+        || dimensions.len() > MAX_COLLISION_TARGET_ROWS
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workspace reference-data inventory exceeds the bounded collision-scan cap",
+        ));
+    }
+    let mut account_number_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut account_name_index = BTreeMap::<String, Vec<usize>>::new();
+    for (index, target) in accounts.iter().enumerate() {
+        push_collision_index(
+            &mut account_number_index,
+            canonical_mapping_text(&target.account_number),
+            index,
+        );
+        push_collision_index(&mut account_name_index, canonical_mapping_text(&target.name), index);
+    }
+    let mut party_name_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut party_tax_id_index = BTreeMap::<String, Vec<usize>>::new();
+    for (index, target) in parties.iter().enumerate() {
+        push_collision_index(
+            &mut party_name_index,
+            format!(
+                "{}\u{0}{}",
+                canonical_mapping_text(&target.party_type),
+                canonical_mapping_text(&target.name)
+            ),
+            index,
+        );
+        if let Some(tax_id) = target.tax_id.as_deref() {
+            push_collision_index(
+                &mut party_tax_id_index,
+                format!(
+                    "{}\u{0}{}",
+                    canonical_mapping_text(&target.party_type),
+                    canonical_mapping_text(tax_id)
+                ),
+                index,
+            );
+        }
+    }
+    let mut tax_code_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut tax_name_index = BTreeMap::<String, Vec<usize>>::new();
+    for (index, target) in tax_codes.iter().enumerate() {
+        push_collision_index(&mut tax_code_index, canonical_mapping_text(&target.code), index);
+        push_collision_index(&mut tax_name_index, canonical_mapping_text(&target.name), index);
+    }
+    let mut dimension_code_index = BTreeMap::<String, Vec<usize>>::new();
+    let mut dimension_name_index = BTreeMap::<String, Vec<usize>>::new();
+    for (index, target) in dimensions.iter().enumerate() {
+        push_collision_index(
+            &mut dimension_code_index,
+            format!(
+                "{}\u{0}{}",
+                canonical_mapping_text(&target.dimension_type),
+                canonical_mapping_text(&target.code)
+            ),
+            index,
+        );
+        push_collision_index(
+            &mut dimension_name_index,
+            format!(
+                "{}\u{0}{}",
+                canonical_mapping_text(&target.dimension_type),
+                canonical_mapping_text(&target.name)
+            ),
+            index,
+        );
+    }
+    Ok(CollisionTargets {
+        accounts,
+        account_number_index,
+        account_name_index,
+        parties,
+        party_name_index,
+        party_tax_id_index,
+        tax_codes,
+        tax_code_index,
+        tax_name_index,
+        dimensions,
+        dimension_code_index,
+        dimension_name_index,
+    })
+}
+
+#[derive(db::FromRow)]
+struct AccountTargetRow {
+    id: Uuid,
+    account_number: String,
+    name: String,
+    account_type: String,
+    subtype: Option<String>,
+    currency_code: String,
+    is_active: bool,
+}
+
+#[derive(db::FromRow)]
+struct PartyTargetRow {
+    id: Uuid,
+    name: String,
+    party_type: String,
+    tax_id: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    is_active: bool,
+}
+
+#[derive(db::FromRow)]
+struct TaxCodeTargetRow {
+    id: Uuid,
+    code: String,
+    name: String,
+    tax_type: String,
+    atc_code: Option<String>,
+    rate: String,
+    vat_classification: Option<String>,
+    is_active: bool,
+}
+
+#[derive(db::FromRow)]
+struct DimensionTargetRow {
+    id: Uuid,
+    dimension_type: String,
+    code: String,
+    name: String,
+    is_active: bool,
+}
+
+fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) -> (Vec<CollisionCandidate>, bool) {
+    let dependency = &subject.dependency_input_json;
+    let mut candidates = Vec::new();
+    let mut truncated = false;
+    match subject.subject_type.as_str() {
+        "account" => {
+            let source_number = dependency["account_number"].as_str().unwrap_or_default();
+            let source_name = dependency["name"].as_str().unwrap_or_default();
+            let (indices, was_truncated) = collision_row_indices(
+                (!source_number.is_empty())
+                    .then(|| targets.account_number_index.get(source_number))
+                    .flatten(),
+                (!source_name.is_empty())
+                    .then(|| targets.account_name_index.get(source_name))
+                    .flatten(),
+            );
+            truncated |= was_truncated;
+            for index in indices {
+                let target = &targets.accounts[index];
+                let target_number = canonical_mapping_text(&target.account_number);
+                let target_name = canonical_mapping_text(&target.name);
+                let mut matched = Vec::new();
+                if !source_number.is_empty() && source_number == target_number {
+                    matched.push("account_number");
+                }
+                if !source_name.is_empty() && source_name == target_name {
+                    matched.push("name");
+                }
+                let exact = !source_number.is_empty()
+                    && source_number == target_number
+                    && source_name == target_name
+                    && dependency["type"].as_str().unwrap_or_default() == canonical_mapping_text(&target.account_type)
+                    && dependency["subtype"].as_str().unwrap_or_default()
+                        == canonical_mapping_text(target.subtype.as_deref().unwrap_or_default())
+                    && (dependency["currency"].is_null()
+                        || dependency["currency"].as_str().unwrap_or_default()
+                            == canonical_mapping_text(&target.currency_code));
+                candidates.push(CollisionCandidate {
+                    id: target.id,
+                    exact,
+                    strong_key: !source_number.is_empty() && source_number == target_number,
+                    active: target.is_active,
+                    matched_fields: matched,
+                    summary: bounded_summary_text(&format!("{} · {}", target.account_number, target.name)),
+                });
+            }
+        }
+        "party" => {
+            let source_name = dependency["name"].as_str().unwrap_or_default();
+            let source_type = dependency["party_type"].as_str().unwrap_or_default();
+            let source_tax = dependency["tax_id"].as_str().unwrap_or_default();
+            let name_key = format!("{}\u{0}{}", source_type, source_name);
+            let tax_key = format!("{}\u{0}{}", source_type, source_tax);
+            let (indices, was_truncated) = collision_row_indices(
+                (!source_tax.is_empty())
+                    .then(|| targets.party_tax_id_index.get(&tax_key))
+                    .flatten(),
+                (!source_name.is_empty())
+                    .then(|| targets.party_name_index.get(&name_key))
+                    .flatten(),
+            );
+            truncated |= was_truncated;
+            for index in indices {
+                let target = &targets.parties[index];
+                if canonical_mapping_text(&target.party_type) != source_type {
+                    continue;
+                }
+                let target_name = canonical_mapping_text(&target.name);
+                let target_tax = canonical_mapping_text(target.tax_id.as_deref().unwrap_or_default());
+                let mut matched = Vec::new();
+                if !source_tax.is_empty() && source_tax == target_tax {
+                    matched.push("tax_id");
+                }
+                if !source_name.is_empty() && source_name == target_name {
+                    matched.push("name");
+                }
+                let exact = source_name == target_name
+                    && (source_tax.is_empty() || source_tax == target_tax)
+                    && contact_matches(
+                        dependency["contact_identity"]["email"].as_str().unwrap_or_default(),
+                        target.email.as_deref(),
+                    )
+                    && contact_matches(
+                        dependency["contact_identity"]["phone"].as_str().unwrap_or_default(),
+                        target.phone.as_deref(),
+                    );
+                candidates.push(CollisionCandidate {
+                    id: target.id,
+                    exact,
+                    strong_key: !source_tax.is_empty() && source_tax == target_tax,
+                    active: target.is_active,
+                    matched_fields: matched,
+                    summary: bounded_summary_text(&format!("{} · {}", target.party_type, target.name)),
+                });
+            }
+        }
+        "tax_code" => {
+            let source_code = dependency["code"].as_str().unwrap_or_default();
+            let source_name = dependency["name"].as_str().unwrap_or_default();
+            let (indices, was_truncated) = collision_row_indices(
+                (!source_code.is_empty())
+                    .then(|| targets.tax_code_index.get(source_code))
+                    .flatten(),
+                (!source_name.is_empty())
+                    .then(|| targets.tax_name_index.get(source_name))
+                    .flatten(),
+            );
+            truncated |= was_truncated;
+            for index in indices {
+                let target = &targets.tax_codes[index];
+                let target_code = canonical_mapping_text(&target.code);
+                let target_name = canonical_mapping_text(&target.name);
+                let mut matched = Vec::new();
+                if !source_code.is_empty() && source_code == target_code {
+                    matched.push("code");
+                }
+                if !source_name.is_empty() && source_name == target_name {
+                    matched.push("name");
+                }
+                let exact = (!source_code.is_empty() || !source_name.is_empty())
+                    && (source_code.is_empty() || source_code == target_code)
+                    && (source_name.is_empty() || source_name == target_name)
+                    && dependency["type"].as_str().unwrap_or_default() == canonical_mapping_text(&target.tax_type)
+                    && dependency["rate"].as_str().unwrap_or_default() == canonical_decimal_text(&target.rate)
+                    && optional_text_matches(
+                        dependency["bir_classification"].as_str().unwrap_or_default(),
+                        target.atc_code.as_deref(),
+                    )
+                    && optional_text_matches(
+                        dependency["vat_classification"].as_str().unwrap_or_default(),
+                        target.vat_classification.as_deref(),
+                    );
+                candidates.push(CollisionCandidate {
+                    id: target.id,
+                    exact,
+                    strong_key: !source_code.is_empty() && source_code == target_code,
+                    active: target.is_active,
+                    matched_fields: matched,
+                    summary: bounded_summary_text(&format!("{} · {}", target.code, target.name)),
+                });
+            }
+        }
+        "dimension" => {
+            let source_type = dependency["dimension_type"].as_str().unwrap_or_default();
+            let source_code = dependency["code"].as_str().unwrap_or_default();
+            let source_name = dependency["name"].as_str().unwrap_or_default();
+            let code_key = format!("{}\u{0}{}", source_type, source_code);
+            let name_key = format!("{}\u{0}{}", source_type, source_name);
+            let (indices, was_truncated) = collision_row_indices(
+                (!source_code.is_empty())
+                    .then(|| targets.dimension_code_index.get(&code_key))
+                    .flatten(),
+                (!source_name.is_empty())
+                    .then(|| targets.dimension_name_index.get(&name_key))
+                    .flatten(),
+            );
+            truncated |= was_truncated;
+            for index in indices {
+                let target = &targets.dimensions[index];
+                if canonical_mapping_text(&target.dimension_type) != source_type {
+                    continue;
+                }
+                let target_code = canonical_mapping_text(&target.code);
+                let target_name = canonical_mapping_text(&target.name);
+                let mut matched = Vec::new();
+                if !source_code.is_empty() && source_code == target_code {
+                    matched.push("code");
+                }
+                if !source_name.is_empty() && source_name == target_name {
+                    matched.push("name");
+                }
+                let exact = (!source_code.is_empty() || !source_name.is_empty())
+                    && (source_code.is_empty() || source_code == target_code)
+                    && (source_name.is_empty() || source_name == target_name);
+                candidates.push(CollisionCandidate {
+                    id: target.id,
+                    exact,
+                    strong_key: !source_code.is_empty() && source_code == target_code,
+                    active: target.is_active,
+                    matched_fields: matched,
+                    summary: bounded_summary_text(&format!(
+                        "{} · {} · {}",
+                        target.dimension_type, target.code, target.name
+                    )),
+                });
+            }
+        }
+        _ => {}
+    }
+    candidates.sort_by_key(|candidate| candidate.id);
+    (candidates, truncated)
+}
+
+fn contact_matches(source: &str, target: Option<&str>) -> bool {
+    source.is_empty() || source == canonical_mapping_text(target.unwrap_or_default())
+}
+
+fn optional_text_matches(source: &str, target: Option<&str>) -> bool {
+    source.is_empty() || source == canonical_mapping_text(target.unwrap_or_default())
+}
+
+#[derive(db::FromRow)]
+struct MappingStateRow {
+    id: Uuid,
+    current_mapping_id: Uuid,
+    status: String,
+    current_dependency_input_sha256: String,
+    current_mapping_version: i32,
+}
+
+async fn load_mapping_state(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    subject_type: &str,
+    subject_key: &str,
+) -> laravel::Result<Option<MappingStateRow>> {
+    db::query!(
+        "SELECT state.id, state.current_mapping_id, state.status, state.current_dependency_input_sha256,
+                current.mapping_version AS current_mapping_version
+         FROM migration_mapping_states state
+         JOIN migration_mappings current
+           ON current.workspace_id = state.workspace_id
+          AND current.id = state.current_mapping_id
+         WHERE state.workspace_id = {workspace_id}
+           AND state.root_batch_id = {root_batch_id}
+           AND state.subject_type = {subject_type}
+           AND state.subject_key = {subject_key}
+         FOR NO KEY UPDATE OF state"
+    )
+    .select_one_as()
+    .await
+}
+
+struct MappingVersionInsert<'a> {
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    introduced_batch_id: Uuid,
+    subject: &'a MappingSubject,
+    proposal: &'a MappingProposal,
+    mapping_version: i32,
+    supersedes_mapping_id: Option<Uuid>,
+    actor_user_id: i64,
+    existing_state_id: Option<Uuid>,
+}
+
+async fn insert_mapping_version(input: MappingVersionInsert<'_>) -> laravel::Result<Uuid> {
+    let MappingVersionInsert {
+        workspace_id,
+        root_batch_id,
+        introduced_batch_id,
+        subject,
+        proposal,
+        mapping_version,
+        supersedes_mapping_id,
+        actor_user_id,
+        existing_state_id,
+    } = input;
+    let mapping_id = str::uuid();
+    let correlation_id = str::uuid();
+    let subject_type = subject.subject_type.as_str();
+    let subject_key = subject.subject_key.as_str();
+    let subject_object_identity_id = subject.subject_object_identity_id;
+    let source_display_metadata = subject.source_display_metadata.clone();
+    let dependency_input = subject.dependency_input_json.clone();
+    let dependency_hash = subject.dependency_input_sha256.as_str();
+    let proposed_target_type = proposal.proposed_target_type.as_deref();
+    let proposed_target_id = proposal.proposed_target_id;
+    let decision_action = proposal.decision_action.as_str();
+    let status = proposal.status.as_str();
+    let confidence = proposal.confidence_basis_points;
+    let evidence = proposal.evidence_metadata.clone();
+    let reason = proposal.resolution_reason.as_deref();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, source_display_metadata, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, proposed_target_id, decision_action, status, confidence_basis_points,
+             evidence_metadata, resolution_reason, mapping_version, supersedes_mapping_id,
+             actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {mapping_id}, {workspace_id}, {root_batch_id}, {introduced_batch_id}, {subject_type}, {subject_key},
+             {subject_object_identity_id}, {source_display_metadata}, {dependency_input}, {dependency_hash},
+             {proposed_target_type}, {proposed_target_id}, {decision_action}, {status}, {confidence},
+             {evidence}, {reason}, {mapping_version}, {supersedes_mapping_id},
+             'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    if mapping_version == 1 {
+        let state_id = str::uuid();
+        db::query!(
+            "INSERT INTO migration_mapping_states (
+                 id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+                 status, current_dependency_input_sha256, version, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {state_id}, {workspace_id}, {root_batch_id}, {subject_type}, {subject_key}, {mapping_id},
+                 {status}, {dependency_hash}, 1, 'user', {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+    } else {
+        let state_id =
+            existing_state_id.ok_or_else(|| laravel::Error::msg("mapping state missing for version refresh"))?;
+        let updated: Option<Uuid> = db::query!(
+            "UPDATE migration_mapping_states
+             SET current_mapping_id = {mapping_id}, status = {status}, current_dependency_input_sha256 = {dependency_hash},
+                 version = version + 1, actor_type = 'user', actor_user_id = {actor_user_id}, correlation_id = {correlation_id}, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {state_id}
+             RETURNING id"
+        )
+        .scalar()
+        .await?;
+        if updated.is_none() {
+            return Err(laravel::abort_with(
+                StatusCode::CONFLICT,
+                "migration mapping state changed concurrently",
+            ));
+        }
+    }
+    Ok(mapping_id)
+}
+
+#[derive(db::FromRow)]
+struct MappingRow {
+    root_batch_id: Uuid,
+    introduced_batch_id: Uuid,
+    subject_type: String,
+    subject_key: String,
+    subject_object_identity_id: Option<Uuid>,
+    source_display_metadata: Value,
+    dependency_input_json: Value,
+    dependency_input_sha256: String,
+    proposed_target_type: Option<String>,
+    confidence_basis_points: Option<i32>,
+    evidence_metadata: Value,
+    mapping_version: i32,
+}
+
+async fn load_mapping(workspace_id: Uuid, mapping_id: Uuid) -> laravel::Result<MappingRow> {
+    db::query!(
+        "SELECT root_batch_id, introduced_batch_id, subject_type, subject_key, subject_object_identity_id,
+                source_display_metadata, dependency_input_json, dependency_input_sha256, proposed_target_type,
+                confidence_basis_points, evidence_metadata, mapping_version
+         FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration mapping not found"))
+}
+
+fn validate_signoff_input(input: &MappingSignoffInput) -> laravel::Result<()> {
+    if input.expected_mapping_version < 1 {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected_mapping_version must be at least 1",
+        ));
+    }
+    if input.expected_dependency_input_sha256.len() != 64
+        || !input
+            .expected_dependency_input_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte.is_ascii_digit())
+        || input
+            .expected_dependency_input_sha256
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected_dependency_input_sha256 must be a lowercase SHA-256 hex digest",
+        ));
+    }
+    if input.decision_type.len() > 32
+        || input
+            .decision_target_type
+            .as_deref()
+            .is_some_and(|value| value.len() > 64)
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "decision type fields exceed bounded evidence size",
+        ));
+    }
+    if !matches!(
+        input.decision_type.as_str(),
+        "create_new" | "reuse_existing" | "quarantine" | "reject"
+    ) {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "decision_type must be create_new, reuse_existing, quarantine, or reject",
+        ));
+    }
+    if input.idempotency_key.trim().is_empty()
+        || input.idempotency_key.len() > 256
+        || input.idempotency_key.chars().any(char::is_control)
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "idempotency_key is required, must be at most 256 bytes, and cannot contain control characters",
+        ));
+    }
+    if input
+        .resolution_reason
+        .as_deref()
+        .is_some_and(|value| value.len() > 2048 || value.chars().any(char::is_control))
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "resolution_reason must be at most 2048 bytes and contain no control characters",
+        ));
+    }
+    if input
+        .accountant_note
+        .as_deref()
+        .is_some_and(|value| value.len() > MAX_ACCOUNTANT_NOTE_BYTES || value.chars().any(char::is_control))
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "accountant_note must be at most 8192 bytes and contain no control characters",
+        ));
+    }
+    if let Some(evidence) = &input.decision_evidence_json
+        && (!evidence.is_object() || evidence.to_string().len() > 8192 || !exact_decision_evidence(evidence, 0))
+    {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "decision_evidence_json must be a bounded exact JSON object; decimal values must be strings",
+        ));
+    }
+    Ok(())
+}
+
+fn exact_decision_evidence(value: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::Number(_) => false,
+        Value::String(value) => !value.chars().any(char::is_control),
+        Value::Array(values) => values.iter().all(|value| exact_decision_evidence(value, depth + 1)),
+        Value::Object(values) => values.iter().all(|(key, value)| {
+            !key.is_empty()
+                && key.len() <= 256
+                && !key.chars().any(char::is_control)
+                && exact_decision_evidence(value, depth + 1)
+        }),
+    }
+}
+
+fn signoff_request_sha256(
+    input: &MappingSignoffInput,
+    mapping: &MappingRow,
+    note_hash: Option<&str>,
+    actor_capability: &str,
+) -> String {
+    dependency_input_sha256(&json!({
+        "actor_capability": actor_capability,
+        "actor_user_id": input.actor_user_id,
+        "decision_target_id": input.decision_target_id,
+        "decision_target_type": input.decision_target_type,
+        "decision_evidence_json": input.decision_evidence_json,
+        "decision_type": input.decision_type,
+        "expected_dependency_input_sha256": input.expected_dependency_input_sha256,
+        "expected_mapping_version": input.expected_mapping_version,
+        "idempotency_key": input.idempotency_key,
+        "mapping_chain": {
+            "root_batch_id": mapping.root_batch_id,
+            "subject_key": mapping.subject_key,
+            "subject_type": mapping.subject_type,
+        },
+        "note_sha256": note_hash,
+        "resolution_reason": input.resolution_reason,
+    }))
+}
+
+enum SignoffReplay {
+    Exact(MappingSignoffResult),
+    Conflict,
+}
+
+async fn find_signoff_replay(
+    workspace_id: Uuid,
+    mapping: &MappingRow,
+    idempotency_key: &str,
+    request_hash: &str,
+) -> laravel::Result<Option<SignoffReplay>> {
+    let rows: Vec<SignoffReplayRow> = db::query!(
+        "SELECT id, mapping_version, status, dependency_input_sha256, evidence_metadata
+         FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND root_batch_id = {mapping.root_batch_id}
+           AND subject_type = {mapping.subject_type}
+           AND subject_key = {mapping.subject_key}
+         ORDER BY mapping_version ASC"
+    )
+    .select_as()
+    .await?;
+    let mut saw_key = false;
+    for row in rows {
+        if row.evidence_metadata["signoff_idempotency_key"].as_str() != Some(idempotency_key) {
+            continue;
+        }
+        saw_key = true;
+        if row.evidence_metadata["signoff_request_sha256"].as_str() != Some(request_hash) {
+            continue;
+        }
+        let decision: Option<SignoffDecisionRow> = db::query!(
+            "SELECT id, decision_sha256 FROM migration_mapping_decisions
+             WHERE workspace_id = {workspace_id} AND mapping_id = {row.id}
+             ORDER BY created_at ASC LIMIT 1"
+        )
+        .select_one_as()
+        .await?;
+        let Some(decision) = decision else {
+            return Err(laravel::Error::msg(
+                "signed mapping is missing immutable decision evidence",
+            ));
+        };
+        let state_id: Uuid = db::query!(
+            "SELECT id FROM migration_mapping_states
+             WHERE workspace_id = {workspace_id}
+               AND root_batch_id = {mapping.root_batch_id}
+               AND subject_type = {mapping.subject_type}
+               AND subject_key = {mapping.subject_key}"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("mapping state missing for signoff replay"))?;
+        return Ok(Some(SignoffReplay::Exact(MappingSignoffResult {
+            mapping_id: row.id,
+            decision_id: decision.id,
+            state_id,
+            subject_type: mapping.subject_type.clone(),
+            subject_key: mapping.subject_key.clone(),
+            status: row.status,
+            mapping_version: row.mapping_version,
+            decision_sha256: decision.decision_sha256,
+            dependency_input_sha256: row.dependency_input_sha256,
+            idempotent_replay: true,
+        })));
+    }
+    Ok(saw_key.then_some(SignoffReplay::Conflict))
+}
+
+#[derive(db::FromRow)]
+struct SignoffReplayRow {
+    id: Uuid,
+    mapping_version: i32,
+    status: String,
+    dependency_input_sha256: String,
+    evidence_metadata: Value,
+}
+
+#[derive(db::FromRow)]
+struct SignoffDecisionRow {
+    id: Uuid,
+    decision_sha256: String,
+}
+
+async fn validate_signoff_decision(
+    input: &MappingSignoffInput,
+    mapping: &MappingRow,
+) -> laravel::Result<Option<Value>> {
+    match input.decision_type.as_str() {
+        "create_new" => {
+            if input.decision_target_type.is_some() || input.decision_target_id.is_some() {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "create_new signoff cannot reference an existing target",
+                ));
+            }
+            if mapping.subject_object_identity_id.is_some()
+                && mapping.dependency_input_json["presence_state"].as_str() != Some("present")
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "create_new signoff cannot use a removed, deleted, or absent source object",
+                ));
+            }
+            let missing = missing_creation_required_fields(&mapping.subject_type, &mapping.dependency_input_json);
+            if !missing.is_empty() {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "create_new signoff cannot use source evidence missing required field(s): {}",
+                        missing.join(",")
+                    ),
+                ));
+            }
+        }
+        "reuse_existing" => {
+            if mapping.subject_type == "currency" {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "currency policy mappings cannot reuse a typed reference-data target",
+                ));
+            }
+            if input.decision_target_type.as_deref() != Some(mapping.subject_type.as_str())
+                || input.decision_target_id.is_none()
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "reuse_existing signoff requires decision_target_type matching the mapping subject and decision_target_id",
+                ));
+            }
+            let target_id = input.decision_target_id.expect("target id checked above");
+            let target = load_target_snapshot(input.workspace_id, &mapping.subject_type, target_id).await?;
+            let Some((snapshot, active)) = target else {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "reuse target does not exist in this workspace",
+                ));
+            };
+            if !active {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "reuse target must be active in this workspace",
+                ));
+            }
+            validate_target_compatibility(mapping, &snapshot)?;
+            validate_policy_evidence(input, mapping)?;
+            return Ok(Some(snapshot));
+        }
+        "quarantine" | "reject" => {
+            if input.decision_target_type.is_some() || input.decision_target_id.is_some() {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "quarantine and reject signoff cannot reference a target",
+                ));
+            }
+        }
+        _ => unreachable!(),
+    }
+    validate_policy_evidence(input, mapping)?;
+    Ok(None)
+}
+
+fn validate_policy_evidence(input: &MappingSignoffInput, mapping: &MappingRow) -> laravel::Result<()> {
+    if mapping.subject_type == "tax_code" && matches!(input.decision_type.as_str(), "create_new" | "reuse_existing") {
+        let Some(evidence) = input.decision_evidence_json.as_ref().and_then(Value::as_object) else {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax/BIR mapping approval requires explicit BIR tax treatment evidence",
+            ));
+        };
+        let valid = evidence
+            .get("bir_tax_treatment")
+            .and_then(Value::as_str)
+            .is_some_and(|value| {
+                !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+            });
+        if !valid {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "tax/BIR mapping approval evidence requires a non-empty bounded bir_tax_treatment",
+            ));
+        }
+    }
+
+    let requires_evidence =
+        mapping.evidence_metadata["currency_policy"]["requires_explicit_rate_and_rounding_evidence"]
+            .as_bool()
+            .unwrap_or(false);
+    if mapping.subject_type != "currency" || input.decision_type != "create_new" || !requires_evidence {
+        return Ok(());
+    }
+    let Some(evidence) = input.decision_evidence_json.as_ref().and_then(Value::as_object) else {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "foreign currency approval requires explicit rate, source/home amount, and rounding policy evidence",
+        ));
+    };
+    for key in [
+        "rate_source",
+        "source_amount_basis",
+        "home_amount_basis",
+        "rounding_policy",
+    ] {
+        let valid = evidence.get(key).and_then(Value::as_str).is_some_and(|value| {
+            !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        });
+        if !valid {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "foreign currency approval evidence requires non-empty bounded rate_source, source_amount_basis, home_amount_basis, and rounding_policy",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_target_diff(
+    input: &MappingSignoffInput,
+    mapping: &MappingRow,
+    reuse_target: Option<Value>,
+) -> laravel::Result<Value> {
+    let mut diff = match input.decision_type.as_str() {
+        "create_new" => json!({
+            "action": "create_new",
+            "source_attributes": mapping.source_display_metadata["proposed_target_attributes"].clone(),
+        }),
+        "reuse_existing" => {
+            let Some(snapshot) = reuse_target else {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "reuse target does not exist in this workspace",
+                ));
+            };
+            json!({
+                "action": "reuse_existing",
+                "source_attributes": mapping.source_display_metadata["proposed_target_attributes"].clone(),
+                "target": snapshot,
+            })
+        }
+        decision => json!({
+            "action": decision,
+            "reason": input.resolution_reason,
+        }),
+    };
+    diff["decision_evidence"] = input.decision_evidence_json.clone().unwrap_or(Value::Null);
+    if diff.to_string().len() > 131072 {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "canonical mapping target diff exceeds the bounded evidence size",
+        ));
+    }
+    Ok(diff)
+}
+
+async fn load_target_snapshot(
+    workspace_id: Uuid,
+    target_type: &str,
+    target_id: Uuid,
+) -> laravel::Result<Option<(Value, bool)>> {
+    match target_type {
+        "account" => {
+            let row: Option<AccountTargetRow> = db::query!(
+                "SELECT id, account_number, name, account_type, subtype, currency_code, is_active
+                 FROM accounts WHERE workspace_id = {workspace_id} AND id = {target_id}
+                 FOR NO KEY UPDATE"
+            )
+            .select_one_as()
+            .await?;
+            Ok(row.map(|row| {
+                let active = row.is_active;
+                (
+                    json!({
+                        "id": row.id,
+                        "account_number": row.account_number,
+                        "account_type": row.account_type,
+                        "currency_code": row.currency_code,
+                        "is_active": row.is_active,
+                        "name": row.name,
+                        "subtype": row.subtype,
+                    }),
+                    active,
+                )
+            }))
+        }
+        "party" => {
+            let row: Option<PartyTargetRow> = db::query!(
+                "SELECT id, name, party_type, tax_id, email, phone, is_active
+                 FROM parties WHERE workspace_id = {workspace_id} AND id = {target_id}
+                 FOR NO KEY UPDATE"
+            )
+            .select_one_as()
+            .await?;
+            Ok(row.map(|row| {
+                let active = row.is_active;
+                (
+                    json!({
+                        "email": row.email,
+                        "id": row.id,
+                        "is_active": row.is_active,
+                        "name": row.name,
+                        "party_type": row.party_type,
+                        "phone": row.phone,
+                        "tax_id": row.tax_id,
+                    }),
+                    active,
+                )
+            }))
+        }
+        "tax_code" => {
+            let row: Option<TaxCodeTargetRow> = db::query!(
+                "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification, is_active
+                 FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {target_id}
+                 FOR NO KEY UPDATE"
+            )
+            .select_one_as()
+            .await?;
+            Ok(row.map(|row| {
+                let active = row.is_active;
+                (
+                    json!({
+                        "atc_code": row.atc_code,
+                        "code": row.code,
+                        "id": row.id,
+                        "is_active": row.is_active,
+                        "name": row.name,
+                        "rate": row.rate,
+                        "tax_type": row.tax_type,
+                        "vat_classification": row.vat_classification,
+                    }),
+                    active,
+                )
+            }))
+        }
+        "dimension" => {
+            let row: Option<DimensionTargetRow> = db::query!(
+                "SELECT id, dimension_type, code, name, is_active
+                 FROM dimensions WHERE workspace_id = {workspace_id} AND id = {target_id}
+                 FOR NO KEY UPDATE"
+            )
+            .select_one_as()
+            .await?;
+            Ok(row.map(|row| {
+                let active = row.is_active;
+                (
+                    json!({
+                        "code": row.code,
+                        "dimension_type": row.dimension_type,
+                        "id": row.id,
+                        "is_active": row.is_active,
+                        "name": row.name,
+                    }),
+                    active,
+                )
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn validate_target_compatibility(mapping: &MappingRow, target: &Value) -> laravel::Result<()> {
+    let dependency = &mapping.dependency_input_json;
+    match mapping.subject_type.as_str() {
+        "account" => {
+            let source_currency = dependency["currency"].as_str().unwrap_or_default();
+            if !source_currency.is_empty()
+                && source_currency != canonical_mapping_text(target["currency_code"].as_str().unwrap_or_default())
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "account reuse target currency does not match the source account dependency evidence",
+                ));
+            }
+        }
+        "party" => {
+            if dependency["party_type"].as_str().unwrap_or_default()
+                != canonical_mapping_text(target["party_type"].as_str().unwrap_or_default())
+            {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "party reuse target type does not match the source party dependency evidence",
+                ));
+            }
+        }
+        "dimension"
+            if dependency["dimension_type"].as_str().unwrap_or_default()
+                != canonical_mapping_text(target["dimension_type"].as_str().unwrap_or_default()) =>
+        {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "dimension reuse target type does not match the source dimension dependency evidence",
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct MappingListRow {
+    state_id: Uuid,
+    mapping_id: Uuid,
+    root_batch_id: Uuid,
+    introduced_batch_id: Uuid,
+    subject_type: String,
+    subject_key: String,
+    subject_object_identity_id: Option<Uuid>,
+    source_display_metadata: Value,
+    dependency_input_json: Value,
+    dependency_input_sha256: String,
+    proposed_target_type: Option<String>,
+    proposed_target_id: Option<Uuid>,
+    decision_action: Option<String>,
+    status: String,
+    mapping_version: i32,
+    confidence_basis_points: Option<i32>,
+    evidence_metadata: Value,
+    resolution_reason: Option<String>,
+    decision_id: Option<Uuid>,
+    decision_sha256: Option<String>,
+    decision_type: Option<String>,
+    decision_target_type: Option<String>,
+    decision_target_id: Option<Uuid>,
+    target_diff_json: Option<Value>,
+    actor_capability: Option<String>,
+    signed_off_by: Option<i64>,
+    signed_off_at: Option<laravel::time::Timestamp>,
+    accountant_note_sha256: Option<String>,
+}

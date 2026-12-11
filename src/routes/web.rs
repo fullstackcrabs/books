@@ -5,8 +5,8 @@ use laravel::prelude::*;
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
     ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_imports,
-    periods, proposals, reconciliations, reference, reports, rule_feedback, statement_extractions, transactions,
-    webhooks, welcome, workspaces,
+    migration_mappings, periods, proposals, reconciliations, reference, reports, rule_feedback, statement_extractions,
+    transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -122,6 +122,21 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/migration/imports", migration_imports::store)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(35));
+            route
+                .get("/migration/batches/{batch_id}/mappings", migration_mappings::index)
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/mapping-proposals",
+                    migration_mappings::store_proposals,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/mappings/{mapping_id}/signoff",
+                    migration_mappings::store_signoff,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
             route.post("/ingestion/bank-import-commits", ingestion::store_bank_import_commit);
             route.post(
                 "/ingestion/reconciliation-commits",
