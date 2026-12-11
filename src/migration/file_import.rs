@@ -734,19 +734,19 @@ fn xml_namespaced_attribute(
     Ok(value)
 }
 
-fn workbook_target_path(target: &str) -> Result<String, String> {
+fn workbook_target_path(target: &str, base_dir: &str) -> Result<String, String> {
     let package_path = if let Some(absolute) = target.strip_prefix('/') {
-        if absolute.starts_with('/') || !absolute.starts_with("xl/") {
+        if absolute.starts_with('/') {
             return Err("workbook relationship target is not a canonical workbook package path".to_string());
         }
         absolute.to_string()
     } else {
-        if target.starts_with("xl/") {
+        if !base_dir.is_empty() && target.starts_with(base_dir) {
             return Err(
                 "workbook relationship target is ambiguously relative to the workbook package root".to_string(),
             );
         }
-        format!("xl/{target}")
+        format!("{base_dir}{target}")
     };
     let mut parts = Vec::new();
     for segment in package_path.split('/') {
@@ -761,7 +761,7 @@ fn workbook_target_path(target: &str) -> Result<String, String> {
         }
     }
     let normalized = parts.join("/");
-    if normalized != package_path || !normalized.starts_with("xl/") {
+    if normalized != package_path {
         return Err("workbook relationship target escapes the workbook package root".to_string());
     }
     Ok(normalized)
@@ -772,6 +772,8 @@ const OFFICE_DOCUMENT_RELATIONSHIPS_NAMESPACE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const WORKSHEET_RELATIONSHIP_TYPE: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
+const OFFICE_DOCUMENT_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 
 #[derive(Debug)]
 struct WorkbookSheetEntry {
@@ -789,6 +791,13 @@ struct WorkbookRelationship {
 struct WorkbookPackageSheets {
     names: Vec<String>,
     paths: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct WorkbookPackageIdentity {
+    workbook_path: String,
+    relationships_path: String,
+    base_dir: String,
 }
 
 #[derive(Clone, Copy)]
@@ -1020,6 +1029,7 @@ fn classify_relationship_element(
 
 fn scan_workbook_relationship(
     start: &BytesStart<'_>,
+    base_dir: &str,
     seen_ids: &mut HashSet<String>,
     seen_internal_targets: &mut HashSet<String>,
 ) -> Result<(String, WorkbookRelationship), String> {
@@ -1049,7 +1059,7 @@ fn scan_workbook_relationship(
     let target = if external {
         None
     } else {
-        let normalized = workbook_target_path(&target)?;
+        let normalized = workbook_target_path(&target, base_dir)?;
         if !seen_internal_targets.insert(normalized.clone()) {
             return Err(format!("workbook relationship target {normalized} is duplicated"));
         }
@@ -1064,7 +1074,7 @@ fn scan_workbook_relationship(
     ))
 }
 
-fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, WorkbookRelationship>, String> {
+fn workbook_relationship_targets(xml: &str, base_dir: &str) -> Result<HashMap<String, WorkbookRelationship>, String> {
     let mut reader = NsReader::from_str(xml);
     let mut relationships = HashMap::new();
     let mut seen_ids = HashSet::new();
@@ -1082,7 +1092,7 @@ fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, WorkbookRe
                 let element = classify_relationship_element(&resolution, local_name, &stack, root_seen)?;
                 if local_name == "Relationship" {
                     let (id, relationship) =
-                        scan_workbook_relationship(&start, &mut seen_ids, &mut seen_internal_targets)?;
+                        scan_workbook_relationship(&start, base_dir, &mut seen_ids, &mut seen_internal_targets)?;
                     relationships.insert(id, relationship);
                 }
                 root_seen |= matches!(element, RelationshipScanElement::Relationships);
@@ -1094,7 +1104,7 @@ fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, WorkbookRe
                 let element = classify_relationship_element(&resolution, local_name, &stack, root_seen)?;
                 if local_name == "Relationship" {
                     let (id, relationship) =
-                        scan_workbook_relationship(&start, &mut seen_ids, &mut seen_internal_targets)?;
+                        scan_workbook_relationship(&start, base_dir, &mut seen_ids, &mut seen_internal_targets)?;
                     relationships.insert(id, relationship);
                 }
                 root_seen |= matches!(element, RelationshipScanElement::Relationships);
@@ -1400,16 +1410,62 @@ fn scan_worksheet_numeric_lexemes(xml: &str) -> Result<WorksheetLexicalCells, St
     Ok(WorksheetLexicalCells { numeric_cells })
 }
 
+fn workbook_package_identity(bytes: &[u8]) -> Result<WorkbookPackageIdentity, String> {
+    let package_relationships_xml =
+        read_xlsx_part(bytes, "_rels/.rels")?.ok_or_else(|| "workbook is missing package relationships".to_string())?;
+    let package_relationships_xml = String::from_utf8(package_relationships_xml)
+        .map_err(|_| "workbook package relationships XML is not valid UTF-8".to_string())?;
+    let relationships = workbook_relationship_targets(&package_relationships_xml, "")?;
+    let office_documents = relationships
+        .values()
+        .filter(|relationship| {
+            relationship
+                .relationship_type
+                .ends_with("/relationships/officeDocument")
+        })
+        .collect::<Vec<_>>();
+    if office_documents.len() != 1 {
+        return Err(format!(
+            "workbook package has {} officeDocument relationships; exactly one is required",
+            office_documents.len()
+        ));
+    }
+    if office_documents[0].relationship_type != OFFICE_DOCUMENT_RELATIONSHIP_TYPE {
+        return Err("workbook officeDocument relationship uses a non-canonical relationship type".to_string());
+    }
+    let workbook_path = office_documents[0]
+        .target
+        .clone()
+        .ok_or_else(|| "workbook officeDocument relationship uses an external target".to_string())?;
+    let (base_dir, workbook_name) = match workbook_path.rfind('/') {
+        Some(index) => (
+            workbook_path[..=index].to_string(),
+            workbook_path[index + 1..].to_string(),
+        ),
+        None => (String::new(), workbook_path.clone()),
+    };
+    if workbook_name.is_empty() {
+        return Err("workbook officeDocument target has no workbook part name".to_string());
+    }
+    let relationships_path = format!("{base_dir}_rels/{workbook_name}.rels");
+    Ok(WorkbookPackageIdentity {
+        workbook_path,
+        relationships_path,
+        base_dir,
+    })
+}
+
 fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
-    let workbook_xml =
-        read_xlsx_part(bytes, "xl/workbook.xml")?.ok_or_else(|| "workbook is missing xl/workbook.xml".to_string())?;
-    let relationships_xml = read_xlsx_part(bytes, "xl/_rels/workbook.xml.rels")?
-        .ok_or_else(|| "workbook is missing workbook relationships".to_string())?;
+    let identity = workbook_package_identity(bytes)?;
+    let workbook_xml = read_xlsx_part(bytes, &identity.workbook_path)?
+        .ok_or_else(|| format!("workbook is missing {}", identity.workbook_path))?;
+    let relationships_xml = read_xlsx_part(bytes, &identity.relationships_path)?
+        .ok_or_else(|| format!("workbook is missing {}", identity.relationships_path))?;
     let workbook_xml = String::from_utf8(workbook_xml).map_err(|_| "workbook XML is not valid UTF-8".to_string())?;
     let relationships_xml = String::from_utf8(relationships_xml)
         .map_err(|_| "workbook relationships XML is not valid UTF-8".to_string())?;
     let sheets = workbook_sheet_entries(&workbook_xml)?;
-    let relationships = workbook_relationship_targets(&relationships_xml)?;
+    let relationships = workbook_relationship_targets(&relationships_xml, &identity.base_dir)?;
     let mut names = Vec::new();
     let mut paths = HashMap::new();
     let mut worksheet_targets = HashSet::new();

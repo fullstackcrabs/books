@@ -139,6 +139,39 @@ fn workbook_metadata_probe_fixture(workbook_xml: &str, relationships_xml: &str) 
     ])
 }
 
+fn package_root_probe_fixture(package_relationships_xml: &str) -> Vec<u8> {
+    let sheet = |amount: &str, label: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}<c r="C2"><v>{amount}</v></c></row></sheetData></worksheet>"#,
+            xlsx_cell("A", 1, "date"),
+            xlsx_cell("B", 1, "description"),
+            xlsx_cell("C", 1, "amount"),
+            xlsx_cell("A", 2, "2026-11-01"),
+            xlsx_cell("B", 2, label),
+        )
+    };
+    let workbook = br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec();
+    zip_files(vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/workbook2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/scanner.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/worksheets/actual.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+        ),
+        ("_rels/.rels", package_relationships_xml.as_bytes().to_vec()),
+        ("xl/workbook.xml", workbook.clone()),
+        ("xl/workbook2.xml", workbook),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/scanner.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/_rels/workbook2.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/actual.xml"/></Relationships>"#.to_vec(),
+        ),
+        ("xl/worksheets/scanner.xml", sheet("1234.12345678", "scanner workbook").into_bytes()),
+        ("xl/worksheets/actual.xml", sheet("1", "actual workbook").into_bytes()),
+    ])
+}
+
 fn xlsx_cell(column: &str, row: usize, value: &str) -> String {
     let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if let Some(formula) = value.strip_prefix("FORMULA:") {
@@ -670,6 +703,61 @@ async fn parser_rejects_workbook_metadata_poisoning_and_non_unique_inventory() -
         duplicate_member.objects[0].disposition_reason.as_deref(),
         Some("workbook_cap_violation")
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_resolves_validated_package_root_without_hybrid_cell_evidence() -> laravel::Result<()> {
+    let selected_root = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#;
+    let xlsx = package_root_probe_fixture(selected_root);
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("package-root xlsx parses");
+    assert_eq!(parsed.object_count, 1);
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(parsed.objects[0].disposition, "pending");
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!("1")
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["fields"]["description"],
+        serde_json::json!("actual workbook")
+    );
+
+    let duplicate_office_documents = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#;
+    let external_office_document = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="https://example.invalid/workbook.xlsx" TargetMode="External"/></Relationships>"#;
+    let dot_segment_office_document = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="./xl/workbook2.xml"/></Relationships>"#;
+    let escaping_office_document = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="../xl/workbook2.xml"/></Relationships>"#;
+    let extension_relationship = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><extLst><ext><x:Relationship xmlns:x="http://schemas.openxmlformats.org/package/2006/relationships" Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></ext></extLst><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#;
+    let missing_office_document = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#;
+    let foreign_office_document_type = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="https://example.invalid/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#;
+    let only_foreign_office_document_type = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="https://example.invalid/relationships/officeDocument" Target="xl/workbook2.xml"/></Relationships>"#;
+
+    for (relationships_xml, label) in [
+        (duplicate_office_documents, "duplicate officeDocument relationships"),
+        (external_office_document, "external officeDocument relationship"),
+        (dot_segment_office_document, "dot-segment officeDocument target"),
+        (escaping_office_document, "escaping officeDocument target"),
+        (extension_relationship, "extension relationship markup"),
+        (missing_office_document, "missing officeDocument relationship"),
+        (
+            foreign_office_document_type,
+            "foreign plus canonical officeDocument types",
+        ),
+        (only_foreign_office_document_type, "foreign-only officeDocument type"),
+    ] {
+        let xlsx = package_root_probe_fixture(relationships_xml);
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("invalid package-root xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {label}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "invalid package root must fail closed for {label}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("workbook_cell_lexemes_invalid"),
+            "unexpected package-root rejection reason for {label}"
+        );
+    }
     Ok(())
 }
 
