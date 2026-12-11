@@ -1907,3 +1907,63 @@ async fn reviewer_probe_non_iso_currency_cannot_be_approved_for_create(app: Appl
     assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }
+
+#[laravel::test]
+async fn migration_batch_inventory_http_exposes_readonly_batch_source_inventory(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "migration-inventory-http").await;
+    let batch_id = import_fixture(workspace_id, &user, "inventory-http-import").await?;
+
+    let unauthenticated = app
+        .get(format!("/w/migration-inventory-http/migration/batches/{batch_id}"))
+        .await;
+    unauthenticated.assert_status(401);
+
+    let response = app
+        .get(format!("/w/migration-inventory-http/migration/batches/{batch_id}"))
+        .acting_as(&user)
+        .await;
+    response.assert_status(200);
+    let body = response.json();
+    assert_eq!(body["batch"]["id"].as_str(), Some(batch_id.to_string().as_str()));
+    assert_eq!(body["batch"]["status"].as_str(), Some("mapping_review"));
+    assert_eq!(body["artifact"]["filename"].as_str(), Some("mapping-review.zip"));
+    assert_eq!(
+        body["workspace_authority"]["current_authoritative_system"].as_str(),
+        Some("quickbooks_online")
+    );
+    assert_eq!(
+        body["workspace_authority"]["migration_interaction_mode"].as_str(),
+        Some("migration_trial")
+    );
+    assert!(body["inventory"]["object_count"].as_i64().unwrap() >= 7);
+    assert!(
+        body["inventory"]["by_type"]
+            .as_array()
+            .expect("inventory by type")
+            .iter()
+            .any(|row| row["source_object_type"].as_str() == Some("account"))
+    );
+    assert!(
+        body["inventory"]["objects"]
+            .as_array()
+            .expect("inventory objects")
+            .iter()
+            .any(|row| row["source_object_type"].as_str() == Some("account"))
+    );
+
+    let list = app
+        .get("/w/migration-inventory-http/migration/batches")
+        .acting_as(&user)
+        .await;
+    list.assert_status(200);
+    assert!(
+        list.json()["batches"]
+            .as_array()
+            .expect("batch list")
+            .iter()
+            .any(|row| row["id"].as_str() == Some(batch_id.to_string().as_str()))
+    );
+    Ok(())
+}
