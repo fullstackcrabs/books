@@ -121,6 +121,58 @@ export function collisionSummaryText(candidate: MigrationCollisionCandidate): st
     );
 }
 
+export interface CreateApplicabilityBlock {
+    blocked: boolean;
+    reason?: string;
+}
+
+export function createApplicabilityBlock(mapping: MigrationMapping): CreateApplicabilityBlock {
+    if (mapping.evidence_metadata?.collision_candidates_truncated === true) {
+        return {
+            blocked: true,
+            reason: 'Creation is blocked because collision evidence is truncated; the UI cannot prove the target-copied unique key is appliable.',
+        };
+    }
+    const candidates = collisionCandidates(mapping);
+    const matches = (field: string) => candidates.some((candidate) => candidate.matched_fields.includes(field));
+    switch (mapping.subject_type) {
+        case 'account':
+        case 'tax_code':
+        case 'dimension':
+            if (candidates.some((candidate) => candidate.strong_key)) {
+                return {
+                    blocked: true,
+                    reason: 'Creation is blocked because the target-copied unique key already exists in Books reference data, including inactive rows where database uniqueness applies; choose reuse, quarantine, or rejection explicitly.',
+                };
+            }
+            return { blocked: false };
+        case 'financial_account':
+            if (matches('ledger_account_key')) {
+                return {
+                    blocked: true,
+                    reason: 'Creation is blocked because the target-copied ledger account key already exists in Books reference data, including inactive rows where database uniqueness applies; choose reuse, quarantine, or rejection explicitly.',
+                };
+            }
+            return { blocked: false };
+        case 'party':
+            if (
+                candidates.some(
+                    (candidate) =>
+                        candidate.active &&
+                        (candidate.matched_fields.includes('name') || candidate.matched_fields.includes('tax_id')),
+                )
+            ) {
+                return {
+                    blocked: true,
+                    reason: 'Creation is blocked because an active canonical party duplicate exists by name or tax ID; choose reuse, quarantine, or rejection explicitly.',
+                };
+            }
+            return { blocked: false };
+        default:
+            return { blocked: false };
+    }
+}
+
 export function signoffOptions(mapping: MigrationMapping, workspaceRole?: string | null): SignoffOption[] {
     const collisions = collisionCandidates(mapping).filter((candidate) => candidate.active);
     const missing = Array.isArray(mapping.evidence_metadata?.missing_required_fields)
@@ -131,8 +183,8 @@ export function signoffOptions(mapping: MigrationMapping, workspaceRole?: string
         : [];
     const absent =
         mapping.dependency_input_json?.presence_state && mapping.dependency_input_json.presence_state !== 'present';
-    const exactStrongCollision = collisions.some((candidate) => candidate.exact && candidate.strong_key);
-    const createBlocked = absent || missing.length > 0 || invalid.length > 0 || exactStrongCollision;
+    const applicabilityBlock = createApplicabilityBlock(mapping);
+    const createBlocked = absent || missing.length > 0 || invalid.length > 0 || applicabilityBlock.blocked;
     const privilegedRequired = mapping.subject_type === 'tax_code' || mapping.subject_type === 'currency';
     const roleBlocked = privilegedRequired && workspaceRole === 'admin';
     const authorityReason = roleBlocked
@@ -157,8 +209,8 @@ export function signoffOptions(mapping: MigrationMapping, workspaceRole?: string
                   ? `Creation is blocked because required source field(s) are missing: ${missing.join(', ')}.`
                   : invalid.length > 0
                     ? `Creation is blocked because target-copied attribute(s) are invalid: ${invalid.join(', ')}.`
-                    : exactStrongCollision
-                      ? 'Creation is blocked because an exact active strong-key collision exists; choose reuse, quarantine, or rejection explicitly.'
+                    : applicabilityBlock.blocked
+                      ? applicabilityBlock.reason
                       : authorityReason,
         },
         {
@@ -283,32 +335,36 @@ export function scalarEntries(value: unknown, prefix = ''): Array<[string, strin
     });
 }
 
+export interface DecisionPreviewInput {
+    resolutionReason?: string | null;
+    decisionEvidence?: Record<string, unknown> | null;
+    reuseTargetSnapshot?: unknown;
+}
+
 export function decisionPreview(
     mapping: MigrationMapping,
     decisionType: MigrationDecisionType,
-    reuseTargetId: string | null,
+    _reuseTargetId: string | null,
+    input: DecisionPreviewInput = {},
 ): Record<string, unknown> {
-    if (decisionType === 'create_new') {
-        return {
-            action: 'create_new',
-            source_attributes: mapping.source_display_metadata?.proposed_target_attributes ?? {},
-            applies_later: true,
-        };
-    }
-    if (decisionType === 'reuse_existing') {
-        const target = collisionCandidates(mapping).find((candidate) => candidate.id === reuseTargetId);
-        return {
-            action: 'reuse_existing',
-            source_attributes: mapping.source_display_metadata?.proposed_target_attributes ?? {},
-            target: target?.summary ?? null,
-            applies_later: true,
-        };
-    }
-    return {
-        action: decisionType,
-        source_attributes: mapping.source_display_metadata?.proposed_target_attributes ?? {},
-        applies_later: false,
-    };
+    const diff: Record<string, unknown> =
+        decisionType === 'create_new'
+            ? {
+                  action: 'create_new',
+                  source_attributes: mapping.source_display_metadata?.proposed_target_attributes ?? {},
+              }
+            : decisionType === 'reuse_existing'
+              ? {
+                    action: 'reuse_existing',
+                    source_attributes: mapping.source_display_metadata?.proposed_target_attributes ?? {},
+                    target: input.reuseTargetSnapshot ?? null,
+                }
+              : {
+                    action: decisionType,
+                    reason: input.resolutionReason ?? null,
+                };
+    diff.decision_evidence = input.decisionEvidence ?? null;
+    return diff;
 }
 
 export const migrationStatusLabel = mappingStatusLabel;

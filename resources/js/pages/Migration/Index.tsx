@@ -1626,6 +1626,10 @@ function SignoffModal({
     const [roundingPolicy, setRoundingPolicy] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [reuseTargetSnapshot, setReuseTargetSnapshot] = useState<Record<string, unknown> | null>(null);
+    const [reuseTargetActive, setReuseTargetActive] = useState<boolean | null>(null);
+    const [reuseTargetSnapshotLoading, setReuseTargetSnapshotLoading] = useState(false);
+    const [reuseTargetSnapshotError, setReuseTargetSnapshotError] = useState<string | null>(null);
     const idempotencyKeyRef = useRef(crypto.randomUUID());
 
     useEffect(() => {
@@ -1639,8 +1643,54 @@ function SignoffModal({
         setHomeAmountBasis('');
         setRoundingPolicy('');
         setError(null);
+        setReuseTargetSnapshot(null);
+        setReuseTargetActive(null);
+        setReuseTargetSnapshotError(null);
         idempotencyKeyRef.current = crypto.randomUUID();
     }, [initialDecision, initialReuseTarget, mapping.mapping_id]);
+
+    useEffect(() => {
+        if (decisionType !== 'reuse_existing' || !reuseTargetId || !slug) {
+            setReuseTargetSnapshot(null);
+            setReuseTargetActive(null);
+            setReuseTargetSnapshotLoading(false);
+            setReuseTargetSnapshotError(null);
+            return;
+        }
+        let cancelled = false;
+        setReuseTargetSnapshot(null);
+        setReuseTargetActive(null);
+        setReuseTargetSnapshotLoading(true);
+        setReuseTargetSnapshotError(null);
+        void fetch(workspacePath(slug, `/migration/target-snapshots/${mapping.subject_type}/${reuseTargetId}`), {
+            credentials: 'same-origin',
+            headers: getJsonHeaders(),
+        })
+            .then(async (response) => {
+                if (!response.ok)
+                    throw new Error(await parseError(response, 'Could not load exact reuse target evidence'));
+                return (await response.json()) as { active: boolean; snapshot: Record<string, unknown> };
+            })
+            .then((body) => {
+                if (cancelled) return;
+                setReuseTargetSnapshot(body.snapshot ?? null);
+                setReuseTargetActive(body.active === true);
+            })
+            .catch((snapshotError) => {
+                if (cancelled) return;
+                setReuseTargetSnapshotError(
+                    snapshotError instanceof Error
+                        ? snapshotError.message
+                        : 'Could not load exact reuse target evidence',
+                );
+            })
+            .finally(() => {
+                if (!cancelled) setReuseTargetSnapshotLoading(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [decisionType, mapping.subject_type, reuseTargetId, slug]);
 
     const selectedOption = options.find((option) => option.value === decisionType);
     const needBir = requiresBirEvidence(mapping, decisionType);
@@ -1653,23 +1703,45 @@ function SignoffModal({
         needCurrency &&
         [rateSource, sourceAmountBasis, homeAmountBasis, roundingPolicy].some((value) => value.trim().length === 0);
     const missingReuseTarget = decisionType === 'reuse_existing' && !reuseTargetId;
+    const decisionEvidence = useMemo(() => {
+        const evidence: Record<string, string> = {};
+        if (needBir && birTaxTreatment.trim()) evidence.bir_tax_treatment = birTaxTreatment.trim();
+        if (
+            needCurrency &&
+            [rateSource, sourceAmountBasis, homeAmountBasis, roundingPolicy].every((value) => value.trim().length > 0)
+        ) {
+            evidence.rate_source = rateSource.trim();
+            evidence.source_amount_basis = sourceAmountBasis.trim();
+            evidence.home_amount_basis = homeAmountBasis.trim();
+            evidence.rounding_policy = roundingPolicy.trim();
+        }
+        return Object.keys(evidence).length > 0 ? evidence : null;
+    }, [needBir, needCurrency, birTaxTreatment, rateSource, sourceAmountBasis, homeAmountBasis, roundingPolicy]);
+    const reuseSnapshotUnavailable =
+        decisionType === 'reuse_existing' &&
+        (reuseTargetSnapshotLoading ||
+            reuseTargetSnapshotError !== null ||
+            !reuseTargetSnapshot ||
+            reuseTargetActive !== true);
     const cannotSubmit =
-        submitting || !selectedOption?.enabled || missingReason || missingBir || missingCurrency || missingReuseTarget;
-    const afterPreview = decisionPreview(mapping, decisionType, reuseTargetId);
+        submitting ||
+        !selectedOption?.enabled ||
+        missingReason ||
+        missingBir ||
+        missingCurrency ||
+        missingReuseTarget ||
+        reuseSnapshotUnavailable;
+    const afterPreview = decisionPreview(mapping, decisionType, reuseTargetId, {
+        resolutionReason: resolutionReason.trim() || null,
+        decisionEvidence,
+        reuseTargetSnapshot,
+    });
 
     const submit = async () => {
         if (cannotSubmit || !slug) return;
         setSubmitting(true);
         setError(null);
         try {
-            const decisionEvidence: Record<string, string> = {};
-            if (needBir) decisionEvidence.bir_tax_treatment = birTaxTreatment.trim();
-            if (needCurrency) {
-                decisionEvidence.rate_source = rateSource.trim();
-                decisionEvidence.source_amount_basis = sourceAmountBasis.trim();
-                decisionEvidence.home_amount_basis = homeAmountBasis.trim();
-                decisionEvidence.rounding_policy = roundingPolicy.trim();
-            }
             const response = await fetch(workspacePath(slug, `/migration/mappings/${mapping.mapping_id}/signoff`), {
                 method: 'POST',
                 credentials: 'same-origin',
@@ -1682,7 +1754,7 @@ function SignoffModal({
                     decision_target_id: decisionType === 'reuse_existing' ? reuseTargetId : null,
                     resolution_reason: resolutionReason.trim() || null,
                     accountant_note: accountantNote.trim() || null,
-                    decision_evidence_json: Object.keys(decisionEvidence).length > 0 ? decisionEvidence : null,
+                    decision_evidence_json: decisionEvidence,
                     idempotency_key: idempotencyKeyRef.current,
                 }),
             });
@@ -1800,6 +1872,21 @@ function SignoffModal({
                             Reuse means the later application lane may link this source object to the selected active
                             target. It does not link anything now.
                         </p>
+                        {reuseTargetSnapshotLoading && (
+                            <p className="mt-2 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading exact reuse target evidence…
+                            </p>
+                        )}
+                        {reuseTargetSnapshotError && (
+                            <p className="mt-2 text-xs font-medium text-red-700 dark:text-red-300" role="alert">
+                                Exact reuse target evidence unavailable: {reuseTargetSnapshotError}
+                            </p>
+                        )}
+                        {!reuseTargetSnapshotLoading && !reuseTargetSnapshotError && reuseTargetActive === false && (
+                            <p className="mt-2 text-xs font-medium text-amber-700 dark:text-amber-300">
+                                This target is inactive now; backend reuse signoff cannot apply it.
+                            </p>
+                        )}
                     </div>
                 )}
 
@@ -1820,7 +1907,9 @@ function SignoffModal({
                             After: exact decision preview
                         </h3>
                         <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                            Preview of the immutable decision evidence to record. No application effect happens here.
+                            Exact backend <code className="font-mono">target_diff_json</code> shape for the current
+                            input{decisionType === 'reuse_existing' ? ' and live reuse-target snapshot' : ''}. No
+                            application effect happens here.
                         </p>
                         <div className="mt-3">
                             <EvidenceTable value={afterPreview} caption="After-state mapping decision preview" />

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
+use crate::migration::mapping_review::load_reference_target_snapshot;
 use crate::models::{User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -17,6 +18,14 @@ pub struct WorkspaceMigrationBatchParam {
     #[allow(dead_code)]
     slug: String,
     batch_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct WorkspaceMigrationTargetParam {
+    #[allow(dead_code)]
+    slug: String,
+    target_type: String,
+    target_id: Uuid,
 }
 
 pub async fn page(auth: Auth<User>, inertia: Inertia, request: Request) -> laravel::Result<Response> {
@@ -37,6 +46,38 @@ pub async fn page(auth: Auth<User>, inertia: Inertia, request: Request) -> larav
             },
         )
         .into_response())
+}
+
+pub async fn target_snapshot(
+    auth: Auth<User>,
+    Params(params): Params<WorkspaceMigrationTargetParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::view, &current.workspace).await?;
+    let workspace_id = current.workspace.id;
+    let role = current.role;
+    let actor_user_id = Some(user.id as i64);
+    let target_type = params.target_type;
+    let target_id = params.target_id;
+
+    let snapshot = with_workspace_context(workspace_id, actor_user_id, role, async move |_ctx| {
+        load_reference_target_snapshot(workspace_id, &target_type, target_id).await
+    })
+    .await?;
+    let Some((snapshot, active)) = snapshot else {
+        laravel::abort!(404, "migration reuse target not found");
+    };
+
+    Ok(Json(json!({
+        "target_id": target_id,
+        "active": active,
+        "snapshot": snapshot,
+    }))
+    .into_response())
 }
 
 pub async fn index(auth: Auth<User>, request: Request) -> laravel::Result<Response> {

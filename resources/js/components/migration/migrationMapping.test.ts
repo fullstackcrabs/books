@@ -70,7 +70,53 @@ describe('migration mapping truthfulness helpers', () => {
         };
         const create = signoffOptions(colliding, 'owner').find((option) => option.value === 'create_new');
         expect(create?.enabled).toBe(false);
-        expect(create?.disabledReason).toContain('strong-key collision');
+        expect(create?.disabledReason).toContain('unique key already exists');
+    });
+
+    it('derives create blocking from subject-specific backend applicability semantics', () => {
+        const collision = (fields: string[], active = false, strongKey = false) => ({
+            id: `target-${fields.join('-')}-${active}`,
+            active,
+            exact: false,
+            strong_key: strongKey,
+            matched_fields: fields,
+            summary: 'collision',
+        });
+        const withCollision = (subjectType: string, candidate: Record<string, unknown>) =>
+            ({
+                ...baseMapping,
+                subject_type: subjectType,
+                evidence_metadata: { collision_candidates: [candidate] },
+            }) as MigrationMapping;
+
+        for (const subjectType of ['account', 'tax_code', 'dimension']) {
+            const inactiveStrong = withCollision(subjectType, collision(['code'], false, true));
+            expect(
+                signoffOptions(inactiveStrong, 'owner').find((option) => option.value === 'create_new')?.enabled,
+            ).toBe(false);
+            const activeNonExactStrong = withCollision(subjectType, collision(['code'], true, true));
+            expect(
+                signoffOptions(activeNonExactStrong, 'owner').find((option) => option.value === 'create_new')?.enabled,
+            ).toBe(false);
+        }
+
+        const activePartyName = withCollision('party', collision(['name'], true, false));
+        expect(signoffOptions(activePartyName, 'owner').find((option) => option.value === 'create_new')?.enabled).toBe(
+            false,
+        );
+        const inactivePartyName = withCollision('party', collision(['name'], false, false));
+        expect(
+            signoffOptions(inactivePartyName, 'owner').find((option) => option.value === 'create_new')?.enabled,
+        ).toBe(true);
+
+        const financialMaskOnly = withCollision('financial_account', collision(['account_mask'], false, true));
+        expect(
+            signoffOptions(financialMaskOnly, 'owner').find((option) => option.value === 'create_new')?.enabled,
+        ).toBe(true);
+        const financialLedger = withCollision('financial_account', collision(['ledger_account_key'], false, true));
+        expect(signoffOptions(financialLedger, 'owner').find((option) => option.value === 'create_new')?.enabled).toBe(
+            false,
+        );
     });
 
     it('requires owner or accountant for tax and currency signoff', () => {
@@ -138,14 +184,38 @@ describe('migration mapping truthfulness helpers', () => {
         expect(terminalDecisionSummary(rejected)).toContain('proposal rejected');
     });
 
-    it('previews exact after-state evidence for create, reuse, and non-application decisions', () => {
-        expect(decisionPreview(baseMapping, 'create_new', null)).toMatchObject({
+    it('previews exact backend target-diff evidence for create, reuse, and non-application decisions', () => {
+        expect(decisionPreview(baseMapping, 'create_new', null)).toEqual({
             action: 'create_new',
-            applies_later: true,
+            source_attributes: { name: 'Cash on Hand', account_number: '10100' },
+            decision_evidence: null,
         });
-        expect(decisionPreview(baseMapping, 'reject', null)).toMatchObject({
+        expect(decisionPreview(baseMapping, 'reject', null)).toEqual({
             action: 'reject',
-            applies_later: false,
+            reason: null,
+            decision_evidence: null,
+        });
+        expect(
+            decisionPreview(baseMapping, 'quarantine', null, {
+                resolutionReason: 'duplicate source row',
+                decisionEvidence: null,
+            }),
+        ).toEqual({
+            action: 'quarantine',
+            reason: 'duplicate source row',
+            decision_evidence: null,
+        });
+        const snapshot = { id: 'target-1', account_number: '10100', is_active: true };
+        expect(
+            decisionPreview(baseMapping, 'reuse_existing', 'target-1', {
+                reuseTargetSnapshot: snapshot,
+                decisionEvidence: { bir_tax_treatment: 'explicit treatment' },
+            }),
+        ).toEqual({
+            action: 'reuse_existing',
+            source_attributes: { name: 'Cash on Hand', account_number: '10100' },
+            target: snapshot,
+            decision_evidence: { bir_tax_treatment: 'explicit treatment' },
         });
     });
 });

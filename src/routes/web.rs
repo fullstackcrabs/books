@@ -121,6 +121,10 @@ pub fn routes(route: &mut Router) {
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));
             route.get("/migration", migration_batches::page);
             route.get("/migration/batches", migration_batches::index);
+            route.get(
+                "/migration/target-snapshots/{target_type}/{target_id}",
+                migration_batches::target_snapshot,
+            );
             route
                 .post("/migration/imports", migration_imports::store)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(35));

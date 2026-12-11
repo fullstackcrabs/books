@@ -1965,5 +1965,32 @@ async fn migration_batch_inventory_http_exposes_readonly_batch_source_inventory(
             .iter()
             .any(|row| row["id"].as_str() == Some(batch_id.to_string().as_str()))
     );
+
+    let account_id: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '10100'")
+            .scalar()
+            .await?
+            .expect("seeded collision account");
+    let target_unauthenticated = app
+        .get(format!(
+            "/w/migration-inventory-http/migration/target-snapshots/account/{account_id}"
+        ))
+        .await;
+    target_unauthenticated.assert_status(401);
+    let target = app
+        .get(format!(
+            "/w/migration-inventory-http/migration/target-snapshots/account/{account_id}"
+        ))
+        .acting_as(&user)
+        .await;
+    target.assert_status(200);
+    let target_body = target.json();
+    assert_eq!(target_body["active"].as_bool(), Some(true));
+    assert_eq!(
+        target_body["snapshot"]["id"].as_str(),
+        Some(account_id.to_string().as_str())
+    );
+    assert_eq!(target_body["snapshot"]["account_number"].as_str(), Some("10100"));
+    assert_eq!(target_body["snapshot"]["name"].as_str(), Some("Cash on Hand"));
     Ok(())
 }
