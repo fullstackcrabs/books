@@ -57,6 +57,36 @@ fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     cursor.into_inner()
 }
 
+fn numeric_xlsx_money_fixture(amount_xml: &str) -> Vec<u8> {
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}<c r="C2"><v>{amount_xml}</v></c></row></sheetData></worksheet>"#,
+        xlsx_cell("A", 1, "date"),
+        xlsx_cell("B", 1, "description"),
+        xlsx_cell("C", 1, "amount"),
+        xlsx_cell("A", 2, "2026-11-01"),
+        xlsx_cell("B", 2, "large exact money"),
+    );
+    zip_files(vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.into_bytes()),
+    ])
+}
+
 fn xlsx_cell(column: &str, row: usize, value: &str) -> String {
     let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if let Some(formula) = value.strip_prefix("FORMULA:") {
@@ -109,6 +139,18 @@ fn xlsx_fixture(rows: &[Vec<&str>]) -> Vec<u8> {
 }
 
 fn xlsx_multisheet_fixture(sheet_count: usize) -> Vec<u8> {
+    xlsx_multisheet_fixture_with_rows(sheet_count, 0)
+}
+
+fn xlsx_multisheet_fixture_with_rows(sheet_count: usize, rows_per_sheet: usize) -> Vec<u8> {
+    xlsx_multisheet_fixture_with_rows_and_malformed(sheet_count, rows_per_sheet, None)
+}
+
+fn xlsx_multisheet_fixture_with_rows_and_malformed(
+    sheet_count: usize,
+    rows_per_sheet: usize,
+    malformed_sheet: Option<usize>,
+) -> Vec<u8> {
     let sheet_overrides = (1..=sheet_count)
         .map(|index| {
             format!(
@@ -154,10 +196,26 @@ fn xlsx_multisheet_fixture(sheet_count: usize) -> Vec<u8> {
         ),
     ];
     for index in 1..=sheet_count {
-        files.push((
-            format!("xl/worksheets/sheet{index}.xml"),
-            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.to_vec(),
-        ));
+        let sheet_xml = if malformed_sheet == Some(index) {
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row"#.to_vec()
+        } else if rows_per_sheet == 0 {
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.to_vec()
+        } else {
+            let mut sheet_rows = String::with_capacity(rows_per_sheet * 160);
+            sheet_rows.push_str(
+                r#"<row r="1"><c r="A1" t="inlineStr"><is><t>date</t></is></c><c r="B1" t="inlineStr"><is><t>description</t></is></c><c r="C1" t="inlineStr"><is><t>amount</t></is></c></row>"#,
+            );
+            for row in 2..=rows_per_sheet + 1 {
+                sheet_rows.push_str(&format!(
+                    r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>2026-11-01</t></is></c><c r="B{row}" t="inlineStr"><is><t>x</t></is></c><c r="C{row}"><v>1</v></c></row>"#
+                ));
+            }
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_rows}</sheetData></worksheet>"#
+            )
+            .into_bytes()
+        };
+        files.push((format!("xl/worksheets/sheet{index}.xml"), sheet_xml));
     }
     let references = files
         .iter()
@@ -378,6 +436,41 @@ async fn parser_reads_qbo_report_sections_and_skips_calculated_totals() -> larav
 }
 
 #[laravel::test]
+async fn parser_preserves_exact_xlsx_numeric_money_and_requires_journal_groups() -> laravel::Result<()> {
+    let exact_xml_amount = "999999999999.12345678";
+    let xlsx = numeric_xlsx_money_fixture(exact_xml_amount);
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("numeric xlsx parses");
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!(exact_xml_amount)
+    );
+    assert_eq!(parsed.objects[0].disposition, "pending");
+
+    let ordinary_xlsx = numeric_xlsx_money_fixture("1234.12345678");
+    let ordinary = parse_qbo_export("journal.xlsx", None, &ordinary_xlsx).expect("ordinary numeric xlsx parses");
+    assert_eq!(
+        ordinary.objects[0].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!("1234.12345678")
+    );
+    assert_eq!(ordinary.objects[0].disposition, "pending");
+
+    let csv = concat!(
+        "transaction_type,date,description,debit,credit\n",
+        "Journal,2026-11-01,unbalanced debit without journal id,100,\n",
+        "Journal,2026-11-01,undersized credit without journal id,,50\n"
+    );
+    let parsed = parse_qbo_export("Journal.csv", None, csv.as_bytes()).expect("missing-id journal parses");
+    assert_eq!(parsed.quarantined_count, 2);
+    assert!(
+        parsed
+            .objects
+            .iter()
+            .all(|object| object.disposition_reason.as_deref() == Some("missing_journal_grouping_key"))
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn parser_enforces_cell_member_count_and_workbook_caps() -> laravel::Result<()> {
     let oversized = format!("date,description,amount\n2026-11-01,{},1\n", "x".repeat(4097));
     let parsed = parse_qbo_export("Journal.csv", None, oversized.as_bytes()).expect("cell cap");
@@ -496,6 +589,19 @@ async fn parser_reads_valid_zip_inventory_and_skips_non_goal_objects() -> larave
     let parsed = parse_qbo_export("Payroll.csv", None, &payroll).expect("payroll non-goal");
     assert_eq!(parsed.objects[0].object_type, "payroll");
     assert_eq!(parsed.objects[0].disposition, "skipped_non_goal");
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_enforces_snapshot_object_cap_incrementally_across_workbook_sheets() -> laravel::Result<()> {
+    let workbook = xlsx_multisheet_fixture_with_rows_and_malformed(7, 9_000, Some(7));
+    let parsed = parse_qbo_export("journal.xlsx", None, &workbook).expect("oversized workbook parses");
+    assert_eq!(parsed.object_count, 1);
+    assert_eq!(parsed.quarantined_count, 1);
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("snapshot_object_cap_exceeded")
+    );
     Ok(())
 }
 

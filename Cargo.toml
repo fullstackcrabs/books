@@ -16,6 +16,7 @@ calamine = { version = "0.40", features = ["dates"] }
 caseless = "0.2.2"
 csv = "1"
 hex = "0.4"
+quick-xml = "0.42"
 mimalloc = "0.1"
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }

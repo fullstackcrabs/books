@@ -777,6 +777,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "proptest",
+ "quick-xml",
  "rand 0.10.4",
  "serde",
  "serde_json",

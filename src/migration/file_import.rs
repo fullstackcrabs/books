@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use calamine::{Data, DataType, Reader, Xlsx};
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::{BytesStart, Event};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -82,12 +84,26 @@ struct TableInput {
     member_name: String,
     sheet_name: Option<String>,
     rows: Vec<Vec<String>>,
+    object_budget: usize,
 }
 
 #[derive(Debug)]
 struct TableOutcome {
     objects: Vec<ParsedObject>,
     row_count: usize,
+    snapshot_cap_exceeded: bool,
+}
+
+struct WorksheetLexicalCells {
+    numeric_cells: HashMap<(u32, u32), String>,
+}
+
+fn snapshot_cap_outcome(row_count: usize) -> TableOutcome {
+    TableOutcome {
+        objects: Vec::new(),
+        row_count,
+        snapshot_cap_exceeded: true,
+    }
 }
 
 pub fn parse_qbo_export(filename: &str, content_type: Option<&str>, bytes: &[u8]) -> Result<ParsedSnapshot, String> {
@@ -144,12 +160,29 @@ pub fn parse_qbo_export(filename: &str, content_type: Option<&str>, bytes: &[u8]
     let mut member_summaries = Vec::new();
     for member in members {
         let member_hash = sha256_hex(&member.bytes);
+        let object_budget = MAX_SNAPSHOT_OBJECTS.saturating_sub(objects.len());
         if member.name.to_ascii_lowercase().ends_with(".xlsx") || artifact_kind == "xlsx" {
-            let outcome = parse_workbook_member(&member);
+            let outcome = parse_workbook_member(&member, object_budget);
+            if outcome.2 {
+                return Ok(quarantined_snapshot(
+                    &artifact_kind,
+                    bytes,
+                    "snapshot_object_cap_exceeded",
+                    &format!("snapshot exceeds {MAX_SNAPSHOT_OBJECTS} inventory objects"),
+                ));
+            }
             member_summaries.extend(outcome.1);
             objects.extend(outcome.0);
         } else {
-            let outcome = parse_csv_member(&member);
+            let outcome = parse_csv_member(&member, object_budget);
+            if outcome.snapshot_cap_exceeded {
+                return Ok(quarantined_snapshot(
+                    &artifact_kind,
+                    bytes,
+                    "snapshot_object_cap_exceeded",
+                    &format!("snapshot exceeds {MAX_SNAPSHOT_OBJECTS} inventory objects"),
+                ));
+            }
             member_summaries.push(ParsedMember {
                 member_name: member.name.clone(),
                 sheet_name: None,
@@ -330,7 +363,7 @@ fn archive_level_quarantine_member(reason: &str, detail: &str) -> MemberInput {
     }
 }
 
-fn parse_csv_member(member: &MemberInput) -> TableOutcome {
+fn parse_csv_member(member: &MemberInput, object_budget: usize) -> TableOutcome {
     if member.name == "__archive_quarantine__.txt" {
         let detail = String::from_utf8_lossy(&member.bytes).to_string();
         let (reason, detail) = detail.split_once(':').unwrap_or(("archive_cap_violation", &detail));
@@ -342,6 +375,7 @@ fn parse_csv_member(member: &MemberInput) -> TableOutcome {
                 detail.trim_start(),
             )],
             row_count: 0,
+            snapshot_cap_exceeded: false,
         };
     }
     let text = match std::str::from_utf8(&member.bytes) {
@@ -355,6 +389,7 @@ fn parse_csv_member(member: &MemberInput) -> TableOutcome {
                     "CSV source is not valid UTF-8",
                 )],
                 row_count: 0,
+                snapshot_cap_exceeded: false,
             };
         }
     };
@@ -375,6 +410,7 @@ fn parse_csv_member(member: &MemberInput) -> TableOutcome {
                         &format!("CSV syntax error: {error}"),
                     )],
                     row_count: rows.len(),
+                    snapshot_cap_exceeded: false,
                 };
             }
         }
@@ -387,6 +423,7 @@ fn parse_csv_member(member: &MemberInput) -> TableOutcome {
                     &format!("CSV source exceeds {MAX_TABLE_ROWS} data rows"),
                 )],
                 row_count: rows.len(),
+                snapshot_cap_exceeded: false,
             };
         }
     }
@@ -395,10 +432,21 @@ fn parse_csv_member(member: &MemberInput) -> TableOutcome {
         member_name: member.name.clone(),
         sheet_name: None,
         rows,
+        object_budget,
     })
 }
 
-fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<ParsedMember>) {
+fn lexical_error_reason_code(reason: &str) -> &'static str {
+    if reason.contains("column coordinate space") {
+        "column_cap_exceeded"
+    } else if reason.contains("row coordinate space") {
+        "row_cap_exceeded"
+    } else {
+        "workbook_cell_lexemes_invalid"
+    }
+}
+
+fn parse_workbook_member(member: &MemberInput, object_budget: usize) -> (Vec<ParsedObject>, Vec<ParsedMember>, bool) {
     if let Err(reason) = validate_workbook_archive_bounds(&member.bytes) {
         return (
             vec![quarantined_member_object(
@@ -414,8 +462,26 @@ fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<Parsed
                 content_sha256: sha256_hex(&member.bytes),
                 row_count: 0,
             }],
+            false,
         );
     }
+
+    let sheet_paths = match workbook_sheet_paths(&member.bytes) {
+        Ok(paths) => paths,
+        Err(reason) => {
+            let reason_code = lexical_error_reason_code(&reason);
+            return (
+                vec![quarantined_member_object(
+                    &member.name,
+                    None,
+                    reason_code,
+                    &format!("XLSX exact cell lexical extraction failed: {reason}"),
+                )],
+                vec![],
+                false,
+            );
+        }
+    };
 
     let cursor = Cursor::new(member.bytes.clone());
     let mut workbook = match Xlsx::new(cursor) {
@@ -429,6 +495,7 @@ fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<Parsed
                     &format!("XLSX parse error: {error}"),
                 )],
                 vec![],
+                false,
             );
         }
     };
@@ -447,6 +514,7 @@ fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<Parsed
                 ),
             )],
             vec![],
+            false,
         );
     }
     if workbook.sheet_names().len() > MAX_WORKBOOK_SHEETS {
@@ -461,41 +529,100 @@ fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<Parsed
                 ),
             )],
             vec![],
+            false,
         );
     }
     let sheet_names = workbook.sheet_names().to_owned();
-    let mut formulas = Vec::new();
-    for sheet_name in &sheet_names {
-        match workbook.worksheet_formula(sheet_name) {
-            Ok(range) => formulas.push((sheet_name.clone(), range)),
+    let mut objects = Vec::new();
+    let mut summaries = Vec::new();
+    for sheet_name in sheet_names {
+        if objects.len() >= object_budget {
+            return (Vec::new(), Vec::new(), true);
+        }
+        let numeric_lexemes = match sheet_paths.get(&sheet_name) {
+            Some(path) => match worksheet_numeric_lexemes(&member.bytes, &sheet_name, path) {
+                Ok(lexemes) => lexemes,
+                Err(reason) => {
+                    return (
+                        vec![quarantined_member_object(
+                            &member.name,
+                            Some(&sheet_name),
+                            lexical_error_reason_code(&reason),
+                            &format!("XLSX exact cell lexical extraction failed: {reason}"),
+                        )],
+                        vec![],
+                        false,
+                    );
+                }
+            },
+            None => {
+                return (
+                    vec![quarantined_member_object(
+                        &member.name,
+                        Some(&sheet_name),
+                        "workbook_cell_lexemes_invalid",
+                        "XLSX exact cell lexical extraction failed: worksheet has no relationship target",
+                    )],
+                    vec![],
+                    false,
+                );
+            }
+        };
+        let range = match workbook.worksheet_range(&sheet_name) {
+            Ok(range) => range,
             Err(error) => {
                 return (
                     vec![quarantined_member_object(
                         &member.name,
-                        Some(sheet_name),
+                        Some(&sheet_name),
+                        "malformed_xlsx",
+                        &format!("XLSX worksheet parse error: {error}"),
+                    )],
+                    vec![],
+                    false,
+                );
+            }
+        };
+        let formula_range = match workbook.worksheet_formula(&sheet_name) {
+            Ok(range) => range,
+            Err(error) => {
+                return (
+                    vec![quarantined_member_object(
+                        &member.name,
+                        Some(&sheet_name),
                         "malformed_xlsx",
                         &format!("XLSX formula metadata parse error: {error}"),
                     )],
                     vec![],
+                    false,
                 );
             }
-        }
-    }
-    let sheets = workbook.worksheets();
-
-    let mut objects = Vec::new();
-    let mut summaries = Vec::new();
-    for (sheet_name, range) in sheets {
-        let formula_range = formulas
-            .iter()
-            .find_map(|(name, range)| (name == &sheet_name).then_some(range));
-        let rows = worksheet_rows_with_formula_text(&range, formula_range);
+        };
+        let rows = match worksheet_rows_with_formula_text(&range, Some(&formula_range), Some(&numeric_lexemes)) {
+            Ok(rows) => rows,
+            Err(reason) => {
+                return (
+                    vec![quarantined_member_object(
+                        &member.name,
+                        Some(&sheet_name),
+                        "numeric_lexeme_unavailable",
+                        &format!("XLSX exact numeric lexical extraction failed: {reason}"),
+                    )],
+                    vec![],
+                    false,
+                );
+            }
+        };
         let outcome = process_table(TableInput {
             context: format!("{}::{}", member.name, sheet_name),
             member_name: member.name.clone(),
             sheet_name: Some(sheet_name.clone()),
             rows,
+            object_budget: object_budget.saturating_sub(objects.len()),
         });
+        if outcome.snapshot_cap_exceeded {
+            return (Vec::new(), Vec::new(), true);
+        }
         summaries.push(ParsedMember {
             member_name: member.name.clone(),
             sheet_name: Some(sheet_name),
@@ -505,15 +632,291 @@ fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<Parsed
         });
         objects.extend(outcome.objects);
     }
-    (objects, summaries)
+    (objects, summaries, false)
+}
+
+fn read_xlsx_part(bytes: &[u8], path: &str) -> Result<Option<Vec<u8>>, String> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("invalid workbook ZIP container: {error}"))?;
+    let mut file = match archive.by_name(path) {
+        Ok(file) => file,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(error) => return Err(format!("invalid workbook member {path}: {error}")),
+    };
+    if file.encrypted() {
+        return Err(format!("workbook member {path} is encrypted"));
+    }
+    if file.size() > MAX_MEMBER_BYTES {
+        return Err(format!("workbook member {path} exceeds the member cap"));
+    }
+    let mut data = Vec::new();
+    file.by_ref()
+        .take(MAX_MEMBER_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("cannot read workbook member {path}: {error}"))?;
+    if data.len() as u64 > MAX_MEMBER_BYTES {
+        return Err(format!("workbook member {path} exceeds the member cap"));
+    }
+    Ok(Some(data))
+}
+
+fn xml_local_name(name: &str) -> &str {
+    match name.rfind(':') {
+        Some(index) => &name[index + 1..],
+        None => name,
+    }
+}
+
+fn xml_attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, String> {
+    for attribute in start.attributes().with_checks(false) {
+        let attribute = attribute.map_err(|error| format!("invalid workbook XML attribute: {error}"))?;
+        if attribute.key.as_ref() == name {
+            return attribute
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|value| Some(value.into_owned()))
+                .map_err(|error| format!("invalid workbook XML attribute {name}: {error}"));
+        }
+    }
+    Ok(None)
+}
+
+fn xml_local_attribute(start: &BytesStart<'_>, name: &str) -> Result<Option<String>, String> {
+    for attribute in start.attributes().with_checks(false) {
+        let attribute = attribute.map_err(|error| format!("invalid workbook XML attribute: {error}"))?;
+        if xml_local_name(attribute.key.as_ref()) == name {
+            return attribute
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|value| Some(value.into_owned()))
+                .map_err(|error| format!("invalid workbook XML attribute {name}: {error}"));
+        }
+    }
+    Ok(None)
+}
+
+fn workbook_target_path(target: &str) -> Result<String, String> {
+    let without_root = target.trim_start_matches('/');
+    let joined = if without_root.starts_with("xl/") {
+        without_root.to_string()
+    } else {
+        format!("xl/{without_root}")
+    };
+    let mut parts = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." if parts.pop().is_none() => {
+                return Err("workbook relationship target escapes its base path".to_string());
+            }
+            ".." => {}
+            part if part.len() <= 128 && !part.chars().any(char::is_control) => parts.push(part),
+            _ => return Err("workbook relationship target contains an invalid path segment".to_string()),
+        }
+    }
+    let normalized = parts.join("/");
+    if !normalized.starts_with("xl/") {
+        return Err("workbook relationship target escapes the workbook package root".to_string());
+    }
+    Ok(normalized)
+}
+
+fn workbook_sheet_entries(xml: &str) -> Result<Vec<(String, String)>, String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut entries = Vec::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|error| format!("invalid workbook XML: {error}"))?
+        {
+            Event::Start(start) | Event::Empty(start) if xml_local_name(start.name().as_ref()) == "sheet" => {
+                let name =
+                    xml_attribute(&start, "name")?.ok_or_else(|| "workbook sheet is missing its name".to_string())?;
+                let relationship_id = match xml_attribute(&start, "r:id")? {
+                    Some(relationship_id) => Some(relationship_id),
+                    None => xml_local_attribute(&start, "id")?,
+                }
+                .ok_or_else(|| "workbook sheet is missing its relationship id".to_string())?;
+                entries.push((name, relationship_id));
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(entries)
+}
+
+fn workbook_relationship_targets(xml: &str) -> Result<HashMap<String, String>, String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut relationships = HashMap::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|error| format!("invalid workbook relationships XML: {error}"))?
+        {
+            Event::Start(start) | Event::Empty(start) if xml_local_name(start.name().as_ref()) == "Relationship" => {
+                if xml_attribute(&start, "TargetMode")?.as_deref() == Some("External") {
+                    continue;
+                }
+                let id = xml_attribute(&start, "Id")?
+                    .ok_or_else(|| "workbook relationship is missing its id".to_string())?;
+                let target = xml_attribute(&start, "Target")?
+                    .ok_or_else(|| "workbook relationship is missing its target".to_string())?;
+                relationships.insert(id, workbook_target_path(&target)?);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(relationships)
+}
+
+fn parse_cell_coordinate(reference: &str) -> Result<(u32, u32), String> {
+    let digit_start = reference
+        .find(|ch: char| ch.is_ascii_digit())
+        .ok_or_else(|| format!("invalid worksheet cell coordinate {reference}"))?;
+    let (letters, digits) = reference.split_at(digit_start);
+    if letters.is_empty() || letters.len() > 3 || !letters.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return Err(format!("invalid worksheet cell coordinate {reference}"));
+    }
+    let column = letters.bytes().try_fold(0_u32, |column, letter| {
+        column
+            .checked_mul(26)
+            .and_then(|value| value.checked_add(u32::from(letter - b'A') + 1))
+            .ok_or_else(|| format!("invalid worksheet cell coordinate {reference}"))
+    })?;
+    let row = digits
+        .parse::<u32>()
+        .map_err(|_| format!("invalid worksheet cell coordinate {reference}"))?;
+    if row == 0 || column == 0 {
+        return Err(format!("invalid worksheet cell coordinate {reference}"));
+    }
+    Ok((row - 1, column - 1))
+}
+
+fn validate_cell_coordinate(coordinate: (u32, u32), reference: &str) -> Result<(), String> {
+    if coordinate.0 as usize >= MAX_TABLE_ROWS + 20 {
+        return Err(format!(
+            "worksheet cell {reference} exceeds the bounded row coordinate space"
+        ));
+    }
+    if coordinate.1 as usize >= MAX_TABLE_COLUMNS {
+        return Err(format!(
+            "worksheet cell {reference} exceeds the bounded column coordinate space"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_dimension_reference(reference: &str) -> Result<(), String> {
+    let end = reference.rsplit(':').next().unwrap_or(reference);
+    let coordinate = parse_cell_coordinate(end)?;
+    validate_cell_coordinate(coordinate, end)
+}
+
+fn scan_worksheet_numeric_lexemes(xml: &str) -> Result<WorksheetLexicalCells, String> {
+    let mut reader = XmlReader::from_str(xml);
+    let mut numeric_cells = HashMap::new();
+    let mut current_coordinate = None;
+    let mut current_numeric = false;
+    let mut in_value = false;
+    let mut value = String::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|error| format!("invalid worksheet XML: {error}"))?
+        {
+            Event::Start(start) => match xml_local_name(start.name().as_ref()) {
+                "dimension" => {
+                    if let Some(reference) = xml_attribute(&start, "ref")? {
+                        validate_dimension_reference(&reference)?;
+                    }
+                }
+                "c" => {
+                    let reference = xml_attribute(&start, "r")?
+                        .ok_or_else(|| "worksheet cell is missing its coordinate".to_string())?;
+                    let coordinate = parse_cell_coordinate(&reference)?;
+                    validate_cell_coordinate(coordinate, &reference)?;
+                    current_coordinate = Some(coordinate);
+                    let cell_type = xml_attribute(&start, "t")?;
+                    current_numeric = cell_type.as_deref().is_none_or(|value| value == "n");
+                }
+                "v" if current_numeric && current_coordinate.is_some() => {
+                    in_value = true;
+                    value.clear();
+                }
+                _ => {}
+            },
+            Event::Empty(start) => match xml_local_name(start.name().as_ref()) {
+                "dimension" => {
+                    if let Some(reference) = xml_attribute(&start, "ref")? {
+                        validate_dimension_reference(&reference)?;
+                    }
+                }
+                "c" => {
+                    let reference = xml_attribute(&start, "r")?
+                        .ok_or_else(|| "worksheet cell is missing its coordinate".to_string())?;
+                    let coordinate = parse_cell_coordinate(&reference)?;
+                    validate_cell_coordinate(coordinate, &reference)?;
+                }
+                "v" if current_numeric && current_coordinate.is_some() => {
+                    let coordinate = current_coordinate.expect("value state requires a coordinate");
+                    numeric_cells.insert(coordinate, String::new());
+                }
+                _ => {}
+            },
+            Event::Text(text) if in_value => value.push_str(&text.into_inner()),
+            Event::End(end) => match xml_local_name(end.name().as_ref()) {
+                "v" if in_value => {
+                    let coordinate = current_coordinate.expect("value state requires a coordinate");
+                    numeric_cells.insert(coordinate, value.clone());
+                    in_value = false;
+                }
+                "c" => {
+                    current_coordinate = None;
+                    current_numeric = false;
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(WorksheetLexicalCells { numeric_cells })
+}
+
+fn workbook_sheet_paths(bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+    let workbook_xml =
+        read_xlsx_part(bytes, "xl/workbook.xml")?.ok_or_else(|| "workbook is missing xl/workbook.xml".to_string())?;
+    let relationships_xml = read_xlsx_part(bytes, "xl/_rels/workbook.xml.rels")?
+        .ok_or_else(|| "workbook is missing workbook relationships".to_string())?;
+    let workbook_xml = String::from_utf8(workbook_xml).map_err(|_| "workbook XML is not valid UTF-8".to_string())?;
+    let relationships_xml = String::from_utf8(relationships_xml)
+        .map_err(|_| "workbook relationships XML is not valid UTF-8".to_string())?;
+    let sheets = workbook_sheet_entries(&workbook_xml)?;
+    let relationships = workbook_relationship_targets(&relationships_xml)?;
+    let mut output = HashMap::new();
+    for (sheet_name, relationship_id) in sheets {
+        let path = relationships
+            .get(&relationship_id)
+            .ok_or_else(|| format!("workbook sheet {sheet_name} has no worksheet relationship target"))?;
+        output.insert(sheet_name, path.clone());
+    }
+    Ok(output)
+}
+
+fn worksheet_numeric_lexemes(bytes: &[u8], sheet_name: &str, path: &str) -> Result<WorksheetLexicalCells, String> {
+    let xml = read_xlsx_part(bytes, path)?
+        .ok_or_else(|| format!("workbook sheet {sheet_name} is missing worksheet XML part {path}"))?;
+    let xml = String::from_utf8(xml).map_err(|_| format!("worksheet {sheet_name} XML is not valid UTF-8"))?;
+    scan_worksheet_numeric_lexemes(&xml)
 }
 
 fn worksheet_rows_with_formula_text(
     range: &calamine::Range<Data>,
     formula_range: Option<&calamine::Range<String>>,
-) -> Vec<Vec<String>> {
+    numeric_lexemes: Option<&WorksheetLexicalCells>,
+) -> Result<Vec<Vec<String>>, String> {
     let Some((start_row, start_column)) = range.start() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     range
         .rows()
@@ -536,12 +939,21 @@ fn worksheet_rows_with_formula_text(
                         })
                     }) && !formula.is_empty()
                     {
-                        format!("={formula}")
+                        Ok(format!("={formula}"))
+                    } else if matches!(cell, Data::Int(_) | Data::Float(_)) {
+                        numeric_lexemes
+                            .and_then(|cells| cells.numeric_cells.get(&(absolute_row, absolute_column)))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!(
+                                    "numeric cell at zero-based coordinate {absolute_row},{absolute_column} has no exact XML lexical value"
+                                )
+                            })
                     } else {
-                        workbook_cell_text(cell)
+                        Ok(workbook_cell_text(cell))
                     }
                 })
-                .collect::<Vec<_>>()
+                .collect::<Result<Vec<_>, _>>()
         })
         .collect()
 }
@@ -578,7 +990,9 @@ fn validate_workbook_archive_bounds(bytes: &[u8]) -> Result<(), String> {
 }
 
 fn workbook_cell_text(cell: &Data) -> String {
-    if let Some(date) = cell.as_date() {
+    if (cell.is_datetime() || cell.is_datetime_iso())
+        && let Some(date) = cell.as_date()
+    {
         return date.to_string();
     }
     cell.to_string()
@@ -594,6 +1008,7 @@ fn process_table(input: TableInput) -> TableOutcome {
                 &format!("table exceeds {MAX_TABLE_ROWS} data rows"),
             )],
             row_count: input.rows.len(),
+            snapshot_cap_exceeded: false,
         };
     }
     if input.rows.iter().any(|row| row.len() > MAX_TABLE_COLUMNS) {
@@ -605,6 +1020,7 @@ fn process_table(input: TableInput) -> TableOutcome {
                 &format!("table exceeds {MAX_TABLE_COLUMNS} columns"),
             )],
             row_count: input.rows.len(),
+            snapshot_cap_exceeded: false,
         };
     }
     if input.rows.iter().flatten().any(|cell| cell.len() > MAX_CELL_BYTES) {
@@ -616,6 +1032,7 @@ fn process_table(input: TableInput) -> TableOutcome {
                 &format!("table contains a cell over {MAX_CELL_BYTES} bytes"),
             )],
             row_count: input.rows.len(),
+            snapshot_cap_exceeded: false,
         };
     }
 
@@ -628,6 +1045,7 @@ fn process_table(input: TableInput) -> TableOutcome {
                 "source table has no recognizable header row",
             )],
             row_count: input.rows.len(),
+            snapshot_cap_exceeded: false,
         };
     };
     let object_type = infer_object_type(&input.context, &headers);
@@ -646,6 +1064,7 @@ fn process_table(input: TableInput) -> TableOutcome {
                 &format!("table contains {data_row_count} data rows; maximum is {MAX_TABLE_ROWS}"),
             )],
             row_count: data_row_count,
+            snapshot_cap_exceeded: false,
         };
     }
     let mut objects = Vec::new();
@@ -672,6 +1091,9 @@ fn process_table(input: TableInput) -> TableOutcome {
             continue;
         }
         row_count += 1;
+        if objects.len() >= input.object_budget {
+            return snapshot_cap_outcome(row_count);
+        }
         let row_number = zero_index + 1;
         if raw_row
             .iter()
@@ -764,11 +1186,16 @@ fn process_table(input: TableInput) -> TableOutcome {
     }
 
     enforce_journal_debit_credit_balance(&mut objects);
-    TableOutcome { objects, row_count }
+    TableOutcome {
+        objects,
+        row_count,
+        snapshot_cap_exceeded: false,
+    }
 }
 
 fn enforce_journal_debit_credit_balance(objects: &mut [ParsedObject]) {
     let mut groups = HashMap::<String, Vec<usize>>::new();
+    let mut missing_group_indexes = Vec::new();
     for (index, object) in objects.iter().enumerate() {
         if object.object_type != "journal_entry" || object.normalization_status != "normalized" {
             continue;
@@ -790,6 +1217,10 @@ fn enforce_journal_debit_credit_balance(objects: &mut [ParsedObject]) {
         let group_key = [
             "transaction_id",
             "txn_id",
+            "transaction_number",
+            "txn_number",
+            "journal_number",
+            "journal_entry_number",
             "journal_entry_no",
             "journal_no",
             "num",
@@ -805,7 +1236,15 @@ fn enforce_journal_debit_credit_balance(objects: &mut [ParsedObject]) {
         });
         if let Some(group_key) = group_key {
             groups.entry(group_key).or_default().push(index);
+        } else {
+            missing_group_indexes.push(index);
         }
+    }
+
+    for index in missing_group_indexes {
+        objects[index].normalization_status = "failed".to_string();
+        objects[index].disposition = "quarantined".to_string();
+        objects[index].disposition_reason = Some("missing_journal_grouping_key".to_string());
     }
 
     for indexes in groups.values() {
