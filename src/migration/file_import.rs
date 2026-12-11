@@ -779,6 +779,15 @@ const SPREADSHEET_WORKBOOK_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
 const SPREADSHEET_WORKSHEET_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
+const PACKAGE_RELATIONSHIPS_CONTENT_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const SHARED_STRINGS_RELATIONSHIP_TYPE: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings";
+const STYLES_RELATIONSHIP_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+const THEME_RELATIONSHIP_TYPE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+const SHARED_STRINGS_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml";
+const STYLES_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
+const THEME_CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.theme+xml";
 const MAX_CONTENT_TYPE_ITEMS: usize = 256;
 
 #[derive(Debug)]
@@ -1351,6 +1360,59 @@ fn require_part_content_type(
     Ok(())
 }
 
+struct AuxiliaryPartSpec<'a> {
+    conventional_path: String,
+    relationship_type_suffix: &'a str,
+    exact_relationship_type: &'a str,
+    expected_content_type: &'a str,
+    part_kind: &'a str,
+}
+
+fn validate_auxiliary_workbook_part(
+    bytes: &[u8],
+    relationships: &HashMap<String, WorkbookRelationship>,
+    content_types: &WorkbookContentTypes,
+    spec: AuxiliaryPartSpec<'_>,
+) -> Result<(), String> {
+    let conventional_path = spec.conventional_path.as_str();
+    let exact_relationship_type = spec.exact_relationship_type;
+    let expected_content_type = spec.expected_content_type;
+    let part_kind = spec.part_kind;
+    let suffix = format!("/relationships/{}", spec.relationship_type_suffix);
+    let candidates = relationships
+        .values()
+        .filter(|relationship| relationship.relationship_type.ends_with(suffix.as_str()))
+        .collect::<Vec<_>>();
+    if candidates.len() > 1 {
+        return Err(format!("workbook {part_kind} relationship inventory is ambiguous"));
+    }
+    if let Some(relationship) = candidates.first() {
+        if relationship.relationship_type != exact_relationship_type {
+            return Err(format!(
+                "workbook {part_kind} relationship uses a non-canonical relationship type"
+            ));
+        }
+        let target = relationship
+            .target
+            .as_ref()
+            .ok_or_else(|| format!("workbook {part_kind} relationship uses an external target"))?;
+        if target != conventional_path {
+            return Err(format!(
+                "workbook {part_kind} relationship target diverges from the supported conventional workbook layout"
+            ));
+        }
+        if read_xlsx_part(bytes, target)?.is_none() {
+            return Err(format!("workbook {part_kind} relationship target {target} is missing"));
+        }
+        require_part_content_type(content_types, target, expected_content_type, part_kind)?;
+    } else if read_xlsx_part(bytes, conventional_path)?.is_some() {
+        return Err(format!(
+            "workbook {part_kind} conventional part exists without validated relationship evidence"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_cell_coordinate(reference: &str) -> Result<(u32, u32), String> {
     let digit_start = reference
         .find(|ch: char| ch.is_ascii_digit())
@@ -1683,6 +1745,18 @@ fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
         SPREADSHEET_WORKBOOK_CONTENT_TYPE,
         "workbook",
     )?;
+    require_part_content_type(
+        &content_types,
+        "_rels/.rels",
+        PACKAGE_RELATIONSHIPS_CONTENT_TYPE,
+        "package relationships",
+    )?;
+    require_part_content_type(
+        &content_types,
+        &identity.relationships_path,
+        PACKAGE_RELATIONSHIPS_CONTENT_TYPE,
+        "workbook relationships",
+    )?;
     let workbook_xml = read_xlsx_part(bytes, &identity.workbook_path)?
         .ok_or_else(|| format!("workbook is missing {}", identity.workbook_path))?;
     let relationships_xml = read_xlsx_part(bytes, &identity.relationships_path)?
@@ -1692,6 +1766,42 @@ fn workbook_sheet_paths(bytes: &[u8]) -> Result<WorkbookPackageSheets, String> {
         .map_err(|_| "workbook relationships XML is not valid UTF-8".to_string())?;
     let sheets = workbook_sheet_entries(&workbook_xml)?;
     let relationships = workbook_relationship_targets(&relationships_xml, &identity.base_dir)?;
+    validate_auxiliary_workbook_part(
+        bytes,
+        &relationships,
+        &content_types,
+        AuxiliaryPartSpec {
+            conventional_path: format!("{}sharedStrings.xml", identity.base_dir),
+            relationship_type_suffix: "sharedStrings",
+            exact_relationship_type: SHARED_STRINGS_RELATIONSHIP_TYPE,
+            expected_content_type: SHARED_STRINGS_CONTENT_TYPE,
+            part_kind: "shared strings",
+        },
+    )?;
+    validate_auxiliary_workbook_part(
+        bytes,
+        &relationships,
+        &content_types,
+        AuxiliaryPartSpec {
+            conventional_path: format!("{}styles.xml", identity.base_dir),
+            relationship_type_suffix: "styles",
+            exact_relationship_type: STYLES_RELATIONSHIP_TYPE,
+            expected_content_type: STYLES_CONTENT_TYPE,
+            part_kind: "styles",
+        },
+    )?;
+    validate_auxiliary_workbook_part(
+        bytes,
+        &relationships,
+        &content_types,
+        AuxiliaryPartSpec {
+            conventional_path: format!("{}theme/theme1.xml", identity.base_dir),
+            relationship_type_suffix: "theme",
+            exact_relationship_type: THEME_RELATIONSHIP_TYPE,
+            expected_content_type: THEME_CONTENT_TYPE,
+            part_kind: "theme",
+        },
+    )?;
     let mut names = Vec::new();
     let mut paths = HashMap::new();
     let mut worksheet_targets = HashSet::new();

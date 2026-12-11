@@ -249,6 +249,134 @@ fn valid_content_types(workbook_part: &str, worksheet_part: &str) -> String {
     )
 }
 
+fn shared_strings_probe_fixture(
+    shared_target: Option<&str>,
+    include_conventional: bool,
+    include_custom: bool,
+    correct_content_type: bool,
+) -> Vec<u8> {
+    let shared_strings = |description: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="5" uniqueCount="5"><si><t>date</t></si><si><t>description</t></si><si><t>amount</t></si><si><t>2026-11-01</t></si><si><t>{description}</t></si></sst>"#
+        )
+    };
+    let shared_cell =
+        |column: &str, row: usize, index: usize| format!("<c r=\"{column}{row}\" t=\"s\"><v>{index}</v></c>");
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}<c r="C2"><v>55.12345678</v></c></row></sheetData></worksheet>"#,
+        shared_cell("A", 1, 0),
+        shared_cell("B", 1, 1),
+        shared_cell("C", 1, 2),
+        shared_cell("A", 2, 3),
+        shared_cell("B", 2, 4),
+    );
+    let shared_type = if correct_content_type {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"
+    } else {
+        "application/xml"
+    };
+    let mut shared_overrides = String::new();
+    if include_conventional {
+        shared_overrides.push_str(&format!(
+            r#"<Override PartName="/xl/sharedStrings.xml" ContentType="{shared_type}"/>"#
+        ));
+    }
+    if include_custom {
+        shared_overrides.push_str(
+            r#"<Override PartName="/xl/actualSharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>"#,
+        );
+    }
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>{shared_overrides}</Types>"#
+    );
+    let shared_relationship = shared_target
+        .map(|target| {
+            format!(
+                r#"<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="{target}"/>"#
+            )
+        })
+        .unwrap_or_default();
+    let mut files = vec![
+        ("[Content_Types].xml", content_types.into_bytes()),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>{shared_relationship}</Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.into_bytes()),
+    ];
+    if include_conventional {
+        files.push((
+            "xl/sharedStrings.xml",
+            shared_strings("relationship shared string").into_bytes(),
+        ));
+    }
+    if include_custom {
+        files.push((
+            "xl/actualSharedStrings.xml",
+            shared_strings("custom shared string").into_bytes(),
+        ));
+    }
+    zip_files(files)
+}
+
+fn auxiliary_identity_fixture(
+    extra_relationships: &str,
+    extra_overrides: &str,
+    extra_files: Vec<(&str, Vec<u8>)>,
+) -> Vec<u8> {
+    let sheet = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}<c r="C2"><v>77.12345678</v></c></row></sheetData></worksheet>"#,
+        xlsx_cell("A", 1, "date"),
+        xlsx_cell("B", 1, "description"),
+        xlsx_cell("C", 1, "amount"),
+        xlsx_cell("A", 2, "2026-11-01"),
+        xlsx_cell("B", 2, "auxiliary identity probe"),
+    );
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>{extra_overrides}</Types>"#
+    );
+    let mut files = vec![
+        ("[Content_Types].xml", content_types.into_bytes()),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>{extra_relationships}</Relationships>"#
+            )
+            .into_bytes(),
+        ),
+        ("xl/worksheets/sheet1.xml", sheet.into_bytes()),
+    ];
+    files.extend(extra_files);
+    zip_files(files)
+}
+
+fn minimal_styles_xml() -> Vec<u8> {
+    br#"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="0"/><fills count="0"/><borders count="0"/><cellStyleXfs count="0"/><cellXfs count="0"/></styleSheet>"#.to_vec()
+}
+
+fn minimal_theme_xml() -> Vec<u8> {
+    br#"<?xml version="1.0" encoding="UTF-8"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:clrScheme name="Office"/></a:themeElements></a:theme>"#.to_vec()
+}
+
 fn xlsx_cell(column: &str, row: usize, value: &str) -> String {
     let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if let Some(formula) = value.strip_prefix("FORMULA:") {
@@ -896,6 +1024,7 @@ async fn parser_validates_opc_content_type_identity() -> laravel::Result<()> {
 
     let wrong_workbook_type = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
     let wrong_worksheet_type = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/xml"/></Types>"#;
+    let wrong_relationships_type = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
     let missing_workbook_type = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
     let malformed = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default"#;
     let duplicate_override = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
@@ -916,6 +1045,7 @@ async fn parser_validates_opc_content_type_identity() -> laravel::Result<()> {
     for (content_types_xml, label) in [
         (wrong_workbook_type, "wrong workbook type"),
         (wrong_worksheet_type, "wrong worksheet type"),
+        (wrong_relationships_type, "wrong relationship parts type"),
         (missing_workbook_type, "missing workbook type"),
         (malformed, "malformed content types"),
         (duplicate_override, "duplicate override"),
@@ -934,6 +1064,174 @@ async fn parser_validates_opc_content_type_identity() -> laravel::Result<()> {
             parsed.objects[0].disposition_reason.as_deref(),
             Some("workbook_cell_lexemes_invalid"),
             "unexpected content-type rejection reason for {label}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_enforces_styles_and_theme_auxiliary_identity() -> laravel::Result<()> {
+    let relationship = |id: &str, relationship_type: &str, target: &str| {
+        format!(r#"<Relationship Id="{id}" Type="{relationship_type}" Target="{target}"/>"#)
+    };
+    let override_for =
+        |part: &str, content_type: &str| format!(r#"<Override PartName="/{part}" ContentType="{content_type}"/>"#);
+    let styles_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+    let theme_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme";
+    let styles_content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml";
+    let theme_content_type = "application/vnd.openxmlformats-officedocument.theme+xml";
+
+    let positive_relationships = format!(
+        "{}{}",
+        relationship("rId2", styles_type, "styles.xml"),
+        relationship("rId3", theme_type, "theme/theme1.xml")
+    );
+    let positive_overrides = format!(
+        "{}{}",
+        override_for("xl/styles.xml", styles_content_type),
+        override_for("xl/theme/theme1.xml", theme_content_type)
+    );
+    let xlsx = auxiliary_identity_fixture(
+        &positive_relationships,
+        &positive_overrides,
+        vec![
+            ("xl/styles.xml", minimal_styles_xml()),
+            ("xl/theme/theme1.xml", minimal_theme_xml()),
+        ],
+    );
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("conventional auxiliary xlsx parses");
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(parsed.objects[0].disposition, "pending");
+
+    let cases = [
+        (
+            relationship("rId2", styles_type, "customStyles.xml"),
+            override_for("xl/customStyles.xml", styles_content_type),
+            vec![("xl/customStyles.xml", minimal_styles_xml())],
+            "divergent styles target",
+        ),
+        (
+            String::new(),
+            override_for("xl/styles.xml", styles_content_type),
+            vec![("xl/styles.xml", minimal_styles_xml())],
+            "unreferenced conventional styles part",
+        ),
+        (
+            relationship("rId2", styles_type, "styles.xml"),
+            String::new(),
+            vec![],
+            "missing styles target",
+        ),
+        (
+            relationship("rId2", styles_type, "styles.xml"),
+            override_for("xl/styles.xml", "application/xml"),
+            vec![("xl/styles.xml", minimal_styles_xml())],
+            "wrong styles content type",
+        ),
+        (
+            relationship("rId2", theme_type, "theme/customTheme.xml"),
+            override_for("xl/theme/customTheme.xml", theme_content_type),
+            vec![("xl/theme/customTheme.xml", minimal_theme_xml())],
+            "divergent theme target",
+        ),
+        (
+            String::new(),
+            override_for("xl/theme/theme1.xml", theme_content_type),
+            vec![("xl/theme/theme1.xml", minimal_theme_xml())],
+            "unreferenced conventional theme part",
+        ),
+        (
+            relationship("rId2", theme_type, "theme/theme1.xml"),
+            String::new(),
+            vec![],
+            "missing theme target",
+        ),
+        (
+            relationship("rId2", theme_type, "theme/theme1.xml"),
+            override_for("xl/theme/theme1.xml", "application/xml"),
+            vec![("xl/theme/theme1.xml", minimal_theme_xml())],
+            "wrong theme content type",
+        ),
+        (
+            format!(
+                "{}{}",
+                relationship("rId2", theme_type, "theme/theme1.xml"),
+                relationship("rId3", theme_type, "theme/theme2.xml")
+            ),
+            format!(
+                "{}{}",
+                override_for("xl/theme/theme1.xml", theme_content_type),
+                override_for("xl/theme/theme2.xml", theme_content_type)
+            ),
+            vec![
+                ("xl/theme/theme1.xml", minimal_theme_xml()),
+                ("xl/theme/theme2.xml", minimal_theme_xml()),
+            ],
+            "ambiguous theme relationships",
+        ),
+    ];
+    for (relationships, overrides, files, label) in cases {
+        let xlsx = auxiliary_identity_fixture(&relationships, &overrides, files);
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("invalid auxiliary xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {label}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "invalid auxiliary identity must fail closed for {label}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("workbook_cell_lexemes_invalid"),
+            "unexpected auxiliary rejection reason for {label}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_enforces_validated_shared_strings_identity() -> laravel::Result<()> {
+    let xlsx = shared_strings_probe_fixture(Some("sharedStrings.xml"), true, false, true);
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("conventional shared-strings xlsx parses");
+    assert_eq!(parsed.object_count, 1);
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(parsed.objects[0].disposition, "pending");
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["fields"]["description"],
+        serde_json::json!("relationship shared string")
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!("55.12345678")
+    );
+
+    for ((target, conventional, custom, correct_type), label) in [
+        (
+            (Some("actualSharedStrings.xml"), true, true, true),
+            "divergent sharedStrings target",
+        ),
+        (
+            (None, true, false, true),
+            "unreferenced conventional sharedStrings part",
+        ),
+        (
+            (Some("sharedStrings.xml"), false, false, true),
+            "missing sharedStrings target",
+        ),
+        (
+            (Some("sharedStrings.xml"), true, false, false),
+            "wrong sharedStrings content type",
+        ),
+    ] {
+        let xlsx = shared_strings_probe_fixture(target, conventional, custom, correct_type);
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("invalid shared-strings xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {label}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "invalid sharedStrings identity must fail closed for {label}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("workbook_cell_lexemes_invalid"),
+            "unexpected sharedStrings rejection reason for {label}"
         );
     }
     Ok(())
