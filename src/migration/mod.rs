@@ -308,8 +308,34 @@ pub fn terminal_batch_blocks_chain(status: MigrationBatchStatus, terminal_effect
     matches!(terminal_effect, None | Some(TerminalChainEffect::BlockingUnresolved))
 }
 
+fn canonical_json_string(value: &Value) -> String {
+    match value {
+        Value::Object(object) => {
+            let mut entries = object.iter().collect::<Vec<_>>();
+            entries.sort_by_key(|(left, _)| *left);
+            let entries = entries
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}:{}",
+                        serde_json::to_string(key).expect("serializing a string key cannot fail"),
+                        canonical_json_string(value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{entries}}}")
+        }
+        Value::Array(values) => {
+            let values = values.iter().map(canonical_json_string).collect::<Vec<_>>().join(",");
+            format!("[{values}]")
+        }
+        _ => value.to_string(),
+    }
+}
+
 pub fn dependency_input_sha256(value: &Value) -> String {
-    hex::encode(Sha256::digest(value.to_string().as_bytes()))
+    hex::encode(Sha256::digest(canonical_json_string(value).as_bytes()))
 }
 
 pub fn inherited_mapping_requires_reapproval(

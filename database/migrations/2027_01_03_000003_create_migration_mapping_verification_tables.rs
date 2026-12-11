@@ -1436,6 +1436,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              identity_root UUID;
              object_identity UUID;
              object_batch UUID;
+             asserting_object_version INTEGER;
+             max_object_version INTEGER;
              operation_batch UUID;
              max_version INTEGER;
              head_id UUID;
@@ -1446,9 +1448,14 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              decision_type TEXT;
              decision_target_type TEXT;
              decision_target_id UUID;
+             mapping_id UUID;
+             mapping_state_id UUID;
+             mapping_subject_type TEXT;
+             mapping_subject_key TEXT;
              mapping_subject_identity UUID;
          BEGIN
-             SELECT object_identity_id, batch_id INTO object_identity, object_batch
+             SELECT object_identity_id, batch_id, object_version_number
+               INTO object_identity, object_batch, asserting_object_version
              FROM migration_objects
              WHERE workspace_id = NEW.workspace_id AND id = NEW.migration_object_id;
              IF NOT FOUND OR object_identity <> NEW.object_identity_id THEN
@@ -1479,6 +1486,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              FROM migration_object_identities
              WHERE workspace_id = NEW.workspace_id AND id = NEW.object_identity_id
              FOR UPDATE;
+
+             SELECT max(object_version_number) INTO max_object_version
+             FROM migration_objects
+             WHERE workspace_id = NEW.workspace_id AND object_identity_id = NEW.object_identity_id;
+             IF asserting_object_version IS DISTINCT FROM max_object_version THEN
+                 RAISE EXCEPTION 'migration target links must be asserted by the current object chain head';
+             END IF;
 
              SELECT max(link_version) INTO max_version
              FROM migration_target_links
@@ -1512,10 +1526,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF NEW.approved_mapping_decision_id IS NOT NULL THEN
                  SELECT md.decision_sha256, md.dependency_input_sha256, md.mapping_version,
                         md.decision_type, md.decision_target_type, md.decision_target_id,
-                        mm.subject_object_identity_id
+                        mm.id, mm.subject_type, mm.subject_key, mm.subject_object_identity_id
                    INTO decision_hash, decision_dependency_hash, decision_version,
                         decision_type, decision_target_type, decision_target_id,
-                        mapping_subject_identity
+                        mapping_id, mapping_subject_type, mapping_subject_key, mapping_subject_identity
                    FROM migration_mapping_decisions md
                    JOIN migration_mappings mm
                      ON mm.workspace_id = md.workspace_id AND mm.id = md.mapping_id
@@ -1529,8 +1543,33 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF mapping_subject_identity IS DISTINCT FROM NEW.object_identity_id THEN
                      RAISE EXCEPTION 'migration target link mapping evidence belongs to a different source object';
                  END IF;
+                 SELECT state.id INTO mapping_state_id
+                   FROM migration_mapping_states state
+                   JOIN migration_mappings current
+                     ON current.workspace_id = state.workspace_id
+                    AND current.id = state.current_mapping_id
+                  WHERE state.workspace_id = NEW.workspace_id
+                    AND state.root_batch_id = identity_root
+                    AND state.subject_type = mapping_subject_type
+                    AND state.subject_key = mapping_subject_key
+                    AND state.current_mapping_id = mapping_id
+                    AND state.status = 'approved'
+                    AND state.current_dependency_input_sha256 = decision_dependency_hash
+                    AND current.status = 'approved'
+                    AND current.mapping_version = (
+                        SELECT max(head.mapping_version)
+                        FROM migration_mappings head
+                        WHERE head.workspace_id = NEW.workspace_id
+                          AND head.root_batch_id = identity_root
+                          AND head.subject_type = mapping_subject_type
+                          AND head.subject_key = mapping_subject_key
+                    )
+                  FOR UPDATE OF state;
+                 IF mapping_state_id IS NULL THEN
+                     RAISE EXCEPTION 'migration target link mapping evidence must be the approved current mapping chain head';
+                 END IF;
                  IF NEW.action = 'created' AND decision_type <> 'create_new' THEN
-                     RAISE EXCEPTION 'created ownership links require create-new mapping evidence when evidence is supplied';
+                     RAISE EXCEPTION 'created ownership links require create-new mapping evidence';
                  END IF;
                  IF NEW.action IN ('reused_existing', 'linked_existing') THEN
                      IF decision_type <> 'reuse_existing'
@@ -1550,7 +1589,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
              IF NEW.link_kind = 'ownership'
                 AND NEW.assertion_state = 'linked'
-                AND NEW.action IN ('created', 'linked_existing') THEN
+                AND NEW.action IN ('created', 'reused_existing', 'linked_existing') THEN
                  WITH latest AS (
                      SELECT DISTINCT ON (tl.object_identity_id, tl.link_kind, tl.target_type, tl.link_role)
                             tl.object_identity_id, tl.link_kind, tl.target_type, tl.link_role,
@@ -1572,7 +1611,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  FROM latest
                  WHERE object_identity_id <> NEW.object_identity_id
                    AND assertion_state = 'linked'
-                   AND action IN ('created', 'linked_existing')
+                   AND (
+                       (NEW.action IN ('created', 'linked_existing') AND action IN ('created', 'reused_existing', 'linked_existing'))
+                       OR (NEW.action = 'reused_existing' AND action IN ('created', 'linked_existing'))
+                   )
                    AND CASE NEW.target_type
                        WHEN 'account' THEN latest.account_id = NEW.account_id
                        WHEN 'party' THEN latest.party_id = NEW.party_id
@@ -1594,10 +1636,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              END IF;
 
              IF NEW.link_kind = 'ownership'
-                AND NEW.action IN ('reused_existing', 'linked_existing')
+                AND NEW.action IN ('created', 'reused_existing', 'linked_existing')
                 AND NEW.assertion_state = 'linked'
                 AND NEW.approved_mapping_decision_id IS NULL THEN
-                 RAISE EXCEPTION 'existing-target ownership links require exact approved mapping evidence';
+                 RAISE EXCEPTION 'ownership links require exact approved mapping evidence';
              END IF;
 
              RETURN NEW;

@@ -34,6 +34,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 source_company_fingerprint_sha256 IS NULL OR source_company_fingerprint_sha256 ~ '^[0-9a-f]{{64}}$'
             ),
             cutoff_date DATE NOT NULL,
+            operation_scope_type TEXT NOT NULL DEFAULT 'whole_migration' CHECK (operation_scope_type IN (
+                'whole_migration', 'accounting_period', 'bank_sync_window', 'parallel_comparison_period',
+                'corrective_remediation', 'archive_retention', 'cutover'
+            )),
+            operation_scope_key TEXT NOT NULL DEFAULT 'whole-migration' CHECK (
+                operation_scope_key ~ '^[a-z0-9][a-z0-9_.:-]{{0,255}}$'
+            ),
+            operation_window_start DATE,
+            operation_window_end DATE,
             functional_currency CHAR(3) NOT NULL,
             timezone TEXT NOT NULL CHECK (octet_length(timezone) <= 128),
             status TEXT NOT NULL DEFAULT 'received' CHECK (status IN (
@@ -68,6 +77,23 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 REFERENCES migration_batches (workspace_id, id) DEFERRABLE INITIALLY IMMEDIATE,
             FOREIGN KEY (workspace_id, superseded_by_batch_id)
                 REFERENCES migration_batches (workspace_id, id) DEFERRABLE INITIALLY IMMEDIATE,
+            CHECK (
+                (operation_window_start IS NULL) = (operation_window_end IS NULL)
+                AND (operation_window_start IS NULL OR operation_window_start <= operation_window_end)
+            ),
+            CHECK (
+                (batch_kind = 'initial_migration' AND operation_scope_type = 'whole_migration')
+                OR (batch_kind = 'delta_refresh' AND operation_scope_type IN ('accounting_period', 'bank_sync_window', 'parallel_comparison_period'))
+                OR (batch_kind = 'corrective_remediation' AND operation_scope_type = 'corrective_remediation')
+                OR (batch_kind = 'final_archive' AND operation_scope_type = 'archive_retention')
+                OR (batch_kind = 'cutover' AND operation_scope_type = 'cutover')
+            ),
+            CHECK (
+                batch_kind <> 'delta_refresh' OR operation_window_start IS NOT NULL
+            ),
+            CHECK (
+                batch_kind = 'initial_migration' OR operation_scope_key <> 'whole-migration'
+            ),
             CHECK (
                 (batch_kind = 'initial_migration' AND parent_batch_id IS NULL AND root_batch_id = id)
                 OR (batch_kind <> 'initial_migration' AND parent_batch_id IS NOT NULL)
@@ -104,6 +130,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              superseding_root UUID;
              superseding_kind TEXT;
              superseding_status TEXT;
+             superseding_scope_type TEXT;
+             superseding_scope_key TEXT;
+             superseding_window_start DATE;
+             superseding_window_end DATE;
          BEGIN
              IF NEW.batch_kind = 'initial_migration' THEN
                  IF NEW.parent_batch_id IS NOT NULL OR NEW.root_batch_id <> NEW.id THEN
@@ -125,8 +155,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              END IF;
 
              IF NEW.superseded_by_batch_id IS NOT NULL THEN
-                 SELECT root_batch_id, batch_kind, status
-                   INTO superseding_root, superseding_kind, superseding_status
+                 SELECT root_batch_id, batch_kind, status, operation_scope_type, operation_scope_key,
+                       operation_window_start, operation_window_end
+                   INTO superseding_root, superseding_kind, superseding_status,
+                        superseding_scope_type, superseding_scope_key, superseding_window_start, superseding_window_end
                    FROM migration_batches
                   WHERE workspace_id = NEW.workspace_id AND id = NEW.superseded_by_batch_id;
                  IF NOT FOUND
@@ -134,6 +166,12 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                     OR superseding_kind <> NEW.batch_kind
                     OR superseding_status NOT IN ('verified', 'parallel_running', 'cutover_ready', 'cutover_committed') THEN
                      RAISE EXCEPTION 'superseding migration batch must be a verified same-kind batch in the same root chain';
+                 END IF;
+                 IF superseding_scope_type IS DISTINCT FROM NEW.operation_scope_type
+                    OR superseding_scope_key IS DISTINCT FROM NEW.operation_scope_key
+                    OR superseding_window_start IS DISTINCT FROM NEW.operation_window_start
+                    OR superseding_window_end IS DISTINCT FROM NEW.operation_window_end THEN
+                     RAISE EXCEPTION 'superseding migration batch must cover the same typed operation scope and window';
                  END IF;
              END IF;
              RETURN NEW;
@@ -230,6 +268,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 OR NEW.source_company_id IS DISTINCT FROM OLD.source_company_id
                 OR NEW.source_company_fingerprint_sha256 IS DISTINCT FROM OLD.source_company_fingerprint_sha256
                 OR NEW.cutoff_date IS DISTINCT FROM OLD.cutoff_date
+                OR NEW.operation_scope_type IS DISTINCT FROM OLD.operation_scope_type
+                OR NEW.operation_scope_key IS DISTINCT FROM OLD.operation_scope_key
+                OR NEW.operation_window_start IS DISTINCT FROM OLD.operation_window_start
+                OR NEW.operation_window_end IS DISTINCT FROM OLD.operation_window_end
                 OR NEW.functional_currency IS DISTINCT FROM OLD.functional_currency
                 OR NEW.timezone IS DISTINCT FROM OLD.timezone
                 OR NEW.source_snapshot_sha256 IS DISTINCT FROM OLD.source_snapshot_sha256

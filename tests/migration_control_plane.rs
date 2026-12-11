@@ -58,14 +58,30 @@ async fn insert_batch(
     let correlation_id = str::uuid();
     let config = json!({"scope": "test"});
     let config_hash = sha(7);
+    let scope_type = match kind {
+        "delta_refresh" => "bank_sync_window",
+        "corrective_remediation" => "corrective_remediation",
+        "final_archive" => "archive_retention",
+        "cutover" => "cutover",
+        _ => "whole_migration",
+    };
+    let scope_key = match kind {
+        "delta_refresh" => "test-bank-transactions",
+        "corrective_remediation" => "test-corrective-remediation",
+        "final_archive" => "test-archive-retention",
+        "cutover" => "test-cutover",
+        _ => "whole-migration",
+    };
     db::query!(
         "INSERT INTO migration_batches (
              id, workspace_id, batch_kind, parent_batch_id, root_batch_id, import_lane, migration_mode,
-             cutoff_date, functional_currency, timezone, batch_config_json, batch_config_sha256,
+             cutoff_date, operation_scope_type, operation_scope_key, operation_window_start, operation_window_end,
+             functional_currency, timezone, batch_config_json, batch_config_sha256,
              idempotency_key, correlation_id, actor_type, actor_user_id
          ) VALUES (
              {id}, {workspace_id}, {kind}, {parent_batch_id}, {root_batch_id}, 'file_export', 'full_history',
-             DATE '2026-11-30', 'PHP', 'Asia/Manila', {config}, {config_hash},
+             DATE '2026-11-30', {scope_type}, {scope_key}, DATE '2026-11-01', DATE '2026-11-30',
+             'PHP', 'Asia/Manila', {config}, {config_hash},
              {idempotency_key}, {correlation_id}, 'user', {user_id}
          )"
     )
@@ -325,24 +341,150 @@ async fn cash_account(workspace_id: Uuid) -> laravel::Result<Uuid> {
         .ok_or_else(|| laravel::Error::msg("missing cash account"))
 }
 
-async fn insert_account_ownership_link(
+async fn create_new_mapping_evidence(
     workspace_id: Uuid,
+    root_batch_id: Uuid,
+    identity_id: Uuid,
+) -> laravel::Result<(Uuid, String, String)> {
+    let identity_text = identity_id.to_string();
+    let existing_mapping: Option<Uuid> = db::query!(
+        "SELECT current_mapping_id FROM migration_mapping_states
+         WHERE workspace_id = {workspace_id} AND root_batch_id = {root_batch_id}
+           AND subject_type = 'account' AND subject_key = {identity_text}"
+    )
+    .scalar()
+    .await?;
+
+    let dependency_hash;
+    if existing_mapping.is_none() {
+        let owner_id: i64 = db::query!("SELECT created_by FROM workspaces WHERE id = {workspace_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("workspace creator missing"))?;
+        let dependency = json!({"name": "Created target", "type": "Bank"});
+        dependency_hash = dependency_input_sha256(&dependency);
+        let mapping_id = str::uuid();
+        let correlation_id = str::uuid();
+        db::query!(
+            "INSERT INTO migration_mappings (
+                 id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+                 subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+                 proposed_target_type, decision_action, status, mapping_version, actor_type, correlation_id
+             ) VALUES (
+                 {mapping_id}, {workspace_id}, {root_batch_id}, {root_batch_id}, 'account', {identity_text}, {identity_id},
+                 {dependency}, {dependency_hash}, 'account', 'create_new', 'approved', 1, 'user', {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "INSERT INTO migration_mapping_states (
+                 id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+                 status, current_dependency_input_sha256, actor_type, correlation_id
+             ) VALUES (
+                 gen_random_uuid(), {workspace_id}, {root_batch_id}, 'account', {identity_text}, {mapping_id},
+                 'approved', {dependency_hash}, 'user', {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        let decision_id = str::uuid();
+        let decision_hash = sha(41);
+        db::query!(
+            "INSERT INTO migration_mapping_decisions (
+                 id, workspace_id, mapping_id, mapping_version, decision_sha256, dependency_input_sha256,
+                 decision_type, target_diff_json, actor_capability, signed_off_by, signed_off_at, correlation_id
+             ) VALUES (
+                 {decision_id}, {workspace_id}, {mapping_id}, 1, {decision_hash}, {dependency_hash},
+                 'create_new', '{{}}'::jsonb, 'owner', {owner_id}, now(), {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+    }
+
+    let decision_id: Uuid = db::query!(
+        "SELECT md.id
+         FROM migration_mapping_states state
+         JOIN migration_mapping_decisions md
+           ON md.workspace_id = state.workspace_id AND md.mapping_id = state.current_mapping_id
+         WHERE state.workspace_id = {workspace_id} AND state.root_batch_id = {root_batch_id}
+           AND state.subject_type = 'account' AND state.subject_key = {identity_text}
+           AND md.decision_type = 'create_new'"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("create-new mapping evidence missing"))?;
+    let decision_hash: String = db::query!(
+        "SELECT md.decision_sha256
+         FROM migration_mapping_states state
+         JOIN migration_mapping_decisions md
+           ON md.workspace_id = state.workspace_id AND md.mapping_id = state.current_mapping_id
+         WHERE state.workspace_id = {workspace_id} AND state.root_batch_id = {root_batch_id}
+           AND state.subject_type = 'account' AND state.subject_key = {identity_text}
+           AND md.decision_type = 'create_new'"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("create-new decision hash missing"))?;
+    let dependency_hash: String = db::query!(
+        "SELECT state.current_dependency_input_sha256
+         FROM migration_mapping_states state
+         WHERE state.workspace_id = {workspace_id} AND state.root_batch_id = {root_batch_id}
+           AND state.subject_type = 'account' AND state.subject_key = {identity_text}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("create-new dependency hash missing"))?;
+    Ok((decision_id, decision_hash, dependency_hash))
+}
+
+struct OwnershipLinkInput {
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
     identity_id: Uuid,
     object_id: Uuid,
     account_id: Uuid,
+}
+
+async fn insert_account_ownership_link(
+    input: OwnershipLinkInput,
     version: i32,
     supersedes: Option<Uuid>,
     assertion_state: &str,
 ) -> laravel::Result<Uuid> {
+    let OwnershipLinkInput {
+        workspace_id,
+        root_batch_id,
+        identity_id,
+        object_id,
+        account_id,
+    } = input;
     let id = str::uuid();
     let correlation_id = str::uuid();
+    let (
+        approved_mapping_decision_id,
+        approved_mapping_version,
+        approved_mapping_sha256,
+        approved_mapping_dependency_sha256,
+    ) = if assertion_state == "linked" {
+        let (decision_id, decision_hash, dependency_hash) =
+            create_new_mapping_evidence(workspace_id, root_batch_id, identity_id).await?;
+        (Some(decision_id), Some(1), Some(decision_hash), Some(dependency_hash))
+    } else {
+        (None, None, None, None)
+    };
     db::query!(
         "INSERT INTO migration_target_links (
              id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-             link_version, supersedes_link_id, account_id, action, assertion_state, actor_type, correlation_id
+             link_version, supersedes_link_id, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
          ) VALUES (
              {id}, {workspace_id}, {identity_id}, {object_id}, 'ownership', 'account', 'primary',
-             {version}, {supersedes}, {account_id}, 'created', {assertion_state}, 'system', {correlation_id}
+             {version}, {supersedes}, {account_id}, 'created', {assertion_state},
+             {approved_mapping_decision_id}, {approved_mapping_version}, {approved_mapping_sha256},
+             {approved_mapping_dependency_sha256}, 'system', {correlation_id}
          )"
     )
     .insert()
@@ -525,6 +667,99 @@ async fn migration_batch_operations_preserve_lineage_idempotency_and_immutable_r
 }
 
 #[laravel::test]
+async fn terminal_supersession_requires_same_operation_scope_and_window(app: Application) -> laravel::Result<()> {
+    let _ = app;
+    let (ws, user) = setup_workspace("migration-terminal-scope").await?;
+    let root = insert_initial_batch(ws, user, "terminal-scope-root").await?;
+    let verified_replacement = str::uuid();
+    let failed_mismatch = str::uuid();
+    let failed_scope_mismatch = str::uuid();
+    let failed_match = str::uuid();
+    let correlation_id = str::uuid();
+    let config = json!({"scope": "terminal-scope-test"});
+    let config_hash = sha(7);
+
+    db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, import_lane, migration_mode,
+             cutoff_date, operation_scope_type, operation_scope_key, operation_window_start, operation_window_end,
+             functional_currency, timezone, status, batch_config_json, batch_config_sha256,
+             idempotency_key, correlation_id, actor_type, actor_user_id
+         ) VALUES (
+             {verified_replacement}, {ws}, 'delta_refresh', {root}, {root}, 'file_export', 'full_history',
+             DATE '2026-12-31', 'bank_sync_window', 'bank-transactions', DATE '2026-12-01', DATE '2026-12-31',
+             'PHP', 'Asia/Manila', 'verified', {config}, {config_hash},
+             'terminal-scope-replacement', {correlation_id}, 'user', {user}
+         )"
+    )
+    .insert()
+    .await?;
+
+    let mismatched = db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, import_lane, migration_mode,
+             cutoff_date, operation_scope_type, operation_scope_key, operation_window_start, operation_window_end,
+             functional_currency, timezone, status, batch_config_json, batch_config_sha256,
+             idempotency_key, correlation_id, terminal_chain_effect, superseded_by_batch_id,
+             actor_type, actor_user_id
+         ) VALUES (
+             {failed_mismatch}, {ws}, 'delta_refresh', {root}, {root}, 'file_export', 'full_history',
+             DATE '2026-11-30', 'bank_sync_window', 'bank-transactions', DATE '2026-11-01', DATE '2026-11-30',
+             'PHP', 'Asia/Manila', 'failed', {config}, {config_hash},
+             'terminal-scope-mismatch', {correlation_id}, 'superseded', {verified_replacement},
+             'user', {user}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        mismatched.is_err(),
+        "terminal supersession must reject a different operation window"
+    );
+
+    let scope_mismatched = db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, import_lane, migration_mode,
+             cutoff_date, operation_scope_type, operation_scope_key, operation_window_start, operation_window_end,
+             functional_currency, timezone, status, batch_config_json, batch_config_sha256,
+             idempotency_key, correlation_id, terminal_chain_effect, superseded_by_batch_id,
+             actor_type, actor_user_id
+         ) VALUES (
+             {failed_scope_mismatch}, {ws}, 'delta_refresh', {root}, {root}, 'file_export', 'full_history',
+             DATE '2026-12-31', 'bank_sync_window', 'journal-entries', DATE '2026-12-01', DATE '2026-12-31',
+             'PHP', 'Asia/Manila', 'failed', {config}, {config_hash},
+             'terminal-scope-key-mismatch', {correlation_id}, 'superseded', {verified_replacement},
+             'user', {user}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        scope_mismatched.is_err(),
+        "terminal supersession must reject a different typed operation scope key"
+    );
+
+    db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, import_lane, migration_mode,
+             cutoff_date, operation_scope_type, operation_scope_key, operation_window_start, operation_window_end,
+             functional_currency, timezone, status, batch_config_json, batch_config_sha256,
+             idempotency_key, correlation_id, terminal_chain_effect, superseded_by_batch_id,
+             actor_type, actor_user_id
+         ) VALUES (
+             {failed_match}, {ws}, 'delta_refresh', {root}, {root}, 'file_export', 'full_history',
+             DATE '2026-12-31', 'bank_sync_window', 'bank-transactions', DATE '2026-12-01', DATE '2026-12-31',
+             'PHP', 'Asia/Manila', 'failed', {config}, {config_hash},
+             'terminal-scope-match', {correlation_id}, 'superseded', {verified_replacement},
+             'user', {user}
+         )"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
 async fn migration_object_versions_are_exactly_one_linear_chain(app: Application) -> laravel::Result<()> {
     let _ = app;
     let (ws, user) = setup_workspace("migration-objects").await?;
@@ -571,8 +806,32 @@ async fn target_links_enforce_typed_targets_ownership_exclusivity_and_usage_many
     let object_a = insert_object(ws, root, identity_a, "account", 1, None).await?;
     let object_b = insert_object(ws, root, identity_b, "account", 1, None).await?;
 
-    let first = insert_account_ownership_link(ws, identity_a, object_a, account, 1, None, "linked").await?;
-    let conflicting = insert_account_ownership_link(ws, identity_b, object_b, account, 1, None, "linked").await;
+    let first = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_a,
+            object_id: object_a,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await?;
+    let conflicting = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_b,
+            object_id: object_b,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await;
     assert!(conflicting.is_err(), "exclusive ownership links cannot share a target");
 
     let usage_id = str::uuid();
@@ -603,14 +862,71 @@ async fn target_links_enforce_typed_targets_ownership_exclusivity_and_usage_many
     .await;
     assert!(invalid.is_err(), "usage links must use referenced actions");
 
-    let retracted =
-        insert_account_ownership_link(ws, identity_a, object_a, account, 2, Some(first), "retracted_error").await?;
+    let retracted = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_a,
+            object_id: object_a,
+            account_id: account,
+        },
+        2,
+        Some(first),
+        "retracted_error",
+    )
+    .await?;
     assert_ne!(retracted, first);
-    let after_retraction = insert_account_ownership_link(ws, identity_b, object_b, account, 1, None, "linked").await;
+    let after_retraction = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_b,
+            object_id: object_b,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await;
     assert!(
         after_retraction.is_ok(),
         "retracted ownership must free the target for correction"
     );
+
+    let unapproved_created = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity_b}, {object_b}, 'ownership', 'account', 'created-without-evidence',
+             1, {account}, 'created', 'linked', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        unapproved_created.is_err(),
+        "created ownership links require approved create-new mapping evidence"
+    );
+
+    let object_b_v2 = insert_object(ws, root, identity_b, "account", 2, Some(object_b)).await?;
+    let stale_object_link = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity_b}, {object_b}, 'usage', 'account', 'stale-object-usage',
+             1, {account}, 'referenced', 'linked', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        stale_object_link.is_err(),
+        "superseded object versions cannot assert new target links"
+    );
+    assert_ne!(object_b_v2, object_b);
     Ok(())
 }
 
@@ -756,6 +1072,26 @@ async fn mapping_versions_decisions_and_states_enforce_exact_dependency_evidence
     .insert()
     .await?;
 
+    let conflict_identity = insert_identity(ws, root, "account", "qb-created-conflict-account").await?;
+    let conflict_object = insert_object(ws, root, conflict_identity, "account", 1, None).await?;
+    let created_over_reused = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: conflict_identity,
+            object_id: conflict_object,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await;
+    assert!(
+        created_over_reused.is_err(),
+        "created ownership cannot ignore an active reused-existing ownership claim"
+    );
+
     let wrong_identity = insert_identity(ws, root, "account", "qb-other-account").await?;
     let wrong_object = insert_object(ws, root, wrong_identity, "account", 1, None).await?;
     let wrong_subject_link = db::query!(
@@ -796,6 +1132,48 @@ async fn mapping_versions_decisions_and_states_enforce_exact_dependency_evidence
         "new mapping versions must advance the mutable mapping state head by commit"
     );
     db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let changed_dependency = json!({"name": "Cash renamed", "type": "Bank"});
+    let changed_hash = dependency_input_sha256(&changed_dependency);
+    let mapping_v2 = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             status, mapping_version, supersedes_mapping_id, actor_type, correlation_id
+         ) VALUES (
+             {mapping_v2}, {ws}, {root}, {root}, 'account', {identity_text}, {identity},
+             {changed_dependency}, {changed_hash}, 'stale_requires_reapproval', 2, {mapping}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_mapping_states
+         SET current_mapping_id = {mapping_v2}, status = 'stale_requires_reapproval',
+             current_dependency_input_sha256 = {changed_hash}, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND root_batch_id = {root} AND subject_type = 'account' AND subject_key = {identity_text}"
+    )
+    .statement()
+    .await?;
+    let stale_decision_link = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object}, 'ownership', 'account', 'stale-decision-secondary',
+             1, {account}, 'reused_existing', 'linked',
+             {decision}, 1, {decision_hash}, {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        stale_decision_link.is_err(),
+        "superseded or stale mapping evidence cannot authorize new target links"
+    );
 
     let wrong_hash = sha(32);
     let immutable = db::query!(
@@ -1082,6 +1460,177 @@ async fn verification_reports_acceptances_and_candidate_chain_validity_are_exact
 }
 
 #[laravel::test]
+async fn reviewer_probe_mapping_and_object_head_boundaries_now_fail_closed(app: Application) -> laravel::Result<()> {
+    let _ = app;
+
+    let forward = json!({"name":"Cash","type":"Bank"});
+    let reverse = json!({"type":"Bank","name":"Cash"});
+    assert_eq!(
+        dependency_input_sha256(&forward),
+        dependency_input_sha256(&reverse),
+        "canonical dependency hashes must ignore object insertion order"
+    );
+
+    let (ws, user) = setup_workspace("migration-reviewer-probe-inversion").await?;
+    let root = insert_initial_batch(ws, user, "probe-inversion-root").await?;
+    let identity = insert_identity(ws, root, "account", "qb-probe-account").await?;
+    let object_v1 = insert_object(ws, root, identity, "account", 1, None).await?;
+    let account = cash_account(ws).await?;
+    let dependency = json!({"name":"Cash","type":"Bank"});
+    let dependency_hash = dependency_input_sha256(&dependency);
+    let identity_text = identity.to_string();
+    let correlation_id = str::uuid();
+    let mapping_v1 = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, decision_action, status, mapping_version, actor_type, correlation_id
+         ) VALUES (
+             {mapping_v1}, {ws}, {root}, {root}, 'account', {identity_text}, {identity}, {dependency}, {dependency_hash},
+             'account', 'reuse_existing', 'approved', 1, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_mapping_states (
+             id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+             status, current_dependency_input_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {root}, 'account', {identity_text}, {mapping_v1},
+             'approved', {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let decision_v1 = str::uuid();
+    let decision_hash = sha(30);
+    db::query!(
+        "INSERT INTO migration_mapping_decisions (
+             id, workspace_id, mapping_id, mapping_version, decision_sha256, dependency_input_sha256,
+             decision_type, decision_target_type, decision_target_id, target_diff_json,
+             actor_capability, signed_off_by, signed_off_at, correlation_id
+         ) VALUES (
+             {decision_v1}, {ws}, {mapping_v1}, 1, {decision_hash}, {dependency_hash},
+             'reuse_existing', 'account', {account}, '{{}}'::jsonb, 'owner', {user}, now(), {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object_v1}, 'ownership', 'account', 'primary',
+             1, {account}, 'reused_existing', 'linked',
+             {decision_v1}, 1, {decision_hash}, {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    let changed_dependency = json!({"name":"Cash renamed","type":"Bank"});
+    let changed_hash = dependency_input_sha256(&changed_dependency);
+    let mapping_v2 = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             status, mapping_version, supersedes_mapping_id, actor_type, correlation_id
+         ) VALUES (
+             {mapping_v2}, {ws}, {root}, {root}, 'account', {identity_text}, {identity}, {changed_dependency}, {changed_hash},
+             'stale_requires_reapproval', 2, {mapping_v1}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_mapping_states
+         SET current_mapping_id = {mapping_v2}, status = 'stale_requires_reapproval',
+             current_dependency_input_sha256 = {changed_hash}, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND root_batch_id = {root} AND subject_type = 'account' AND subject_key = {identity_text}"
+    )
+    .statement()
+    .await?;
+    let stale_decision_link = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object_v1}, 'ownership', 'account', 'secondary',
+             1, {account}, 'reused_existing', 'linked',
+             {decision_v1}, 1, {decision_hash}, {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        stale_decision_link.is_err(),
+        "superseded/stale mapping evidence must not authorize a new target link"
+    );
+
+    let object_v2 = insert_object(ws, root, identity, "account", 2, Some(object_v1)).await?;
+    let stale_object_link = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object_v1}, 'usage', 'account', 'stale-object-usage',
+             1, {account}, 'referenced', 'linked', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        stale_object_link.is_err(),
+        "superseded object versions must not assert new target links"
+    );
+
+    let unapproved_created_link = db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object_v2}, 'ownership', 'account', 'created-without-evidence',
+             1, {account}, 'created', 'linked', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        unapproved_created_link.is_err(),
+        "created ownership links must require approved create-new mapping evidence"
+    );
+
+    let identity_b = insert_identity(ws, root, "account", "qb-probe-account-b").await?;
+    let object_b = insert_object(ws, root, identity_b, "account", 1, None).await?;
+    let created_over_reused = insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_b,
+            object_id: object_b,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await;
+    assert!(
+        created_over_reused.is_err(),
+        "created ownership must respect active reused-existing ownership claims"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn migration_tables_enforce_force_rls_for_control_plane_rows(app: Application) -> laravel::Result<()> {
     let _ = app;
     let (ws_a, user_a) = setup_workspace("migration-rls-a").await?;
@@ -1226,6 +1775,12 @@ async fn migration_domain_rules_encode_blueprint_truthfulness_boundaries(app: Ap
     assert_eq!(opened_shadow.comparison_epoch, 5);
 
     let dependency = serde_json::json!({"name":"Cash","type":"Bank"});
+    let reversed_dependency = serde_json::json!({"type":"Bank","name":"Cash"});
+    assert_eq!(
+        dependency_input_sha256(&dependency),
+        dependency_input_sha256(&reversed_dependency),
+        "dependency-input hashes must canonicalize object key ordering"
+    );
     let hash = dependency_input_sha256(&dependency);
     assert!(!inherited_mapping_requires_reapproval(&hash, &hash));
     assert!(inherited_mapping_requires_reapproval(&hash, &sha(77)));
