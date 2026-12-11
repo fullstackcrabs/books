@@ -19,12 +19,14 @@ function valueList(values: RuleFeedbackValue[], labelers: FeedbackValueLabelers)
 export function FeedbackGroupSummary({
     slug,
     groupKey,
+    refreshNonce = 0,
     labelers = {},
     financialAccounts = [],
     compact = false,
 }: {
     slug: string;
     groupKey: string | null | undefined;
+    refreshNonce?: number;
     labelers?: FeedbackValueLabelers;
     financialAccounts?: FinancialAccountOption[];
     compact?: boolean;
@@ -58,7 +60,7 @@ export function FeedbackGroupSummary({
         return () => {
             cancelled = true;
         };
-    }, [slug, groupKey]);
+    }, [slug, groupKey, refreshNonce]);
 
     if (!groupKey) return null;
     if (loading && !group) {

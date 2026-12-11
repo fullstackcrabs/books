@@ -8,6 +8,8 @@ import {
     feedbackValueLabel,
     negativeFeedbackEligibility,
     proposalEffectValue,
+    proposalEffectValueLabel,
+    rejectedFeedbackValueLabel,
 } from './ruleFeedback';
 
 const base = {
@@ -78,6 +80,19 @@ describe('assignment and proposal feedback values', () => {
         expect(feedbackValueLabel({ kind: 'account', id: 'a' }, { account: () => 'Supplies' })).toBe(
             'Category: Supplies',
         );
+    });
+
+    it('labels proposed tag effects as additive rather than final exact sets', () => {
+        expect(proposalEffectValueLabel('add_tag', { kind: 'tags', tags: ['x', 'y'] })).toBe(
+            'Tags to add (additive): x, y',
+        );
+        expect(proposalEffectValueLabel('add_tag', { kind: 'tags', tags: [] })).toBe('Tags to add (additive): no tags');
+        expect(proposalEffectValueLabel('assign_category', { kind: 'account', id: 'a' })).toBe('Category: a');
+    });
+
+    it('labels rejected tag evidence without claiming exact-set mutation semantics', () => {
+        expect(rejectedFeedbackValueLabel({ kind: 'tags', tags: ['x'] })).toBe('Tags: x');
+        expect(rejectedFeedbackValueLabel({ kind: 'none' })).toBe('No assignment');
     });
 });
 

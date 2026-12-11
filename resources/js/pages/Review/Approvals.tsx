@@ -1088,7 +1088,8 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                                                                     </span>
                                                                                     <div className="min-w-0">
                                                                                         <span className="block text-[10px] font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">
-                                                                                            Exact after · {diff.label}
+                                                                                            Proposed after ·{' '}
+                                                                                            {diff.label}
                                                                                         </span>
                                                                                         <span className="mt-0.5 block text-sm font-semibold wrap-anywhere text-slate-950 dark:text-white">
                                                                                             {diff.after}
@@ -1323,12 +1324,23 @@ export default function ReviewApprovals({ can_approve: canApprove = false }: Rev
                                             <p className="text-sm text-amber-800 dark:text-amber-200">
                                                 Approval controls are hidden because your role cannot post journals.
                                             </p>
-                                        ) : expiry.expired ? (
-                                            <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
-                                                This proposal is expired. Approval is disabled; regenerate a fresh
-                                                proposal from current state.
-                                            </p>
-                                        ) : confirming ? (
+                                        ) : expiry.expired && !rejectConfirming ? (
+                                            <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                                                <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+                                                    This proposal is expired. Approval is disabled; regenerate a fresh
+                                                    proposal from current state. Whole-proposal rejection remains
+                                                    available and terminally releases its overlap fencing.
+                                                </p>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setRejectConfirming(true)}
+                                                    disabled={approving || rejecting}
+                                                    className="inline-flex min-h-11 cursor-pointer items-center justify-center rounded-md border border-rose-300 px-4 text-sm font-bold text-rose-700 hover:bg-rose-50 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/30"
+                                                >
+                                                    Reject whole proposal
+                                                </button>
+                                            </div>
+                                        ) : confirming && !expiry.expired ? (
                                             <div className="rounded-xl border border-[#2a9d8f]/40 bg-[#2a9d8f]/5 p-3 dark:border-[#2a9d8f]/50 dark:bg-[#2a9d8f]/10">
                                                 <h3 className="text-sm font-bold text-slate-950 dark:text-white">
                                                     Confirm exact approval

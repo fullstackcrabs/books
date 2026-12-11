@@ -153,6 +153,33 @@ export function feedbackValueLabel(
     return `Unsupported value kind ${kind}`;
 }
 
+export function rejectedFeedbackValueLabel(
+    value: RuleFeedbackValue | null | undefined,
+    labels: { account?: (id: string) => string; party?: (id: string) => string } = {},
+): string {
+    if (value?.kind === 'tags') {
+        const tags = Array.isArray(value.tags)
+            ? value.tags.filter((tag): tag is string => typeof tag === 'string')
+            : [];
+        return tags.length > 0 ? `Tags: ${tags.join(', ')}` : 'Tags: no tags';
+    }
+    return feedbackValueLabel(value, labels);
+}
+
+export function proposalEffectValueLabel(
+    family: RuleFeedbackActionFamily,
+    value: RuleFeedbackValue | null | undefined,
+    labels: { account?: (id: string) => string; party?: (id: string) => string } = {},
+): string {
+    if (family === 'add_tag' && value?.kind === 'tags') {
+        const tags = Array.isArray(value.tags)
+            ? value.tags.filter((tag): tag is string => typeof tag === 'string')
+            : [];
+        return tags.length > 0 ? `Tags to add (additive): ${tags.join(', ')}` : 'Tags to add (additive): no tags';
+    }
+    return feedbackValueLabel(value, labels);
+}
+
 export function correctionOutcomeMessages(outcome: {
     idempotent_replay: boolean;
     cancelled_proposal_ids: string[];

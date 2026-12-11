@@ -13,6 +13,8 @@ import {
     feedbackValueLabel,
     negativeFeedbackEligibility,
     proposalEffectValue,
+    proposalEffectValueLabel,
+    rejectedFeedbackValueLabel,
 } from '@/components/review/ruleFeedback';
 import { Combobox } from '@/components/ui/Combobox';
 import {
@@ -40,10 +42,10 @@ interface PartiesResponse {
 const inputClass =
     'min-h-10 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#2a9d8f] focus:ring-2 focus:ring-[#2a9d8f]/25 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100';
 const primaryButton =
-    'inline-flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-md bg-[#2a9d8f] px-3 py-2 text-sm font-bold text-white hover:bg-[#23867a] focus:ring-2 focus:ring-[#2a9d8f] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55';
+    'inline-flex min-h-10 max-w-full cursor-pointer items-center justify-center gap-2 rounded-md bg-[#2a9d8f] px-3 py-2 text-center text-sm font-bold whitespace-normal text-white hover:bg-[#23867a] focus:ring-2 focus:ring-[#2a9d8f] focus:outline-none disabled:cursor-not-allowed disabled:opacity-55';
 
 const dangerButton =
-    'inline-flex min-h-9 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-rose-300 px-2.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/30';
+    'inline-flex min-h-9 max-w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-rose-300 px-2.5 py-1.5 text-center text-xs font-semibold whitespace-normal text-rose-700 hover:bg-rose-50 focus:ring-2 focus:ring-rose-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950/30';
 
 function familyLabel(family: RuleFeedbackActionFamily): string {
     if (family === 'assign_category') return 'category';
@@ -113,7 +115,10 @@ function FeedbackTimeline({
                             {event.polarity}
                         </span>
                         <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                            {stateLabel(event.feedback_kind)} · {familyLabel(event.action_family)}
+                            {stateLabel(event.feedback_kind)} ·{' '}
+                            {event.polarity === 'negative' && event.action_family === 'add_tag'
+                                ? 'tag value'
+                                : familyLabel(event.action_family)}
                         </span>
                         {event.created_at && (
                             <time className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -121,15 +126,29 @@ function FeedbackTimeline({
                             </time>
                         )}
                     </div>
-                    <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
-                        <p className="text-slate-600 dark:text-slate-300">
-                            <span className="font-semibold">Before:</span>{' '}
-                            {feedbackValueLabel(event.prior_value, labels)}
-                        </p>
-                        <p className="text-slate-600 dark:text-slate-300">
-                            <span className="font-semibold">After:</span> {feedbackValueLabel(event.new_value, labels)}
-                        </p>
-                    </div>
+                    {event.polarity === 'negative' ? (
+                        <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+                            <p className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold">Rejected value:</span>{' '}
+                                {rejectedFeedbackValueLabel(event.prior_value, labels)}
+                            </p>
+                            <p className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold">Result:</span> negative evidence only; assignment and
+                                proposal remain unchanged.
+                            </p>
+                        </div>
+                    ) : (
+                        <div className="mt-2 grid gap-2 text-xs sm:grid-cols-2">
+                            <p className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold">Before:</span>{' '}
+                                {feedbackValueLabel(event.prior_value, labels)}
+                            </p>
+                            <p className="text-slate-600 dark:text-slate-300">
+                                <span className="font-semibold">After:</span>{' '}
+                                {feedbackValueLabel(event.new_value, labels)}
+                            </p>
+                        </div>
+                    )}
                     <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
                         Source {event.prior_source_type} · account scope{' '}
                         {financialAccountName(event.financial_account_id)} · actor {event.actor_type ?? 'user'}
@@ -201,6 +220,7 @@ export function RuleFeedbackPanel({
     const [outcome, setOutcome] = useState<ManualCorrectionResponse['outcome'] | null>(null);
     const [negativeOutcome, setNegativeOutcome] = useState<NegativeFeedbackResponse['outcome'] | null>(null);
     const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
+    const [groupRefreshNonce, setGroupRefreshNonce] = useState(0);
     const initializedRef = useRef<string | null>(null);
     const correctionKeysRef = useRef<Record<RuleFeedbackActionFamily, string>>({
         assign_category: crypto.randomUUID(),
@@ -256,6 +276,7 @@ export function RuleFeedbackPanel({
         setActionError(null);
         setReason('');
         setSelectedGroupKey(null);
+        setGroupRefreshNonce(0);
         correctionKeysRef.current = {
             assign_category: crypto.randomUUID(),
             assign_party: crypto.randomUUID(),
@@ -336,6 +357,7 @@ export function RuleFeedbackPanel({
     }, [parties, assignment?.assigned_party_id]);
 
     const reloadAfterMutation = useCallback(async () => {
+        setGroupRefreshNonce((nonce) => nonce + 1);
         await Promise.all([loadFeedback(), Promise.resolve(onDetailReload())]);
         onQueueChanged();
     }, [loadFeedback, onDetailReload, onQueueChanged]);
@@ -542,7 +564,7 @@ export function RuleFeedbackPanel({
             )}
 
             <div className="grid gap-3 xl:grid-cols-3">
-                <section className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <section className="min-w-0 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                     <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Correct category</h4>
                     <div className="mt-2">
                         <Combobox
@@ -582,7 +604,7 @@ export function RuleFeedbackPanel({
                     </div>
                 </section>
 
-                <section className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <section className="min-w-0 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                     <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Correct party</h4>
                     <div className="mt-2">
                         <Combobox
@@ -620,7 +642,7 @@ export function RuleFeedbackPanel({
                     </div>
                 </section>
 
-                <section className="rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <section className="min-w-0 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                     <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100">Correct exact tag set</h4>
                     <label className="mt-2 block text-xs font-semibold text-slate-600 dark:text-slate-300">
                         Final comma-separated tags
@@ -679,8 +701,9 @@ export function RuleFeedbackPanel({
                         Open proposal effects on this row
                     </h4>
                     <p className="mt-1 text-xs text-amber-900 dark:text-amber-200">
-                        Not-this here records negative evidence against the exact active proposal effect. It does not
-                        silently suppress or mutate the proposal.
+                        Not-this here records negative evidence against the active proposal effect. Tag effects are
+                        additive unions, not final exact tag sets. Negative feedback does not silently suppress or
+                        mutate the proposal.
                     </p>
                     <div className="mt-3 space-y-2">
                         {openEffects.map((effect) => {
@@ -695,7 +718,8 @@ export function RuleFeedbackPanel({
                                 >
                                     <div className="min-w-0">
                                         <p className="font-semibold text-slate-900 dark:text-slate-100">
-                                            {familyLabel(family)} · {feedbackValueLabel(value, labels)}
+                                            {family === 'add_tag' ? 'tag addition' : familyLabel(family)} ·{' '}
+                                            {proposalEffectValueLabel(family, value, labels)}
                                         </p>
                                         <p className="text-xs text-slate-500 dark:text-slate-400">
                                             proposal {shortHash(effect.proposal_id, 8)} ·{' '}
@@ -716,7 +740,10 @@ export function RuleFeedbackPanel({
                                         disabled={notThisDisabled}
                                         className={dangerButton}
                                     >
-                                        <ThumbsDown className="h-3.5 w-3.5" /> Not this proposed value
+                                        <ThumbsDown className="h-3.5 w-3.5" />{' '}
+                                        {family === 'add_tag'
+                                            ? 'Not this additive tag effect'
+                                            : 'Not this proposed value'}
                                     </button>
                                 </div>
                             );
@@ -750,6 +777,7 @@ export function RuleFeedbackPanel({
             <FeedbackGroupSummary
                 slug={slug}
                 groupKey={selectedGroupKey}
+                refreshNonce={groupRefreshNonce}
                 labelers={labels}
                 financialAccounts={financialAccounts ?? []}
             />
