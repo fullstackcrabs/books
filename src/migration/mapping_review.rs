@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::accounting::money::normalize_currency;
 use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::{MAX_SNAPSHOT_OBJECTS, parse_migration_date};
 
@@ -703,12 +704,7 @@ fn display_date_field(payload: &Value, aliases: &[&str]) -> Value {
 }
 
 fn canonical_currency_text(value: &str) -> String {
-    let uppercase = value.trim().to_ascii_uppercase();
-    if uppercase.len() == 3 && uppercase.bytes().all(|byte| byte.is_ascii_uppercase()) {
-        uppercase
-    } else {
-        canonical_mapping_text(value)
-    }
+    normalize_currency(value).unwrap_or_else(|_| canonical_mapping_text(value))
 }
 
 fn display_currency_field(payload: &Value, aliases: &[&str]) -> Value {
@@ -944,11 +940,18 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
             .unwrap_or_default();
         let functional = functional_currency.trim().to_ascii_uppercase();
         let foreign = code != functional;
+        let invalid_target_attributes = invalid_target_copied_attributes("currency", &json!({"currency_code": code}));
+        let invalid_currency = !invalid_target_attributes.is_empty();
         return MappingProposal {
             proposed_target_type: Some("policy".to_string()),
             proposed_target_id: None,
             decision_action: "create_new".to_string(),
-            status: if foreign { "needs_review" } else { "proposed" }.to_string(),
+            status: if foreign || invalid_currency {
+                "needs_review"
+            } else {
+                "proposed"
+            }
+            .to_string(),
             confidence_basis_points: Some(if foreign { 2500 } else { 8000 }),
             evidence_metadata: json!({
                 "collision_candidates": [],
@@ -957,11 +960,19 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
                     "requires_explicit_rate_and_rounding_evidence": foreign,
                     "source_currency": code,
                 },
+                "invalid_target_attributes": invalid_target_attributes,
                 "proposal_version": MAPPING_REVIEW_VERSION,
             }),
-            resolution_reason: foreign.then(|| {
-                "foreign currency requires explicit owner/accountant treatment for rates, source/home amounts, and rounding".to_string()
-            }),
+            resolution_reason: if invalid_currency {
+                Some(format!(
+                    "target-copied attribute(s) are invalid for the Books target schema: {}",
+                    invalid_target_attributes.join(",")
+                ))
+            } else {
+                foreign.then(|| {
+                    "foreign currency requires explicit owner/accountant treatment for rates, source/home amounts, and rounding".to_string()
+                })
+            },
         };
     }
 
@@ -1245,7 +1256,7 @@ fn optional_target_enum_valid(attrs: &Value, key: &str, allowed: &[&str]) -> boo
 
 fn target_currency_valid(attrs: &Value, key: &str) -> bool {
     target_attr_text(attrs, key)
-        .is_some_and(|value| value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_uppercase()))
+        .is_some_and(|value| normalize_currency(value).is_ok_and(|normalized| normalized == value))
 }
 
 fn optional_target_date_valid(attrs: &Value, key: &str) -> bool {

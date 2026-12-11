@@ -1869,3 +1869,41 @@ async fn typed_target_attributes_are_canonicalized_or_fail_closed_for_create(app
         .expect("valid currency policy attributes should be appliable");
     Ok(())
 }
+
+#[laravel::test]
+async fn reviewer_probe_non_iso_currency_cannot_be_approved_for_create(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-iso").await;
+    let zip = zip_files(vec![(
+        "Accounts.csv",
+        concat!(
+            "QuickBooks Accounts Export\n",
+            "name,account_number,account_type,subtype,currency\n",
+            "Invalid Currency Cash,77777,asset,cash,ABC\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "non-iso-import", zip).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let account_mapping = mapping_id_for_dependency(workspace_id, "account", "account_number", "77777").await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, account_mapping).await,
+        vec!["currency_code".to_string()]
+    );
+    let err = attempt_create_signoff(workspace_id, &user, account_mapping, None)
+        .await
+        .expect_err("a three-letter non-ISO account currency must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let currency_mapping = mapping_id_for_dependency(workspace_id, "currency", "currency_code", "ABC").await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, currency_mapping).await,
+        vec!["currency_code".to_string()]
+    );
+    let err = attempt_create_signoff(workspace_id, &user, currency_mapping, None)
+        .await
+        .expect_err("a synthesized non-ISO currency policy must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
