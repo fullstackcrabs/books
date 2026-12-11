@@ -1478,6 +1478,131 @@ async fn reviewer_probe_invalid_tax_effective_date_cannot_be_approved_for_create
     Ok(())
 }
 
+#[laravel::test]
+async fn reviewer_probe_create_new_rejects_unique_key_collision(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-unique").await;
+    let batch_id = import_fixture(workspace_id, &user, "unique-collision-import").await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'account'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("account mapping");
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("attempt duplicate account creation".to_string()),
+        accountant_note: None,
+        decision_evidence_json: None,
+        idempotency_key: "unique-collision-signoff".to_string(),
+    };
+    let err = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await
+    .expect_err("create_new must fail closed when the copied target unique key collides with an existing row");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_new_rejects_tax_and_dimension_unique_key_collisions(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-unique-tax-dimension").await;
+    let zip = zip_files(vec![
+        (
+            "TaxCodes.csv",
+            concat!(
+                "QuickBooks Tax Codes Export\n",
+                "name,code,tax_type,rate,vat_classification\n",
+                "Standard VAT,VAT-12,vat,0.12,vatable\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            "Classes.csv",
+            concat!("QuickBooks Classes Export\n", "name,code\n", "Operations,OPS\n")
+                .as_bytes()
+                .to_vec(),
+        ),
+        (
+            "Locations.csv",
+            concat!(
+                "QuickBooks Locations Export\n",
+                "name,code\n",
+                "Operations Location,OPS\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+    ]);
+    let batch_id = import_bytes(workspace_id, &user, "unique-tax-dimension-import", zip).await?;
+    let dimension_id = str::uuid();
+    db::query!(
+        "INSERT INTO dimensions (id, workspace_id, dimension_type, code, name, is_active)
+         VALUES ({dimension_id}, {workspace_id}, 'class', 'OPS', 'Operations', false)"
+    )
+    .insert()
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let tax_mapping = mapping_id_for_dependency(workspace_id, "tax_code", "code", "vat-12").await?;
+    let err = attempt_create_signoff(
+        workspace_id,
+        &user,
+        tax_mapping,
+        Some(json!({"bir_tax_treatment": "reviewed"})),
+    )
+    .await
+    .expect_err("create_new must reject an existing tax code unique key");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let dimension_mapping: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = 'dimension'
+           AND dependency_input_json ->> 'dimension_type' = 'class'
+           AND dependency_input_json ->> 'code' = 'ops'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("class dimension mapping");
+    let err = attempt_create_signoff(workspace_id, &user, dimension_mapping, None)
+        .await
+        .expect_err("create_new must reject even an inactive existing dimension unique key");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let location_mapping: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = 'dimension'
+           AND dependency_input_json ->> 'dimension_type' = 'location'
+           AND dependency_input_json ->> 'code' = 'ops'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("location dimension mapping");
+    attempt_create_signoff(workspace_id, &user, location_mapping, None)
+        .await
+        .expect("same dimension code in a different dimension_type should remain appliable");
+    Ok(())
+}
+
 async fn mapping_id_for_dependency(
     workspace_id: Uuid,
     subject_type: &str,

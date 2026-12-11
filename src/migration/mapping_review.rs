@@ -2146,6 +2146,7 @@ async fn validate_signoff_decision(
                     ),
                 ));
             }
+            validate_create_target_unique_key(input.workspace_id, mapping).await?;
         }
         "reuse_existing" => {
             if mapping.subject_type == "currency" {
@@ -2389,6 +2390,76 @@ async fn load_target_snapshot(
         }
         _ => Ok(None),
     }
+}
+
+async fn validate_create_target_unique_key(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {
+    let attrs = &mapping.source_display_metadata["proposed_target_attributes"];
+    let (exists, key) = match mapping.subject_type.as_str() {
+        "account" => {
+            let Some(account_number) = target_attr_text(attrs, "account_number") else {
+                return Ok(());
+            };
+            (
+                db::query!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM accounts
+                        WHERE workspace_id = {workspace_id} AND account_number = {account_number}
+                    )"
+                )
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(false),
+                "account_number",
+            )
+        }
+        "tax_code" => {
+            let Some(code) = target_attr_text(attrs, "code") else {
+                return Ok(());
+            };
+            (
+                db::query!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM tax_codes
+                        WHERE workspace_id = {workspace_id} AND code = {code}
+                    )"
+                )
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(false),
+                "code",
+            )
+        }
+        "dimension" => {
+            let (Some(dimension_type), Some(code)) = (
+                target_attr_text(attrs, "dimension_type"),
+                target_attr_text(attrs, "code"),
+            ) else {
+                return Ok(());
+            };
+            (
+                db::query!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM dimensions
+                        WHERE workspace_id = {workspace_id} AND dimension_type = {dimension_type} AND code = {code}
+                    )"
+                )
+                .scalar::<bool>()
+                .await?
+                .unwrap_or(false),
+                "dimension_type+code",
+            )
+        }
+        _ => return Ok(()),
+    };
+    if exists {
+        return Err(laravel::abort_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "create_new signoff cannot apply target-copied unique key that already exists in Books reference data: {key}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_target_compatibility(mapping: &MappingRow, target: &Value) -> laravel::Result<()> {
