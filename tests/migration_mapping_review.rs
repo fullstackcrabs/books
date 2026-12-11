@@ -1065,3 +1065,356 @@ async fn mapping_review_http_requires_manage_permission_and_supports_list_genera
     assert_eq!(tax_signoff.json()["signoff"]["status"].as_str(), Some("approved"));
     Ok(())
 }
+
+async fn import_bytes(workspace_id: Uuid, user: &User, key: &str, bytes: Vec<u8>) -> laravel::Result<Uuid> {
+    let actor_user_id = user.id as i64;
+    let input = MigrationSnapshotImportInput {
+        workspace_id,
+        actor_user_id,
+        filename: "mapping-review.zip".to_string(),
+        content_type: Some("application/zip".to_string()),
+        bytes,
+        idempotency_key: key.to_string(),
+        migration_mode: "full_history".to_string(),
+        cutoff_date: Date::new(2026, 11, 30).expect("date"),
+        source_product_region: None,
+    };
+    let result = with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationSnapshotImportService::import(input).await,
+    )
+    .await?;
+    Ok(result.batch_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_object_version(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    object_identity_id: Uuid,
+    object_version_number: i32,
+    supersedes_migration_object_id: Uuid,
+    payload: Value,
+    source_object_type: &str,
+    actor_user_id: i64,
+) -> laravel::Result<Uuid> {
+    let payload_sha256 = dependency_input_sha256(&payload);
+    let object_dedupe_sha256 = dependency_input_sha256(&json!({
+        "object_version_number": object_version_number,
+        "payload_sha256": payload_sha256,
+        "presence_state": "present",
+    }));
+    let new_object_id = str::uuid();
+    let correlation_id = str::uuid();
+    let transition_correlation_id = str::uuid();
+    let event_id = str::uuid();
+    let event_metadata = json!({"reviewer_probe": "tax-atc-materiality"});
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO migration_objects (
+                 id, workspace_id, batch_id, object_identity_id, object_version_number,
+                 supersedes_migration_object_id, presence_state, source_object_type,
+                 source_deleted_state, canonical_payload_json, payload_sha256,
+                 parse_status, normalization_status, object_dedupe_sha256,
+                 actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {new_object_id}, {workspace_id}, {batch_id}, {object_identity_id}, {object_version_number},
+                 {supersedes_migration_object_id}, 'present', {source_object_type},
+                 'not_deleted', {payload}, {payload_sha256},
+                 'parsed', 'normalized', {object_dedupe_sha256},
+                 'user', {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "INSERT INTO migration_object_events (
+                 id, workspace_id, object_identity_id, migration_object_id, batch_id,
+                 event_type, reason, metadata, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {event_id}, {workspace_id}, {object_identity_id}, {new_object_id}, {batch_id},
+                 'supersession', 'reviewer material dependency change', {event_metadata}, 'user', {actor_user_id},
+                 {transition_correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "UPDATE migration_object_states
+             SET current_migration_object_id = {new_object_id}, correlation_id = {transition_correlation_id},
+                 version = version + 1, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND object_identity_id = {object_identity_id}"
+        )
+        .statement()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(new_object_id)
+}
+
+#[laravel::test]
+async fn reviewer_probe_atc_code_copied_to_target_is_material(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-atc").await;
+    let zip = zip_files(vec![(
+        "TaxCodes.csv",
+        concat!(
+            "QuickBooks Tax Codes Export\n",
+            "name,code,tax_type,rate,vat_classification,bir_classification,atc_code\n",
+            "VAT 12%,VAT12,vat,12,vatable,bir-one,atc-one\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "atc-materiality-import", zip).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("tax mapping");
+    let dependency: Value = db::query!(
+        "SELECT dependency_input_json FROM migration_mappings WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .scalar()
+    .await?
+    .expect("dependency input");
+    let attrs: Value = db::query!(
+        "SELECT source_display_metadata->'proposed_target_attributes' FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .scalar()
+    .await?
+    .expect("target attrs");
+
+    assert_eq!(dependency["bir_classification"], json!("bir-one"));
+    assert_eq!(
+        dependency["atc_code"],
+        json!("atc-one"),
+        "atc_code is copied into the target and must participate in the canonical dependency hash"
+    );
+    assert_eq!(attrs["atc_code"], json!("atc-one"));
+
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("initial tax mapping approval".to_string()),
+        accountant_note: None,
+        decision_evidence_json: Some(json!({"bir_tax_treatment": "Philippine VAT treatment reviewed"})),
+        idempotency_key: "atc-initial-signoff".to_string(),
+    };
+    let signed = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await?;
+    assert_eq!(signed.status, "approved");
+
+    let object_identity_id: Uuid = db::query!(
+        "SELECT id FROM migration_object_identities
+         WHERE workspace_id = {workspace_id} AND source_object_type = 'tax_code'"
+    )
+    .scalar()
+    .await?
+    .expect("tax object identity");
+    let old_object_id: Uuid = db::query!(
+        "SELECT id FROM migration_objects
+         WHERE workspace_id = {workspace_id} AND object_identity_id = {object_identity_id}
+           AND object_version_number = 1"
+    )
+    .scalar()
+    .await?
+    .expect("old tax object");
+    let mut payload: Value = db::query!(
+        "SELECT canonical_payload_json FROM migration_objects WHERE workspace_id = {workspace_id} AND id = {old_object_id}"
+    )
+    .scalar()
+    .await?
+    .expect("old tax payload");
+    payload["fields"]["atc_code"] = json!("atc-two");
+    insert_object_version(
+        workspace_id,
+        batch_id,
+        object_identity_id,
+        2,
+        old_object_id,
+        payload,
+        "tax_code",
+        user.id as i64,
+    )
+    .await?;
+
+    let refreshed = generate(workspace_id, batch_id, user.id as i64).await?;
+    assert!(
+        refreshed.refreshed_count >= 1,
+        "changing atc_code must materially supersede the approved mapping; generation result: {refreshed:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_probe_invalid_tax_rate_cannot_be_approved_for_create(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-rate").await;
+    let zip = zip_files(vec![(
+        "TaxCodes.csv",
+        concat!(
+            "QuickBooks Tax Codes Export\n",
+            "name,code,tax_type,tax_rate,vat_classification,bir_classification\n",
+            "Broken VAT,VATX,vat,not-a-rate,vatable,atc-one\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "invalid-rate-import", zip).await?;
+    let generation = generate(workspace_id, batch_id, user.id as i64).await?;
+    assert!(generation.created_count >= 1);
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("tax mapping");
+    let dependency: Value = db::query!(
+        "SELECT dependency_input_json FROM migration_mappings WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .scalar()
+    .await?
+    .expect("dependency input");
+    assert_eq!(dependency["rate"], json!("not-a-rate"));
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("attempt invalid tax approval".to_string()),
+        accountant_note: None,
+        decision_evidence_json: Some(json!({"bir_tax_treatment": "reviewed"})),
+        idempotency_key: "invalid-rate-signoff".to_string(),
+    };
+    let err = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await
+    .expect_err("a non-decimal source tax rate must not be approvable for create_new");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[laravel::test]
+async fn bir_classification_populates_target_atc_when_explicit_atc_is_absent(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-bir-fallback").await;
+    let zip = zip_files(vec![(
+        "TaxCodes.csv",
+        concat!(
+            "QuickBooks Tax Codes Export\n",
+            "name,code,tax_type,rate,vat_classification,bir_classification\n",
+            "VAT 12%,VATB,vat,12,vatable,ATC-BIR\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "bir-fallback-import", zip).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let dependency: Value = db::query!(
+        "SELECT dependency_input_json FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("dependency input");
+    let attrs: Value = db::query!(
+        "SELECT source_display_metadata->'proposed_target_attributes' FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("target attrs");
+
+    assert_eq!(dependency["bir_classification"], json!("atc-bir"));
+    assert_eq!(dependency["atc_code"], json!("atc-bir"));
+    assert_eq!(attrs["atc_code"], json!("ATC-BIR"));
+    Ok(())
+}
+
+async fn invalid_tax_rate_signoff_rejected(app: &Application, slug: &str, rate: &str) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(app, slug).await;
+    let csv = format!(
+        "QuickBooks Tax Codes Export\nname,code,tax_type,tax_rate,vat_classification,bir_classification\nBroken VAT,VAT{slug},vat,{rate},vatable,atc-one\n"
+    );
+    let zip = zip_files(vec![("TaxCodes.csv", csv.into_bytes())]);
+    let batch_id = import_bytes(workspace_id, &user, &format!("{slug}-import"), zip).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("tax mapping");
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("attempt invalid tax approval".to_string()),
+        accountant_note: None,
+        decision_evidence_json: Some(json!({"bir_tax_treatment": "reviewed"})),
+        idempotency_key: format!("{slug}-signoff"),
+    };
+    let err = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await
+    .expect_err("invalid exact tax rate evidence must not be approvable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[laravel::test]
+async fn create_new_rejects_noncanonical_or_out_of_range_tax_rates(app: Application) -> laravel::Result<()> {
+    invalid_tax_rate_signoff_rejected(&app, "rate-exp", "1e2").await?;
+    invalid_tax_rate_signoff_rejected(&app, "rate-negative", "-1").await?;
+    invalid_tax_rate_signoff_rejected(&app, "rate-scale", "0.0000001").await?;
+    invalid_tax_rate_signoff_rejected(&app, "rate-range", "10000").await?;
+    Ok(())
+}

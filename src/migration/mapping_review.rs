@@ -645,7 +645,9 @@ fn text_field(payload: &Value, aliases: &[&str]) -> Option<String> {
 
 fn canonical_decimal_text(value: &str) -> String {
     let value = canonical_mapping_text(value);
-    if let Ok(decimal) = Decimal::from_str(&value) {
+    if !value.bytes().any(|byte| matches!(byte, b'e' | b'E'))
+        && let Ok(decimal) = Decimal::from_str(&value)
+    {
         return decimal.normalized().to_string();
     }
     if !value.contains(".") {
@@ -722,18 +724,26 @@ fn extract_mapping_subjects(
                 "party_type": object_type,
                 "tax_id": dependency_value(text_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"])),
             }),
-            "tax_code" => json!({
-                "bir_classification": dependency_value(text_field(payload, &[
-                    "bir_classification", "atc_code", "atc",
-                ])),
-                "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
-                "effective_from": dependency_value(text_field(payload, &["effective_from", "effective_date"])),
-                "effective_to": dependency_value(text_field(payload, &["effective_to", "end_date"])),
-                "name": dependency_value(text_field(payload, &["name", "tax_name"])),
-                "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
-                "type": dependency_value(text_field(payload, &["tax_type", "type"])),
-                "vat_classification": dependency_value(text_field(payload, &["vat_classification"])),
-            }),
+            "tax_code" => {
+                let bir_classification = dependency_value(text_field(payload, &["bir_classification"]));
+                let explicit_atc_code = dependency_value(text_field(payload, &["atc_code", "atc"]));
+                let atc_code = if explicit_atc_code.is_null() {
+                    bir_classification.clone()
+                } else {
+                    explicit_atc_code
+                };
+                json!({
+                    "atc_code": atc_code,
+                    "bir_classification": bir_classification,
+                    "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
+                    "effective_from": dependency_value(text_field(payload, &["effective_from", "effective_date"])),
+                    "effective_to": dependency_value(text_field(payload, &["effective_to", "end_date"])),
+                    "name": dependency_value(text_field(payload, &["name", "tax_name"])),
+                    "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
+                    "type": dependency_value(text_field(payload, &["tax_type", "type"])),
+                    "vat_classification": dependency_value(text_field(payload, &["vat_classification"])),
+                })
+            }
             "dimension" => json!({
                 "code": dependency_value(text_field(payload, &["code", "dimension_code"])),
                 "dimension_type": object_type,
@@ -832,6 +842,12 @@ fn currency_fields(payload: &Value) -> Vec<String> {
     currencies.into_iter().collect()
 }
 
+// Explicit ATC aliases are the target classification when present; otherwise the
+// QuickBooks BIR classification is the same target-copied BIR/ATC semantic.
+fn tax_atc_code_field(payload: &Value) -> Option<String> {
+    text_field(payload, &["atc_code", "atc"]).or_else(|| text_field(payload, &["bir_classification"]))
+}
+
 fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) -> Value {
     match subject_type {
         "account" => json!({
@@ -849,7 +865,7 @@ fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) ->
             "tax_id": display_field(payload, &["tax_id", "tin", "tax_id_number", "tax_registration_number"]),
         }),
         "tax_code" => json!({
-            "atc_code": display_field(payload, &["atc_code", "atc"]),
+            "atc_code": tax_atc_code_field(payload).map(Value::String).unwrap_or(Value::Null),
             "code": display_field(payload, &["code", "tax_code", "tax_code_id"]),
             "effective_from": display_field(payload, &["effective_from", "effective_date"]),
             "effective_to": display_field(payload, &["effective_to", "end_date"]),
@@ -936,6 +952,8 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
         .collect::<Vec<_>>();
     let create_attributes = &subject.source_display_metadata["proposed_target_attributes"];
     let missing_required = missing_required_fields(subject);
+    let invalid_required = invalid_creation_required_fields(&subject.subject_type, &subject.dependency_input_json);
+    let classification_conflict = tax_classification_conflict(subject);
     let (decision_action, target_type, target_id, confidence) = if exact.len() == 1 {
         (
             "reuse_existing",
@@ -948,6 +966,8 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
     };
     let has_duplicate_sources = !subject.duplicate_subject_keys.is_empty();
     let needs_review = !missing_required.is_empty()
+        || !invalid_required.is_empty()
+        || classification_conflict
         || !collisions.is_empty() && exact.len() != 1
         || exact.len() > 1
         || has_duplicate_sources
@@ -972,13 +992,17 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
             }).collect::<Vec<_>>(),
             "duplicate_source_subject_keys": subject.duplicate_subject_keys.iter().take(MAX_COLLISION_CANDIDATES).collect::<Vec<_>>(),
             "duplicate_source_subject_count": subject.duplicate_subject_keys.len(),
+            "invalid_required_fields": invalid_required,
             "missing_required_fields": missing_required,
+            "tax_classification_conflict": classification_conflict,
             "proposal_version": MAPPING_REVIEW_VERSION,
         }),
         resolution_reason: if needs_review {
             Some(if has_duplicate_sources {
                 "multiple source objects share identical mapping dependency evidence; explicit duplicate/reuse review is required"
                     .to_string()
+            } else if classification_conflict {
+                "source BIR classification and explicit ATC code disagree; explicit classification review is required".to_string()
             } else if !collisions.is_empty() {
                 "existing Books reference-data collision requires explicit reuse/create review".to_string()
             } else if !missing_required.is_empty() {
@@ -1038,6 +1062,54 @@ fn missing_creation_required_fields(subject_type: &str, dependency: &Value) -> V
     missing
 }
 
+fn tax_classification_conflict(subject: &MappingSubject) -> bool {
+    if subject.subject_type != "tax_code" {
+        return false;
+    }
+    let bir = &subject.dependency_input_json["bir_classification"];
+    let atc = &subject.dependency_input_json["atc_code"];
+    !bir.is_null() && !atc.is_null() && bir != atc
+}
+
+fn invalid_creation_required_fields(subject_type: &str, dependency: &Value) -> Vec<&'static str> {
+    if subject_type == "tax_code"
+        && !dependency["rate"].is_null()
+        && !valid_tax_rate_text(dependency["rate"].as_str().unwrap_or_default())
+    {
+        return vec!["rate"];
+    }
+    Vec::new()
+}
+
+fn valid_tax_rate_text(value: &str) -> bool {
+    if value.is_empty()
+        || value.bytes().any(|byte| matches!(byte, b',' | b'e' | b'E'))
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let unsigned = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut parts = unsigned.split('.');
+    let integer = parts.next().unwrap_or_default();
+    let fraction = parts.next();
+    if parts.next().is_some()
+        || integer.bytes().filter(|byte| byte.is_ascii_digit()).count() + fraction.unwrap_or_default().len() == 0
+        || !integer.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.unwrap_or_default().bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    if fraction.is_some_and(|fraction| fraction.len() > 6) {
+        return false;
+    }
+    let Ok(decimal) = Decimal::from_str(value) else {
+        return false;
+    };
+    decimal >= Decimal::from(0) && decimal < Decimal::from(10_000)
+}
+
 fn missing_required_dependency_fields(subject_type: &str, dependency: &Value) -> Vec<&'static str> {
     let mut missing = Vec::new();
     let mut require = |key: &'static str| {
@@ -1057,7 +1129,7 @@ fn missing_required_dependency_fields(subject_type: &str, dependency: &Value) ->
             require("code");
             require("rate");
             require("type");
-            if dependency["bir_classification"].is_null() && dependency["vat_classification"].is_null() {
+            if dependency["atc_code"].is_null() && dependency["vat_classification"].is_null() {
                 missing.push("bir_classification");
             }
         }
@@ -1421,7 +1493,7 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                     && dependency["type"].as_str().unwrap_or_default() == canonical_mapping_text(&target.tax_type)
                     && dependency["rate"].as_str().unwrap_or_default() == canonical_decimal_text(&target.rate)
                     && optional_text_matches(
-                        dependency["bir_classification"].as_str().unwrap_or_default(),
+                        dependency["atc_code"].as_str().unwrap_or_default(),
                         target.atc_code.as_deref(),
                     )
                     && optional_text_matches(
@@ -1887,6 +1959,16 @@ async fn validate_signoff_decision(
                     format!(
                         "create_new signoff cannot use source evidence missing required field(s): {}",
                         missing.join(",")
+                    ),
+                ));
+            }
+            let invalid = invalid_creation_required_fields(&mapping.subject_type, &mapping.dependency_input_json);
+            if !invalid.is_empty() {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "create_new signoff cannot use source evidence with invalid required field(s): {}",
+                        invalid.join(",")
                     ),
                 ));
             }
