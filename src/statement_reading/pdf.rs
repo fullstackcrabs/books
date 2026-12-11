@@ -975,9 +975,16 @@ mod tests {
 
     fn write_executable(temp: &PdfTempDir, name: &str, script: &str) -> String {
         let path = temp.path(name);
-        std::fs::write(&path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scratch = temp.path(&format!(".{name}.{}.tmp", laravel::str::uuid()));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&scratch).unwrap();
+            file.write_all(script.as_bytes()).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file.sync_all().unwrap();
+        }
+        std::fs::rename(&scratch, &path).unwrap();
         path.to_string_lossy().into_owned()
     }
 
