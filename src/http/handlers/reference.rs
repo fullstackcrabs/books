@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::{ExchangeRateService, parse_strict_decimal};
 use crate::http::handlers::workspaces::{current_workspace, shared_workspace_props};
+use crate::lock_order::lock_party_reference_creation;
 use crate::models::{Dimension, ExchangeRate, Party, User, WorkspacePolicy};
 use crate::tenancy::with_workspace_context;
 
@@ -204,6 +205,7 @@ pub async fn parties_store(
     let address = input.address.clone();
 
     let party: Party = with_workspace_context(ws_id, Some(user.id as i64), current.role, async move |_ctx| {
+        lock_party_reference_creation(ws_id).await?;
         db::query!(
             "INSERT INTO parties (id, workspace_id, name, party_type, tax_id, email, phone, address)
              VALUES ({id}, {ws_id}, {name}, {ptype}, {tax_id}, {email}, {phone}, {address})

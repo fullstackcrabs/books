@@ -2807,20 +2807,7 @@ async fn validate_create_target_applicability(workspace_id: Uuid, mapping: &Mapp
                 return Ok(());
             };
             (
-                db::query!(
-                    "SELECT EXISTS(
-                        SELECT 1
-                        FROM financial_accounts financial
-                        JOIN accounts ledger
-                          ON ledger.workspace_id = financial.workspace_id
-                         AND ledger.id = financial.account_id
-                        WHERE financial.workspace_id = {workspace_id}
-                          AND ledger.account_number = {ledger_account_key}
-                    )"
-                )
-                .scalar::<bool>()
-                .await?
-                .unwrap_or(false),
+                financial_account_exists_for_canonical_ledger_key(workspace_id, ledger_account_key).await?,
                 "ledger_account_key",
             )
         }
@@ -2835,6 +2822,31 @@ async fn validate_create_target_applicability(workspace_id: Uuid, mapping: &Mapp
         ));
     }
     Ok(())
+}
+
+async fn financial_account_exists_for_canonical_ledger_key(
+    workspace_id: Uuid,
+    ledger_account_key: &str,
+) -> laravel::Result<bool> {
+    let canonical_key = canonical_mapping_text(ledger_account_key);
+    let rows: Vec<FinancialLedgerAccountNumberRow> = db::query!(
+        "SELECT ledger.account_number
+         FROM financial_accounts financial
+         JOIN accounts ledger
+           ON ledger.workspace_id = financial.workspace_id
+          AND ledger.id = financial.account_id
+         WHERE financial.workspace_id = {workspace_id}"
+    )
+    .select_as()
+    .await?;
+    Ok(rows
+        .into_iter()
+        .any(|row| canonical_mapping_text(&row.account_number) == canonical_key))
+}
+
+#[derive(db::FromRow)]
+struct FinancialLedgerAccountNumberRow {
+    account_number: String,
 }
 
 fn validate_target_compatibility(mapping: &MappingRow, target: &Value) -> laravel::Result<()> {

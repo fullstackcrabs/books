@@ -14,6 +14,7 @@ use laravel::str::{self, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::civil::Date;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 
 async fn create_user(email: &str) -> User {
@@ -43,6 +44,88 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
     response.assert_status(201);
     let workspace_id = response.json()["workspace"]["id"].as_str().unwrap().parse().unwrap();
     (workspace_id, user)
+}
+
+async fn external_test_app() -> laravel::Result<Application> {
+    let outside = db::default_connection()?.outside_transaction();
+    let database: String = db::query!(outside, "SELECT current_database()")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let url = format!("{prefix}/{database}");
+    Ok(app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create())
+}
+
+fn party_reference_creation_lock_key(workspace_id: Uuid) -> i64 {
+    let mut bytes = b"books.party-reference-creation.v1\0".to_vec();
+    bytes.extend_from_slice(workspace_id.as_bytes());
+    let digest = Sha256::digest(bytes);
+    i64::from_be_bytes(digest[..8].try_into().expect("sha256 digest has eight bytes"))
+}
+
+async fn hold_party_reference_creation_lock(
+    app: Application,
+    workspace_id: Uuid,
+) -> laravel::Result<(
+    tokio::task::JoinHandle<laravel::Result<()>>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    let key = party_reference_creation_lock_key(workspace_id);
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        app.scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            conn.transaction(async move |tx| {
+                db::query!(tx, "SELECT pg_advisory_xact_lock({key})")
+                    .statement()
+                    .await?;
+                let _ = locked_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+            .await
+        })
+        .await
+    });
+    Ok((holder, locked_rx, release_tx))
+}
+
+async fn wait_for_party_creation_lock_wait(app: &Application) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..100 {
+            let waiting: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
+                      AND position('pg_advisory_xact_lock' in query) > 0
+                )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(laravel::Error::msg(
+            "timed out waiting for party-creation advisory lock wait",
+        ))
+    })
+    .await
 }
 
 fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
@@ -1488,5 +1571,148 @@ async fn reviewer_probe_case_canonical_ledger_account_reuse_applies_financial_cr
         outcome.is_ok(),
         "canonically matching ledger account reuse should satisfy financial-account creation: {outcome:?}"
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_probe_case_canonical_financial_unique_key_signoff_fails_closed_independent(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "probe-fa-case-collision").await;
+    let ledger_account_id = str::uuid();
+    let bytes = zip_files(vec![(
+        "Accounts.csv",
+        concat!(
+            "QuickBooks Accounts Export\n",
+            "name,account_number,account_type,subtype,currency,institution_name,account_mask\n",
+            "Case Target Cash,x100,asset,cash,php,Test Bank,4321\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "probe-fa-case-collision-import", bytes).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    db::query!(
+        "INSERT INTO accounts (
+             id, workspace_id, account_number, name, account_type, subtype,
+             normal_balance, currency_code, is_system, is_active
+         ) VALUES (
+             {ledger_account_id}, {workspace_id}, 'X100', 'Case Target Cash', 'asset', 'cash',
+             'debit', 'PHP', FALSE, TRUE
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO financial_accounts (
+             id, workspace_id, account_id, name, institution_name, account_mask,
+             account_kind, currency_code, is_active
+         ) VALUES (
+             gen_random_uuid(), {workspace_id}, {ledger_account_id}, 'Existing Cash',
+             'Existing Bank', '1111', 'cash', 'PHP', TRUE
+         )"
+    )
+    .insert()
+    .await?;
+    let financial_mapping =
+        mapping_id_for_dependency(workspace_id, "financial_account", "ledger_account_key", "x100").await?;
+    let outcome = signoff(workspace_id, &user, financial_mapping, "create_new", None, None, None).await;
+    assert!(
+        outcome.is_err(),
+        "create_new financial-account signoff unexpectedly succeeded despite a canonical ledger-key unique collision: {outcome:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn ordinary_party_creation_waits_for_reference_creation_lock(_app: Application) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture_app = external_app.clone();
+    let slug = format!("party-lock-{}", str::uuid().simple());
+    let (slug, workspace_id, user) = external_app
+        .scope(async move || {
+            let (workspace_id, user) = workspace(&fixture_app, &slug).await;
+            Ok::<(String, Uuid, User), laravel::Error>((slug, workspace_id, user))
+        })
+        .await?;
+    let (holder, locked_rx, release_tx) =
+        hold_party_reference_creation_lock(external_app.clone(), workspace_id).await?;
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("party-creation lock signal missing"))?;
+
+    let request_app = external_app.clone();
+    let request_slug = slug.clone();
+    let creation = tokio::spawn(async move {
+        let app_for_request = request_app.clone();
+        request_app
+            .scope(async move || {
+                app_for_request
+                    .post(format!("/w/{request_slug}/parties"))
+                    .acting_as(&user)
+                    .json(json!({
+                        "name": "Ordinary Party",
+                        "party_type": "customer",
+                        "tax_id": "ordinary-tax",
+                    }))
+                    .await
+            })
+            .await
+    });
+    wait_for_party_creation_lock_wait(&external_app).await?;
+    let _ = release_tx.send(());
+    let response = creation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    response.assert_status(201);
+    Ok(())
+}
+
+#[laravel::test]
+async fn reference_data_party_application_waits_for_reference_creation_lock(_app: Application) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture_app = external_app.clone();
+    let slug = format!("migration-party-lock-{}", str::uuid().simple());
+    let (workspace_id, batch_id, user) = external_app
+        .scope(async move || {
+            let (workspace_id, user) = workspace(&fixture_app, &slug).await;
+            let bytes = zip_files(vec![(
+                "Vendors.csv",
+                concat!(
+                    "QuickBooks Vendors Export\n",
+                    "name,vendor,tax_id,email,phone\n",
+                    "Supplier Co,Supplier Co,789-012,supplier@example.com,+63-2-555-0199\n"
+                )
+                .as_bytes()
+                .to_vec(),
+            )]);
+            let batch_id = import_bytes(workspace_id, &user, "migration-party-lock-import", bytes).await?;
+            generate(workspace_id, batch_id, user.id as i64).await?;
+            let vendor_mapping = mapping_id_for_dependency(workspace_id, "party", "name", "supplier co").await?;
+            signoff(workspace_id, &user, vendor_mapping, "create_new", None, None, None).await?;
+            advance_to_committing(workspace_id, batch_id).await?;
+            Ok::<(Uuid, Uuid, User), laravel::Error>((workspace_id, batch_id, user))
+        })
+        .await?;
+    let (holder, locked_rx, release_tx) =
+        hold_party_reference_creation_lock(external_app.clone(), workspace_id).await?;
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("party-creation lock signal missing"))?;
+
+    let apply_app = external_app.clone();
+    let apply_user = user;
+    let application = tokio::spawn(async move {
+        apply_app
+            .scope(async move || apply_reference_data(workspace_id, batch_id, &apply_user).await)
+            .await
+    });
+    wait_for_party_creation_lock_wait(&external_app).await?;
+    let _ = release_tx.send(());
+    let result = application
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string()))??;
+    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+    assert_eq!(result.created_count, 1);
+    assert_eq!(result.target_link_count, 1);
     Ok(())
 }

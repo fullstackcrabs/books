@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::accounts_service::{AccountService, CreateAccountInput};
 use crate::accounting::reconciliation::{CreateFinancialAccountInput, FinancialAccountService};
+use crate::lock_order::lock_party_reference_creation;
 use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::parse_migration_date;
 use crate::migration::mapping_review::{
@@ -124,6 +125,12 @@ impl ReferenceDataApplicationService {
         .await?;
 
         let approved = load_approved_mappings(workspace_id, batch_id, batch.root_batch_id).await?;
+        if approved
+            .iter()
+            .any(|mapping| mapping.subject_type == "party" && mapping.decision_type == "create_new")
+        {
+            lock_party_reference_creation(workspace_id).await?;
+        }
         let mut resolved_accounts: BTreeMap<Uuid, Uuid> = BTreeMap::new();
         let mut outcomes = Vec::new();
         let mut object_actions: BTreeMap<Uuid, (Uuid, Vec<(String, Uuid)>)> = BTreeMap::new();

@@ -1,6 +1,7 @@
 //! Cooperative lock-order tokens for cross-resource accounting writes.
 //!
-//! Canonical order for reconciliation/ingestion writers is:
+//! Canonical order for reconciliation, ingestion, migration reference-data, and ordinary
+//! reference-data creation writers is:
 //!
 //! 1. the statement-extraction row for extraction-scoped commit writers,
 //! 2. financial-account scope advisory token (multiple tokens are acquired in key order),
@@ -10,12 +11,22 @@
 //! 6. business-rule rows, then proposal rows/control-plane payload rows,
 //! 7. ingestion compatibility and envelope rows,
 //! 8. staging-assignment advisory tokens for proposal application/feedback writers,
-//! 9. ingestion item, journal, statement-line, target account, or target party rows.
+//! 9. the workspace-keyed party-reference creation advisory token (transaction-scoped),
+//! 10. ingestion item, journal, statement-line, target account, or target party rows.
 //!
 //! Writers may skip levels they do not use, but must not acquire a higher-numbered row before
-//! a lower-numbered one. Rule-proposal generation, simulation materialization, and all
-//! business-rule mutation writers that lock an existing rule (lifecycle transitions and edits) use
-//! workspace-before-business-rule/proposal order, but the workspace lock is always the mutex-strength
+//! a lower-numbered one. Party creation has no database uniqueness invariant, so cooperative
+//! writers that create parties acquire the level-9 workspace-keyed advisory token before the
+//! insert. Migration reference-data application holds that transaction-scoped token across its
+//! canonical duplicate-active check and party insert; ordinary party creation acquires it before
+//! its insert. The token does not order reads of existing parties or target-party row locks
+//! because those writers do not create reference rows. Within migration reference-data
+//! application, the workspace-scoped application advisory token and migration batch/control rows
+//! are acquired before this level-9 party token; ordinary party creation does not acquire those
+//! migration tokens, so it cannot invert that order. Rule-proposal generation, simulation
+//! materialization, and all business-rule mutation writers that lock an existing rule
+//! (lifecycle transitions and edits) use workspace-before-business-rule/proposal order, but the
+//! workspace lock is always the mutex-strength
 //! `FOR NO KEY UPDATE` form rather than full `FOR UPDATE`. Pure proposal mutation writers lock only
 //! proposal/control-plane rows and do not explicitly lock the workspace; their transient foreign-key
 //! `FOR KEY SHARE` workspace references are compatible with that mutex. That strength still serializes
@@ -26,7 +37,7 @@
 //! which is also the token acquired by writers that later lock an existing reconciliation for the
 //! same account.
 //!
-//! The token is advisory so validation paths do not take row locks on `financial_accounts`
+//! These tokens are advisory so validation paths do not take row locks on `financial_accounts`
 //! in an order inverse to another bridge. Cooperative financial-account updates, reconciliation
 //! creation, envelope scope correction, legacy extraction commit, bank-import commit, and staged
 //! reconciliation commit all acquire it before touching dependent rows. Proposal application and
@@ -90,5 +101,18 @@ pub(crate) async fn lock_financial_account_scopes(
     for (_, id) in keyed {
         lock_financial_account_scope(workspace_id, id).await?;
     }
+    Ok(())
+}
+
+fn party_reference_creation_lock_key(workspace_id: Uuid) -> i64 {
+    let mut bytes = b"books.party-reference-creation.v1\0".to_vec();
+    bytes.extend_from_slice(workspace_id.as_bytes());
+    let digest = Sha256::digest(bytes);
+    i64::from_be_bytes(digest[..8].try_into().expect("sha256 digest has eight bytes"))
+}
+
+pub(crate) async fn lock_party_reference_creation(workspace_id: Uuid) -> laravel::Result<()> {
+    let key = party_reference_creation_lock_key(workspace_id);
+    db::query!("SELECT pg_advisory_xact_lock({key})").statement().await?;
     Ok(())
 }
