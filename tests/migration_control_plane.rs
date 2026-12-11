@@ -105,16 +105,52 @@ async fn set_batch_status(workspace_id: Uuid, batch_id: Uuid, status: &str) -> l
         .scalar()
         .await?
         .ok_or_else(|| laravel::Error::msg("migration batch missing"))?;
+        let verification_report_id: Option<Uuid> = match next_status.as_str() {
+            "ready_for_commit" => {
+                db::query!(
+                    tx,
+                    "SELECT id FROM migration_verification_reports
+                 WHERE workspace_id = {workspace_id} AND batch_id = {batch_id}
+                   AND verification_type = 'pre_commit_validation' AND overall_result = 'passed'
+                 ORDER BY created_at DESC, id DESC LIMIT 1"
+                )
+                .scalar()
+                .await?
+            }
+            "verified" | "cutover_ready" => {
+                let verification_type = if next_status == "verified" {
+                    "post_commit_verification"
+                } else {
+                    "final_cutover_verification"
+                };
+                db::query!(
+                    tx,
+                    "SELECT id FROM migration_verification_reports
+                     WHERE workspace_id = {workspace_id} AND batch_id = {batch_id}
+                       AND verification_type = {verification_type}
+                       AND overall_result IN ('passed', 'passed_with_remediation', 'documented_difference')
+                     ORDER BY CASE overall_result
+                         WHEN 'passed_with_remediation' THEN 0
+                         WHEN 'passed' THEN 1
+                         ELSE 2
+                     END, created_at DESC, id DESC LIMIT 1"
+                )
+                .scalar()
+                .await?
+            }
+            _ => None,
+        };
         let event_id = str::uuid();
         let correlation_id = str::uuid();
         db::query!(
             tx,
             "INSERT INTO migration_batch_events (
                  id, workspace_id, batch_id, event_type, previous_status, next_status,
-                 actor_type, correlation_id
+                 batch_version, verification_report_id, actor_type, correlation_id
              ) VALUES (
                  {event_id}, {workspace_id}, {batch_id}, 'status_transition', {previous_status}, {next_status},
-                 'system', {correlation_id}
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}),
+                 {verification_report_id}, 'system', {correlation_id}
              )"
         )
         .insert()
@@ -199,6 +235,25 @@ async fn advance_batch_to_verifying(workspace_id: Uuid, batch_id: Uuid) -> larav
         set_batch_status(workspace_id, batch_id, status).await?;
     }
     Ok(())
+}
+
+async fn insert_source_artifact(workspace_id: Uuid, batch_id: Uuid, byte: u8) -> laravel::Result<Uuid> {
+    let id = str::uuid();
+    let content_hash = sha(byte.wrapping_add(1));
+    let payload_hash = sha(byte);
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_source_artifacts (
+             id, workspace_id, batch_id, artifact_kind, content_sha256, payload_sha256,
+             parser_version, encryption_state, redaction_state, retention_class, actor_type, correlation_id
+         ) VALUES (
+             {id}, {workspace_id}, {batch_id}, 'json', {content_hash}, {payload_hash},
+             'v1', 'plaintext_bounded', 'none', 'migration_evidence', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    Ok(id)
 }
 
 async fn insert_operation(workspace_id: Uuid, batch_id: Uuid, key: &str, ordering: i32) -> laravel::Result<Uuid> {
@@ -329,6 +384,121 @@ async fn migration_batch_operations_preserve_lineage_idempotency_and_immutable_r
     .statement()
     .await;
     assert!(request_update.is_err(), "operation request hash must be immutable");
+
+    let dependent = insert_operation(ws, child, "apply-reference", 1).await?;
+    db::query!(
+        "INSERT INTO migration_operation_dependencies (id, workspace_id, batch_id, operation_id, depends_on_operation_id)
+         VALUES (gen_random_uuid(), {ws}, {child}, {dependent}, {operation})"
+    )
+    .insert()
+    .await?;
+    let premature = db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = attempt_count + 1, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {dependent}"
+    )
+    .statement()
+    .await;
+    assert!(
+        premature.is_err(),
+        "dependent operations cannot run before their dependencies succeed"
+    );
+
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let missing_operation_event = db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = attempt_count + 1, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await;
+    assert!(
+        missing_operation_event.is_err(),
+        "operation transitions require exact append-only event evidence"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let operation_event_correlation = str::uuid();
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type,
+             previous_status, next_status, previous_attempt_count, next_attempt_count, operation_version,
+             actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {child}, {operation}, 'status_transition',
+             'pending', 'running', 0, 1, 2, 'system', {operation_event_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = attempt_count + 1, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await?;
+    let missing_result = db::query!(
+        "UPDATE migration_operations
+         SET status = 'succeeded', version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await;
+    assert!(
+        missing_result.is_err(),
+        "successful operations require immutable result evidence hashes"
+    );
+    let result_hash = sha(10);
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type,
+             previous_status, next_status, previous_attempt_count, next_attempt_count,
+             result_sha256, operation_version, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {child}, {operation}, 'status_transition',
+             'running', 'succeeded', 1, 1, {result_hash}, 3, 'system', {operation_event_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_operations
+         SET status = 'succeeded', result_sha256 = {result_hash}, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type,
+             previous_status, next_status, previous_attempt_count, next_attempt_count, operation_version,
+             actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {child}, {dependent}, 'status_transition',
+             'pending', 'running', 0, 1, 2, 'system', {operation_event_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = attempt_count + 1, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {dependent}"
+    )
+    .statement()
+    .await?;
+    let rerun_terminal = db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = attempt_count + 1, version = version + 1, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await;
+    assert!(
+        rerun_terminal.is_err(),
+        "terminal operation states cannot re-enter running"
+    );
 
     let journals: i64 = db::query!("SELECT COUNT(*)::bigint FROM journal_headers WHERE workspace_id = {ws}")
         .scalar()
@@ -514,6 +684,61 @@ async fn mapping_versions_decisions_and_states_enforce_exact_dependency_evidence
         "decisions must match exact dependency input hash"
     );
 
+    let decisionless_identity = insert_identity(ws, root, "account", "qb-decisionless-account").await?;
+    let decisionless_identity_text = decisionless_identity.to_string();
+    let decisionless_mapping = str::uuid();
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let decisionless = db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             status, mapping_version, actor_type, correlation_id
+         ) VALUES (
+             {decisionless_mapping}, {ws}, {root}, {root}, 'account', {decisionless_identity_text}, {decisionless_identity},
+             {dependency}, {dependency_hash}, 'approved', 1, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        decisionless.is_err(),
+        "approved mapping versions require exact immutable decision evidence"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let unapproved_identity = insert_identity(ws, root, "account", "qb-unapproved-account").await?;
+    let unapproved_identity_text = unapproved_identity.to_string();
+    let unapproved_mapping = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             status, mapping_version, actor_type, correlation_id
+         ) VALUES (
+             {unapproved_mapping}, {ws}, {root}, {root}, 'account', {unapproved_identity_text}, {unapproved_identity},
+             {dependency}, {dependency_hash}, 'proposed', 1, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let unapproved_state = db::query!(
+        "INSERT INTO migration_mapping_states (
+             id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+             status, current_dependency_input_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {root}, 'account', {unapproved_identity_text}, {unapproved_mapping},
+             'approved', {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        unapproved_state.is_err(),
+        "approved mapping states require exact immutable decision evidence"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
     let object = insert_object(ws, root, identity, "account", 1, None).await?;
     let reuse_link = str::uuid();
     db::query!(
@@ -597,9 +822,10 @@ async fn fail_batch_as_non_authoritative(workspace_id: Uuid, batch_id: Uuid) -> 
             tx,
             "INSERT INTO migration_batch_events (
                  id, workspace_id, batch_id, event_type, previous_status, next_status,
-                 actor_type, correlation_id
+                 batch_version, actor_type, correlation_id
              ) VALUES (
                  {event_id}, {workspace_id}, {batch_id}, 'status_transition', {previous_status}, 'failed',
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}),
                  'system', {correlation_id}
              )"
         )
@@ -611,10 +837,12 @@ async fn fail_batch_as_non_authoritative(workspace_id: Uuid, batch_id: Uuid) -> 
             "INSERT INTO migration_batch_events (
                  id, workspace_id, batch_id, event_type,
                  previous_terminal_chain_effect, next_terminal_chain_effect,
-                 actor_type, correlation_id
+                 batch_version, actor_type, correlation_id
              ) VALUES (
                  {classification_event_id}, {workspace_id}, {batch_id}, 'terminal_chain_effect_classified',
-                 NULL, 'non_authoritative', 'system', {correlation_id}
+                 NULL, 'non_authoritative',
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}),
+                 'system', {correlation_id}
              )"
         )
         .insert()
@@ -777,6 +1005,34 @@ async fn verification_reports_acceptances_and_candidate_chain_validity_are_exact
     })
     .await?;
 
+    let other_batch = insert_initial_batch(ws, user, "verify-other-root").await?;
+    let wrong_batch_input = str::uuid();
+    db::query!(
+        "INSERT INTO migration_verification_input_snapshots (
+             id, workspace_id, batch_id, canonical_inputs_json, object_chain_heads_json,
+             mapping_decisions_json, effective_target_links_json, target_references_json,
+             verifier_version, rule_version, schema_version, canonical_snapshot_sha256,
+             actor_type, correlation_id
+         ) VALUES (
+             {wrong_batch_input}, {ws}, {other_batch}, '{{}}'::jsonb, '[]'::jsonb,
+             '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+             'v1', 'v1', 'v1', {snapshot_hash}, 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let cross_batch_input = db::query!(
+        "INSERT INTO migration_verification_report_inputs (
+             id, workspace_id, verification_report_id, input_snapshot_id, position
+         ) VALUES (gen_random_uuid(), {ws}, {report}, {wrong_batch_input}, 2)"
+    )
+    .insert()
+    .await;
+    assert!(
+        cross_batch_input.is_err(),
+        "verification report inputs must belong to the report batch"
+    );
+
     let wrong_hash = sha(41);
     let bad_acceptance = db::query!(
         "INSERT INTO migration_verification_acceptances (
@@ -850,6 +1106,39 @@ async fn migration_tables_enforce_force_rls_for_control_plane_rows(app: Applicat
     assert!(
         cross_insert.is_err(),
         "FORCE RLS must reject cross-tenant migration batch writes"
+    );
+
+    let missing_force_rls: i64 = db::query!(
+        "WITH expected(relname) AS (
+             VALUES
+             ('migration_batches'), ('migration_operations'), ('migration_operation_events'),
+             ('migration_operation_dependencies'), ('migration_batch_events'), ('migration_source_artifacts'),
+             ('migration_object_identities'), ('migration_objects'), ('migration_object_states'), ('migration_object_events'),
+             ('migration_mappings'), ('migration_mapping_states'), ('migration_mapping_decisions'),
+             ('migration_verification_input_snapshots'), ('migration_verification_reports'),
+             ('migration_verification_report_inputs'), ('migration_control_totals'), ('migration_exceptions'),
+             ('migration_verification_acceptances'), ('migration_target_links'),
+             ('workspace_migration_states'), ('workspace_migration_state_events'),
+             ('migration_parallel_run_comparisons'), ('migration_parallel_comparison_exceptions')
+         )
+         SELECT COUNT(*)::bigint
+         FROM expected
+         WHERE NOT EXISTS (
+             SELECT 1
+             FROM pg_class tables
+             JOIN pg_namespace namespaces ON namespaces.oid = tables.relnamespace
+             WHERE namespaces.nspname = current_schema()
+               AND tables.relname = expected.relname
+               AND tables.relrowsecurity
+               AND tables.relforcerowsecurity
+         )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        missing_force_rls, 0,
+        "every migration control-plane table must enable and force RLS"
     );
     Ok(())
 }
@@ -944,6 +1233,89 @@ async fn migration_domain_rules_encode_blueprint_truthfulness_boundaries(app: Ap
 }
 
 #[laravel::test]
+async fn object_state_transitions_require_exact_append_only_event_evidence(app: Application) -> laravel::Result<()> {
+    let _ = app;
+    let (ws, user) = setup_workspace("migration-object-events").await?;
+    let root = insert_initial_batch(ws, user, "object-event-root").await?;
+    let identity = insert_identity(ws, root, "account", "qb-event-account").await?;
+    let object = insert_object(ws, root, identity, "account", 1, None).await?;
+    let state = str::uuid();
+    let initial_correlation = str::uuid();
+    db::query!(
+        "INSERT INTO migration_object_states (
+             id, workspace_id, object_identity_id, current_migration_object_id,
+             disposition, actor_type, correlation_id
+         ) VALUES ({state}, {ws}, {identity}, {object}, 'pending', 'user', {initial_correlation})"
+    )
+    .insert()
+    .await?;
+
+    let nonpending_identity = insert_identity(ws, root, "account", "qb-nonpending-account").await?;
+    let nonpending_object = insert_object(ws, root, nonpending_identity, "account", 1, None).await?;
+    let nonpending = db::query!(
+        "INSERT INTO migration_object_states (
+             id, workspace_id, object_identity_id, current_migration_object_id,
+             disposition, actor_type, correlation_id
+         ) VALUES (gen_random_uuid(), {ws}, {nonpending_identity}, {nonpending_object}, 'committed', 'user', {initial_correlation})"
+    )
+    .insert()
+    .await;
+    assert!(nonpending.is_err(), "object states must begin pending");
+
+    let transition_correlation = str::uuid();
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let missing_event = db::query!(
+        "UPDATE migration_object_states
+         SET disposition = 'mapped', version = version + 1, updated_at = now(), correlation_id = {transition_correlation}
+         WHERE workspace_id = {ws} AND id = {state}"
+    )
+    .statement()
+    .await;
+    assert!(
+        missing_event.is_err(),
+        "object disposition changes require exact append-only event evidence"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let other_root = insert_initial_batch(ws, user, "object-event-other-root").await?;
+    let wrong_batch_event = db::query!(
+        "INSERT INTO migration_object_events (
+             id, workspace_id, object_identity_id, migration_object_id, batch_id, event_type,
+             previous_disposition, next_disposition, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object}, {other_root}, 'disposition_change',
+             'pending', 'mapped', 'user', {transition_correlation}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        wrong_batch_event.is_err(),
+        "object events must belong to the exact object-version batch and root chain"
+    );
+
+    db::query!(
+        "INSERT INTO migration_object_events (
+             id, workspace_id, object_identity_id, migration_object_id, batch_id, event_type,
+             previous_disposition, next_disposition, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity}, {object}, {root}, 'disposition_change',
+             'pending', 'mapped', 'user', {transition_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_object_states
+         SET disposition = 'mapped', version = version + 1, updated_at = now(), correlation_id = {transition_correlation}
+         WHERE workspace_id = {ws} AND id = {state}"
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
 async fn batch_chain_status_transitions_and_workspace_initialization_are_truthful(
     app: Application,
 ) -> laravel::Result<()> {
@@ -989,6 +1361,251 @@ async fn batch_chain_status_transitions_and_workspace_initialization_are_truthfu
     set_batch_status(ws, root, "normalizing").await?;
     let backwards = set_batch_status(ws, root, "received").await;
     assert!(backwards.is_err(), "batch status cannot move backwards into received");
+    Ok(())
+}
+
+#[laravel::test]
+async fn corrective_remediation_requires_child_operations_and_exact_remediated_report(
+    app: Application,
+) -> laravel::Result<()> {
+    let _ = app;
+    let (ws, user) = setup_workspace("migration-remediation").await?;
+    let root = insert_initial_batch(ws, user, "remediation-root").await?;
+    advance_batch_to_verifying(ws, root).await?;
+
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let missing_failure = set_batch_status(ws, root, "remediation_required").await;
+    assert!(
+        missing_failure.is_err(),
+        "remediation requires failed or unresolved post-commit verification evidence"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let failed_report = insert_verification_report(ws, root, "post_commit_verification", "failed").await?;
+    set_batch_status(ws, root, "remediation_required").await?;
+
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let missing_child = set_batch_status(ws, root, "remediating").await;
+    assert!(missing_child.is_err(), "remediating requires a corrective child batch");
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let corrective = insert_batch(ws, user, "corrective_remediation", Some(root), root, "corrective-child").await?;
+    set_batch_status(ws, root, "remediating").await?;
+
+    let operation = str::uuid();
+    let operation_correlation = str::uuid();
+    let request_hash = sha(9);
+    db::query!(
+        "INSERT INTO migration_operations (
+             id, workspace_id, batch_id, operation_key, operation_type, ordering_index,
+             request_sha256, correlation_id, actor_type
+         ) VALUES (
+             {operation}, {ws}, {corrective}, 'reverse-committed-journal', 'reverse_committed_journal', 0,
+             {request_hash}, {operation_correlation}, 'system'
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type,
+             previous_status, next_status, previous_attempt_count, next_attempt_count, operation_version,
+             actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {corrective}, {operation}, 'status_transition',
+             'pending', 'running', 0, 1, 2, 'system', {operation_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_operations
+         SET status = 'running', attempt_count = 1, version = 2, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await?;
+    let result_hash = sha(10);
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type,
+             previous_status, next_status, previous_attempt_count, next_attempt_count,
+             result_sha256, operation_version, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {corrective}, {operation}, 'status_transition',
+             'running', 'succeeded', 1, 1, {result_hash}, 3, 'system', {operation_correlation}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE migration_operations
+         SET status = 'succeeded', result_sha256 = {result_hash}, version = 3, updated_at = now()
+         WHERE workspace_id = {ws} AND id = {operation}"
+    )
+    .statement()
+    .await?;
+
+    advance_batch_to_verifying(ws, corrective).await?;
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let premature_parent_verification = set_batch_status(ws, root, "verifying").await;
+    assert!(
+        premature_parent_verification.is_err(),
+        "parent cannot re-enter verification before the corrective child is verified"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    insert_verification_report(ws, corrective, "post_commit_verification", "passed").await?;
+    set_batch_status(ws, corrective, "verified").await?;
+    set_batch_status(ws, root, "verifying").await?;
+
+    insert_verification_report(ws, root, "post_commit_verification", "passed").await?;
+    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
+    let plain_passed = set_batch_status(ws, root, "verified").await;
+    assert!(
+        plain_passed.is_err(),
+        "plain passed post-commit verification is insufficient once corrective remediation exists"
+    );
+    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
+
+    let correlation_id = str::uuid();
+    let snapshot_hash = sha(39);
+    let report_hash = sha(40);
+    let corrective_input = str::uuid();
+    db::query!(
+        "INSERT INTO migration_verification_input_snapshots (
+             id, workspace_id, batch_id, canonical_inputs_json, object_chain_heads_json,
+             mapping_decisions_json, effective_target_links_json, target_references_json,
+             verifier_version, rule_version, schema_version, canonical_snapshot_sha256,
+             actor_type, correlation_id
+         ) VALUES (
+             {corrective_input}, {ws}, {corrective}, '{{}}'::jsonb, '[]'::jsonb,
+             '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+             'v1', 'v1', 'v1', {snapshot_hash}, 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let unproven_remediation = db::query!(
+        "INSERT INTO migration_verification_reports (
+             id, workspace_id, batch_id, verification_type, verifier_version, rules_version,
+             started_at, finished_at, overall_result, critical_count, blocking_count,
+             summary_json, report_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {root}, 'post_commit_verification', 'v1', 'v1',
+             now(), now(), 'passed_with_remediation', 0, 0,
+             '{{}}'::jsonb, {report_hash}, 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        unproven_remediation.is_err(),
+        "passed-with-remediation reports require exact corrective provenance columns"
+    );
+
+    let remediation_report = str::uuid();
+    db::query!(
+        "INSERT INTO migration_verification_reports (
+             id, workspace_id, batch_id, verification_type, verifier_version, rules_version,
+             started_at, finished_at, overall_result, corrective_remediation_batch_id,
+             remediates_verification_report_id, critical_count, blocking_count,
+             summary_json, report_sha256, actor_type, correlation_id
+         ) VALUES (
+             {remediation_report}, {ws}, {root}, 'post_commit_verification', 'v1', 'v1',
+             now(), now(), 'passed_with_remediation', {corrective}, {failed_report}, 0, 0,
+             '{{}}'::jsonb, {report_hash}, 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_verification_report_inputs (
+             id, workspace_id, verification_report_id, input_snapshot_id, position
+         ) VALUES (gen_random_uuid(), {ws}, {remediation_report}, {corrective_input}, 1)"
+    )
+    .insert()
+    .await?;
+    set_batch_status(ws, root, "verified").await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn workspace_migration_onboarding_requires_empty_production_ledger(app: Application) -> laravel::Result<()> {
+    let _ = app;
+    let (empty_ws, user) = setup_workspace("migration-empty-onboarding").await?;
+    let empty_state: Uuid = db::query!("SELECT id FROM workspace_migration_states WHERE workspace_id = {empty_ws}")
+        .scalar()
+        .await?
+        .expect("empty workspace migration state");
+    let empty_event = str::uuid();
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO workspace_migration_state_events (
+             id, workspace_id, workspace_migration_state_id, event_type,
+             previous_authoritative_system, next_authoritative_system,
+             previous_interaction_mode, next_interaction_mode, comparison_epoch,
+             actor_type, correlation_id
+         ) VALUES (
+             {empty_event}, {empty_ws}, {empty_state}, 'authority_transition',
+             'books', 'quickbooks_online', 'normal', 'migration_trial', 0,
+             'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE workspace_migration_states
+         SET current_authoritative_system = 'quickbooks_online', migration_interaction_mode = 'migration_trial',
+             version = version + 1, updated_at = now(), actor_type = 'user', actor_user_id = {user}, correlation_id = {correlation_id}
+         WHERE workspace_id = {empty_ws} AND id = {empty_state}"
+    )
+    .statement()
+    .await?;
+
+    let (occupied_ws, occupied_user) = setup_workspace("migration-occupied-onboarding").await?;
+    db::query!(
+        "INSERT INTO journal_headers (
+             id, workspace_id, entry_number, entry_date, transaction_type, status, description, currency_code, created_by
+         ) VALUES (
+             gen_random_uuid(), {occupied_ws}, 'MIGRATION-Q9-PROBE', DATE '2026-11-30', 'journal', 'draft',
+             'existing production ledger probe', 'PHP', {occupied_user}
+         )"
+    )
+    .insert()
+    .await?;
+    let occupied_state: Uuid =
+        db::query!("SELECT id FROM workspace_migration_states WHERE workspace_id = {occupied_ws}")
+            .scalar()
+            .await?
+            .expect("occupied workspace migration state");
+    let occupied_event = str::uuid();
+    db::query!(
+        "INSERT INTO workspace_migration_state_events (
+             id, workspace_id, workspace_migration_state_id, event_type,
+             previous_authoritative_system, next_authoritative_system,
+             previous_interaction_mode, next_interaction_mode, comparison_epoch,
+             actor_type, correlation_id
+         ) VALUES (
+             {occupied_event}, {occupied_ws}, {occupied_state}, 'authority_transition',
+             'books', 'quickbooks_online', 'normal', 'migration_trial', 0,
+             'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let onboarding = db::query!(
+        "UPDATE workspace_migration_states
+         SET current_authoritative_system = 'quickbooks_online', migration_interaction_mode = 'migration_trial',
+             version = version + 1, updated_at = now(), actor_type = 'user', actor_user_id = {occupied_user}, correlation_id = {correlation_id}
+         WHERE workspace_id = {occupied_ws} AND id = {occupied_state}"
+    )
+    .statement()
+    .await;
+    assert!(
+        onboarding.is_err(),
+        "migration onboarding must reject workspaces with production ledger rows"
+    );
     Ok(())
 }
 
@@ -1166,6 +1783,8 @@ async fn parallel_comparisons_carry_exact_epoch_policy_event_provenance(app: App
     .insert()
     .await?;
 
+    let qb_artifact = insert_source_artifact(ws, root, 50).await?;
+    let books_artifact = insert_source_artifact(ws, root, 51).await?;
     let comparison_id = str::uuid();
     let qb_hash = sha(50);
     let books_hash = sha(51);
@@ -1174,12 +1793,14 @@ async fn parallel_comparisons_carry_exact_epoch_policy_event_provenance(app: App
         "INSERT INTO migration_parallel_run_comparisons (
              id, workspace_id, root_batch_id, comparison_period_start, comparison_period_end,
              currency_code, comparison_epoch, parallel_run_write_policy, authority_transition_event_id,
+             quickbooks_snapshot_artifact_id, books_snapshot_artifact_id,
              quickbooks_snapshot_sha256, books_snapshot_sha256, quickbooks_compared_at, books_compared_at,
              compared_at, canonical_deltas_json, canonical_comparison_sha256, drift_classification,
              actor_type, correlation_id
          ) VALUES (
              {comparison_id}, {ws}, {root}, DATE '2026-11-01', DATE '2026-11-30',
              'PHP', 1, 'hard_read_only', {event_id},
+             {qb_artifact}, {books_artifact},
              {qb_hash}, {books_hash}, now(), now(), now(),
              '{{}}'::jsonb, {comparison_hash}, 'none', 'system', {correlation_id}
          )"
@@ -1191,12 +1812,14 @@ async fn parallel_comparisons_carry_exact_epoch_policy_event_provenance(app: App
         "INSERT INTO migration_parallel_run_comparisons (
              id, workspace_id, root_batch_id, comparison_period_start, comparison_period_end,
              currency_code, comparison_epoch, parallel_run_write_policy, authority_transition_event_id,
+             quickbooks_snapshot_artifact_id, books_snapshot_artifact_id,
              quickbooks_snapshot_sha256, books_snapshot_sha256, quickbooks_compared_at, books_compared_at,
              compared_at, canonical_deltas_json, canonical_comparison_sha256, drift_classification,
              actor_type, correlation_id
          ) VALUES (
              gen_random_uuid(), {ws}, {root}, DATE '2026-11-01', DATE '2026-11-30',
              'PHP', 1, 'drift_allowed', {event_id},
+             {qb_artifact}, {books_artifact},
              {qb_hash}, {books_hash}, now(), now(), now(),
              '{{}}'::jsonb, {comparison_hash}, 'none', 'system', {correlation_id}
          )"
@@ -1215,5 +1838,48 @@ async fn parallel_comparisons_carry_exact_epoch_policy_event_provenance(app: App
     .statement()
     .await;
     assert!(immutable.is_err(), "parallel comparison evidence must be immutable");
+
+    let exception_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_exceptions (
+             id, workspace_id, batch_id, severity, reason_code, status, owner_explanation,
+             actor_type, correlation_id
+         ) VALUES (
+             {exception_id}, {ws}, {root}, 'warning', 'comparison_difference', 'open',
+             'comparison exception probe', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_parallel_comparison_exceptions (id, workspace_id, comparison_id, migration_exception_id)
+         VALUES (gen_random_uuid(), {ws}, {comparison_id}, {exception_id})"
+    )
+    .insert()
+    .await?;
+
+    let other_root = insert_initial_batch(ws, user, "comparison-exception-other-root").await?;
+    let other_exception = str::uuid();
+    db::query!(
+        "INSERT INTO migration_exceptions (
+             id, workspace_id, batch_id, severity, reason_code, status, owner_explanation,
+             actor_type, correlation_id
+         ) VALUES (
+             {other_exception}, {ws}, {other_root}, 'warning', 'comparison_difference', 'open',
+             'cross-chain comparison exception probe', 'system', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let cross_chain = db::query!(
+        "INSERT INTO migration_parallel_comparison_exceptions (id, workspace_id, comparison_id, migration_exception_id)
+         VALUES (gen_random_uuid(), {ws}, {comparison_id}, {other_exception})"
+    )
+    .insert()
+    .await;
+    assert!(
+        cross_chain.is_err(),
+        "parallel comparison exception links must stay within the comparison root chain"
+    );
     Ok(())
 }

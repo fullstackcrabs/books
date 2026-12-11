@@ -294,6 +294,50 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION enforce_migration_mapping_state_decision_evidence_at_commit()
+         RETURNS trigger AS $$
+         BEGIN
+             IF NEW.status = 'approved'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_mapping_decisions decisions
+                    WHERE decisions.workspace_id = NEW.workspace_id
+                      AND decisions.mapping_id = NEW.current_mapping_id
+                      AND decisions.dependency_input_sha256 = NEW.current_dependency_input_sha256
+                      AND decisions.decision_type IN ('create_new', 'reuse_existing')
+                ) THEN
+                 RAISE EXCEPTION 'approved migration mapping states require exact immutable approval decision evidence';
+             END IF;
+             IF NEW.status = 'rejected'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_mapping_decisions decisions
+                    WHERE decisions.workspace_id = NEW.workspace_id
+                      AND decisions.mapping_id = NEW.current_mapping_id
+                      AND decisions.dependency_input_sha256 = NEW.current_dependency_input_sha256
+                      AND decisions.decision_type IN ('reject', 'quarantine')
+                ) THEN
+                 RAISE EXCEPTION 'rejected migration mapping states require exact immutable rejection or quarantine decision evidence';
+             END IF;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE CONSTRAINT TRIGGER migration_mapping_states_require_decision_evidence
+         AFTER INSERT OR UPDATE OF status, current_mapping_id ON migration_mapping_states
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION enforce_migration_mapping_state_decision_evidence_at_commit()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE TRIGGER migration_mapping_states_validate
          BEFORE INSERT OR UPDATE ON migration_mapping_states
          FOR EACH ROW EXECUTE FUNCTION validate_migration_mapping_state()"
@@ -351,6 +395,34 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF NOT FOUND OR version <> NEW.mapping_version OR dependency_hash <> NEW.dependency_input_sha256 THEN
                  RAISE EXCEPTION 'migration mapping decision does not match exact mapping version and dependency hash';
              END IF;
+             IF NEW.actor_capability IN ('owner', 'accountant')
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM workspace_members members
+                    WHERE members.workspace_id = NEW.workspace_id
+                      AND members.user_id = NEW.signed_off_by
+                      AND members.role = NEW.actor_capability
+                ) THEN
+                 RAISE EXCEPTION 'migration mapping signoff capability must match workspace membership role';
+             END IF;
+             IF NEW.decision_type = 'reuse_existing' THEN
+                 IF NOT EXISTS (
+                     SELECT 1
+                     FROM (
+                         SELECT CASE NEW.decision_target_type
+                             WHEN 'account' THEN (SELECT COUNT(*) FROM accounts WHERE workspace_id = NEW.workspace_id AND id = NEW.decision_target_id)
+                             WHEN 'party' THEN (SELECT COUNT(*) FROM parties WHERE workspace_id = NEW.workspace_id AND id = NEW.decision_target_id)
+                             WHEN 'tax_code' THEN (SELECT COUNT(*) FROM tax_codes WHERE workspace_id = NEW.workspace_id AND id = NEW.decision_target_id)
+                             WHEN 'dimension' THEN (SELECT COUNT(*) FROM dimensions WHERE workspace_id = NEW.workspace_id AND id = NEW.decision_target_id)
+                             WHEN 'financial_account' THEN (SELECT COUNT(*) FROM financial_accounts WHERE workspace_id = NEW.workspace_id AND id = NEW.decision_target_id)
+                             ELSE 0
+                         END AS target_count
+                     ) targets
+                     WHERE targets.target_count = 1
+                 ) THEN
+                     RAISE EXCEPTION 'migration mapping reuse decision target must exist in the workspace';
+                 END IF;
+             END IF;
              RETURN NEW;
          END;
          $$ LANGUAGE plpgsql"
@@ -372,6 +444,52 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE TRIGGER migration_mapping_decisions_append_only
          BEFORE UPDATE OR DELETE ON migration_mapping_decisions
          FOR EACH ROW EXECUTE FUNCTION enforce_migration_append_only()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_migration_mapping_decision_evidence_at_commit()
+         RETURNS trigger AS $$
+         BEGIN
+             IF NEW.status = 'approved'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_mapping_decisions decisions
+                    WHERE decisions.workspace_id = NEW.workspace_id
+                      AND decisions.mapping_id = NEW.id
+                      AND decisions.mapping_version = NEW.mapping_version
+                      AND decisions.dependency_input_sha256 = NEW.dependency_input_sha256
+                      AND decisions.decision_type IN ('create_new', 'reuse_existing')
+                ) THEN
+                 RAISE EXCEPTION 'approved migration mappings require exact immutable decision evidence by commit';
+             END IF;
+             IF NEW.status = 'rejected'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_mapping_decisions decisions
+                    WHERE decisions.workspace_id = NEW.workspace_id
+                      AND decisions.mapping_id = NEW.id
+                      AND decisions.mapping_version = NEW.mapping_version
+                      AND decisions.dependency_input_sha256 = NEW.dependency_input_sha256
+                      AND decisions.decision_type IN ('reject', 'quarantine')
+                ) THEN
+                 RAISE EXCEPTION 'rejected migration mappings require exact immutable decision evidence by commit';
+             END IF;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE CONSTRAINT TRIGGER migration_mappings_require_decision_evidence
+         AFTER INSERT ON migration_mappings
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION enforce_migration_mapping_decision_evidence_at_commit()"
     )
     .statement()
     .await?;
@@ -436,6 +554,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             overall_result TEXT NOT NULL CHECK (overall_result IN (
                 'passed', 'passed_with_remediation', 'documented_difference', 'failed', 'unresolved'
             )),
+            corrective_remediation_batch_id UUID,
+            remediates_verification_report_id UUID,
             critical_count INTEGER NOT NULL DEFAULT 0 CHECK (critical_count >= 0),
             blocking_count INTEGER NOT NULL DEFAULT 0 CHECK (blocking_count >= 0),
             summary_json JSONB NOT NULL CHECK (
@@ -449,9 +569,112 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             UNIQUE (workspace_id, id),
             FOREIGN KEY (workspace_id, batch_id)
                 REFERENCES migration_batches (workspace_id, id) ON DELETE CASCADE,
+            FOREIGN KEY (workspace_id, corrective_remediation_batch_id)
+                REFERENCES migration_batches (workspace_id, id) ON DELETE RESTRICT,
+            FOREIGN KEY (workspace_id, remediates_verification_report_id)
+                REFERENCES migration_verification_reports (workspace_id, id) ON DELETE RESTRICT,
             CHECK (finished_at >= started_at),
-            CHECK (overall_result <> 'passed' OR critical_count = 0 AND blocking_count = 0)
+            CHECK (overall_result NOT IN ('passed', 'passed_with_remediation') OR critical_count = 0 AND blocking_count = 0),
+            CHECK (
+                (overall_result = 'passed_with_remediation')
+                = (corrective_remediation_batch_id IS NOT NULL AND remediates_verification_report_id IS NOT NULL)
+            )
         )"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "ALTER TABLE migration_batch_events
+         ADD CONSTRAINT migration_batch_events_verification_report_fk
+         FOREIGN KEY (workspace_id, verification_report_id)
+         REFERENCES migration_verification_reports (workspace_id, id) ON DELETE RESTRICT"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_migration_batch_event_verification_scope()
+         RETURNS trigger AS $$
+         DECLARE
+             report_batch UUID;
+         BEGIN
+             IF NEW.verification_report_id IS NOT NULL THEN
+                 SELECT batch_id INTO report_batch
+                 FROM migration_verification_reports
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.verification_report_id;
+                 IF report_batch IS NULL OR report_batch <> NEW.batch_id THEN
+                     RAISE EXCEPTION 'migration batch verification event evidence must belong to the same batch';
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_batch_events_validate_verification_scope
+         BEFORE INSERT ON migration_batch_events
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_batch_event_verification_scope()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_migration_verification_remediation_provenance()
+         RETURNS trigger AS $$
+         DECLARE
+             corrective_kind TEXT;
+             corrective_parent UUID;
+             corrective_status TEXT;
+             remediated_batch UUID;
+             remediated_type TEXT;
+             remediated_result TEXT;
+         BEGIN
+             IF NEW.overall_result <> 'passed_with_remediation' THEN
+                 RETURN NEW;
+             END IF;
+             IF NEW.verification_type <> 'post_commit_verification' THEN
+                 RAISE EXCEPTION 'passed-with-remediation verification must be post-commit verification';
+             END IF;
+             SELECT batch_kind, parent_batch_id, status
+               INTO corrective_kind, corrective_parent, corrective_status
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.corrective_remediation_batch_id;
+             IF NOT FOUND
+                OR corrective_kind <> 'corrective_remediation'
+                OR corrective_parent <> NEW.batch_id
+                OR corrective_status <> 'verified' THEN
+                 RAISE EXCEPTION 'passed-with-remediation verification requires a verified corrective child batch';
+             END IF;
+             SELECT batch_id, verification_type, overall_result
+               INTO remediated_batch, remediated_type, remediated_result
+             FROM migration_verification_reports
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.remediates_verification_report_id;
+             IF NOT FOUND
+                OR remediated_batch <> NEW.batch_id
+                OR remediated_type <> 'post_commit_verification'
+                OR remediated_result NOT IN ('failed', 'unresolved') THEN
+                 RAISE EXCEPTION 'passed-with-remediation verification must reference the failed post-commit report it remediates';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_verification_reports_validate_remediation_provenance
+         BEFORE INSERT ON migration_verification_reports
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_verification_remediation_provenance()"
     )
     .statement()
     .await?;
@@ -473,6 +696,47 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             FOREIGN KEY (workspace_id, input_snapshot_id)
                 REFERENCES migration_verification_input_snapshots (workspace_id, id) ON DELETE RESTRICT
         )"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_migration_verification_report_input()
+         RETURNS trigger AS $$
+         DECLARE
+             report_batch UUID;
+             input_batch UUID;
+             report_root UUID;
+             input_root UUID;
+         BEGIN
+             SELECT batch_id INTO report_batch
+             FROM migration_verification_reports
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.verification_report_id;
+             SELECT batch_id INTO input_batch
+             FROM migration_verification_input_snapshots
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.input_snapshot_id;
+             SELECT root_batch_id INTO report_root
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = report_batch;
+             SELECT root_batch_id INTO input_root
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = input_batch;
+             IF report_root IS NULL OR input_root IS NULL OR report_root <> input_root THEN
+                 RAISE EXCEPTION 'verification report inputs must belong to the same migration root chain as the report';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_verification_report_inputs_validate_batch
+         BEFORE INSERT ON migration_verification_report_inputs
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_verification_report_input()"
     )
     .statement()
     .await?;
@@ -576,6 +840,37 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION validate_migration_control_total_scope()
+         RETURNS trigger AS $$
+         DECLARE
+             report_batch UUID;
+         BEGIN
+             IF NEW.verification_report_id IS NOT NULL THEN
+                 SELECT batch_id INTO report_batch
+                 FROM migration_verification_reports
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.verification_report_id;
+                 IF report_batch IS NULL OR report_batch <> NEW.batch_id THEN
+                     RAISE EXCEPTION 'migration control totals must belong to the same batch as their verification report';
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_control_totals_validate_scope
+         BEFORE INSERT ON migration_control_totals
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_control_total_scope()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE TRIGGER migration_control_totals_append_only
          BEFORE UPDATE OR DELETE ON migration_control_totals
          FOR EACH ROW EXECUTE FUNCTION enforce_migration_append_only()"
@@ -618,6 +913,71 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             FOREIGN KEY (workspace_id, migration_object_id)
                 REFERENCES migration_objects (workspace_id, id) ON DELETE SET NULL
         )"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_migration_exception_scope()
+         RETURNS trigger AS $$
+         DECLARE
+             referenced_batch UUID;
+             exception_root UUID;
+         BEGIN
+             SELECT root_batch_id INTO exception_root
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.batch_id;
+             IF exception_root IS NULL THEN
+                 RAISE EXCEPTION 'migration exception batch is missing';
+             END IF;
+             IF NEW.verification_report_id IS NOT NULL THEN
+                 SELECT batch_id INTO referenced_batch
+                 FROM migration_verification_reports
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.verification_report_id;
+                 IF referenced_batch IS NULL OR referenced_batch <> NEW.batch_id THEN
+                     RAISE EXCEPTION 'migration exceptions must belong to the same batch as their verification report';
+                 END IF;
+             END IF;
+             IF NEW.control_total_id IS NOT NULL THEN
+                 SELECT batch_id INTO referenced_batch
+                 FROM migration_control_totals
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.control_total_id;
+                 IF referenced_batch IS NULL OR referenced_batch <> NEW.batch_id THEN
+                     RAISE EXCEPTION 'migration exceptions must belong to the same batch as their control total';
+                 END IF;
+             END IF;
+             IF NEW.object_identity_id IS NOT NULL THEN
+                 SELECT root_batch_id INTO referenced_batch
+                 FROM migration_object_identities
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.object_identity_id;
+                 IF referenced_batch IS NULL OR referenced_batch <> exception_root THEN
+                     RAISE EXCEPTION 'migration exceptions must reference object identities in the same root batch chain';
+                 END IF;
+             END IF;
+             IF NEW.migration_object_id IS NOT NULL THEN
+                 SELECT batches.root_batch_id INTO referenced_batch
+                 FROM migration_objects objects
+                 JOIN migration_batches batches
+                   ON batches.workspace_id = objects.workspace_id
+                  AND batches.id = objects.batch_id
+                 WHERE objects.workspace_id = NEW.workspace_id AND objects.id = NEW.migration_object_id;
+                 IF referenced_batch IS NULL OR referenced_batch <> exception_root THEN
+                     RAISE EXCEPTION 'migration exceptions must reference object versions in the same root batch chain';
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_exceptions_validate_scope
+         BEFORE INSERT ON migration_exceptions
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_exception_scope()"
     )
     .statement()
     .await?;
@@ -700,6 +1060,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF report_result <> 'documented_difference' THEN
                  RAISE EXCEPTION 'verification acceptance is valid only for documented differences';
              END IF;
+             IF NOT EXISTS (
+                 SELECT 1
+                 FROM workspace_members members
+                 WHERE members.workspace_id = NEW.workspace_id
+                   AND members.user_id = NEW.signer_user_id
+                   AND members.role = NEW.signer_capability
+             ) THEN
+                 RAISE EXCEPTION 'verification acceptance signer capability must match workspace membership role';
+             END IF;
              RETURN NEW;
          END;
          $$ LANGUAGE plpgsql"
@@ -727,17 +1096,26 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "CREATE FUNCTION migration_verification_report_is_acceptable(
+        "CREATE FUNCTION migration_verification_report_row_is_acceptable(
              p_workspace_id UUID,
-             p_batch_id UUID,
-             p_verification_type TEXT
+             p_verification_report_id UUID
          ) RETURNS BOOLEAN AS $$
          SELECT EXISTS (
              SELECT 1
              FROM migration_verification_reports vr
              WHERE vr.workspace_id = p_workspace_id
-               AND vr.batch_id = p_batch_id
-               AND vr.verification_type = p_verification_type
+               AND vr.id = p_verification_report_id
+               AND NOT (
+                   vr.verification_type = 'post_commit_verification'
+                   AND vr.overall_result = 'passed'
+                   AND EXISTS (
+                       SELECT 1
+                       FROM migration_batches corrective
+                       WHERE corrective.workspace_id = vr.workspace_id
+                         AND corrective.parent_batch_id = vr.batch_id
+                         AND corrective.batch_kind = 'corrective_remediation'
+                   )
+               )
                AND (
                    vr.overall_result IN ('passed', 'passed_with_remediation')
                    OR (
@@ -751,7 +1129,27 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                        )
                    )
                )
-         );
+         )
+         $$ LANGUAGE sql STABLE"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION migration_verification_report_is_acceptable(
+             p_workspace_id UUID,
+             p_batch_id UUID,
+             p_verification_type TEXT
+         ) RETURNS BOOLEAN AS $$
+         SELECT EXISTS (
+             SELECT 1
+             FROM migration_verification_reports vr
+             WHERE vr.workspace_id = p_workspace_id
+               AND vr.batch_id = p_batch_id
+               AND vr.verification_type = p_verification_type
+               AND migration_verification_report_row_is_acceptable(vr.workspace_id, vr.id)
+         )
          $$ LANGUAGE sql STABLE"
     )
     .statement()
@@ -765,13 +1163,21 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF NEW.status = 'ready_for_commit'
                 AND NOT EXISTS (
                     SELECT 1
-                    FROM migration_verification_reports vr
-                    WHERE vr.workspace_id = NEW.workspace_id
+                    FROM migration_batch_events events
+                    JOIN migration_verification_reports vr
+                      ON vr.workspace_id = events.workspace_id
+                     AND vr.id = events.verification_report_id
+                    WHERE events.workspace_id = NEW.workspace_id
+                      AND events.batch_id = NEW.id
+                      AND events.event_type = 'status_transition'
+                      AND events.previous_status = OLD.status
+                      AND events.next_status = NEW.status
+                      AND events.batch_version = NEW.version
                       AND vr.batch_id = NEW.id
                       AND vr.verification_type = 'pre_commit_validation'
                       AND vr.overall_result = 'passed'
                 ) THEN
-                 RAISE EXCEPTION 'ready-for-commit migration batches require passed pre-commit validation evidence';
+                 RAISE EXCEPTION 'ready-for-commit migration batches require exact passed pre-commit validation transition evidence';
              END IF;
 
              IF NEW.status = 'committed'
@@ -785,14 +1191,95 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  RAISE EXCEPTION 'committed migration batches cannot have incomplete or failed operations';
              END IF;
 
+             IF NEW.status = 'remediation_required'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_verification_reports reports
+                    WHERE reports.workspace_id = NEW.workspace_id
+                      AND reports.batch_id = NEW.id
+                      AND reports.verification_type = 'post_commit_verification'
+                      AND reports.overall_result IN ('failed', 'unresolved')
+                ) THEN
+                 RAISE EXCEPTION 'remediation-required migration batches require failed or unresolved post-commit verification evidence';
+             END IF;
+
+             IF NEW.status = 'committed'
+                AND NEW.batch_kind = 'corrective_remediation'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_operations operations
+                    WHERE operations.workspace_id = NEW.workspace_id
+                      AND operations.batch_id = NEW.id
+                      AND operations.operation_type IN (
+                          'reverse_committed_journal', 'remediate_committed_staging', 'apply_corrective_mapping'
+                      )
+                      AND operations.status = 'succeeded'
+                ) THEN
+                 RAISE EXCEPTION 'committed corrective remediation batches require a succeeded corrective operation';
+             END IF;
+
+             IF NEW.status = 'remediating'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_batches corrective
+                    WHERE corrective.workspace_id = NEW.workspace_id
+                      AND corrective.parent_batch_id = NEW.id
+                      AND corrective.batch_kind = 'corrective_remediation'
+                ) THEN
+                 RAISE EXCEPTION 'remediating migration batches require a corrective child batch';
+             END IF;
+
+             IF NEW.status = 'verifying'
+                AND OLD.status = 'remediating'
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_batches corrective
+                    WHERE corrective.workspace_id = NEW.workspace_id
+                      AND corrective.parent_batch_id = NEW.id
+                      AND corrective.batch_kind = 'corrective_remediation'
+                      AND corrective.status = 'verified'
+                ) THEN
+                 RAISE EXCEPTION 'remediating migration batches cannot re-enter verification before the corrective child is verified';
+             END IF;
+
              IF NEW.status = 'verified'
-                AND NOT migration_verification_report_is_acceptable(NEW.workspace_id, NEW.id, 'post_commit_verification') THEN
-                 RAISE EXCEPTION 'verified migration batches require acceptable post-commit verification evidence';
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_batch_events events
+                    JOIN migration_verification_reports vr
+                      ON vr.workspace_id = events.workspace_id
+                     AND vr.id = events.verification_report_id
+                    WHERE events.workspace_id = NEW.workspace_id
+                      AND events.batch_id = NEW.id
+                      AND events.event_type = 'status_transition'
+                      AND events.previous_status = OLD.status
+                      AND events.next_status = NEW.status
+                      AND events.batch_version = NEW.version
+                      AND vr.batch_id = NEW.id
+                      AND vr.verification_type = 'post_commit_verification'
+                      AND migration_verification_report_row_is_acceptable(vr.workspace_id, vr.id)
+                ) THEN
+                 RAISE EXCEPTION 'verified migration batches require exact acceptable post-commit verification transition evidence';
              END IF;
 
              IF NEW.status = 'cutover_ready'
-                AND NOT migration_verification_report_is_acceptable(NEW.workspace_id, NEW.id, 'final_cutover_verification') THEN
-                 RAISE EXCEPTION 'cutover-ready migration batches require acceptable final cutover verification evidence';
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_batch_events events
+                    JOIN migration_verification_reports vr
+                      ON vr.workspace_id = events.workspace_id
+                     AND vr.id = events.verification_report_id
+                    WHERE events.workspace_id = NEW.workspace_id
+                      AND events.batch_id = NEW.id
+                      AND events.event_type = 'status_transition'
+                      AND events.previous_status = OLD.status
+                      AND events.next_status = NEW.status
+                      AND events.batch_version = NEW.version
+                      AND vr.batch_id = NEW.id
+                      AND vr.verification_type = 'final_cutover_verification'
+                      AND migration_verification_report_row_is_acceptable(vr.workspace_id, vr.id)
+                ) THEN
+                 RAISE EXCEPTION 'cutover-ready migration batches require exact acceptable final-cutover verification transition evidence';
              END IF;
              RETURN NULL;
          END;

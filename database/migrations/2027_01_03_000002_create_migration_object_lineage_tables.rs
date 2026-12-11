@@ -280,7 +280,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              ) THEN
                  RAISE EXCEPTION 'migration object state must reference the current chain head';
              END IF;
-             IF TG_OP = 'UPDATE' AND NEW.version < OLD.version THEN
+             IF TG_OP = 'INSERT' AND NEW.disposition <> 'pending' THEN
+                RAISE EXCEPTION 'migration object states must begin pending';
+            END IF;
+            IF TG_OP = 'UPDATE' AND NEW.version < OLD.version THEN
                  RAISE EXCEPTION 'migration object state version cannot regress';
              END IF;
              RETURN NEW;
@@ -340,13 +343,64 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION enforce_migration_object_state_transition_events_at_commit()
+         RETURNS trigger AS $$
+         BEGIN
+             IF NEW.current_migration_object_id IS DISTINCT FROM OLD.current_migration_object_id
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_object_events events
+                    WHERE events.workspace_id = NEW.workspace_id
+                      AND events.object_identity_id = NEW.object_identity_id
+                      AND events.migration_object_id = NEW.current_migration_object_id
+                      AND events.event_type = 'supersession'
+                      AND events.correlation_id = NEW.correlation_id
+                ) THEN
+                 RAISE EXCEPTION 'migration object head transitions require exact supersession event evidence by commit';
+             END IF;
+             IF NEW.disposition IS DISTINCT FROM OLD.disposition
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM migration_object_events events
+                    WHERE events.workspace_id = NEW.workspace_id
+                      AND events.object_identity_id = NEW.object_identity_id
+                      AND events.migration_object_id = NEW.current_migration_object_id
+                      AND events.event_type = 'disposition_change'
+                      AND events.previous_disposition IS NOT DISTINCT FROM OLD.disposition
+                      AND events.next_disposition IS NOT DISTINCT FROM NEW.disposition
+                      AND events.correlation_id = NEW.correlation_id
+                ) THEN
+                 RAISE EXCEPTION 'migration object disposition transitions require exact append-only event evidence by commit';
+             END IF;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE CONSTRAINT TRIGGER migration_object_states_require_transition_events
+         AFTER UPDATE OF current_migration_object_id, disposition ON migration_object_states
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION enforce_migration_object_state_transition_events_at_commit()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "CREATE TABLE migration_object_events (
             id UUID PRIMARY KEY,
             workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
             object_identity_id UUID NOT NULL,
             migration_object_id UUID,
-            batch_id UUID,
-            event_type TEXT NOT NULL CHECK (octet_length(event_type) BETWEEN 1 AND 128),
+            batch_id UUID NOT NULL,
+            event_type TEXT NOT NULL CHECK (event_type IN (
+                'normalization', 'disposition_change', 'mapping_link', 'quarantine',
+                'retry', 'supersession', 'commit_outcome'
+            )),
             previous_disposition TEXT CHECK (
                 previous_disposition IS NULL OR previous_disposition IN (
                     'pending', 'mapped', 'approved', 'committed', 'reused_existing', 'quarantined',
@@ -375,6 +429,55 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             FOREIGN KEY (workspace_id, batch_id)
                 REFERENCES migration_batches (workspace_id, id) ON DELETE SET NULL
         )"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION validate_migration_object_event_scope()
+         RETURNS trigger AS $$
+         DECLARE
+             identity_root UUID;
+             batch_root UUID;
+             object_identity UUID;
+             object_batch UUID;
+         BEGIN
+             SELECT root_batch_id INTO identity_root
+             FROM migration_object_identities
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.object_identity_id;
+             IF identity_root IS NULL THEN
+                 RAISE EXCEPTION 'migration object event identity missing';
+             END IF;
+             SELECT root_batch_id INTO batch_root
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.batch_id;
+             IF batch_root IS NULL OR batch_root <> identity_root THEN
+                 RAISE EXCEPTION 'migration object event batch does not belong to the object identity root chain';
+             END IF;
+             IF NEW.migration_object_id IS NOT NULL THEN
+                 SELECT object_identity_id, batch_id INTO object_identity, object_batch
+                 FROM migration_objects
+                 WHERE workspace_id = NEW.workspace_id AND id = NEW.migration_object_id;
+                 IF object_identity IS NULL OR object_identity <> NEW.object_identity_id THEN
+                     RAISE EXCEPTION 'migration object event version does not belong to the object identity';
+                 END IF;
+                 IF object_batch <> NEW.batch_id THEN
+                     RAISE EXCEPTION 'migration object event batch must match its object version batch';
+                 END IF;
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_object_events_validate_scope
+         BEFORE INSERT ON migration_object_events
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_object_event_scope()"
     )
     .statement()
     .await?;

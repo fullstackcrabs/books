@@ -74,7 +74,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             ),
             CHECK (
                 terminal_chain_effect IS NULL
-                OR status IN ('failed', 'quarantined', 'cancelled')
+                OR (parent_batch_id IS NOT NULL AND status IN ('failed', 'quarantined', 'cancelled'))
             ),
             CHECK (
                 (terminal_chain_effect IS NULL AND superseded_by_batch_id IS NULL)
@@ -240,8 +240,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
                  RAISE EXCEPTION 'migration batch identity and immutable evidence cannot change';
              END IF;
-             IF NEW.version < OLD.version THEN
-                 RAISE EXCEPTION 'migration batch version cannot regress';
+             IF NEW.version <> OLD.version + 1 THEN
+                 RAISE EXCEPTION 'migration batch version must increment exactly once per update';
              END IF;
              RETURN NEW;
          END;
@@ -309,11 +309,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                 OR NEW.operation_type IS DISTINCT FROM OLD.operation_type
                 OR NEW.ordering_index IS DISTINCT FROM OLD.ordering_index
                 OR NEW.request_sha256 IS DISTINCT FROM OLD.request_sha256
+                OR NEW.correlation_id IS DISTINCT FROM OLD.correlation_id
                 OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
                  RAISE EXCEPTION 'migration operation identity and request hash cannot change';
              END IF;
-             IF NEW.attempt_count < OLD.attempt_count OR NEW.version < OLD.version THEN
-                 RAISE EXCEPTION 'migration operation counters cannot regress';
+             IF NEW.attempt_count < OLD.attempt_count THEN
+                 RAISE EXCEPTION 'migration operation attempt count cannot regress';
+             END IF;
+             IF NEW.version <> OLD.version + 1 THEN
+                 RAISE EXCEPTION 'migration operation version must increment exactly once per update';
              END IF;
              RETURN NEW;
          END;
@@ -346,6 +350,20 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF NEW.attempt_count <> OLD.attempt_count + 1 THEN
                      RAISE EXCEPTION 'migration operation attempts must increment exactly once when running';
                  END IF;
+                 IF EXISTS (
+                     SELECT 1
+                     FROM migration_operation_dependencies dependencies
+                     JOIN migration_operations dependency_operations
+                       ON dependency_operations.workspace_id = dependencies.workspace_id
+                      AND dependency_operations.batch_id = dependencies.batch_id
+                      AND dependency_operations.id = dependencies.depends_on_operation_id
+                     WHERE dependencies.workspace_id = NEW.workspace_id
+                       AND dependencies.batch_id = NEW.batch_id
+                       AND dependencies.operation_id = NEW.id
+                       AND dependency_operations.status NOT IN ('succeeded', 'skipped')
+                 ) THEN
+                     RAISE EXCEPTION 'migration operation dependencies must succeed or be skipped before dependent work runs';
+                 END IF;
                  RETURN NEW;
              END IF;
              IF NEW.status IN ('succeeded', 'failed', 'cancelled') AND OLD.status = 'running' THEN
@@ -372,6 +390,90 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         "CREATE TRIGGER migration_operations_enforce_status_transition
          BEFORE UPDATE OF status ON migration_operations
          FOR EACH ROW EXECUTE FUNCTION enforce_migration_operation_status_transition()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TABLE migration_operation_events (
+            id UUID PRIMARY KEY,
+            workspace_id UUID NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            batch_id UUID NOT NULL,
+            operation_id UUID NOT NULL,
+            event_type TEXT NOT NULL CHECK (event_type IN ('status_transition')),
+            previous_status TEXT CHECK (
+                previous_status IS NULL OR previous_status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'skipped')
+            ),
+            next_status TEXT CHECK (
+                next_status IS NULL OR next_status IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'skipped')
+            ),
+            previous_attempt_count INTEGER CHECK (previous_attempt_count IS NULL OR previous_attempt_count >= 0),
+            next_attempt_count INTEGER CHECK (next_attempt_count IS NULL OR next_attempt_count >= 0),
+            result_sha256 TEXT CHECK (result_sha256 IS NULL OR result_sha256 ~ '^[0-9a-f]{{64}}$'),
+            failure_reason TEXT CHECK (failure_reason IS NULL OR octet_length(failure_reason) <= 2048),
+            operation_version BIGINT NOT NULL CHECK (operation_version >= 1),
+            actor_type TEXT NOT NULL CHECK (actor_type IN ('user', 'system', 'agent', 'job')),
+            actor_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+            correlation_id UUID NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            UNIQUE (workspace_id, id),
+            FOREIGN KEY (workspace_id, batch_id, operation_id)
+                REFERENCES migration_operations (workspace_id, batch_id, id) ON DELETE CASCADE
+        )"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_operation_events_append_only
+         BEFORE UPDATE OR DELETE ON migration_operation_events
+         FOR EACH ROW EXECUTE FUNCTION enforce_migration_append_only()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE FUNCTION enforce_migration_operation_transition_events_at_commit()
+         RETURNS trigger AS $$
+         BEGIN
+             IF (
+                 NEW.status IS DISTINCT FROM OLD.status
+                 OR NEW.attempt_count IS DISTINCT FROM OLD.attempt_count
+                 OR NEW.result_sha256 IS DISTINCT FROM OLD.result_sha256
+                 OR NEW.failure_reason IS DISTINCT FROM OLD.failure_reason
+             ) AND NOT EXISTS (
+                 SELECT 1
+                 FROM migration_operation_events events
+                 WHERE events.workspace_id = NEW.workspace_id
+                   AND events.batch_id = NEW.batch_id
+                   AND events.operation_id = NEW.id
+                   AND events.event_type = 'status_transition'
+                   AND events.previous_status IS NOT DISTINCT FROM OLD.status
+                   AND events.next_status IS NOT DISTINCT FROM NEW.status
+                   AND events.previous_attempt_count IS NOT DISTINCT FROM OLD.attempt_count
+                   AND events.next_attempt_count IS NOT DISTINCT FROM NEW.attempt_count
+                   AND events.result_sha256 IS NOT DISTINCT FROM NEW.result_sha256
+                   AND events.failure_reason IS NOT DISTINCT FROM NEW.failure_reason
+                   AND events.operation_version = NEW.version
+             ) THEN
+                 RAISE EXCEPTION 'migration operation transitions require exact append-only event evidence by commit';
+             END IF;
+             RETURN NULL;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE CONSTRAINT TRIGGER migration_operations_require_transition_events
+         AFTER UPDATE OF status, attempt_count, result_sha256, failure_reason ON migration_operations
+         DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW EXECUTE FUNCTION enforce_migration_operation_transition_events_at_commit()"
     )
     .statement()
     .await?;
@@ -473,6 +575,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             ),
             previous_superseded_by_batch_id UUID,
             next_superseded_by_batch_id UUID,
+            batch_version BIGINT CHECK (batch_version IS NULL OR batch_version >= 1),
+            verification_report_id UUID,
             reason TEXT CHECK (reason IS NULL OR octet_length(reason) <= 2048),
             metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb CHECK (
                 jsonb_typeof(metadata) = 'object' AND octet_length(metadata::text) <= 65536
@@ -507,6 +611,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                       AND events.event_type = 'status_transition'
                       AND events.previous_status = OLD.status
                       AND events.next_status = NEW.status
+                      AND events.batch_version = NEW.version
                 ) THEN
                  RAISE EXCEPTION 'migration batch status transitions require exact append-only event evidence by commit';
              END IF;
@@ -523,6 +628,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                    AND events.next_terminal_chain_effect IS NOT DISTINCT FROM NEW.terminal_chain_effect
                    AND events.previous_superseded_by_batch_id IS NOT DISTINCT FROM OLD.superseded_by_batch_id
                    AND events.next_superseded_by_batch_id IS NOT DISTINCT FROM NEW.superseded_by_batch_id
+                   AND events.batch_version = NEW.version
              ) THEN
                  RAISE EXCEPTION 'migration batch terminal-chain classification requires exact append-only event evidence by commit';
              END IF;
@@ -629,14 +735,14 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
-        "GRANT SELECT, INSERT ON migration_operation_dependencies, migration_batch_events, migration_source_artifacts TO app_runtime"
+        "GRANT SELECT, INSERT ON migration_operation_events, migration_operation_dependencies, migration_batch_events, migration_source_artifacts TO app_runtime"
     )
     .statement()
     .await?;
 
     db::query!(
         tx,
-        "REVOKE UPDATE, DELETE ON migration_operation_dependencies, migration_batch_events, migration_source_artifacts FROM app_runtime"
+        "REVOKE UPDATE, DELETE ON migration_operation_events, migration_operation_dependencies, migration_batch_events, migration_source_artifacts FROM app_runtime"
     )
     .statement()
     .await?;
@@ -648,7 +754,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              tbl TEXT;
          BEGIN
              FOREACH tbl IN ARRAY ARRAY[
-                 'migration_batches', 'migration_operations', 'migration_operation_dependencies',
+                 'migration_batches', 'migration_operations', 'migration_operation_events', 'migration_operation_dependencies',
                  'migration_batch_events', 'migration_source_artifacts'
              ] LOOP
                  EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tbl);

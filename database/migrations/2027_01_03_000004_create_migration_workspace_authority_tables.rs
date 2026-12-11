@@ -69,6 +69,16 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  RAISE EXCEPTION 'workspace migration comparison epoch cannot regress';
              END IF;
              IF TG_OP = 'UPDATE'
+                AND NEW.migration_interaction_mode = 'migration_trial'
+                AND OLD.migration_interaction_mode IS DISTINCT FROM NEW.migration_interaction_mode
+                AND (
+                    EXISTS (SELECT 1 FROM journal_headers WHERE workspace_id = NEW.workspace_id)
+                    OR EXISTS (SELECT 1 FROM reconciliations WHERE workspace_id = NEW.workspace_id)
+                    OR EXISTS (SELECT 1 FROM statement_lines WHERE workspace_id = NEW.workspace_id)
+                ) THEN
+                 RAISE EXCEPTION 'migration onboarding requires an empty production ledger';
+             END IF;
+             IF TG_OP = 'UPDATE'
                 AND NEW.parallel_run_write_policy IS DISTINCT FROM OLD.parallel_run_write_policy
                 AND (NEW.parallel_run_write_policy IS NOT NULL OR OLD.parallel_run_write_policy IS NOT NULL)
                 AND NEW.comparison_epoch <= OLD.comparison_epoch THEN
@@ -382,8 +392,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             comparison_epoch BIGINT NOT NULL CHECK (comparison_epoch >= 0),
             parallel_run_write_policy TEXT NOT NULL CHECK (parallel_run_write_policy IN ('hard_read_only', 'drift_allowed')),
             authority_transition_event_id UUID NOT NULL,
-            quickbooks_snapshot_artifact_id UUID,
-            books_snapshot_artifact_id UUID,
+            quickbooks_snapshot_artifact_id UUID NOT NULL,
+            books_snapshot_artifact_id UUID NOT NULL,
             quickbooks_snapshot_sha256 TEXT NOT NULL CHECK (quickbooks_snapshot_sha256 ~ '^[0-9a-f]{{64}}$'),
             books_snapshot_sha256 TEXT NOT NULL CHECK (books_snapshot_sha256 ~ '^[0-9a-f]{{64}}$'),
             quickbooks_compared_at TIMESTAMPTZ NOT NULL,
@@ -443,6 +453,43 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
     db::query!(
         tx,
+        "CREATE FUNCTION validate_migration_parallel_comparison_exception_scope()
+         RETURNS trigger AS $$
+         DECLARE
+             comparison_root UUID;
+             exception_batch UUID;
+             exception_root UUID;
+         BEGIN
+             SELECT root_batch_id INTO comparison_root
+             FROM migration_parallel_run_comparisons
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.comparison_id;
+             SELECT batch_id INTO exception_batch
+             FROM migration_exceptions
+             WHERE workspace_id = NEW.workspace_id AND id = NEW.migration_exception_id;
+             SELECT root_batch_id INTO exception_root
+             FROM migration_batches
+             WHERE workspace_id = NEW.workspace_id AND id = exception_batch;
+             IF comparison_root IS NULL OR exception_root IS NULL OR comparison_root <> exception_root THEN
+                 RAISE EXCEPTION 'parallel comparison exceptions must belong to the comparison root chain';
+             END IF;
+             RETURN NEW;
+         END;
+         $$ LANGUAGE plpgsql"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
+        "CREATE TRIGGER migration_parallel_comparison_exceptions_validate_scope
+         BEFORE INSERT ON migration_parallel_comparison_exceptions
+         FOR EACH ROW EXECUTE FUNCTION validate_migration_parallel_comparison_exception_scope()"
+    )
+    .statement()
+    .await?;
+
+    db::query!(
+        tx,
         "ALTER TABLE workspace_migration_states
          ADD CONSTRAINT workspace_migration_states_last_comparison_fk
          FOREIGN KEY (workspace_id, last_parallel_comparison_id)
@@ -462,6 +509,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              root_kind TEXT;
              artifact_batch UUID;
              artifact_root UUID;
+             artifact_payload_hash TEXT;
          BEGIN
              SELECT comparison_epoch, next_write_policy, event_type
                INTO event_epoch, event_policy, opening_event_type
@@ -482,7 +530,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              END IF;
 
              IF NEW.quickbooks_snapshot_artifact_id IS NOT NULL THEN
-                 SELECT batch_id INTO artifact_batch
+                 SELECT batch_id, payload_sha256 INTO artifact_batch, artifact_payload_hash
                  FROM migration_source_artifacts
                  WHERE workspace_id = NEW.workspace_id AND id = NEW.quickbooks_snapshot_artifact_id;
                  SELECT root_batch_id INTO artifact_root
@@ -491,9 +539,12 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF artifact_root IS DISTINCT FROM NEW.root_batch_id THEN
                      RAISE EXCEPTION 'QuickBooks comparison snapshot artifact does not belong to the root chain';
                  END IF;
+                 IF artifact_payload_hash IS DISTINCT FROM NEW.quickbooks_snapshot_sha256 THEN
+                     RAISE EXCEPTION 'QuickBooks comparison snapshot hash must match its immutable artifact payload hash';
+                 END IF;
              END IF;
              IF NEW.books_snapshot_artifact_id IS NOT NULL THEN
-                 SELECT batch_id INTO artifact_batch
+                 SELECT batch_id, payload_sha256 INTO artifact_batch, artifact_payload_hash
                  FROM migration_source_artifacts
                  WHERE workspace_id = NEW.workspace_id AND id = NEW.books_snapshot_artifact_id;
                  SELECT root_batch_id INTO artifact_root
@@ -501,6 +552,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  WHERE workspace_id = NEW.workspace_id AND id = artifact_batch;
                  IF artifact_root IS DISTINCT FROM NEW.root_batch_id THEN
                      RAISE EXCEPTION 'Books comparison snapshot artifact does not belong to the root chain';
+                 END IF;
+                 IF artifact_payload_hash IS DISTINCT FROM NEW.books_snapshot_sha256 THEN
+                     RAISE EXCEPTION 'Books comparison snapshot hash must match its immutable artifact payload hash';
                  END IF;
              END IF;
              RETURN NEW;
