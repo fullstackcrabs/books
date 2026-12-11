@@ -1,9 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
 use calamine::{Data, DataType, Reader, Xlsx};
-use quick_xml::Reader as XmlReader;
 use quick_xml::events::{BytesStart, Event};
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::{NsReader, Reader as XmlReader};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use unicode_normalization::UnicodeNormalization;
@@ -812,73 +813,233 @@ fn validate_dimension_reference(reference: &str) -> Result<(), String> {
     validate_cell_coordinate(coordinate, end)
 }
 
+#[derive(Clone, Copy)]
+enum ScanElement {
+    Worksheet,
+    SheetData,
+    Row,
+    Cell {
+        coordinate: (u32, u32),
+        numeric: bool,
+        has_value: bool,
+    },
+    Value,
+    Other,
+}
+
+const SPREADSHEETML_MAIN_NAMESPACE: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+fn is_spreadsheetml_main(resolution: &ResolveResult<'_>) -> bool {
+    match resolution {
+        ResolveResult::Bound(Namespace(namespace)) => *namespace == SPREADSHEETML_MAIN_NAMESPACE,
+        ResolveResult::Unbound | ResolveResult::Unknown(_) => false,
+    }
+}
+
+fn classify_worksheet_element(
+    resolution: &ResolveResult<'_>,
+    local_name: &str,
+    stack: &[ScanElement],
+    root_seen: bool,
+    sheet_data_seen: bool,
+) -> Result<ScanElement, String> {
+    if matches!(stack.last(), Some(ScanElement::Value)) {
+        return Err("nested markup inside worksheet cell value".to_string());
+    }
+    if stack.is_empty() {
+        if root_seen {
+            return Err("markup outside the worksheet root element".to_string());
+        }
+        if local_name != "worksheet" {
+            return Err("worksheet XML root is not a worksheet element".to_string());
+        }
+        if !is_spreadsheetml_main(resolution) {
+            return Err("worksheet root uses an incorrect namespace".to_string());
+        }
+        return Ok(ScanElement::Worksheet);
+    }
+    if local_name == "worksheet" {
+        return Err("nested worksheet markup".to_string());
+    }
+
+    match local_name {
+        "sheetData" => {
+            if sheet_data_seen || !matches!(stack.last(), Some(ScanElement::Worksheet)) {
+                return Err("sheetData markup outside the worksheet root".to_string());
+            }
+            if !is_spreadsheetml_main(resolution) {
+                return Err("sheetData uses an incorrect namespace".to_string());
+            }
+            Ok(ScanElement::SheetData)
+        }
+        "row" => {
+            if !matches!(stack.last(), Some(ScanElement::SheetData)) {
+                return Err("row markup outside sheetData".to_string());
+            }
+            if !is_spreadsheetml_main(resolution) {
+                return Err("worksheet row uses an incorrect namespace".to_string());
+            }
+            Ok(ScanElement::Row)
+        }
+        "c" => {
+            if !matches!(stack.last(), Some(ScanElement::Row)) {
+                return Err("cell markup outside the sheetData row hierarchy".to_string());
+            }
+            if !is_spreadsheetml_main(resolution) {
+                return Err("worksheet cell uses an incorrect namespace".to_string());
+            }
+            Ok(ScanElement::Cell {
+                coordinate: (0, 0),
+                numeric: false,
+                has_value: false,
+            })
+        }
+        "v" => {
+            if !matches!(stack.last(), Some(ScanElement::Cell { .. })) {
+                return Err("cell value markup is not a direct worksheet cell child".to_string());
+            }
+            if !is_spreadsheetml_main(resolution) {
+                return Err("worksheet cell value uses an incorrect namespace".to_string());
+            }
+            Ok(ScanElement::Value)
+        }
+        "f" | "is" | "extLst" if matches!(stack.last(), Some(ScanElement::Cell { .. })) => {
+            if !is_spreadsheetml_main(resolution) {
+                return Err("worksheet cell child uses an incorrect namespace".to_string());
+            }
+            Ok(ScanElement::Other)
+        }
+        _ if matches!(stack.last(), Some(ScanElement::Cell { .. })) => {
+            Err("unexpected markup inside worksheet cell".to_string())
+        }
+        _ => Ok(ScanElement::Other),
+    }
+}
+
+fn begin_cell_value(stack: &mut [ScanElement]) -> Result<((u32, u32), bool), String> {
+    let Some(ScanElement::Cell {
+        coordinate,
+        numeric,
+        has_value,
+    }) = stack.last_mut()
+    else {
+        return Err("cell value markup is not a direct worksheet cell child".to_string());
+    };
+    if *has_value {
+        return Err("worksheet cell contains duplicate value markup".to_string());
+    }
+    *has_value = true;
+    Ok((*coordinate, *numeric))
+}
+
+fn scan_cell_start(start: &BytesStart<'_>, seen_coordinates: &mut HashSet<(u32, u32)>) -> Result<ScanElement, String> {
+    let reference = xml_attribute(start, "r")?.ok_or_else(|| "worksheet cell is missing its coordinate".to_string())?;
+    let coordinate = parse_cell_coordinate(&reference)?;
+    validate_cell_coordinate(coordinate, &reference)?;
+    if !seen_coordinates.insert(coordinate) {
+        return Err(format!("worksheet cell coordinate {reference} is duplicated"));
+    }
+    let cell_type = xml_attribute(start, "t")?;
+    Ok(ScanElement::Cell {
+        coordinate,
+        numeric: cell_type.as_deref().is_none_or(|value| value == "n"),
+        has_value: false,
+    })
+}
+
 fn scan_worksheet_numeric_lexemes(xml: &str) -> Result<WorksheetLexicalCells, String> {
-    let mut reader = XmlReader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     let mut numeric_cells = HashMap::new();
-    let mut current_coordinate = None;
-    let mut current_numeric = false;
-    let mut in_value = false;
+    let mut seen_coordinates = HashSet::new();
+    let mut stack = Vec::new();
+    let mut root_seen = false;
+    let mut sheet_data_seen = false;
     let mut value = String::new();
     loop {
-        match reader
-            .read_event()
-            .map_err(|error| format!("invalid worksheet XML: {error}"))?
-        {
-            Event::Start(start) => match xml_local_name(start.name().as_ref()) {
-                "dimension" => {
-                    if let Some(reference) = xml_attribute(&start, "ref")? {
-                        validate_dimension_reference(&reference)?;
-                    }
+        let (resolution, event) = reader
+            .read_resolved_event()
+            .map_err(|error| format!("invalid worksheet XML: {error}"))?;
+        match event {
+            Event::Start(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let mut element =
+                    classify_worksheet_element(&resolution, local_name, &stack, root_seen, sheet_data_seen)?;
+                if local_name == "dimension"
+                    && let Some(reference) = xml_attribute(&start, "ref")?
+                {
+                    validate_dimension_reference(&reference)?;
                 }
-                "c" => {
-                    let reference = xml_attribute(&start, "r")?
-                        .ok_or_else(|| "worksheet cell is missing its coordinate".to_string())?;
-                    let coordinate = parse_cell_coordinate(&reference)?;
-                    validate_cell_coordinate(coordinate, &reference)?;
-                    current_coordinate = Some(coordinate);
-                    let cell_type = xml_attribute(&start, "t")?;
-                    current_numeric = cell_type.as_deref().is_none_or(|value| value == "n");
+                if local_name == "c" {
+                    element = scan_cell_start(&start, &mut seen_coordinates)?;
                 }
-                "v" if current_numeric && current_coordinate.is_some() => {
-                    in_value = true;
+                if local_name == "v" {
+                    begin_cell_value(&mut stack)?;
                     value.clear();
                 }
-                _ => {}
-            },
-            Event::Empty(start) => match xml_local_name(start.name().as_ref()) {
-                "dimension" => {
-                    if let Some(reference) = xml_attribute(&start, "ref")? {
-                        validate_dimension_reference(&reference)?;
+                root_seen |= matches!(element, ScanElement::Worksheet);
+                sheet_data_seen |= matches!(element, ScanElement::SheetData);
+                stack.push(element);
+            }
+            Event::Empty(start) => {
+                let qualified_name = start.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                let element = classify_worksheet_element(&resolution, local_name, &stack, root_seen, sheet_data_seen)?;
+                if local_name == "dimension"
+                    && let Some(reference) = xml_attribute(&start, "ref")?
+                {
+                    validate_dimension_reference(&reference)?;
+                }
+                if local_name == "c" {
+                    scan_cell_start(&start, &mut seen_coordinates)?;
+                } else if local_name == "v" {
+                    let (coordinate, numeric) = begin_cell_value(&mut stack)?;
+                    if numeric {
+                        numeric_cells.insert(coordinate, String::new());
                     }
                 }
-                "c" => {
-                    let reference = xml_attribute(&start, "r")?
-                        .ok_or_else(|| "worksheet cell is missing its coordinate".to_string())?;
-                    let coordinate = parse_cell_coordinate(&reference)?;
-                    validate_cell_coordinate(coordinate, &reference)?;
+                root_seen |= matches!(element, ScanElement::Worksheet);
+                sheet_data_seen |= matches!(element, ScanElement::SheetData);
+            }
+            Event::Text(text) => {
+                let text = text.into_inner();
+                if matches!(stack.last(), Some(ScanElement::Value)) {
+                    value.push_str(&text);
+                } else if matches!(stack.last(), Some(ScanElement::Cell { .. })) && !text.trim().is_empty() {
+                    return Err("unexpected text inside worksheet cell".to_string());
                 }
-                "v" if current_numeric && current_coordinate.is_some() => {
-                    let coordinate = current_coordinate.expect("value state requires a coordinate");
-                    numeric_cells.insert(coordinate, String::new());
+            }
+            Event::End(end) => {
+                let qualified_name = end.name();
+                let local_name = xml_local_name(qualified_name.as_ref());
+                if local_name == "v" {
+                    if !matches!(stack.last(), Some(ScanElement::Value)) {
+                        return Err("unscoped worksheet cell value closing markup".to_string());
+                    }
+                    stack.pop();
+                    let Some(ScanElement::Cell {
+                        coordinate, numeric, ..
+                    }) = stack.last()
+                    else {
+                        return Err("worksheet cell value is not inside a cell".to_string());
+                    };
+                    if *numeric {
+                        numeric_cells.insert(*coordinate, value.clone());
+                    }
+                    value.clear();
+                } else if stack.pop().is_none() {
+                    return Err("unscoped worksheet closing markup".to_string());
                 }
-                _ => {}
-            },
-            Event::Text(text) if in_value => value.push_str(&text.into_inner()),
-            Event::End(end) => match xml_local_name(end.name().as_ref()) {
-                "v" if in_value => {
-                    let coordinate = current_coordinate.expect("value state requires a coordinate");
-                    numeric_cells.insert(coordinate, value.clone());
-                    in_value = false;
-                }
-                "c" => {
-                    current_coordinate = None;
-                    current_numeric = false;
-                }
-                _ => {}
-            },
+            }
             Event::Eof => break,
             _ => {}
         }
+    }
+    if !stack.is_empty() {
+        return Err("worksheet XML has unclosed structural markup".to_string());
+    }
+    if !root_seen {
+        return Err("worksheet XML has no worksheet root element".to_string());
     }
     Ok(WorksheetLexicalCells { numeric_cells })
 }

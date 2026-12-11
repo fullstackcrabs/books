@@ -58,14 +58,27 @@ fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
 }
 
 fn numeric_xlsx_money_fixture(amount_xml: &str) -> Vec<u8> {
-    let sheet = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}<c r="C2"><v>{amount_xml}</v></c></row></sheetData></worksheet>"#,
+    numeric_xlsx_money_fixture_with_suffix(amount_xml, "")
+}
+
+fn numeric_xlsx_money_fixture_with_suffix(amount_xml: &str, suffix: &str) -> Vec<u8> {
+    let cell = format!(r#"<c r="C2"><v>{amount_xml}</v></c>"#);
+    numeric_xlsx_money_zip(numeric_xlsx_sheet_with_cell(&cell, suffix))
+}
+
+fn numeric_xlsx_sheet_with_cell(cell: &str, suffix: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">{}{}{}</row><row r="2">{}{}{}</row></sheetData>{suffix}</worksheet>"#,
         xlsx_cell("A", 1, "date"),
         xlsx_cell("B", 1, "description"),
         xlsx_cell("C", 1, "amount"),
         xlsx_cell("A", 2, "2026-11-01"),
         xlsx_cell("B", 2, "large exact money"),
-    );
+        cell,
+    )
+}
+
+fn numeric_xlsx_money_zip(sheet: String) -> Vec<u8> {
     zip_files(vec![
         (
             "[Content_Types].xml",
@@ -467,6 +480,57 @@ async fn parser_preserves_exact_xlsx_numeric_money_and_requires_journal_groups()
             .iter()
             .all(|object| object.disposition_reason.as_deref() == Some("missing_journal_grouping_key"))
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_rejects_scoped_cell_markup_poisoning_and_exponent_money_lexemes() -> laravel::Result<()> {
+    let malicious_suffix = r#"<extLst><ext><x:c xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" r="C2"><x:v>1</x:v></x:c></ext></extLst>"#;
+    let poisoned_xlsx = numeric_xlsx_money_fixture_with_suffix("1234.12345678", malicious_suffix);
+    let poisoned = parse_qbo_export("journal.xlsx", None, &poisoned_xlsx).expect("extension-poisoned xlsx parses");
+    assert_eq!(poisoned.object_count, 1);
+    assert_eq!(poisoned.quarantined_count, 1);
+    assert_eq!(
+        poisoned.objects[0].disposition_reason.as_deref(),
+        Some("workbook_cell_lexemes_invalid")
+    );
+
+    let invalid_cell_markup = [
+        r#"<c r="C2"><v>1234.12345678</v></c><c r="C2"><v>1</v></c>"#,
+        r#"<c r="C2"><v>1234.12345678</v><v>1</v></c>"#,
+        r#"<c r="C2"><is><v>1</v></is></c>"#,
+        r#"<x:c xmlns:x="urn:not-spreadsheetml" r="C2"><x:v>1</x:v></x:c>"#,
+        r#"<c r="C2"><c r="C3"><v>1</v></c></c>"#,
+    ];
+    for cell_markup in invalid_cell_markup {
+        let xlsx = numeric_xlsx_money_zip(numeric_xlsx_sheet_with_cell(cell_markup, ""));
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("structurally invalid xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {cell_markup}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "invalid cell markup must fail closed for {cell_markup}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("workbook_cell_lexemes_invalid"),
+            "unexpected structural rejection reason for {cell_markup}"
+        );
+    }
+
+    for amount_xml in ["1e-9", "1E-9", "1e+8", "1E2"] {
+        let xlsx = numeric_xlsx_money_fixture(amount_xml);
+        let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("exponent xlsx parses");
+        assert_eq!(parsed.object_count, 1, "unexpected object shape for {amount_xml}");
+        assert_eq!(
+            parsed.quarantined_count, 1,
+            "exponent notation must fail closed for {amount_xml}"
+        );
+        assert_eq!(
+            parsed.objects[0].disposition_reason.as_deref(),
+            Some("invalid_decimal_in_amount"),
+            "unexpected rejection reason for {amount_xml}"
+        );
+    }
     Ok(())
 }
 

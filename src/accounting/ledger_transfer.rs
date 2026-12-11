@@ -624,6 +624,11 @@ pub fn parse_import_decimal(raw: &str) -> Result<Decimal, String> {
     }
 
     let stripped = no_sym.replace(',', "");
+    if stripped.bytes().any(|byte| matches!(byte, b'e' | b'E')) {
+        return Err(format!(
+            "Invalid decimal amount '{raw}' (exponent notation is not an exact import decimal)"
+        ));
+    }
     if let Some((_, frac)) = stripped.split_once('.')
         && frac.trim_end_matches('0').len() > 8
     {
