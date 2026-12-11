@@ -4,6 +4,7 @@ export interface MigrationCollisionCandidate {
     id: string;
     active: boolean;
     exact: boolean;
+    exact_unique_key_conflict?: boolean;
     strong_key: boolean;
     matched_fields: string[];
     summary: unknown;
@@ -50,6 +51,7 @@ export interface SignoffOption {
     description: string;
     enabled: boolean;
     disabledReason?: string;
+    warningReason?: string;
 }
 
 export const MIGRATION_STATUS_LABELS: Record<string, string> = {
@@ -121,6 +123,43 @@ export function collisionSummaryText(candidate: MigrationCollisionCandidate): st
     );
 }
 
+function legacyExactUniqueKeyConflict(mapping: MigrationMapping, candidate: MigrationCollisionCandidate): boolean {
+    if (!candidate.strong_key) return false;
+    const attrs = mapping.source_display_metadata?.proposed_target_attributes ?? {};
+    const parts = collisionSummaryText(candidate)
+        .split(' · ')
+        .map((part) => part.trim());
+    const raw = (key: string) => (typeof attrs[key] === 'string' ? attrs[key] : null);
+    switch (mapping.subject_type) {
+        case 'account':
+            return raw('account_number') !== null && parts[0] === raw('account_number');
+        case 'tax_code':
+            return raw('code') !== null && parts[0] === raw('code');
+        case 'dimension':
+            return (
+                raw('dimension_type') !== null &&
+                raw('code') !== null &&
+                parts[0] === raw('dimension_type') &&
+                parts[1] === raw('code')
+            );
+        default:
+            return false;
+    }
+}
+
+export function exactUniqueKeyConflict(mapping: MigrationMapping, candidate: MigrationCollisionCandidate): boolean {
+    if (typeof candidate.exact_unique_key_conflict === 'boolean') return candidate.exact_unique_key_conflict;
+    return legacyExactUniqueKeyConflict(mapping, candidate);
+}
+
+export function canonicalUniqueKeySimilarityWarning(mapping: MigrationMapping): string | null {
+    if (!['account', 'tax_code', 'dimension'].includes(mapping.subject_type)) return null;
+    const candidates = collisionCandidates(mapping);
+    if (candidates.some((candidate) => exactUniqueKeyConflict(mapping, candidate))) return null;
+    if (!candidates.some((candidate) => candidate.strong_key)) return null;
+    return 'Strong canonical similarity exists: a candidate matches after normalization, but the exact raw unique key does not conflict with Books uniqueness. Creation remains available only as an explicit choice.';
+}
+
 export interface CreateApplicabilityBlock {
     blocked: boolean;
     reason?: string;
@@ -139,10 +178,10 @@ export function createApplicabilityBlock(mapping: MigrationMapping): CreateAppli
         case 'account':
         case 'tax_code':
         case 'dimension':
-            if (candidates.some((candidate) => candidate.strong_key)) {
+            if (candidates.some((candidate) => exactUniqueKeyConflict(mapping, candidate))) {
                 return {
                     blocked: true,
-                    reason: 'Creation is blocked because the target-copied unique key already exists in Books reference data, including inactive rows where database uniqueness applies; choose reuse, quarantine, or rejection explicitly.',
+                    reason: 'Creation is blocked because the exact target-copied unique key already exists in Books reference data, including inactive rows where database uniqueness applies; choose reuse, quarantine, or rejection explicitly.',
                 };
             }
             return { blocked: false };
@@ -212,6 +251,7 @@ export function signoffOptions(mapping: MigrationMapping, workspaceRole?: string
                     : applicabilityBlock.blocked
                       ? applicabilityBlock.reason
                       : authorityReason,
+            warningReason: canonicalUniqueKeySimilarityWarning(mapping) ?? undefined,
         },
         {
             value: 'reuse_existing',

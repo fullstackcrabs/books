@@ -1153,6 +1153,7 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
                 json!({
                     "active": candidate.active,
                     "exact": candidate.exact,
+                    "exact_unique_key_conflict": candidate.exact_unique_key_conflict,
                     "id": candidate.id,
                     "matched_fields": candidate.matched_fields,
                     "strong_key": candidate.strong_key,
@@ -1494,6 +1495,7 @@ fn bounded_summary_text(value: &str) -> String {
 struct CollisionCandidate {
     id: Uuid,
     exact: bool,
+    exact_unique_key_conflict: bool,
     strong_key: bool,
     active: bool,
     matched_fields: Vec<&'static str>,
@@ -1798,9 +1800,14 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                     && (dependency["currency"].is_null()
                         || dependency["currency"].as_str().unwrap_or_default()
                             == canonical_mapping_text(&target.currency_code));
+                let exact_unique_key_conflict = target_attr_text(
+                    &subject.source_display_metadata["proposed_target_attributes"],
+                    "account_number",
+                ) == Some(target.account_number.as_str());
                 candidates.push(CollisionCandidate {
                     id: target.id,
                     exact,
+                    exact_unique_key_conflict,
                     strong_key: !source_number.is_empty() && source_number == target_number,
                     active: target.is_active,
                     matched_fields: matched,
@@ -1850,6 +1857,7 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                 candidates.push(CollisionCandidate {
                     id: target.id,
                     exact,
+                    exact_unique_key_conflict: false,
                     strong_key: !source_tax.is_empty() && source_tax == target_tax,
                     active: target.is_active,
                     matched_fields: matched,
@@ -1901,9 +1909,13 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                         dependency["effective_to"].as_str().unwrap_or_default(),
                         target.effective_to.map(|date| date.to_string()).as_deref(),
                     );
+                let exact_unique_key_conflict =
+                    target_attr_text(&subject.source_display_metadata["proposed_target_attributes"], "code")
+                        == Some(target.code.as_str());
                 candidates.push(CollisionCandidate {
                     id: target.id,
                     exact,
+                    exact_unique_key_conflict,
                     strong_key: !source_code.is_empty() && source_code == target_code,
                     active: target.is_active,
                     matched_fields: matched,
@@ -1943,9 +1955,14 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                 let exact = (!source_code.is_empty() || !source_name.is_empty())
                     && (source_code.is_empty() || source_code == target_code)
                     && (source_name.is_empty() || source_name == target_name);
+                let attrs = &subject.source_display_metadata["proposed_target_attributes"];
+                let exact_unique_key_conflict = target_attr_text(attrs, "dimension_type")
+                    == Some(target.dimension_type.as_str())
+                    && target_attr_text(attrs, "code") == Some(target.code.as_str());
                 candidates.push(CollisionCandidate {
                     id: target.id,
                     exact,
+                    exact_unique_key_conflict,
                     strong_key: !source_code.is_empty() && source_code == target_code,
                     active: target.is_active,
                     matched_fields: matched,
@@ -2009,6 +2026,7 @@ fn collision_candidates(subject: &MappingSubject, targets: &CollisionTargets) ->
                 candidates.push(CollisionCandidate {
                     id: target.id,
                     exact,
+                    exact_unique_key_conflict: false,
                     strong_key: (!source_mask.is_empty() && source_mask == target_mask)
                         || (!source_ledger.is_empty() && source_ledger == target_ledger),
                     active: target.is_active,
@@ -2582,20 +2600,30 @@ fn build_target_diff(
     Ok(diff)
 }
 
-async fn load_target_snapshot(
+async fn load_target_snapshot_with_lock(
     workspace_id: Uuid,
     target_type: &str,
     target_id: Uuid,
+    lock_rows: bool,
 ) -> laravel::Result<Option<(Value, bool)>> {
     match target_type {
         "account" => {
-            let row: Option<AccountTargetRow> = db::query!(
-                "SELECT id, account_number, name, account_type, subtype, currency_code, is_active
-                 FROM accounts WHERE workspace_id = {workspace_id} AND id = {target_id}
-                 FOR NO KEY UPDATE"
-            )
-            .select_one_as()
-            .await?;
+            let row: Option<AccountTargetRow> = if lock_rows {
+                db::query!(
+                    "SELECT id, account_number, name, account_type, subtype, currency_code, is_active
+                     FROM accounts WHERE workspace_id = {workspace_id} AND id = {target_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                db::query!(
+                    "SELECT id, account_number, name, account_type, subtype, currency_code, is_active
+                     FROM accounts WHERE workspace_id = {workspace_id} AND id = {target_id}"
+                )
+                .select_one_as()
+                .await?
+            };
             Ok(row.map(|row| {
                 let active = row.is_active;
                 (
@@ -2613,13 +2641,22 @@ async fn load_target_snapshot(
             }))
         }
         "party" => {
-            let row: Option<PartyTargetRow> = db::query!(
-                "SELECT id, name, party_type, tax_id, email, phone, is_active
-                 FROM parties WHERE workspace_id = {workspace_id} AND id = {target_id}
-                 FOR NO KEY UPDATE"
-            )
-            .select_one_as()
-            .await?;
+            let row: Option<PartyTargetRow> = if lock_rows {
+                db::query!(
+                    "SELECT id, name, party_type, tax_id, email, phone, is_active
+                     FROM parties WHERE workspace_id = {workspace_id} AND id = {target_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                db::query!(
+                    "SELECT id, name, party_type, tax_id, email, phone, is_active
+                     FROM parties WHERE workspace_id = {workspace_id} AND id = {target_id}"
+                )
+                .select_one_as()
+                .await?
+            };
             Ok(row.map(|row| {
                 let active = row.is_active;
                 (
@@ -2637,14 +2674,24 @@ async fn load_target_snapshot(
             }))
         }
         "tax_code" => {
-            let row: Option<TaxCodeTargetRow> = db::query!(
-                "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification,
-                        effective_from, effective_to, is_active
-                 FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {target_id}
-                 FOR NO KEY UPDATE"
-            )
-            .select_one_as()
-            .await?;
+            let row: Option<TaxCodeTargetRow> = if lock_rows {
+                db::query!(
+                    "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification,
+                            effective_from, effective_to, is_active
+                     FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {target_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                db::query!(
+                    "SELECT id, code, name, tax_type, atc_code, rate::text AS rate, vat_classification,
+                            effective_from, effective_to, is_active
+                     FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {target_id}"
+                )
+                .select_one_as()
+                .await?
+            };
             Ok(row.map(|row| {
                 let active = row.is_active;
                 (
@@ -2665,13 +2712,22 @@ async fn load_target_snapshot(
             }))
         }
         "dimension" => {
-            let row: Option<DimensionTargetRow> = db::query!(
-                "SELECT id, dimension_type, code, name, is_active
-                 FROM dimensions WHERE workspace_id = {workspace_id} AND id = {target_id}
-                 FOR NO KEY UPDATE"
-            )
-            .select_one_as()
-            .await?;
+            let row: Option<DimensionTargetRow> = if lock_rows {
+                db::query!(
+                    "SELECT id, dimension_type, code, name, is_active
+                     FROM dimensions WHERE workspace_id = {workspace_id} AND id = {target_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                db::query!(
+                    "SELECT id, dimension_type, code, name, is_active
+                     FROM dimensions WHERE workspace_id = {workspace_id} AND id = {target_id}"
+                )
+                .select_one_as()
+                .await?
+            };
             Ok(row.map(|row| {
                 let active = row.is_active;
                 (
@@ -2687,20 +2743,36 @@ async fn load_target_snapshot(
             }))
         }
         "financial_account" => {
-            let row: Option<FinancialAccountTargetRow> = db::query!(
-                "SELECT financial.id, financial.account_id, financial.name, financial.institution_name,
-                        financial.account_mask, financial.account_kind, financial.currency_code, financial.is_active,
-                        ledger.account_number AS ledger_account_key,
-                        ledger.is_active AS ledger_account_is_active
-                 FROM financial_accounts financial
-                 JOIN accounts ledger
-                   ON ledger.workspace_id = financial.workspace_id
-                  AND ledger.id = financial.account_id
-                 WHERE financial.workspace_id = {workspace_id} AND financial.id = {target_id}
-                 FOR NO KEY UPDATE"
-            )
-            .select_one_as()
-            .await?;
+            let row: Option<FinancialAccountTargetRow> = if lock_rows {
+                db::query!(
+                    "SELECT financial.id, financial.account_id, financial.name, financial.institution_name,
+                            financial.account_mask, financial.account_kind, financial.currency_code, financial.is_active,
+                            ledger.account_number AS ledger_account_key,
+                            ledger.is_active AS ledger_account_is_active
+                     FROM financial_accounts financial
+                     JOIN accounts ledger
+                       ON ledger.workspace_id = financial.workspace_id
+                      AND ledger.id = financial.account_id
+                     WHERE financial.workspace_id = {workspace_id} AND financial.id = {target_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?
+            } else {
+                db::query!(
+                    "SELECT financial.id, financial.account_id, financial.name, financial.institution_name,
+                            financial.account_mask, financial.account_kind, financial.currency_code, financial.is_active,
+                            ledger.account_number AS ledger_account_key,
+                            ledger.is_active AS ledger_account_is_active
+                     FROM financial_accounts financial
+                     JOIN accounts ledger
+                       ON ledger.workspace_id = financial.workspace_id
+                      AND ledger.id = financial.account_id
+                     WHERE financial.workspace_id = {workspace_id} AND financial.id = {target_id}"
+                )
+                .select_one_as()
+                .await?
+            };
             Ok(row.map(|row| {
                 let active = row.is_active;
                 (
@@ -2724,12 +2796,20 @@ async fn load_target_snapshot(
     }
 }
 
+async fn load_target_snapshot(
+    workspace_id: Uuid,
+    target_type: &str,
+    target_id: Uuid,
+) -> laravel::Result<Option<(Value, bool)>> {
+    load_target_snapshot_with_lock(workspace_id, target_type, target_id, true).await
+}
+
 pub(crate) async fn load_reference_target_snapshot(
     workspace_id: Uuid,
     target_type: &str,
     target_id: Uuid,
 ) -> laravel::Result<Option<(Value, bool)>> {
-    load_target_snapshot(workspace_id, target_type, target_id).await
+    load_target_snapshot_with_lock(workspace_id, target_type, target_id, false).await
 }
 
 async fn validate_create_target_applicability(workspace_id: Uuid, mapping: &MappingRow) -> laravel::Result<()> {

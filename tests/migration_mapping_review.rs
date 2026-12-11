@@ -1519,6 +1519,74 @@ async fn reviewer_probe_create_new_rejects_unique_key_collision(app: Application
 }
 
 #[laravel::test]
+async fn collision_evidence_distinguishes_exact_raw_unique_keys_from_canonical_similarity(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-exact-unique-evidence").await;
+    let zip = zip_files(vec![(
+        "Accounts.csv",
+        concat!(
+            "QuickBooks Accounts Export\n",
+            "name,account_number,account_type,subtype,currency\n",
+            "Case Sensitive Source,x100,asset,cash,php\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "exact-unique-evidence-import", zip).await?;
+    for (number, name, active) in [
+        ("X100", "Canonical Similarity Target", true),
+        ("x100", "Exact Raw Target", false),
+    ] {
+        let account_id = str::uuid();
+        db::query!(
+            "INSERT INTO accounts (id, workspace_id, account_number, name, account_type, normal_balance, currency_code, is_active)
+             VALUES ({account_id}, {workspace_id}, {number}, {name}, 'asset', 'debit', 'PHP', {active})"
+        )
+        .insert()
+        .await?;
+    }
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let candidates: Value = db::query!(
+        "SELECT current.evidence_metadata->'collision_candidates'
+         FROM migration_mappings current
+         JOIN migration_mapping_states state ON state.workspace_id = current.workspace_id
+          AND state.current_mapping_id = current.id
+         WHERE current.workspace_id = {workspace_id}
+           AND current.subject_type = 'account'
+           AND current.dependency_input_json->>'account_number' = 'x100'
+         ORDER BY current.mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("collision candidates evidence");
+    let rows = candidates.as_array().expect("collision candidates array");
+    let uppercase = rows
+        .iter()
+        .find(|row| {
+            row["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.starts_with("X100 · "))
+        })
+        .expect("canonical uppercase collision");
+    assert_eq!(uppercase["strong_key"].as_bool(), Some(true));
+    assert_eq!(uppercase["exact_unique_key_conflict"].as_bool(), Some(false));
+    let lowercase = rows
+        .iter()
+        .find(|row| {
+            row["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.starts_with("x100 · "))
+        })
+        .expect("exact lowercase collision");
+    assert_eq!(lowercase["strong_key"].as_bool(), Some(true));
+    assert_eq!(lowercase["exact_unique_key_conflict"].as_bool(), Some(true));
+    assert_eq!(lowercase["active"].as_bool(), Some(false));
+    Ok(())
+}
+
+#[laravel::test]
 async fn create_new_rejects_tax_and_dimension_unique_key_collisions(app: Application) -> laravel::Result<()> {
     let (workspace_id, user) = workspace(&app, "map-unique-tax-dimension").await;
     let zip = zip_files(vec![

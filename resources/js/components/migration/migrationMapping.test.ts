@@ -61,6 +61,7 @@ describe('migration mapping truthfulness helpers', () => {
                         id: 'target-1',
                         active: true,
                         exact: true,
+                        exact_unique_key_conflict: true,
                         strong_key: true,
                         matched_fields: ['account_number'],
                         summary: {},
@@ -74,10 +75,11 @@ describe('migration mapping truthfulness helpers', () => {
     });
 
     it('derives create blocking from subject-specific backend applicability semantics', () => {
-        const collision = (fields: string[], active = false, strongKey = false) => ({
+        const collision = (fields: string[], active = false, strongKey = false, exactUniqueKeyConflict?: boolean) => ({
             id: `target-${fields.join('-')}-${active}`,
             active,
             exact: false,
+            exact_unique_key_conflict: exactUniqueKeyConflict,
             strong_key: strongKey,
             matched_fields: fields,
             summary: 'collision',
@@ -90,11 +92,11 @@ describe('migration mapping truthfulness helpers', () => {
             }) as MigrationMapping;
 
         for (const subjectType of ['account', 'tax_code', 'dimension']) {
-            const inactiveStrong = withCollision(subjectType, collision(['code'], false, true));
+            const inactiveStrong = withCollision(subjectType, collision(['code'], false, true, true));
             expect(
                 signoffOptions(inactiveStrong, 'owner').find((option) => option.value === 'create_new')?.enabled,
             ).toBe(false);
-            const activeNonExactStrong = withCollision(subjectType, collision(['code'], true, true));
+            const activeNonExactStrong = withCollision(subjectType, collision(['code'], true, true, true));
             expect(
                 signoffOptions(activeNonExactStrong, 'owner').find((option) => option.value === 'create_new')?.enabled,
             ).toBe(false);
@@ -117,6 +119,28 @@ describe('migration mapping truthfulness helpers', () => {
         expect(signoffOptions(financialLedger, 'owner').find((option) => option.value === 'create_new')?.enabled).toBe(
             false,
         );
+    });
+
+    it('warns rather than blocks for canonical-only near-collisions', () => {
+        const nearCollision = {
+            ...baseMapping,
+            evidence_metadata: {
+                collision_candidates: [
+                    {
+                        id: 'target-1',
+                        active: true,
+                        exact: false,
+                        exact_unique_key_conflict: false,
+                        strong_key: true,
+                        matched_fields: ['account_number'],
+                        summary: 'X100 · existing target',
+                    },
+                ],
+            },
+        };
+        const create = signoffOptions(nearCollision, 'owner').find((option) => option.value === 'create_new');
+        expect(create?.enabled).toBe(true);
+        expect(create?.warningReason).toContain('exact raw unique key does not conflict');
     });
 
     it('requires owner or accountant for tax and currency signoff', () => {

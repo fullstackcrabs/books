@@ -1838,6 +1838,11 @@ function SignoffModal({
                                     <span className="mt-1 block text-xs leading-5 text-slate-600 dark:text-slate-300">
                                         {option.description}
                                     </span>
+                                    {option.warningReason && (
+                                        <span className="mt-1 block text-xs font-medium text-amber-700 dark:text-amber-300">
+                                            {option.warningReason}
+                                        </span>
+                                    )}
                                     {!option.enabled && option.disabledReason && (
                                         <span className="mt-1 block text-xs font-medium text-amber-700 dark:text-amber-300">
                                             {option.disabledReason}
