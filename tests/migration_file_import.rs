@@ -1,0 +1,865 @@
+use std::io::{Cursor, Write};
+
+use app::migration::file_import::parse_qbo_export;
+use app::migration::snapshot_import::{MigrationSnapshotImportInput, MigrationSnapshotImportService};
+use app::models::{User, WorkspaceRole};
+use app::tenancy::with_workspace_context;
+use laravel::db;
+use laravel::foundation::Application;
+use laravel::hash::Password;
+use laravel::model::create;
+use laravel::str::Uuid;
+use laravel::testing::prelude::*;
+use laravel::time::civil::Date;
+use serde_json::json;
+use zip::write::SimpleFileOptions;
+
+async fn create_user(email: &str) -> User {
+    let password = Password::from("MigrationImport!2026");
+    create!(User {
+        name: "Migration Owner",
+        email,
+        password: &password,
+    })
+    .await
+    .expect("create user")
+}
+
+async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
+    let user = create_user(&format!("{slug}@example.com")).await;
+    let response = app
+        .post("/workspaces")
+        .acting_as(&user)
+        .json(json!({
+            "name": slug,
+            "slug": slug,
+            "functional_currency": "PHP",
+            "timezone": "Asia/Manila",
+            "coa_preset": "philippines_smb",
+        }))
+        .await;
+    response.assert_status(201);
+    let workspace_id = response.json()["workspace"]["id"].as_str().unwrap().parse().unwrap();
+    (workspace_id, user)
+}
+
+fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, bytes) in files {
+            writer.start_file(name, options).expect("start zip file");
+            writer.write_all(&bytes).expect("write zip file");
+        }
+        writer.finish().expect("finish zip");
+    }
+    cursor.into_inner()
+}
+
+fn xlsx_cell(column: &str, row: usize, value: &str) -> String {
+    let escaped = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    if let Some(formula) = value.strip_prefix("FORMULA:") {
+        let escaped_formula = formula.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        return format!("<c r=\"{column}{row}\"><f>{escaped_formula}</f><v>2</v></c>");
+    }
+    format!("<c r=\"{column}{row}\" t=\"inlineStr\"><is><t>{escaped}</t></is></c>")
+}
+
+fn xlsx_fixture(rows: &[Vec<&str>]) -> Vec<u8> {
+    let columns = ["A", "B", "C", "D", "E", "F"];
+    let sheet_rows = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let row_number = index + 1;
+            let cells = row
+                .iter()
+                .enumerate()
+                .map(|(column, value)| xlsx_cell(columns[column], row_number, value))
+                .collect::<String>();
+            format!("<row r=\"{row_number}\">{cells}</row>")
+        })
+        .collect::<String>();
+    zip_files(vec![
+        (
+            "[Content_Types].xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#.to_vec(),
+        ),
+        (
+            "_rels/.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/workbook.xml",
+            br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Journal" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{sheet_rows}</sheetData></worksheet>"#
+            )
+            .into_bytes(),
+        ),
+    ])
+}
+
+fn xlsx_multisheet_fixture(sheet_count: usize) -> Vec<u8> {
+    let sheet_overrides = (1..=sheet_count)
+        .map(|index| {
+            format!(
+                r#"<Override PartName="/xl/worksheets/sheet{index}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+            )
+        })
+        .collect::<String>();
+    let sheets = (1..=sheet_count)
+        .map(|index| format!(r#"<sheet name="Sheet{index}" sheetId="{index}" r:id="rId{index}"/>"#))
+        .collect::<String>();
+    let relationships = (1..=sheet_count)
+        .map(|index| {
+            format!(
+                r#"<Relationship Id="rId{index}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{index}.xml"/>"#
+            )
+        })
+        .collect::<String>();
+    let mut files = vec![
+        (
+            "[Content_Types].xml".to_string(),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>{sheet_overrides}</Types>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "_rels/.rels".to_string(),
+            br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_vec(),
+        ),
+        (
+            "xl/workbook.xml".to_string(),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets}</sheets></workbook>"#
+            )
+            .into_bytes(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels".to_string(),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{relationships}</Relationships>"#
+            )
+            .into_bytes(),
+        ),
+    ];
+    for index in 1..=sheet_count {
+        files.push((
+            format!("xl/worksheets/sheet{index}.xml"),
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#.to_vec(),
+        ));
+    }
+    let references = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect::<Vec<_>>();
+    zip_files(references)
+}
+
+fn input(workspace_id: Uuid, user: &User, filename: &str, bytes: Vec<u8>, key: &str) -> MigrationSnapshotImportInput {
+    MigrationSnapshotImportInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        filename: filename.to_string(),
+        content_type: None,
+        bytes,
+        idempotency_key: key.to_string(),
+        migration_mode: "full_history".to_string(),
+        cutoff_date: Date::new(2026, 11, 30).expect("date"),
+        source_product_region: None,
+    }
+}
+
+#[laravel::test]
+async fn parser_normalizes_exact_unicode_csv_and_disambiguates_duplicate_rows() -> laravel::Result<()> {
+    let csv = concat!(
+        "QuickBooks Journal Export\n",
+        "date,description,amount,currency\n",
+        "2026-11-01,  Cafe\u{0301}   supplies  ,1234.12345678,php\n",
+        "2026-11-01,  Cafe\u{0301}   supplies  ,1234.12345678,php\n",
+        "2026-11-02,\"=SUM(1,2)\",-2.50000000,PHP\n",
+        "2026-11-03,usd sale,1.00000000,usd\n"
+    );
+    let parsed = parse_qbo_export("Journal.csv", Some("text/csv"), csv.as_bytes()).expect("parse csv");
+    assert_eq!(parsed.artifact_kind, "csv");
+    assert_eq!(parsed.object_count, 4);
+    assert_eq!(parsed.quarantined_count, 0, "objects: {:?}", parsed.objects);
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        "1234.12345678"
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["currency"],
+        "PHP"
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["fields"]["description"],
+        "Café supplies"
+    );
+    assert_eq!(
+        parsed.objects[3].canonical_payload_json["normalized"]["currency"],
+        "USD"
+    );
+    assert_eq!(parsed.objects[0].dedupe_sha256, parsed.objects[1].dedupe_sha256);
+    assert_ne!(parsed.objects[0].identity_key, parsed.objects[1].identity_key);
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["source"]["duplicate_ordinal"],
+        1
+    );
+    assert_eq!(
+        parsed.objects[1].canonical_payload_json["source"]["duplicate_ordinal"],
+        2
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_quarantines_malformed_rows_and_workbook_cap_violations() -> laravel::Result<()> {
+    let csv = "date,description,amount\nnot-a-date,bad,10\n2026-11-02,missing amount,\n2026-11-01,good,10.25\n2026-11-03,bad\u{0000}control,1\n";
+    let parsed = parse_qbo_export("Journal.csv", None, csv.as_bytes()).expect("parse malformed row");
+    assert_eq!(parsed.object_count, 4);
+    assert_eq!(parsed.quarantined_count, 3);
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("invalid_date_in_date")
+    );
+    assert!(
+        parsed
+            .objects
+            .iter()
+            .any(|object| { object.disposition_reason.as_deref() == Some("missing_required_date_or_amount") })
+    );
+
+    let ambiguous = "date,description,amount\n01/02/2026,ambiguous,1\n";
+    let parsed = parse_qbo_export("Journal.csv", None, ambiguous.as_bytes()).expect("ambiguous date parse");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("ambiguous_date_in_date")
+    );
+    let unambiguous = "date,description,amount\n12/31/2026,us-style,1\n";
+    let parsed = parse_qbo_export("Journal.csv", None, unambiguous.as_bytes()).expect("unambiguous date parse");
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["date"],
+        "2026-12-31"
+    );
+
+    let parsed = parse_qbo_export("broken.zip", None, b"not a zip").expect("malformed zip quarantine");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("malformed_zip_archive")
+    );
+
+    let bomb_csv = format!(
+        "date,description,amount\n{}",
+        "2026-01-01,".to_string() + &"0".repeat(2 * 1024 * 1024) + ",1\n"
+    );
+    let archive = zip_files(vec![("Journal.csv", bomb_csv.into_bytes())]);
+    let parsed = parse_qbo_export("export.zip", None, &archive).expect("parse bounded archive");
+    assert_eq!(parsed.quarantined_count, 1);
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("archive_expansion_ratio_exceeded")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_reads_bounded_xlsx_without_formula_execution() -> laravel::Result<()> {
+    let xlsx = xlsx_fixture(&[
+        vec!["date", "description", "amount"],
+        vec!["2026-11-01", "FORMULA:1+1", "10.12500000"],
+    ]);
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("parse xlsx");
+    assert_eq!(parsed.artifact_kind, "xlsx");
+    assert_eq!(parsed.object_count, 1, "unexpected quarantine: {:?}", parsed.objects);
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(parsed.objects[0].object_type, "journal_entry");
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["fields"]["description"],
+        "=1+1"
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        "10.125"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_quarantines_inconsistent_totals_zero_or_negative_debit_and_encoding_ambiguity() -> laravel::Result<()> {
+    let csv = concat!(
+        "transaction_id,date,description,debit,credit\n",
+        "je-1,2026-11-01,unbalanced debit,10,\n",
+        "je-2,2026-11-01,balanced debit,10,\n",
+        "je-2,2026-11-01,balanced credit,,10\n",
+        "je-3,2026-11-01,zero debit,0,\n",
+        "je-4,2026-11-01,negative debit,-1,\n",
+        "je-exact,2026-11-01,exact debit,0.00000001,\n",
+        "je-exact,2026-11-01,exact credit,,0.00000001\n"
+    );
+    let parsed = parse_qbo_export("Journal.csv", None, csv.as_bytes()).expect("parse journal csv");
+    let reasons = parsed
+        .objects
+        .iter()
+        .filter_map(|object| object.disposition_reason.as_deref())
+        .collect::<Vec<_>>();
+    assert!(reasons.contains(&"inconsistent_debit_credit_totals"));
+    assert!(reasons.contains(&"zero_amount_in_debit"));
+    assert!(reasons.contains(&"negative_amount_in_debit"));
+    assert_eq!(
+        parsed
+            .objects
+            .iter()
+            .filter(|object| object.disposition == "pending")
+            .count(),
+        4
+    );
+
+    let invalid_utf8 = [0xff, 0xfe, b'a'];
+    let parsed = parse_qbo_export("Journal.csv", None, &invalid_utf8).expect("encoding quarantine");
+    assert_eq!(parsed.quarantined_count, 1);
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("encoding_ambiguity")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_reads_qbo_report_sections_and_skips_calculated_totals() -> laravel::Result<()> {
+    let csv = concat!(
+        "QuickBooks Online\n",
+        "General Ledger\n",
+        "November 2026\n",
+        "date,transaction_type,transaction_id,memo,account,debit,credit\n",
+        "Operating Account\n",
+        "11/13/2026,Journal,T-1,Opening,Checking,100.00000001,\n",
+        "11/13/2026,Journal,T-1,Opening,Revenue,,100.00000001\n",
+        "Total for Operating Account,,,,,100.00000001,\n",
+        "Secondary Account\n",
+        "11/13/2026,Journal,T-2,Opening,Checking,25,\n",
+        "11/13/2026,Journal,T-2,Opening,Revenue,,25\n",
+        "Total for Secondary Account,,,,,25,\n"
+    );
+    let parsed = parse_qbo_export("General Ledger.csv", None, csv.as_bytes()).expect("qbo report layout");
+    assert_eq!(parsed.object_count, 4);
+    assert_eq!(parsed.quarantined_count, 0);
+    assert!(parsed.objects.iter().all(|object| object.disposition == "pending"));
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["source"]["section_name"],
+        serde_json::json!("Operating Account")
+    );
+    assert_eq!(
+        parsed.objects[2].canonical_payload_json["source"]["section_name"],
+        serde_json::json!("Secondary Account")
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["fields"]["transaction_id"],
+        serde_json::json!("T-1")
+    );
+    assert!(
+        parsed
+            .objects
+            .iter()
+            .all(|object| object.canonical_payload_json["fields"]["memo"] != "Total for Operating Account")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_enforces_cell_member_count_and_workbook_caps() -> laravel::Result<()> {
+    let oversized = format!("date,description,amount\n2026-11-01,{},1\n", "x".repeat(4097));
+    let parsed = parse_qbo_export("Journal.csv", None, oversized.as_bytes()).expect("cell cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("cell_cap_exceeded")
+    );
+
+    let files = (0..65)
+        .map(|index| {
+            let name = format!("Journal{index}.csv");
+            (name, b"date,description,amount\n2026-11-01,One,1\n".to_vec())
+        })
+        .collect::<Vec<_>>();
+    let references = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+        .collect::<Vec<_>>();
+    let archive = zip_files(references);
+    let parsed = parse_qbo_export("export.zip", None, &archive).expect("member count cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("archive_member_count_exceeded")
+    );
+
+    let many_rows = format!("date,description,amount\n{}", "2026-11-01,One,1\n".repeat(10_001));
+    let parsed = parse_qbo_export("Journal.csv", None, many_rows.as_bytes()).expect("row cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("row_cap_exceeded")
+    );
+
+    let wide_header = (0..65)
+        .map(|index| format!("date{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let wide_row = (0..65).map(|_| "2026-11-01").collect::<Vec<_>>().join(",");
+    let wide = format!("{wide_header}\n{wide_row}\n");
+    let parsed = parse_qbo_export("Journal.csv", None, wide.as_bytes()).expect("column cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("column_cap_exceeded")
+    );
+
+    let multisheet = xlsx_multisheet_fixture(33);
+    let parsed = parse_qbo_export("journal.xlsx", None, &multisheet).expect("workbook sheet cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("workbook_sheet_cap_exceeded")
+    );
+
+    let large_cell = "x".repeat(4097);
+    let xlsx = xlsx_fixture(&[
+        vec!["date", "description", "amount"],
+        vec!["2026-11-01", &large_cell, "1"],
+    ]);
+    let parsed = parse_qbo_export("journal.xlsx", None, &xlsx).expect("workbook cell cap");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("cell_cap_exceeded")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn parser_reads_valid_zip_inventory_and_skips_non_goal_objects() -> laravel::Result<()> {
+    let journal = b"date,description,amount\n2026-11-01,One,1\n".to_vec();
+    let accounts = b"name,type\nOperating Cash,Bank\n".to_vec();
+    let archive = zip_files(vec![("Journal.csv", journal), ("Accounts.csv", accounts)]);
+    let parsed = parse_qbo_export("qbo-export.zip", None, &archive).expect("valid zip");
+    assert_eq!(parsed.artifact_kind, "zip_archive");
+    assert_eq!(parsed.member_count, 2);
+    assert_eq!(parsed.object_count, 2);
+    assert!(
+        parsed
+            .objects
+            .iter()
+            .any(|object| object.object_type == "journal_entry")
+    );
+    assert!(parsed.objects.iter().any(|object| object.object_type == "account"));
+
+    let bank = b"date,description,debit,credit\n2026-11-01,Withdrawal,12.34,\n2026-11-02,Deposit,,56.78\n".to_vec();
+    let parsed = parse_qbo_export("Bank.csv", None, &bank).expect("bank debit credit");
+    assert_eq!(parsed.object_count, 2);
+    assert_eq!(parsed.quarantined_count, 0);
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!("-12.34")
+    );
+    assert_eq!(
+        parsed.objects[0].canonical_payload_json["normalized"]["direction"],
+        serde_json::json!("outflow")
+    );
+    assert_eq!(
+        parsed.objects[1].canonical_payload_json["normalized"]["amount"],
+        serde_json::json!("56.78")
+    );
+    assert_eq!(
+        parsed.objects[1].canonical_payload_json["normalized"]["direction"],
+        serde_json::json!("inflow")
+    );
+
+    let invalid_bank = b"date,description,debit,credit\n2026-11-01,Both sides,1,2\n".to_vec();
+    let parsed = parse_qbo_export("Bank.csv", None, &invalid_bank).expect("invalid bank sides");
+    assert_eq!(
+        parsed.objects[0].disposition_reason.as_deref(),
+        Some("both_debit_and_credit_in_bank_row")
+    );
+
+    let invoice = b"customer,date,amount\nCustomer,2026-11-01,10\n".to_vec();
+    let parsed = parse_qbo_export("Invoices.csv", None, &invoice).expect("invoice non-goal");
+    assert_eq!(parsed.skipped_non_goal_count, 1);
+    assert_eq!(parsed.objects[0].disposition, "skipped_non_goal");
+
+    let payroll = b"employee,date,amount\nEmployee,2026-11-01,10\n".to_vec();
+    let parsed = parse_qbo_export("Payroll.csv", None, &payroll).expect("payroll non-goal");
+    assert_eq!(parsed.objects[0].object_type, "payroll");
+    assert_eq!(parsed.objects[0].disposition, "skipped_non_goal");
+    Ok(())
+}
+
+#[laravel::test]
+async fn initial_snapshot_import_persists_immutable_inventory_and_exactly_replays(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "migration-import").await;
+    let csv = concat!(
+        "date,description,amount,currency\n",
+        "2026-11-01,Opening sale,100.00000001,PHP\n",
+        "not-a-date,Bad row,2,PHP\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let user_id = user.id as i64;
+    let first = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let csv = csv.clone();
+        let user = user.clone();
+        async move |_ctx| MigrationSnapshotImportService::import(input(ws, &user, "Journal.csv", csv, "import-1")).await
+    })
+    .await?;
+    assert_eq!(first.status, "mapping_review");
+    assert_eq!(first.object_count, 2);
+    assert_eq!(first.quarantined_count, 1);
+    assert!(!first.idempotent_replay);
+    let authority_mode: Option<String> =
+        with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            db::query!(
+                "SELECT current_authoritative_system || ':' || migration_interaction_mode
+             FROM workspace_migration_states WHERE workspace_id = {ws}"
+            )
+            .scalar()
+            .await
+        })
+        .await?;
+    assert_eq!(authority_mode, Some("quickbooks_online:migration_trial".to_string()));
+
+    let (artifact_matches, identity_count, object_count, quarantined_count, journals, ingestion_rows) =
+        with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, async move |_ctx| {
+            let artifact_matches: i64 = db::query!(
+                "SELECT COUNT(*) FROM migration_source_artifacts
+                 WHERE workspace_id = {ws} AND batch_id = {first.batch_id} AND data IS NOT NULL"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let identities: i64 = db::query!(
+                "SELECT COUNT(*) FROM migration_object_identities
+                 WHERE workspace_id = {ws} AND root_batch_id = {first.batch_id} AND identity_basis = 'heuristic_file_key'"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let objects: i64 = db::query!(
+                "SELECT COUNT(*) FROM migration_objects WHERE workspace_id = {ws} AND batch_id = {first.batch_id}"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let quarantined: i64 = db::query!(
+                "SELECT COUNT(*) FROM migration_object_states
+                 WHERE workspace_id = {ws} AND disposition = 'quarantined'"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            let journals: i64 = db::query!("SELECT COUNT(*) FROM journal_headers WHERE workspace_id = {ws}")
+                .scalar()
+                .await?
+                .unwrap_or(0);
+            let ingestion_rows: i64 = db::query!(
+                "SELECT
+                     (SELECT COUNT(*) FROM ingestion_items WHERE workspace_id = {ws}) +
+                     (SELECT COUNT(*) FROM ingestion_envelopes WHERE workspace_id = {ws}) +
+                     (SELECT COUNT(*) FROM proposals WHERE workspace_id = {ws})"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            Ok((artifact_matches, identities, objects, quarantined, journals, ingestion_rows))
+        })
+        .await?;
+    assert_eq!(artifact_matches, 1);
+    assert_eq!(identity_count, 2);
+    assert_eq!(object_count, 2);
+    assert_eq!(quarantined_count, 1);
+    assert_eq!(journals, 0);
+    assert_eq!(ingestion_rows, 0);
+
+    let replay = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let csv = csv.clone();
+        let user = user.clone();
+        async move |_ctx| MigrationSnapshotImportService::import(input(ws, &user, "Journal.csv", csv, "import-1")).await
+    })
+    .await?;
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.batch_id, first.batch_id);
+    assert_eq!(replay.artifact_id, first.artifact_id);
+    assert_eq!(replay.operation_id, first.operation_id);
+
+    let conflict = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let user = user.clone();
+        async move |_ctx| {
+            MigrationSnapshotImportService::import(input(
+                ws,
+                &user,
+                "Journal.csv",
+                b"date,description,amount\n2026-11-01,changed,1\n".to_vec(),
+                "import-1",
+            ))
+            .await
+        }
+    })
+    .await;
+    assert!(
+        conflict
+            .expect_err("conflicting replay")
+            .to_string()
+            .contains("idempotency")
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn malformed_snapshot_import_stores_evidence_and_marks_batch_quarantined(
+    app: Application,
+) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "migration-malformed").await;
+    let user_id = user.id as i64;
+    let result = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let user = user.clone();
+        async move |_ctx| {
+            MigrationSnapshotImportService::import(input(
+                ws,
+                &user,
+                "broken.zip",
+                b"not a zip".to_vec(),
+                "malformed-import",
+            ))
+            .await
+        }
+    })
+    .await?;
+    assert_eq!(result.status, "quarantined");
+    assert_eq!(result.object_count, 1);
+    assert_eq!(result.quarantined_count, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_import_rows_are_isolated_under_workspace_rls(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "migration-isolation").await;
+    let (other_ws, other_user) = workspace(&app, "migration-isolation-other").await;
+    let user_id = user.id as i64;
+    let csv = b"date,description,amount\n2026-11-01,One,1\n".to_vec();
+    let imported = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let user = user.clone();
+        async move |_ctx| {
+            MigrationSnapshotImportService::import(input(ws, &user, "Journal.csv", csv, "isolated-import")).await
+        }
+    })
+    .await?;
+    let other_user_id = other_user.id as i64;
+    let visible = with_workspace_context(other_ws, Some(other_user_id), WorkspaceRole::Owner, async move |_ctx| {
+        let objects: i64 = db::query!(
+            "SELECT COUNT(*) FROM migration_objects WHERE workspace_id = {ws} AND batch_id = {imported.batch_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        let artifacts: i64 = db::query!(
+            "SELECT COUNT(*) FROM migration_source_artifacts WHERE workspace_id = {ws} AND batch_id = {imported.batch_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        Ok((objects, artifacts))
+    })
+    .await?;
+    assert_eq!(visible, (0, 0));
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_import_rejects_existing_operational_writes(app: Application) -> laravel::Result<()> {
+    let (ws, user) = workspace(&app, "migration-nonempty").await;
+    let user_id = user.id as i64;
+    let csv = b"date,description,amount\n2026-11-01,One,1\n".to_vec();
+    let account_id: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {ws} ORDER BY account_number ASC LIMIT 1")
+            .scalar()
+            .await?
+            .expect("account");
+    let journal_id = laravel::str::uuid();
+    db::query!(
+        "INSERT INTO journal_headers (id, workspace_id, entry_number, entry_date, transaction_type, status, description, currency_code, created_by)
+         VALUES ({journal_id}, {ws}, 'JE-BLOCK-1', DATE '2026-11-01', 'journal', 'draft', 'existing', 'PHP', {user_id})"
+    )
+    .insert()
+    .await?;
+    let line_id = laravel::str::uuid();
+    db::query!(
+        "INSERT INTO journal_lines (id, workspace_id, journal_header_id, line_number, account_id, debit, credit)
+         VALUES ({line_id}, {ws}, {journal_id}, 1, {account_id}, 1, 0)"
+    )
+    .insert()
+    .await?;
+    let rejected = with_workspace_context(ws, Some(user_id), WorkspaceRole::Owner, {
+        let user = user.clone();
+        async move |_ctx| {
+            MigrationSnapshotImportService::import(input(ws, &user, "Journal.csv", csv, "nonempty-import")).await
+        }
+    })
+    .await;
+    assert!(
+        rejected
+            .expect_err("nonempty workspace rejection")
+            .to_string()
+            .contains("empty/new workspace")
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_import_http_creates_and_exactly_replays_snapshot(app: Application) -> laravel::Result<()> {
+    let (_ws, owner) = workspace(&app, "migration-http").await;
+    let csv = "date,description,amount\n2026-11-01,One,1\n";
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, csv.as_bytes());
+    let payload = json!({
+        "filename": "Journal.csv",
+        "content_type": "text/csv",
+        "content_base64": encoded,
+        "idempotency_key": "http-import",
+        "migration_mode": "full_history",
+        "cutoff_date": "2026-11-30"
+    });
+    let first = app
+        .post("/w/migration-http/migration/imports")
+        .acting_as(&owner)
+        .json(payload.clone())
+        .await;
+    first.assert_status(201);
+    assert_eq!(first.json()["import"]["object_count"], 1);
+    assert_eq!(first.json()["import"]["status"], "mapping_review");
+
+    let replay = app
+        .post("/w/migration-http/migration/imports")
+        .acting_as(&owner)
+        .json(payload)
+        .await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["import"]["idempotent_replay"], true);
+    assert_eq!(replay.json()["import"]["batch_id"], first.json()["import"]["batch_id"]);
+
+    let mut conflict_payload = json!({
+        "filename": "Journal.csv",
+        "content_type": "text/csv",
+        "content_base64": base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            b"date,description,amount\n2026-11-02,Changed,2\n",
+        ),
+        "idempotency_key": "http-import",
+        "migration_mode": "full_history",
+        "cutoff_date": "2026-11-30"
+    });
+    let conflict = app
+        .post("/w/migration-http/migration/imports")
+        .acting_as(&owner)
+        .json(conflict_payload.clone())
+        .await;
+    conflict.assert_status(409);
+
+    conflict_payload["content_base64"] = json!("not valid base64!");
+    conflict_payload["idempotency_key"] = json!("invalid-base64");
+    let invalid = app
+        .post("/w/migration-http/migration/imports")
+        .acting_as(&owner)
+        .json(conflict_payload)
+        .await;
+    invalid.assert_status(422);
+    Ok(())
+}
+
+#[laravel::test]
+async fn concurrent_identical_migration_imports_create_exactly_one_batch(app: Application) -> laravel::Result<()> {
+    let (_ws, owner) = workspace(&app, "migration-concurrent").await;
+    let csv = "date,description,amount\n2026-11-01,One,1\n";
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, csv.as_bytes());
+    let payload = json!({
+        "filename": "Journal.csv",
+        "content_type": "text/csv",
+        "content_base64": encoded,
+        "idempotency_key": "concurrent-import",
+        "migration_mode": "full_history",
+        "cutoff_date": "2026-11-30"
+    });
+    let first_payload = payload.clone();
+    let second_payload = payload;
+    let first = async {
+        app.post("/w/migration-concurrent/migration/imports")
+            .acting_as(&owner)
+            .json(first_payload)
+            .await
+    };
+    let second = async {
+        app.post("/w/migration-concurrent/migration/imports")
+            .acting_as(&owner)
+            .json(second_payload)
+            .await
+    };
+    let (first, second) = tokio::join!(first, second);
+    let mut statuses = [first.status(), second.status()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 201], "statuses: {statuses:?}");
+    assert_eq!(first.json()["import"]["batch_id"], second.json()["import"]["batch_id"]);
+
+    let owner_id = owner.id as i64;
+    let ws_id: Uuid = db::query!("SELECT workspace_id FROM workspace_members WHERE user_id = {owner_id} LIMIT 1")
+        .scalar()
+        .await?
+        .expect("owner workspace");
+    let batch_count: i64 = db::query!(
+        "SELECT COUNT(*) FROM migration_batches WHERE workspace_id = {ws_id} AND idempotency_key = 'concurrent-import'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(batch_count, 1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_import_http_requires_authorized_human_role(app: Application) -> laravel::Result<()> {
+    let (_ws, owner) = workspace(&app, "migration-authz").await;
+    let viewer = create_user("migration-authz-viewer@example.com").await;
+    let member_id = laravel::str::uuid();
+    let owner_id = owner.id as i64;
+    let ws_id: Uuid = db::query!("SELECT workspace_id FROM workspace_members WHERE user_id = {owner_id} LIMIT 1")
+        .scalar()
+        .await?
+        .expect("owner workspace");
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({member_id}, {ws_id}, {viewer.id}, 'viewer')"
+    )
+    .insert()
+    .await?;
+    let csv = "date,description,amount\n2026-11-01,One,1\n";
+    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, csv.as_bytes());
+    let response = app
+        .post("/w/migration-authz/migration/imports")
+        .acting_as(&viewer)
+        .json(json!({
+            "filename": "Journal.csv",
+            "content_base64": encoded,
+            "idempotency_key": "viewer-import",
+            "cutoff_date": "2026-11-30",
+        }))
+        .await;
+    assert!(response.status() == 403 || response.status() == 404);
+
+    let unauthenticated = app.post("/w/migration-authz/migration/imports").json(json!({})).await;
+    unauthenticated.assert_status(401);
+    Ok(())
+}

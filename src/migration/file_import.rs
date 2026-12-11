@@ -1,0 +1,1253 @@
+use std::collections::HashMap;
+use std::io::{Cursor, Read};
+
+use calamine::{Data, DataType, Reader, Xlsx};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use unicode_normalization::UnicodeNormalization;
+use zip::ZipArchive;
+
+use crate::accounting::{parse_import_date, parse_import_decimal};
+use crate::migration::dependency_input_sha256;
+
+pub const QBO_FILE_PARSER_VERSION: &str = "books.qbo-file-parser.v1";
+pub const QBO_FILE_NORMALIZER_VERSION: &str = "books.qbo-file-normalizer.v1";
+pub const MAX_QBO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_ARCHIVE_MEMBERS: usize = 64;
+pub const MAX_MEMBER_BYTES: u64 = 10 * 1024 * 1024;
+pub const MAX_EXPANDED_BYTES: u64 = 50 * 1024 * 1024;
+pub const MAX_EXPANSION_RATIO: u64 = 100;
+pub const MAX_WORKBOOK_SHEETS: usize = 32;
+pub const MAX_TABLE_ROWS: usize = 10_000;
+pub const MAX_TABLE_COLUMNS: usize = 64;
+pub const MAX_CELL_BYTES: usize = 4096;
+pub const MAX_MEMBER_NAME_BYTES: usize = 256;
+pub const MAX_SNAPSHOT_OBJECTS: usize = 50_000;
+
+const NON_GOAL_TYPES: &[&str] = &[
+    "invoice",
+    "bill",
+    "payment",
+    "item",
+    "attachment",
+    "payroll",
+    "recurring_transaction",
+    "estimate",
+    "purchase_order",
+];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsedSnapshot {
+    pub artifact_kind: String,
+    pub canonical_snapshot_sha256: String,
+    pub member_count: usize,
+    pub object_count: usize,
+    pub quarantined_count: usize,
+    pub skipped_non_goal_count: usize,
+    pub members: Vec<ParsedMember>,
+    pub objects: Vec<ParsedObject>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsedMember {
+    pub member_name: String,
+    pub sheet_name: Option<String>,
+    pub byte_size: u64,
+    pub content_sha256: String,
+    pub row_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParsedObject {
+    pub object_type: String,
+    pub identity_key: String,
+    pub payload_sha256: String,
+    pub dedupe_sha256: String,
+    pub canonical_payload_json: Value,
+    pub parse_status: String,
+    pub normalization_status: String,
+    pub disposition: String,
+    pub disposition_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct MemberInput {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct TableInput {
+    context: String,
+    member_name: String,
+    sheet_name: Option<String>,
+    rows: Vec<Vec<String>>,
+}
+
+#[derive(Debug)]
+struct TableOutcome {
+    objects: Vec<ParsedObject>,
+    row_count: usize,
+}
+
+pub fn parse_qbo_export(filename: &str, content_type: Option<&str>, bytes: &[u8]) -> Result<ParsedSnapshot, String> {
+    if bytes.is_empty() {
+        return Err("migration import payload is empty".to_string());
+    }
+    if bytes.len() > MAX_QBO_UPLOAD_BYTES {
+        return Err(format!(
+            "migration import payload exceeds {} bytes",
+            MAX_QBO_UPLOAD_BYTES
+        ));
+    }
+
+    let lower_name = filename.to_ascii_lowercase();
+    let lower_type = content_type.unwrap_or_default().to_ascii_lowercase();
+    let zip_magic = bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06");
+    let xlsx = lower_name.ends_with(".xlsx") || lower_type.contains("spreadsheetml.sheet");
+    let zip_archive = zip_magic && !xlsx;
+
+    let (artifact_kind, members) = if xlsx {
+        let member = MemberInput {
+            name: filename.to_string(),
+            bytes: bytes.to_vec(),
+        };
+        ("xlsx".to_string(), vec![member])
+    } else if zip_archive || lower_name.ends_with(".zip") {
+        (
+            "zip_archive".to_string(),
+            match read_archive_members(bytes) {
+                Ok(members) => members,
+                Err(reason) => {
+                    return Ok(quarantined_snapshot(
+                        "zip_archive",
+                        bytes,
+                        "malformed_zip_archive",
+                        &reason,
+                    ));
+                }
+            },
+        )
+    } else if lower_name.ends_with(".csv") || lower_type.starts_with("text/") || lower_type.contains("csv") {
+        (
+            "csv".to_string(),
+            vec![MemberInput {
+                name: filename.to_string(),
+                bytes: bytes.to_vec(),
+            }],
+        )
+    } else {
+        return Err("unsupported migration import file type; use ZIP, CSV, or XLSX".to_string());
+    };
+
+    let mut objects = Vec::new();
+    let mut member_summaries = Vec::new();
+    for member in members {
+        let member_hash = sha256_hex(&member.bytes);
+        if member.name.to_ascii_lowercase().ends_with(".xlsx") || artifact_kind == "xlsx" {
+            let outcome = parse_workbook_member(&member);
+            member_summaries.extend(outcome.1);
+            objects.extend(outcome.0);
+        } else {
+            let outcome = parse_csv_member(&member);
+            member_summaries.push(ParsedMember {
+                member_name: member.name.clone(),
+                sheet_name: None,
+                byte_size: member.bytes.len() as u64,
+                content_sha256: member_hash,
+                row_count: outcome.row_count,
+            });
+            objects.extend(outcome.objects);
+        }
+        if objects.len() > MAX_SNAPSHOT_OBJECTS {
+            return Ok(quarantined_snapshot(
+                &artifact_kind,
+                bytes,
+                "snapshot_object_cap_exceeded",
+                &format!("snapshot exceeds {MAX_SNAPSHOT_OBJECTS} inventory objects"),
+            ));
+        }
+    }
+
+    deduplicate_and_finalize(&mut objects, bytes, artifact_kind.clone());
+    let quarantined_count = objects
+        .iter()
+        .filter(|object| object.disposition == "quarantined")
+        .count();
+    let skipped_non_goal_count = objects
+        .iter()
+        .filter(|object| object.disposition == "skipped_non_goal")
+        .count();
+    let manifest = json!({
+        "artifact_kind": artifact_kind,
+        "members": member_summaries.iter().map(|member| json!({
+            "member_name": member.member_name,
+            "sheet_name": member.sheet_name,
+            "byte_size": member.byte_size,
+            "content_sha256": member.content_sha256,
+            "row_count": member.row_count,
+        })).collect::<Vec<_>>(),
+        "objects": objects.iter().map(|object| json!({
+            "identity_key": object.identity_key,
+            "payload_sha256": object.payload_sha256,
+            "object_type": object.object_type,
+        })).collect::<Vec<_>>(),
+        "parser_version": QBO_FILE_PARSER_VERSION,
+    });
+
+    Ok(ParsedSnapshot {
+        artifact_kind,
+        canonical_snapshot_sha256: dependency_input_sha256(&manifest),
+        member_count: member_summaries.len(),
+        object_count: objects.len(),
+        quarantined_count,
+        skipped_non_goal_count,
+        members: member_summaries,
+        objects,
+    })
+}
+
+fn quarantined_snapshot(artifact_kind: &str, bytes: &[u8], reason: &str, detail: &str) -> ParsedSnapshot {
+    let object = quarantined_member_object("source-file", None, reason, detail);
+    let mut objects = vec![object];
+    deduplicate_and_finalize(&mut objects, bytes, artifact_kind.to_string());
+    let manifest = json!({
+        "artifact_kind": artifact_kind,
+        "members": [],
+        "objects": objects.iter().map(|object| json!({
+            "identity_key": object.identity_key,
+            "payload_sha256": object.payload_sha256,
+            "object_type": object.object_type,
+        })).collect::<Vec<_>>(),
+        "parser_version": QBO_FILE_PARSER_VERSION,
+    });
+    ParsedSnapshot {
+        artifact_kind: artifact_kind.to_string(),
+        canonical_snapshot_sha256: dependency_input_sha256(&manifest),
+        member_count: 0,
+        object_count: 1,
+        quarantined_count: 1,
+        skipped_non_goal_count: 0,
+        members: vec![],
+        objects,
+    }
+}
+
+fn read_archive_members(bytes: &[u8]) -> Result<Vec<MemberInput>, String> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("invalid ZIP archive: {error}"))?;
+    if archive.len() > MAX_ARCHIVE_MEMBERS {
+        return Ok(vec![archive_level_quarantine_member(
+            "archive_member_count_exceeded",
+            &format!(
+                "ZIP archive has {} members; maximum is {MAX_ARCHIVE_MEMBERS}",
+                archive.len()
+            ),
+        )]);
+    }
+
+    let mut members = Vec::new();
+    let mut total_uncompressed = 0_u64;
+    let mut total_compressed = 0_u64;
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|error| format!("invalid ZIP member {index}: {error}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        if file.encrypted() {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_encrypted_member",
+                "encrypted ZIP members are not supported migration evidence",
+            )]);
+        }
+        let name = file
+            .name()
+            .map_err(|error| format!("invalid ZIP member name: {error}"))?
+            .into_owned();
+        if name.len() > MAX_MEMBER_NAME_BYTES || name.chars().any(char::is_control) {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_member_name_invalid",
+                &format!(
+                    "ZIP member names must be at most {MAX_MEMBER_NAME_BYTES} bytes and contain no control characters"
+                ),
+            )]);
+        }
+        let declared_size = file.size();
+        total_compressed = total_compressed.saturating_add(file.compressed_size());
+        if declared_size > MAX_MEMBER_BYTES {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_member_size_exceeded",
+                &format!("ZIP member {name} declares {declared_size} bytes; maximum is {MAX_MEMBER_BYTES}"),
+            )]);
+        }
+
+        let mut data = Vec::new();
+        let read_result = file.by_ref().take(MAX_MEMBER_BYTES + 1).read_to_end(&mut data);
+        if read_result.is_err() || data.len() as u64 > MAX_MEMBER_BYTES {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_member_size_exceeded",
+                &format!("ZIP member {name} exceeds the bounded member size"),
+            )]);
+        }
+        total_uncompressed = total_uncompressed.saturating_add(data.len() as u64);
+        if total_uncompressed > MAX_EXPANDED_BYTES {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_expanded_size_exceeded",
+                &format!("ZIP expanded payload exceeds {MAX_EXPANDED_BYTES} bytes"),
+            )]);
+        }
+        let ratio_cap = total_compressed.saturating_mul(MAX_EXPANSION_RATIO);
+        if total_uncompressed > ratio_cap {
+            return Ok(vec![archive_level_quarantine_member(
+                "archive_expansion_ratio_exceeded",
+                &format!("ZIP expansion ratio exceeds {MAX_EXPANSION_RATIO}:1"),
+            )]);
+        }
+        members.push(MemberInput { name, bytes: data });
+    }
+
+    let supported = members
+        .iter()
+        .filter(|member| {
+            let lower = member.name.to_ascii_lowercase();
+            lower.ends_with(".csv") || lower.ends_with(".xlsx") || member.name == "__archive_quarantine__.txt"
+        })
+        .count();
+    if supported != members.len() {
+        return Ok(vec![archive_level_quarantine_member(
+            "archive_contains_unsupported_member",
+            "ZIP migration archives may contain only CSV or XLSX source files",
+        )]);
+    }
+    Ok(members)
+}
+
+fn archive_level_quarantine_member(reason: &str, detail: &str) -> MemberInput {
+    MemberInput {
+        name: "__archive_quarantine__.txt".to_string(),
+        bytes: format!("{reason}: {detail}").into_bytes(),
+    }
+}
+
+fn parse_csv_member(member: &MemberInput) -> TableOutcome {
+    if member.name == "__archive_quarantine__.txt" {
+        let detail = String::from_utf8_lossy(&member.bytes).to_string();
+        let (reason, detail) = detail.split_once(':').unwrap_or(("archive_cap_violation", &detail));
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &member.name,
+                None,
+                reason,
+                detail.trim_start(),
+            )],
+            row_count: 0,
+        };
+    }
+    let text = match std::str::from_utf8(&member.bytes) {
+        Ok(text) => text.strip_prefix('\u{feff}').unwrap_or(text),
+        Err(_) => {
+            return TableOutcome {
+                objects: vec![quarantined_member_object(
+                    &member.name,
+                    None,
+                    "encoding_ambiguity",
+                    "CSV source is not valid UTF-8",
+                )],
+                row_count: 0,
+            };
+        }
+    };
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut rows = Vec::new();
+    for record in reader.records() {
+        match record {
+            Ok(record) => rows.push(record.iter().map(str::to_string).collect()),
+            Err(error) => {
+                return TableOutcome {
+                    objects: vec![quarantined_member_object(
+                        &member.name,
+                        None,
+                        "malformed_csv",
+                        &format!("CSV syntax error: {error}"),
+                    )],
+                    row_count: rows.len(),
+                };
+            }
+        }
+        if rows.len() > MAX_TABLE_ROWS + 20 {
+            return TableOutcome {
+                objects: vec![quarantined_member_object(
+                    &member.name,
+                    None,
+                    "row_cap_exceeded",
+                    &format!("CSV source exceeds {MAX_TABLE_ROWS} data rows"),
+                )],
+                row_count: rows.len(),
+            };
+        }
+    }
+    process_table(TableInput {
+        context: member.name.clone(),
+        member_name: member.name.clone(),
+        sheet_name: None,
+        rows,
+    })
+}
+
+fn parse_workbook_member(member: &MemberInput) -> (Vec<ParsedObject>, Vec<ParsedMember>) {
+    if let Err(reason) = validate_workbook_archive_bounds(&member.bytes) {
+        return (
+            vec![quarantined_member_object(
+                &member.name,
+                None,
+                "workbook_cap_violation",
+                &reason,
+            )],
+            vec![ParsedMember {
+                member_name: member.name.clone(),
+                sheet_name: None,
+                byte_size: member.bytes.len() as u64,
+                content_sha256: sha256_hex(&member.bytes),
+                row_count: 0,
+            }],
+        );
+    }
+
+    let cursor = Cursor::new(member.bytes.clone());
+    let mut workbook = match Xlsx::new(cursor) {
+        Ok(workbook) => workbook,
+        Err(error) => {
+            return (
+                vec![quarantined_member_object(
+                    &member.name,
+                    None,
+                    "malformed_xlsx",
+                    &format!("XLSX parse error: {error}"),
+                )],
+                vec![],
+            );
+        }
+    };
+    if workbook
+        .sheet_names()
+        .iter()
+        .any(|name| name.len() > MAX_MEMBER_NAME_BYTES || name.chars().any(char::is_control))
+    {
+        return (
+            vec![quarantined_member_object(
+                &member.name,
+                None,
+                "workbook_sheet_name_invalid",
+                &format!(
+                    "XLSX sheet names must be at most {MAX_MEMBER_NAME_BYTES} bytes and contain no control characters"
+                ),
+            )],
+            vec![],
+        );
+    }
+    if workbook.sheet_names().len() > MAX_WORKBOOK_SHEETS {
+        return (
+            vec![quarantined_member_object(
+                &member.name,
+                None,
+                "workbook_sheet_cap_exceeded",
+                &format!(
+                    "XLSX workbook has {} sheets; maximum is {MAX_WORKBOOK_SHEETS}",
+                    workbook.sheet_names().len()
+                ),
+            )],
+            vec![],
+        );
+    }
+    let sheet_names = workbook.sheet_names().to_owned();
+    let mut formulas = Vec::new();
+    for sheet_name in &sheet_names {
+        match workbook.worksheet_formula(sheet_name) {
+            Ok(range) => formulas.push((sheet_name.clone(), range)),
+            Err(error) => {
+                return (
+                    vec![quarantined_member_object(
+                        &member.name,
+                        Some(sheet_name),
+                        "malformed_xlsx",
+                        &format!("XLSX formula metadata parse error: {error}"),
+                    )],
+                    vec![],
+                );
+            }
+        }
+    }
+    let sheets = workbook.worksheets();
+
+    let mut objects = Vec::new();
+    let mut summaries = Vec::new();
+    for (sheet_name, range) in sheets {
+        let formula_range = formulas
+            .iter()
+            .find_map(|(name, range)| (name == &sheet_name).then_some(range));
+        let rows = worksheet_rows_with_formula_text(&range, formula_range);
+        let outcome = process_table(TableInput {
+            context: format!("{}::{}", member.name, sheet_name),
+            member_name: member.name.clone(),
+            sheet_name: Some(sheet_name.clone()),
+            rows,
+        });
+        summaries.push(ParsedMember {
+            member_name: member.name.clone(),
+            sheet_name: Some(sheet_name),
+            byte_size: member.bytes.len() as u64,
+            content_sha256: sha256_hex(&member.bytes),
+            row_count: outcome.row_count,
+        });
+        objects.extend(outcome.objects);
+    }
+    (objects, summaries)
+}
+
+fn worksheet_rows_with_formula_text(
+    range: &calamine::Range<Data>,
+    formula_range: Option<&calamine::Range<String>>,
+) -> Vec<Vec<String>> {
+    let Some((start_row, start_column)) = range.start() else {
+        return Vec::new();
+    };
+    range
+        .rows()
+        .enumerate()
+        .map(|(row_index, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(column_index, cell)| {
+                    let absolute_row = start_row.saturating_add(row_index as u32);
+                    let absolute_column = start_column.saturating_add(column_index as u32);
+                    if let Some(formula) = formula_range.and_then(|range| {
+                        range.start().and_then(|(formula_start_row, formula_start_column)| {
+                            if absolute_row < formula_start_row || absolute_column < formula_start_column {
+                                return None;
+                            }
+                            range.get((
+                                (absolute_row - formula_start_row) as usize,
+                                (absolute_column - formula_start_column) as usize,
+                            ))
+                        })
+                    }) && !formula.is_empty()
+                    {
+                        format!("={formula}")
+                    } else {
+                        workbook_cell_text(cell)
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn validate_workbook_archive_bounds(bytes: &[u8]) -> Result<(), String> {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).map_err(|error| format!("invalid workbook ZIP container: {error}"))?;
+    if archive.len() > MAX_ARCHIVE_MEMBERS * 4 {
+        return Err(format!("workbook contains {} archive members", archive.len()));
+    }
+    let mut uncompressed = 0_u64;
+    let mut compressed = 0_u64;
+    for index in 0..archive.len() {
+        let file = archive
+            .by_index(index)
+            .map_err(|error| format!("invalid workbook member: {error}"))?;
+        if file.encrypted() {
+            return Err("workbook contains an encrypted archive member".to_string());
+        }
+        uncompressed = uncompressed.saturating_add(file.size());
+        compressed = compressed.saturating_add(file.compressed_size());
+        if file.size() > MAX_MEMBER_BYTES {
+            return Err(format!("workbook member {:?} exceeds the member cap", file.name()));
+        }
+    }
+    if uncompressed > MAX_EXPANDED_BYTES {
+        return Err(format!("workbook expanded payload exceeds {MAX_EXPANDED_BYTES} bytes"));
+    }
+    let ratio_cap = compressed.saturating_mul(MAX_EXPANSION_RATIO);
+    if uncompressed > ratio_cap {
+        return Err(format!("workbook expansion ratio exceeds {MAX_EXPANSION_RATIO}:1"));
+    }
+    Ok(())
+}
+
+fn workbook_cell_text(cell: &Data) -> String {
+    if let Some(date) = cell.as_date() {
+        return date.to_string();
+    }
+    cell.to_string()
+}
+
+fn process_table(input: TableInput) -> TableOutcome {
+    if input.rows.len() > MAX_TABLE_ROWS + 20 {
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &input.member_name,
+                input.sheet_name.as_deref(),
+                "row_cap_exceeded",
+                &format!("table exceeds {MAX_TABLE_ROWS} data rows"),
+            )],
+            row_count: input.rows.len(),
+        };
+    }
+    if input.rows.iter().any(|row| row.len() > MAX_TABLE_COLUMNS) {
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &input.member_name,
+                input.sheet_name.as_deref(),
+                "column_cap_exceeded",
+                &format!("table exceeds {MAX_TABLE_COLUMNS} columns"),
+            )],
+            row_count: input.rows.len(),
+        };
+    }
+    if input.rows.iter().flatten().any(|cell| cell.len() > MAX_CELL_BYTES) {
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &input.member_name,
+                input.sheet_name.as_deref(),
+                "cell_cap_exceeded",
+                &format!("table contains a cell over {MAX_CELL_BYTES} bytes"),
+            )],
+            row_count: input.rows.len(),
+        };
+    }
+
+    let Some((header_index, headers)) = detect_headers(&input.rows) else {
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &input.member_name,
+                input.sheet_name.as_deref(),
+                "missing_header",
+                "source table has no recognizable header row",
+            )],
+            row_count: input.rows.len(),
+        };
+    };
+    let object_type = infer_object_type(&input.context, &headers);
+    let data_row_count = input
+        .rows
+        .iter()
+        .skip(header_index + 1)
+        .filter(|row| row.iter().filter(|cell| !canonical_text(cell).is_empty()).count() > 1)
+        .count();
+    if data_row_count > MAX_TABLE_ROWS {
+        return TableOutcome {
+            objects: vec![quarantined_member_object(
+                &input.member_name,
+                input.sheet_name.as_deref(),
+                "row_cap_exceeded",
+                &format!("table contains {data_row_count} data rows; maximum is {MAX_TABLE_ROWS}"),
+            )],
+            row_count: data_row_count,
+        };
+    }
+    let mut objects = Vec::new();
+    let mut row_count = 0_usize;
+    let mut current_section: Option<String> = None;
+
+    for (zero_index, raw_row) in input.rows.iter().enumerate().skip(header_index + 1) {
+        if raw_row.iter().all(|cell| canonical_text(cell).is_empty()) {
+            continue;
+        }
+        let non_empty_cells = raw_row
+            .iter()
+            .map(|cell| canonical_text(cell))
+            .filter(|cell| !cell.is_empty())
+            .collect::<Vec<_>>();
+        if non_empty_cells
+            .first()
+            .is_some_and(|cell| is_report_aggregate_label(&cell.to_ascii_lowercase()))
+        {
+            continue;
+        }
+        if non_empty_cells.len() == 1 {
+            current_section = Some(non_empty_cells[0].clone());
+            continue;
+        }
+        row_count += 1;
+        let row_number = zero_index + 1;
+        if raw_row
+            .iter()
+            .any(|cell| cell.chars().any(|ch| ch.is_control() && !ch.is_whitespace()))
+        {
+            let mut malformed_fields = Map::new();
+            for (column_index, raw) in raw_row.iter().enumerate() {
+                malformed_fields.insert(
+                    format!("column_{}", column_index + 1),
+                    Value::String(canonical_text(raw)),
+                );
+            }
+            objects.push(row_object(
+                &input,
+                object_type,
+                row_number,
+                malformed_fields,
+                Vec::new(),
+                current_section.as_deref(),
+                RowOutcome {
+                    parse_status: "parsed",
+                    normalization_status: "failed",
+                    disposition: "quarantined",
+                    reason: Some("control_character_in_row"),
+                },
+            ));
+            continue;
+        }
+        let padded = if raw_row.len() == headers.len() {
+            raw_row.clone()
+        } else {
+            let mut malformed_fields = Map::new();
+            for (column_index, raw) in raw_row.iter().enumerate() {
+                malformed_fields.insert(
+                    format!("column_{}", column_index + 1),
+                    Value::String(canonical_text(raw)),
+                );
+            }
+            objects.push(row_object(
+                &input,
+                object_type,
+                row_number,
+                malformed_fields,
+                Vec::new(),
+                current_section.as_deref(),
+                RowOutcome {
+                    parse_status: "parsed",
+                    normalization_status: "failed",
+                    disposition: "quarantined",
+                    reason: Some("column_count_mismatch"),
+                },
+            ));
+            continue;
+        };
+
+        let mut fields = Map::new();
+        for (header, raw) in headers.iter().zip(padded.iter()) {
+            fields.insert(header.clone(), Value::String(canonical_text(raw)));
+        }
+        let normalized = normalize_fields(object_type, &fields);
+        let normalized_values = normalized.as_ref().ok().cloned().unwrap_or_default();
+        let (normalization_status, disposition, reason) = match normalized {
+            Ok(_) if NON_GOAL_TYPES.contains(&object_type) => (
+                "skipped".to_string(),
+                "skipped_non_goal".to_string(),
+                Some("out_of_scope_object_type".to_string()),
+            ),
+            Ok(_) if object_type == "unsupported" => (
+                "skipped".to_string(),
+                "quarantined".to_string(),
+                Some("unsupported_source_object_type".to_string()),
+            ),
+            Ok(_) => ("normalized".to_string(), "pending".to_string(), None),
+            Err(reason) => ("failed".to_string(), "quarantined".to_string(), Some(reason)),
+        };
+        objects.push(row_object(
+            &input,
+            object_type,
+            row_number,
+            fields,
+            normalized_values,
+            current_section.as_deref(),
+            RowOutcome {
+                parse_status: "parsed",
+                normalization_status: &normalization_status,
+                disposition: &disposition,
+                reason: reason.as_deref(),
+            },
+        ));
+    }
+
+    enforce_journal_debit_credit_balance(&mut objects);
+    TableOutcome { objects, row_count }
+}
+
+fn enforce_journal_debit_credit_balance(objects: &mut [ParsedObject]) {
+    let mut groups = HashMap::<String, Vec<usize>>::new();
+    for (index, object) in objects.iter().enumerate() {
+        if object.object_type != "journal_entry" || object.normalization_status != "normalized" {
+            continue;
+        }
+        let Some(fields) = object.canonical_payload_json["fields"].as_object() else {
+            continue;
+        };
+        let has_debit_credit = fields
+            .get("debit")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+            || fields
+                .get("credit")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+        if !has_debit_credit {
+            continue;
+        }
+        let group_key = [
+            "transaction_id",
+            "txn_id",
+            "journal_entry_no",
+            "journal_no",
+            "num",
+            "reference",
+        ]
+        .iter()
+        .find_map(|key| {
+            fields
+                .get(*key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|value| format!("{key}:{value}"))
+        });
+        if let Some(group_key) = group_key {
+            groups.entry(group_key).or_default().push(index);
+        }
+    }
+
+    for indexes in groups.values() {
+        let mut debit_total = laravel::numeric::Decimal::from(0);
+        let mut credit_total = laravel::numeric::Decimal::from(0);
+        for index in indexes {
+            let object = &objects[*index];
+            let Some(normalized) = object.canonical_payload_json["normalized"].as_object() else {
+                continue;
+            };
+            if let Some(raw) = normalized
+                .get("debit")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                && let Ok(value) = parse_import_decimal(raw)
+            {
+                debit_total += value;
+            }
+            if let Some(raw) = normalized
+                .get("credit")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                && let Ok(value) = parse_import_decimal(raw)
+            {
+                credit_total += value;
+            }
+        }
+        if debit_total != credit_total {
+            for index in indexes {
+                objects[*index].normalization_status = "failed".to_string();
+                objects[*index].disposition = "quarantined".to_string();
+                objects[*index].disposition_reason = Some("inconsistent_debit_credit_totals".to_string());
+            }
+        }
+    }
+}
+
+fn detect_headers(rows: &[Vec<String>]) -> Option<(usize, Vec<String>)> {
+    for (index, row) in rows.iter().take(20).enumerate() {
+        let headers = row
+            .iter()
+            .enumerate()
+            .map(|(column_index, cell)| {
+                let header = canonical_header(cell);
+                if header.is_empty() {
+                    format!("unnamed_column_{}", column_index + 1)
+                } else {
+                    header
+                }
+            })
+            .collect::<Vec<_>>();
+        let non_empty = headers
+            .iter()
+            .filter(|header| !header.starts_with("unnamed_column_"))
+            .count();
+        let unique = headers.iter().collect::<std::collections::HashSet<_>>().len();
+        if non_empty >= 2 && headers.len() == unique && headers.iter().any(|header| is_known_header(header)) {
+            return Some((index, headers));
+        }
+    }
+    None
+}
+
+fn is_known_header(header: &str) -> bool {
+    matches!(
+        header,
+        "date"
+            | "transaction_date"
+            | "amount"
+            | "debit"
+            | "credit"
+            | "name"
+            | "account"
+            | "account_name"
+            | "type"
+            | "account_type"
+            | "transaction_type"
+            | "customer"
+            | "vendor"
+            | "employee"
+            | "num"
+            | "reference"
+    )
+}
+
+fn infer_object_type(context: &str, headers: &[String]) -> &'static str {
+    let context = context.to_ascii_lowercase();
+    let header_text = headers.join(" ");
+    let haystack = format!("{context} {header_text}");
+    let context_rules = [
+        ("journal", "journal_entry"),
+        ("bank", "bank_transaction"),
+        ("opening", "opening_balance"),
+        ("currency", "currency"),
+        ("exchange", "exchange_rate"),
+        ("account", "account"),
+        ("tax", "tax_code"),
+        ("class", "class"),
+        ("location", "location"),
+        ("customer", "customer"),
+        ("vendor", "vendor"),
+        ("supplier", "vendor"),
+        ("employee", "employee"),
+        ("invoice", "invoice"),
+        ("bill", "bill"),
+        ("payment", "payment"),
+        ("item", "item"),
+        ("attachment", "attachment"),
+        ("payroll", "payroll"),
+        ("time activity", "payroll"),
+        ("recurring", "recurring_transaction"),
+        ("estimate", "estimate"),
+        ("purchase order", "purchase_order"),
+    ];
+    for (needle, object_type) in context_rules {
+        if context.contains(needle) {
+            return object_type;
+        }
+    }
+    if haystack.contains("transaction_type") && (haystack.contains("debit") || haystack.contains("credit")) {
+        "journal_entry"
+    } else if headers.iter().any(|header| header == "date")
+        && headers.iter().any(|header| header == "amount")
+        && headers
+            .iter()
+            .any(|header| matches!(header.as_str(), "description" | "memo" | "payee"))
+    {
+        "bank_transaction"
+    } else if headers
+        .iter()
+        .any(|header| matches!(header.as_str(), "account" | "account_name"))
+        && headers
+            .iter()
+            .any(|header| matches!(header.as_str(), "type" | "account_type"))
+    {
+        "account"
+    } else {
+        "unsupported"
+    }
+}
+
+fn parse_migration_date(raw: &str) -> Result<laravel::time::civil::Date, &'static str> {
+    if let Ok(date) = parse_import_date(raw, "YYYY-MM-DD") {
+        return Ok(date);
+    }
+    if let Ok(date) = parse_import_date(raw, "MMM D, YYYY") {
+        return Ok(date);
+    }
+    let slash_like = raw.contains('/');
+    let dash_numeric = raw.contains('-')
+        && raw
+            .split('-')
+            .next()
+            .is_some_and(|part| part.trim().chars().all(|ch| ch.is_ascii_digit()));
+    if slash_like || dash_numeric {
+        let first_format = if slash_like { "MM/DD/YYYY" } else { "MM-DD-YYYY" };
+        let second_format = if slash_like { "DD/MM/YYYY" } else { "DD-MM-YYYY" };
+        let month_first = parse_import_date(raw, first_format);
+        let day_first = parse_import_date(raw, second_format);
+        return match (month_first, day_first) {
+            (Ok(date), Err(_)) | (Err(_), Ok(date)) => Ok(date),
+            (Ok(_), Ok(_)) => Err("ambiguous_date"),
+            _ => Err("invalid_date"),
+        };
+    }
+    Err("invalid_date")
+}
+
+fn normalize_fields(object_type: &str, fields: &Map<String, Value>) -> Result<Vec<(String, String)>, String> {
+    let mut normalized = Vec::new();
+    for (key, value) in fields {
+        let Some(raw) = value.as_str() else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        if raw.chars().any(|ch| ch.is_control() && !ch.is_whitespace()) {
+            return Err(format!("control_character_in_{key}"));
+        }
+        if key.contains("date") {
+            let date = parse_migration_date(raw).map_err(|reason| format!("{reason}_in_{key}"))?;
+            normalized.push((key.clone(), date.to_string()));
+        } else if matches!(
+            key.as_str(),
+            "amount" | "debit" | "credit" | "balance" | "rate" | "quantity"
+        ) || key.ends_with("_amount")
+            || key.ends_with("_balance")
+        {
+            let decimal = parse_import_decimal(raw).map_err(|_| format!("invalid_decimal_in_{key}"))?;
+            if decimal.abs() >= laravel::numeric::Decimal::from(1_000_000_000_000_i64) {
+                return Err(format!("amount_out_of_range_in_{key}"));
+            }
+            if decimal == laravel::numeric::Decimal::from(0) && matches!(key.as_str(), "amount" | "debit" | "credit") {
+                return Err(format!("zero_amount_in_{key}"));
+            }
+            if decimal < laravel::numeric::Decimal::from(0) && matches!(key.as_str(), "debit" | "credit") {
+                return Err(format!("negative_amount_in_{key}"));
+            }
+            normalized.push((key.clone(), decimal.normalized().to_string()));
+        } else if key == "currency" || key == "currency_code" {
+            let currency = raw.trim().to_ascii_uppercase();
+            if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                return Err("invalid_currency".to_string());
+            }
+            normalized.push((key.clone(), currency));
+        } else if key == "direction" {
+            normalized.push((key.clone(), raw.trim().to_ascii_lowercase()));
+        }
+    }
+
+    let has_date = normalized.iter().any(|(key, _)| key.contains("date"));
+    let has_amount = normalized
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "amount" | "debit" | "credit" | "balance") || key.ends_with("_amount"));
+    if matches!(object_type, "journal_entry" | "bank_transaction") && (!has_date || !has_amount) {
+        return Err("missing_required_date_or_amount".to_string());
+    }
+    if object_type == "account"
+        && !fields.keys().any(|key| {
+            matches!(key.as_str(), "name" | "account" | "account_name")
+                && fields
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+        })
+    {
+        return Err("missing_required_name".to_string());
+    }
+    if matches!(object_type, "customer" | "vendor" | "employee")
+        && !fields.keys().any(|key| {
+            key.contains("name")
+                && fields
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+        })
+    {
+        return Err("missing_required_name".to_string());
+    }
+
+    if object_type == "bank_transaction" {
+        let value_for = |items: &[(String, String)], key: &str| {
+            items
+                .iter()
+                .find_map(|(candidate, value)| (candidate == key).then_some(value.clone()))
+        };
+        let existing_amount = value_for(&normalized, "amount");
+        let debit = value_for(&normalized, "debit");
+        let credit = value_for(&normalized, "credit");
+        let mut direction = value_for(&normalized, "direction").map(|value| value.to_ascii_lowercase());
+        if let Some(value) = direction.as_deref()
+            && !matches!(value, "inflow" | "outflow" | "credit" | "debit")
+        {
+            return Err("invalid_direction".to_string());
+        }
+
+        let mut amount = existing_amount;
+        if amount.is_none() {
+            match (debit, credit) {
+                (Some(debit), None) => {
+                    let debit = parse_import_decimal(&debit).map_err(|_| "invalid_decimal_in_debit".to_string())?;
+                    amount = Some((-debit).normalized().to_string());
+                    direction.get_or_insert_with(|| "outflow".to_string());
+                }
+                (None, Some(credit)) => {
+                    let credit = parse_import_decimal(&credit).map_err(|_| "invalid_decimal_in_credit".to_string())?;
+                    amount = Some(credit.normalized().to_string());
+                    direction.get_or_insert_with(|| "inflow".to_string());
+                }
+                (Some(_), Some(_)) => return Err("both_debit_and_credit_in_bank_row".to_string()),
+                (None, None) => {}
+            }
+        }
+        let Some(amount) = amount else {
+            return Err("missing_required_date_or_amount".to_string());
+        };
+        let canonical_direction = match direction.as_deref() {
+            Some("inflow" | "credit") => "inflow",
+            Some("outflow" | "debit") => "outflow",
+            _ if amount.starts_with('-') => "outflow",
+            _ => "inflow",
+        };
+        normalized.retain(|(key, _)| key != "amount" && key != "direction");
+        normalized.push(("amount".to_string(), amount));
+        normalized.push(("direction".to_string(), canonical_direction.to_string()));
+    }
+    normalized.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(normalized)
+}
+
+struct RowOutcome<'a> {
+    parse_status: &'a str,
+    normalization_status: &'a str,
+    disposition: &'a str,
+    reason: Option<&'a str>,
+}
+
+fn is_report_aggregate_label(label: &str) -> bool {
+    label == "total"
+        || label == "grand total"
+        || label == "net total"
+        || label.starts_with("total for ")
+        || label.starts_with("subtotal")
+}
+
+fn row_object(
+    input: &TableInput,
+    object_type: &str,
+    row_number: usize,
+    fields: Map<String, Value>,
+    normalized: Vec<(String, String)>,
+    section_name: Option<&str>,
+    outcome: RowOutcome<'_>,
+) -> ParsedObject {
+    let normalized_json = normalized
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect::<Map<_, _>>();
+    let canonical_payload_json = json!({
+        "canonicalization": {
+            "normalizer_version": QBO_FILE_NORMALIZER_VERSION,
+            "duplicate_ordinal_basis": "table-scan encounter order among indistinguishable canonical rows",
+            "text": "trim,collapse-whitespace,unicode-nfc",
+        },
+        "fields": fields,
+        "normalized": normalized_json,
+        "parser_version": QBO_FILE_PARSER_VERSION,
+        "source": {
+            "identity_basis": "hash_only_file_row",
+            "member_name": input.member_name,
+            "row_number": row_number,
+            "section_name": section_name,
+            "sheet_name": input.sheet_name,
+        },
+    });
+    let payload_sha256 = dependency_input_sha256(&canonical_payload_json);
+    let dedupe_input = json!({
+        "fields": canonical_payload_json["fields"].clone(),
+        "normalized": canonical_payload_json["normalized"].clone(),
+        "object_type": object_type,
+        "section_name": section_name,
+    });
+    ParsedObject {
+        object_type: object_type.to_string(),
+        identity_key: payload_sha256.clone(),
+        payload_sha256,
+        dedupe_sha256: dependency_input_sha256(&dedupe_input),
+        canonical_payload_json,
+        parse_status: outcome.parse_status.to_string(),
+        normalization_status: outcome.normalization_status.to_string(),
+        disposition: outcome.disposition.to_string(),
+        disposition_reason: outcome.reason.map(str::to_string),
+    }
+}
+
+fn quarantined_member_object(member_name: &str, sheet_name: Option<&str>, reason: &str, detail: &str) -> ParsedObject {
+    let canonical_payload_json = json!({
+        "detail": detail,
+        "parser_version": QBO_FILE_PARSER_VERSION,
+        "source": {
+            "identity_basis": "hash_only_file_row",
+            "member_name": member_name,
+            "sheet_name": sheet_name,
+        },
+    });
+    let payload_sha256 = dependency_input_sha256(&canonical_payload_json);
+    ParsedObject {
+        object_type: "unsupported".to_string(),
+        identity_key: payload_sha256.clone(),
+        payload_sha256: payload_sha256.clone(),
+        dedupe_sha256: payload_sha256,
+        canonical_payload_json,
+        parse_status: "quarantined".to_string(),
+        normalization_status: "failed".to_string(),
+        disposition: "quarantined".to_string(),
+        disposition_reason: Some(reason.to_string()),
+    }
+}
+
+fn deduplicate_and_finalize(objects: &mut [ParsedObject], artifact_bytes: &[u8], artifact_kind: String) {
+    let artifact_hash = sha256_hex(artifact_bytes);
+    let mut ordinals = HashMap::<String, usize>::new();
+    for object in objects.iter_mut() {
+        let duplicate_scope = format!(
+            "{}:{}:{}:{}",
+            object.object_type,
+            object.dedupe_sha256,
+            object.canonical_payload_json["source"]["member_name"]
+                .as_str()
+                .unwrap_or_default(),
+            object.canonical_payload_json["source"]["sheet_name"]
+                .as_str()
+                .unwrap_or_default()
+        );
+        let ordinal = ordinals.entry(duplicate_scope).or_insert(0);
+        *ordinal += 1;
+        let duplicate_ordinal = *ordinal;
+        object.canonical_payload_json["source"]["duplicate_ordinal"] = json!(duplicate_ordinal);
+        object.payload_sha256 = dependency_input_sha256(&object.canonical_payload_json);
+        object.identity_key = dependency_input_sha256(&json!({
+            "artifact_sha256": artifact_hash,
+            "artifact_kind": artifact_kind,
+            "duplicate_ordinal": duplicate_ordinal,
+            "member_name": object.canonical_payload_json["source"]["member_name"].clone(),
+            "object_type": object.object_type,
+            "row_content_sha256": object.dedupe_sha256,
+            "sheet_name": object.canonical_payload_json["source"]["sheet_name"].clone(),
+        }));
+    }
+}
+
+fn canonical_text(raw: &str) -> String {
+    raw.nfc()
+        .map(|ch| {
+            if ch.is_control() && !ch.is_whitespace() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn canonical_header(raw: &str) -> String {
+    let text = canonical_text(raw).to_lowercase();
+    let mut output = String::new();
+    let mut last_underscore = false;
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            output.push(ch);
+            last_underscore = false;
+        } else if !last_underscore && !output.is_empty() {
+            output.push('_');
+            last_underscore = true;
+        }
+    }
+    output.trim_end_matches('_').to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}

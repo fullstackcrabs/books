@@ -1,3 +1,6 @@
+pub mod file_import;
+pub mod snapshot_import;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
