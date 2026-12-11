@@ -2407,7 +2407,7 @@ fn infer_object_type(context: &str, headers: &[String]) -> &'static str {
     }
 }
 
-fn parse_migration_date(raw: &str) -> Result<laravel::time::civil::Date, &'static str> {
+pub(crate) fn parse_migration_date(raw: &str) -> Result<laravel::time::civil::Date, &'static str> {
     if let Ok(date) = parse_import_date(raw, "YYYY-MM-DD") {
         return Ok(date);
     }
