@@ -121,6 +121,33 @@ describe('migration mapping truthfulness helpers', () => {
         );
     });
 
+    it('fails closed with regeneration copy when exact applicability evidence is absent', () => {
+        const legacyCollision = {
+            ...baseMapping,
+            evidence_metadata: {
+                collision_candidates: [
+                    {
+                        id: 'legacy-target',
+                        active: false,
+                        exact: false,
+                        strong_key: true,
+                        matched_fields: ['account_number'],
+                        summary: 'X · 100 · Existing Target',
+                    },
+                ],
+            },
+        };
+        const create = signoffOptions(legacyCollision, 'owner').find((option) => option.value === 'create_new');
+        expect(create?.enabled).toBe(false);
+        expect(create?.disabledReason).toContain('exact unique-key applicability evidence is unavailable');
+        expect(create?.disabledReason).toContain('regenerate mapping proposals');
+        expect(create?.warningReason).toBeUndefined();
+        const missingCollisionEvidence = { ...baseMapping, evidence_metadata: {} };
+        expect(
+            signoffOptions(missingCollisionEvidence, 'owner').find((option) => option.value === 'create_new')?.enabled,
+        ).toBe(false);
+    });
+
     it('warns rather than blocks for canonical-only near-collisions', () => {
         const nearCollision = {
             ...baseMapping,

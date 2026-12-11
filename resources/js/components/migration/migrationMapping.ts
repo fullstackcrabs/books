@@ -123,39 +123,25 @@ export function collisionSummaryText(candidate: MigrationCollisionCandidate): st
     );
 }
 
-function legacyExactUniqueKeyConflict(mapping: MigrationMapping, candidate: MigrationCollisionCandidate): boolean {
-    if (!candidate.strong_key) return false;
-    const attrs = mapping.source_display_metadata?.proposed_target_attributes ?? {};
-    const parts = collisionSummaryText(candidate)
-        .split(' · ')
-        .map((part) => part.trim());
-    const raw = (key: string) => (typeof attrs[key] === 'string' ? attrs[key] : null);
-    switch (mapping.subject_type) {
-        case 'account':
-            return raw('account_number') !== null && parts[0] === raw('account_number');
-        case 'tax_code':
-            return raw('code') !== null && parts[0] === raw('code');
-        case 'dimension':
-            return (
-                raw('dimension_type') !== null &&
-                raw('code') !== null &&
-                parts[0] === raw('dimension_type') &&
-                parts[1] === raw('code')
-            );
-        default:
-            return false;
-    }
+function exactUniqueKeyConflict(candidate: MigrationCollisionCandidate): boolean {
+    return candidate.exact_unique_key_conflict === true;
 }
 
-export function exactUniqueKeyConflict(mapping: MigrationMapping, candidate: MigrationCollisionCandidate): boolean {
-    if (typeof candidate.exact_unique_key_conflict === 'boolean') return candidate.exact_unique_key_conflict;
-    return legacyExactUniqueKeyConflict(mapping, candidate);
+function exactUniqueKeyApplicabilityUnknown(mapping: MigrationMapping): boolean {
+    if (!['account', 'tax_code', 'dimension'].includes(mapping.subject_type)) return false;
+    const rows = mapping.evidence_metadata?.collision_candidates;
+    if (!Array.isArray(rows)) return true;
+    return rows.some(
+        (candidate) =>
+            !candidate || typeof candidate !== 'object' || typeof candidate.exact_unique_key_conflict !== 'boolean',
+    );
 }
 
 export function canonicalUniqueKeySimilarityWarning(mapping: MigrationMapping): string | null {
     if (!['account', 'tax_code', 'dimension'].includes(mapping.subject_type)) return null;
+    if (exactUniqueKeyApplicabilityUnknown(mapping)) return null;
     const candidates = collisionCandidates(mapping);
-    if (candidates.some((candidate) => exactUniqueKeyConflict(mapping, candidate))) return null;
+    if (candidates.some((candidate) => exactUniqueKeyConflict(candidate))) return null;
     if (!candidates.some((candidate) => candidate.strong_key)) return null;
     return 'Strong canonical similarity exists: a candidate matches after normalization, but the exact raw unique key does not conflict with Books uniqueness. Creation remains available only as an explicit choice.';
 }
@@ -178,10 +164,16 @@ export function createApplicabilityBlock(mapping: MigrationMapping): CreateAppli
         case 'account':
         case 'tax_code':
         case 'dimension':
-            if (candidates.some((candidate) => exactUniqueKeyConflict(mapping, candidate))) {
+            if (candidates.some((candidate) => exactUniqueKeyConflict(candidate))) {
                 return {
                     blocked: true,
                     reason: 'Creation is blocked because the exact target-copied unique key already exists in Books reference data, including inactive rows where database uniqueness applies; choose reuse, quarantine, or rejection explicitly.',
+                };
+            }
+            if (exactUniqueKeyApplicabilityUnknown(mapping)) {
+                return {
+                    blocked: true,
+                    reason: 'Creation is blocked because exact unique-key applicability evidence is unavailable in this immutable mapping proposal; regenerate mapping proposals to produce exact evidence before approving creation. Reuse, quarantine, or rejection do not depend on this create-applicability evidence.',
                 };
             }
             return { blocked: false };

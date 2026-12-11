@@ -40,7 +40,9 @@ describe('PR109 round-2 independent reviewer probes', () => {
             source_display_metadata: {
                 proposed_target_attributes: { name: 'Cash on Hand', account_number: 'X100' },
             },
-            evidence_metadata: { collision_candidates: [{ ...collision, active: false }] },
+            evidence_metadata: {
+                collision_candidates: [{ ...collision, active: false, exact_unique_key_conflict: true }],
+            },
         };
         expect(signoffOptions(colliding, 'owner').find((option) => option.value === 'create_new')?.enabled).toBe(false);
     });
@@ -48,7 +50,7 @@ describe('PR109 round-2 independent reviewer probes', () => {
     it('does not falsely claim a backend-unique account key exists when only canonical collision matching differs by case', () => {
         const colliding = {
             ...baseMapping,
-            evidence_metadata: { collision_candidates: [collision] },
+            evidence_metadata: { collision_candidates: [{ ...collision, exact_unique_key_conflict: false }] },
         };
         const create = signoffOptions(colliding, 'owner').find((option) => option.value === 'create_new');
         expect(create?.enabled).toBe(true);

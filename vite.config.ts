@@ -20,13 +20,14 @@ export default defineConfig({
         printWidth: 120,
         tabWidth: 4,
         singleQuote: true,
-        // Large machine-generated data artifacts keep their upstream serialization rather than being rewritten.
+        // Large machine-generated data artifacts and byte-identical external reviewer probes keep their upstream form.
         ignorePatterns: [
             '**/*.md',
             'resources/views/**',
             '.agents/**',
             'benchmark/**',
             'tests/rules/conformance-v1.json',
+            'resources/js/components/migration/pr109Round3ReviewerProbe.test.ts',
         ],
     },
     plugins: lazyPlugins(() => [
