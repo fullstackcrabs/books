@@ -1418,3 +1418,329 @@ async fn create_new_rejects_noncanonical_or_out_of_range_tax_rates(app: Applicat
     invalid_tax_rate_signoff_rejected(&app, "rate-range", "10000").await?;
     Ok(())
 }
+
+#[laravel::test]
+async fn reviewer_probe_invalid_tax_effective_date_cannot_be_approved_for_create(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-probe-date").await;
+    let zip = zip_files(vec![(
+        "TaxCodes.csv",
+        concat!(
+            "QuickBooks Tax Codes Export\n",
+            "name,code,tax_type,rate,vat_classification,bir_classification,effective_from\n",
+            "VAT 12%,VATD,vat,12,vatable,atc-one,not-a-date\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "invalid-date-import", zip).await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'tax_code'
+         ORDER BY mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("tax mapping");
+    let dependency: Value = db::query!(
+        "SELECT dependency_input_json FROM migration_mappings WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .scalar()
+    .await?
+    .expect("dependency input");
+    assert_eq!(dependency["effective_from"], json!("not-a-date"));
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("attempt invalid date approval".to_string()),
+        accountant_note: None,
+        decision_evidence_json: Some(json!({"bir_tax_treatment": "reviewed"})),
+        idempotency_key: "invalid-date-signoff".to_string(),
+    };
+    let err = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await
+    .expect_err("a non-date source tax effective_from must not be approvable for create_new");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+async fn mapping_id_for_dependency(
+    workspace_id: Uuid,
+    subject_type: &str,
+    dependency_key: &str,
+    dependency_value: &str,
+) -> laravel::Result<Uuid> {
+    db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = {subject_type}
+           AND dependency_input_json ->> {dependency_key} = {dependency_value}
+         ORDER BY mapping_version DESC, created_at DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("expected mapping for dependency evidence"))
+}
+
+async fn attempt_create_signoff(
+    workspace_id: Uuid,
+    user: &User,
+    mapping_id: Uuid,
+    decision_evidence_json: Option<Value>,
+) -> laravel::Result<app::migration::mapping_review::MappingSignoffResult> {
+    let (version, hash, ..) = mapping_details(workspace_id, mapping_id).await?;
+    let input = MappingSignoffInput {
+        workspace_id,
+        actor_user_id: user.id as i64,
+        mapping_id,
+        expected_mapping_version: version,
+        expected_dependency_input_sha256: hash,
+        decision_type: "create_new".to_string(),
+        decision_target_type: None,
+        decision_target_id: None,
+        resolution_reason: Some("typed target attribute probe".to_string()),
+        accountant_note: None,
+        decision_evidence_json,
+        idempotency_key: format!("typed-create-{mapping_id}"),
+    };
+    with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::signoff(input).await,
+    )
+    .await
+}
+
+async fn invalid_target_attributes(workspace_id: Uuid, mapping_id: Uuid) -> Vec<String> {
+    let value: Value = db::query!(
+        "SELECT evidence_metadata->'invalid_target_attributes' FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND id = {mapping_id}"
+    )
+    .scalar()
+    .await
+    .expect("read invalid target attributes")
+    .expect("invalid target attribute evidence");
+    value
+        .as_array()
+        .expect("invalid target attributes array")
+        .iter()
+        .map(|value| value.as_str().expect("attribute name").to_string())
+        .collect()
+}
+
+#[laravel::test]
+async fn typed_target_attributes_are_canonicalized_or_fail_closed_for_create(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-typed-targets").await;
+    let long_account_number = "1".repeat(21);
+    let long_dimension_code = "D".repeat(33);
+    let account_csv = format!(
+        "QuickBooks Accounts Export\nname,account_number,account_type,subtype,currency\nValid Asset,99999,ASSET,cash,php\nBad Asset,{long_account_number},not-an-account-type,cash,PHP\nBad Currency,99998,asset,cash,PHP\n"
+    );
+    let tax_csv = concat!(
+        "QuickBooks Tax Codes Export\n",
+        "name,code,tax_type,rate,vat_classification,bir_classification,effective_from,effective_to,effective_date\n",
+        "Valid Tax,VALIDTAX,VAT,12.000000,VATABLE,atc-one,11/30/2026,12/31/2026,\n",
+        "Bad Tax,BADTAX,not-a-tax-type,12,not-a-vat-classification,atc-one,2026-11-30,,\n",
+        "Bad End Date,BADEND,vat,12,vatable,atc-one,2026-11-30,not-a-date,\n",
+        "Alias Conflict,ALIASDATE,vat,12,vatable,atc-one,not-a-date,,2026-01-01\n"
+    );
+    let zip = zip_files(vec![
+        ("Accounts.csv", account_csv.into_bytes()),
+        ("TaxCodes.csv", tax_csv.as_bytes().to_vec()),
+        (
+            "Customers.csv",
+            concat!(
+                "QuickBooks Customers Export\n",
+                "name,customer,tax_id,email,phone\n",
+                "Typed Customer,Typed Customer,123,typed@example.com,555\n"
+            )
+            .as_bytes()
+            .to_vec(),
+        ),
+        (
+            "Classes.csv",
+            format!(
+                "QuickBooks Classes Export\nname,code\nValid Dimension,VALIDDIM\nBad Dimension,{long_dimension_code}\n"
+            )
+            .into_bytes(),
+        ),
+    ]);
+    let batch_id = import_bytes(workspace_id, &user, "typed-targets-import", zip).await?;
+    let bad_currency_object_id: Uuid = db::query!(
+        "SELECT id FROM migration_objects
+         WHERE workspace_id = {workspace_id}
+           AND canonical_payload_json -> 'fields' ->> 'account_number' = '99998'
+         ORDER BY object_version_number DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("bad currency object version");
+    let bad_currency_identity: Uuid = db::query!(
+        "SELECT object_identity_id FROM migration_objects WHERE workspace_id = {workspace_id} AND id = {bad_currency_object_id}"
+    )
+    .scalar()
+    .await?
+    .expect("bad currency object identity");
+    let mut bad_currency_payload: Value = db::query!(
+        "SELECT canonical_payload_json FROM migration_objects WHERE workspace_id = {workspace_id} AND id = {bad_currency_object_id}"
+    )
+    .scalar()
+    .await?
+    .expect("bad currency payload");
+    bad_currency_payload["fields"]["currency"] = json!("P1P");
+    bad_currency_payload["normalized"]["currency"] = json!("P1P");
+    insert_account_object_version(
+        workspace_id,
+        batch_id,
+        bad_currency_identity,
+        2,
+        bad_currency_object_id,
+        bad_currency_payload,
+        "present",
+        user.id as i64,
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let bad_account =
+        mapping_id_for_dependency(workspace_id, "account", "account_number", &long_account_number).await?;
+    let invalid = invalid_target_attributes(workspace_id, bad_account).await;
+    assert!(invalid.contains(&"account_number".to_string()), "{invalid:?}");
+    assert!(invalid.contains(&"account_type".to_string()), "{invalid:?}");
+    let err = attempt_create_signoff(workspace_id, &user, bad_account, None)
+        .await
+        .expect_err("invalid typed account target attributes must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_tax = mapping_id_for_dependency(workspace_id, "tax_code", "code", "badtax").await?;
+    let invalid = invalid_target_attributes(workspace_id, bad_tax).await;
+    assert!(invalid.contains(&"tax_type".to_string()), "{invalid:?}");
+    assert!(invalid.contains(&"vat_classification".to_string()), "{invalid:?}");
+    let err = attempt_create_signoff(
+        workspace_id,
+        &user,
+        bad_tax,
+        Some(json!({"bir_tax_treatment": "reviewed"})),
+    )
+    .await
+    .expect_err("invalid typed tax target attributes must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_currency = mapping_id_for_dependency(workspace_id, "account", "account_number", "99998").await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, bad_currency).await,
+        vec!["currency_code".to_string()]
+    );
+    let err = attempt_create_signoff(workspace_id, &user, bad_currency, None)
+        .await
+        .expect_err("invalid currency target attribute must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_end_date = mapping_id_for_dependency(workspace_id, "tax_code", "code", "badend").await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, bad_end_date).await,
+        vec!["effective_to".to_string()]
+    );
+    let err = attempt_create_signoff(
+        workspace_id,
+        &user,
+        bad_end_date,
+        Some(json!({"bir_tax_treatment": "reviewed"})),
+    )
+    .await
+    .expect_err("invalid effective_to target attribute must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let alias_conflict = mapping_id_for_dependency(workspace_id, "tax_code", "code", "aliasdate").await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, alias_conflict).await,
+        vec!["effective_from".to_string()]
+    );
+    let err = attempt_create_signoff(
+        workspace_id,
+        &user,
+        alias_conflict,
+        Some(json!({"bir_tax_treatment": "reviewed"})),
+    )
+    .await
+    .expect_err("higher-precedence invalid effective_from must not be hidden by effective_date");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let bad_dimension =
+        mapping_id_for_dependency(workspace_id, "dimension", "code", &long_dimension_code.to_lowercase()).await?;
+    assert_eq!(
+        invalid_target_attributes(workspace_id, bad_dimension).await,
+        vec!["code".to_string()]
+    );
+    let err = attempt_create_signoff(workspace_id, &user, bad_dimension, None)
+        .await
+        .expect_err("oversized dimension code must not be appliable");
+    assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    let valid_account = mapping_id_for_dependency(workspace_id, "account", "account_number", "99999").await?;
+    attempt_create_signoff(workspace_id, &user, valid_account, None)
+        .await
+        .expect("canonical typed account attributes should be appliable");
+    let account_attrs: Value = db::query!(
+        "SELECT source_display_metadata->'proposed_target_attributes' FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND id = {valid_account}"
+    )
+    .scalar()
+    .await?
+    .expect("account attrs");
+    assert_eq!(account_attrs["account_type"], json!("asset"));
+    assert_eq!(account_attrs["currency_code"], json!("PHP"));
+
+    let valid_party = mapping_id_for_dependency(workspace_id, "party", "name", "typed customer").await?;
+    attempt_create_signoff(workspace_id, &user, valid_party, None)
+        .await
+        .expect("valid party target attributes should be appliable");
+
+    let valid_tax = mapping_id_for_dependency(workspace_id, "tax_code", "code", "validtax").await?;
+    attempt_create_signoff(
+        workspace_id,
+        &user,
+        valid_tax,
+        Some(json!({"bir_tax_treatment": "reviewed"})),
+    )
+    .await
+    .expect("canonical typed tax attributes should be appliable");
+    let tax_attrs: Value = db::query!(
+        "SELECT source_display_metadata->'proposed_target_attributes' FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND id = {valid_tax}"
+    )
+    .scalar()
+    .await?
+    .expect("tax attrs");
+    assert_eq!(tax_attrs["tax_type"], json!("vat"));
+    assert_eq!(tax_attrs["vat_classification"], json!("vatable"));
+    assert_eq!(tax_attrs["rate"], json!("12"));
+    assert_eq!(tax_attrs["effective_from"], json!("2026-11-30"));
+    assert_eq!(tax_attrs["effective_to"], json!("2026-12-31"));
+
+    let valid_dimension = mapping_id_for_dependency(workspace_id, "dimension", "code", "validdim").await?;
+    attempt_create_signoff(workspace_id, &user, valid_dimension, None)
+        .await
+        .expect("valid dimension target attributes should be appliable");
+
+    let php_currency = mapping_id_for_dependency(workspace_id, "currency", "currency_code", "PHP").await?;
+    attempt_create_signoff(workspace_id, &user, php_currency, None)
+        .await
+        .expect("valid currency policy attributes should be appliable");
+    Ok(())
+}

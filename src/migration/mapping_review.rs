@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::migration::dependency_input_sha256;
-use crate::migration::file_import::MAX_SNAPSHOT_OBJECTS;
+use crate::migration::file_import::{MAX_SNAPSHOT_OBJECTS, parse_migration_date};
 
 const MAPPING_REVIEW_VERSION: &str = "mapping-review-v1";
 const MAX_COLLISION_CANDIDATES: usize = 20;
@@ -628,14 +628,16 @@ fn canonical_optional(value: Option<String>) -> Value {
 }
 
 fn text_field(payload: &Value, aliases: &[&str]) -> Option<String> {
-    for container in ["normalized", "fields"] {
-        if let Some(object) = payload[container].as_object() {
-            for alias in aliases {
-                if let Some(value) = object.get(*alias).and_then(Value::as_str) {
-                    let value = value.trim();
-                    if !value.is_empty() {
-                        return Some(value.to_string());
-                    }
+    for alias in aliases {
+        for container in ["normalized", "fields"] {
+            if let Some(value) = payload[container]
+                .as_object()
+                .and_then(|object| object.get(*alias))
+                .and_then(Value::as_str)
+            {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
                 }
             }
         }
@@ -660,6 +662,12 @@ fn canonical_decimal_text(value: &str) -> String {
     value
 }
 
+fn canonical_date_text(value: &str) -> String {
+    parse_migration_date(value)
+        .map(|date| date.to_string())
+        .unwrap_or_else(|_| canonical_mapping_text(value))
+}
+
 fn dependency_value(value: Option<String>) -> Value {
     canonical_optional(value)
 }
@@ -668,8 +676,43 @@ fn dependency_decimal_value(value: Option<String>) -> Value {
     canonical_optional(value.map(|value| canonical_decimal_text(&value)))
 }
 
+fn dependency_date_value(value: Option<String>) -> Value {
+    canonical_optional(value.map(|value| canonical_date_text(&value)))
+}
+
 fn display_field(payload: &Value, aliases: &[&str]) -> Value {
     text_field(payload, aliases).map(Value::String).unwrap_or(Value::Null)
+}
+
+fn display_transformed_field(payload: &Value, aliases: &[&str], transform: fn(&str) -> String) -> Value {
+    text_field(payload, aliases)
+        .map(|value| Value::String(transform(&value)))
+        .unwrap_or(Value::Null)
+}
+
+fn display_canonical_field(payload: &Value, aliases: &[&str]) -> Value {
+    display_transformed_field(payload, aliases, canonical_mapping_text)
+}
+
+fn display_decimal_field(payload: &Value, aliases: &[&str]) -> Value {
+    display_transformed_field(payload, aliases, canonical_decimal_text)
+}
+
+fn display_date_field(payload: &Value, aliases: &[&str]) -> Value {
+    display_transformed_field(payload, aliases, canonical_date_text)
+}
+
+fn canonical_currency_text(value: &str) -> String {
+    let uppercase = value.trim().to_ascii_uppercase();
+    if uppercase.len() == 3 && uppercase.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        uppercase
+    } else {
+        canonical_mapping_text(value)
+    }
+}
+
+fn display_currency_field(payload: &Value, aliases: &[&str]) -> Value {
+    display_transformed_field(payload, aliases, canonical_currency_text)
 }
 
 fn extract_mapping_subjects(
@@ -736,8 +779,8 @@ fn extract_mapping_subjects(
                     "atc_code": atc_code,
                     "bir_classification": bir_classification,
                     "code": dependency_value(text_field(payload, &["code", "tax_code", "tax_code_id"])),
-                    "effective_from": dependency_value(text_field(payload, &["effective_from", "effective_date"])),
-                    "effective_to": dependency_value(text_field(payload, &["effective_to", "end_date"])),
+                    "effective_from": dependency_date_value(text_field(payload, &["effective_from", "effective_date"])),
+                    "effective_to": dependency_date_value(text_field(payload, &["effective_to", "end_date"])),
                     "name": dependency_value(text_field(payload, &["name", "tax_name"])),
                     "rate": dependency_decimal_value(text_field(payload, &["rate", "tax_rate"])),
                     "type": dependency_value(text_field(payload, &["tax_type", "type"])),
@@ -852,8 +895,8 @@ fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) ->
     match subject_type {
         "account" => json!({
             "account_number": display_field(payload, &["account_number", "account_no", "number", "num", "acctnum"]),
-            "account_type": display_field(payload, &["account_type", "type"]),
-            "currency_code": display_field(payload, &["currency", "currency_code"]),
+            "account_type": display_canonical_field(payload, &["account_type", "type"]),
+            "currency_code": display_currency_field(payload, &["currency", "currency_code"]),
             "name": display_field(payload, &["name", "account", "account_name"]),
             "subtype": display_field(payload, &["subtype", "account_subtype", "detail_type"]),
         }),
@@ -867,12 +910,12 @@ fn display_attributes(subject_type: &str, object_type: &str, payload: &Value) ->
         "tax_code" => json!({
             "atc_code": tax_atc_code_field(payload).map(Value::String).unwrap_or(Value::Null),
             "code": display_field(payload, &["code", "tax_code", "tax_code_id"]),
-            "effective_from": display_field(payload, &["effective_from", "effective_date"]),
-            "effective_to": display_field(payload, &["effective_to", "end_date"]),
+            "effective_from": display_date_field(payload, &["effective_from", "effective_date"]),
+            "effective_to": display_date_field(payload, &["effective_to", "end_date"]),
             "name": display_field(payload, &["name", "tax_name"]),
-            "rate": display_field(payload, &["rate", "tax_rate"]),
-            "tax_type": display_field(payload, &["tax_type", "type"]),
-            "vat_classification": display_field(payload, &["vat_classification"]),
+            "rate": display_decimal_field(payload, &["rate", "tax_rate"]),
+            "tax_type": display_canonical_field(payload, &["tax_type", "type"]),
+            "vat_classification": display_canonical_field(payload, &["vat_classification"]),
         }),
         "dimension" => json!({
             "code": display_field(payload, &["code", "dimension_code"]),
@@ -952,7 +995,10 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
         .collect::<Vec<_>>();
     let create_attributes = &subject.source_display_metadata["proposed_target_attributes"];
     let missing_required = missing_required_fields(subject);
-    let invalid_required = invalid_creation_required_fields(&subject.subject_type, &subject.dependency_input_json);
+    let invalid_target_attributes = invalid_target_copied_attributes(
+        &subject.subject_type,
+        &subject.source_display_metadata["proposed_target_attributes"],
+    );
     let classification_conflict = tax_classification_conflict(subject);
     let (decision_action, target_type, target_id, confidence) = if exact.len() == 1 {
         (
@@ -966,7 +1012,7 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
     };
     let has_duplicate_sources = !subject.duplicate_subject_keys.is_empty();
     let needs_review = !missing_required.is_empty()
-        || !invalid_required.is_empty()
+        || !invalid_target_attributes.is_empty()
         || classification_conflict
         || !collisions.is_empty() && exact.len() != 1
         || exact.len() > 1
@@ -992,7 +1038,7 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
             }).collect::<Vec<_>>(),
             "duplicate_source_subject_keys": subject.duplicate_subject_keys.iter().take(MAX_COLLISION_CANDIDATES).collect::<Vec<_>>(),
             "duplicate_source_subject_count": subject.duplicate_subject_keys.len(),
-            "invalid_required_fields": invalid_required,
+            "invalid_target_attributes": invalid_target_attributes,
             "missing_required_fields": missing_required,
             "tax_classification_conflict": classification_conflict,
             "proposal_version": MAPPING_REVIEW_VERSION,
@@ -1003,6 +1049,11 @@ fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functio
                     .to_string()
             } else if classification_conflict {
                 "source BIR classification and explicit ATC code disagree; explicit classification review is required".to_string()
+            } else if !invalid_target_attributes.is_empty() {
+                format!(
+                    "target-copied attribute(s) are invalid for the Books target schema: {}",
+                    invalid_target_attributes.join(",")
+                )
             } else if !collisions.is_empty() {
                 "existing Books reference-data collision requires explicit reuse/create review".to_string()
             } else if !missing_required.is_empty() {
@@ -1071,14 +1122,134 @@ fn tax_classification_conflict(subject: &MappingSubject) -> bool {
     !bir.is_null() && !atc.is_null() && bir != atc
 }
 
-fn invalid_creation_required_fields(subject_type: &str, dependency: &Value) -> Vec<&'static str> {
-    if subject_type == "tax_code"
-        && !dependency["rate"].is_null()
-        && !valid_tax_rate_text(dependency["rate"].as_str().unwrap_or_default())
-    {
-        return vec!["rate"];
+fn invalid_target_copied_attributes(subject_type: &str, attrs: &Value) -> Vec<&'static str> {
+    let mut invalid = Vec::new();
+    match subject_type {
+        "account" => {
+            if !required_target_text_valid(attrs, "account_number", Some(20)) {
+                invalid.push("account_number");
+            }
+            if !required_target_text_valid(attrs, "name", None) {
+                invalid.push("name");
+            }
+            if !target_enum_valid(
+                attrs,
+                "account_type",
+                &[
+                    "asset",
+                    "liability",
+                    "equity",
+                    "revenue",
+                    "expense",
+                    "cost_of_revenue",
+                    "other_income",
+                    "other_expense",
+                ],
+            ) {
+                invalid.push("account_type");
+            }
+            if !target_currency_valid(attrs, "currency_code") {
+                invalid.push("currency_code");
+            }
+            if !optional_target_text_valid(attrs, "subtype", None) {
+                invalid.push("subtype");
+            }
+        }
+        "party" => {
+            if !required_target_text_valid(attrs, "name", None) {
+                invalid.push("name");
+            }
+            if !target_enum_valid(attrs, "party_type", &["customer", "vendor", "employee", "other"]) {
+                invalid.push("party_type");
+            }
+            for key in ["email", "phone", "tax_id"] {
+                if !optional_target_text_valid(attrs, key, None) {
+                    invalid.push(key);
+                }
+            }
+        }
+        "tax_code" => {
+            if !required_target_text_valid(attrs, "code", Some(32)) {
+                invalid.push("code");
+            }
+            if !required_target_text_valid(attrs, "name", None) {
+                invalid.push("name");
+            }
+            if !target_enum_valid(attrs, "tax_type", &["vat", "ewt", "percentage", "income", "other"]) {
+                invalid.push("tax_type");
+            }
+            if !optional_target_text_valid(attrs, "atc_code", Some(20)) {
+                invalid.push("atc_code");
+            }
+            if attrs["rate"].is_null() || !valid_tax_rate_text(attrs["rate"].as_str().unwrap_or_default()) {
+                invalid.push("rate");
+            }
+            if !optional_target_enum_valid(
+                attrs,
+                "vat_classification",
+                &["vatable", "vat_exempt", "zero_rated", "non_vat"],
+            ) {
+                invalid.push("vat_classification");
+            }
+            for key in ["effective_from", "effective_to"] {
+                if !optional_target_date_valid(attrs, key) {
+                    invalid.push(key);
+                }
+            }
+        }
+        "dimension" => {
+            if !target_enum_valid(attrs, "dimension_type", &["department", "location", "class", "project"]) {
+                invalid.push("dimension_type");
+            }
+            if !required_target_text_valid(attrs, "code", Some(32)) {
+                invalid.push("code");
+            }
+            if !required_target_text_valid(attrs, "name", None) {
+                invalid.push("name");
+            }
+        }
+        "currency" if !target_currency_valid(attrs, "currency_code") => {
+            invalid.push("currency_code");
+        }
+        "currency" => {}
+        _ => {}
     }
-    Vec::new()
+    invalid.sort_unstable();
+    invalid.dedup();
+    invalid
+}
+
+fn target_attr_text<'a>(attrs: &'a Value, key: &str) -> Option<&'a str> {
+    attrs[key].as_str().filter(|value| !value.is_empty())
+}
+
+fn target_text_valid(value: &str, max_chars: Option<usize>) -> bool {
+    !value.contains('\0') && max_chars.is_none_or(|max| value.chars().count() <= max)
+}
+
+fn required_target_text_valid(attrs: &Value, key: &str, max_chars: Option<usize>) -> bool {
+    target_attr_text(attrs, key).is_some_and(|value| target_text_valid(value, max_chars))
+}
+
+fn optional_target_text_valid(attrs: &Value, key: &str, max_chars: Option<usize>) -> bool {
+    attrs[key].is_null() || target_attr_text(attrs, key).is_some_and(|value| target_text_valid(value, max_chars))
+}
+
+fn target_enum_valid(attrs: &Value, key: &str, allowed: &[&str]) -> bool {
+    target_attr_text(attrs, key).is_some_and(|value| allowed.contains(&value))
+}
+
+fn optional_target_enum_valid(attrs: &Value, key: &str, allowed: &[&str]) -> bool {
+    attrs[key].is_null() || target_enum_valid(attrs, key, allowed)
+}
+
+fn target_currency_valid(attrs: &Value, key: &str) -> bool {
+    target_attr_text(attrs, key)
+        .is_some_and(|value| value.len() == 3 && value.bytes().all(|byte| byte.is_ascii_uppercase()))
+}
+
+fn optional_target_date_valid(attrs: &Value, key: &str) -> bool {
+    attrs[key].is_null() || target_attr_text(attrs, key).is_some_and(|value| parse_migration_date(value).is_ok())
 }
 
 fn valid_tax_rate_text(value: &str) -> bool {
@@ -1962,12 +2133,15 @@ async fn validate_signoff_decision(
                     ),
                 ));
             }
-            let invalid = invalid_creation_required_fields(&mapping.subject_type, &mapping.dependency_input_json);
+            let invalid = invalid_target_copied_attributes(
+                &mapping.subject_type,
+                &mapping.source_display_metadata["proposed_target_attributes"],
+            );
             if !invalid.is_empty() {
                 return Err(laravel::abort_with(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     format!(
-                        "create_new signoff cannot use source evidence with invalid required field(s): {}",
+                        "create_new signoff cannot apply invalid target-copied attribute(s): {}",
                         invalid.join(",")
                     ),
                 ));
