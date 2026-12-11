@@ -1,7 +1,7 @@
 # QuickBooks migration and parallel-run implementation blueprint
 
 Revised: 2026-12-11
-Status: decision-oriented implementation blueprint only; no production implementation approved by this document.
+Status: adjudicated implementation blueprint only; production implementation may proceed lane-by-lane under these decisions.
 Repository baseline inspected: `fullstackcrabs/books` `main` at `ab709e4` after the ingestion/rules/approval lanes through PR19.
 
 ## 0. Positioning
@@ -19,11 +19,11 @@ The first wedge is:
 7. produce control-total and parallel-run comparison reports;
 8. cut over only after explicit owner/accountant acknowledgment.
 
-## 1. Scope decisions requiring user adjudication
+## 1. Adjudicated scope decisions
 
-Each question must be answered before implementation starts. Recommendations are the default implementation posture if the user does not choose otherwise.
+The user adjudicated Q1–Q10 on 2026-12-11 and accepted the recommended defaults except that Q9 is bindingly narrower than the blueprint recommendation. These outcomes are binding for v1 implementation. Rejected alternatives remain visible for posterity and future product discussion, but implementation must not treat them as open questions.
 
-### Q1. Which QuickBooks objects are in v1?
+### Q1. Which QuickBooks objects are in v1? — DECIDED: A
 
 **Options:**
 
@@ -31,9 +31,9 @@ A. **GL/history migration only — recommended.** v1 imports chart of accounts, 
 B. GL/history plus lossy operational documents. Invoice/bill/payment-like objects become reviewed journals with explicit loss of source-document semantics.
 C. Full object parity. Requires new AR/AP/item/payment/attachment models before migration; not achievable as a safe v1 lane.
 
-**Recommendation:** A. It can make trial balances tie without falsely claiming operational parity. Payment applications and source-document states must be reported as unresolved source objects rather than flattened silently.
+**Decision:** A is binding. GL/history migration only; invoices, bills, payments, items/products, payroll/time, attachments, recurring transactions, estimates, purchase orders, users/permissions, and QuickBooks audit history are quarantined non-goals in v1. Options B and C are rejected for v1. Payment applications and source-document states must be reported as unresolved source objects rather than flattened silently.
 
-### Q2. Is the first import lane file-based, API-based, or both?
+### Q2. Is the first import lane file-based, API-based, or both? — DECIDED: A
 
 **Options:**
 
@@ -41,11 +41,11 @@ A. **File-based export import first; QBO API connection deferred — recommended
 B. QBO API first. Better object identity, metadata, and incremental deltas, but requires Intuit OAuth/app approval/rate-limit/security review before implementation.
 C. Both in v1. File import establishes history; API handles delta/parallel-run refresh.
 
-**Recommendation:** A for the first production lane, with schema and connectors designed so C can be added without rework. Do not make API approval a blocker for the pilot.
+**Decision:** A is binding. File-based export import is the first production lane and the QBO API connection is deferred. Options B and C are rejected for v1, while schema/connectors must still permit the API lane later without rework. Do not make API approval a blocker for the pilot.
 
-**Uncertainty the user must adjudicate with Q2:** file exports are not assumed to provide stable object IDs, versions/timestamps, tombstones, or complete repeatable extracts. PR20a is a mandatory evidence spike before file-based parallel-run/delta semantics are approved. If identity is absent or incomplete, the user must accept degraded review-only semantics for file deltas, require the API lane for those object families, or narrow the parallel-run promise.
+**File-identity uncertainty tied to the Q2 decision:** file exports are not assumed to provide stable object IDs, versions/timestamps, tombstones, or complete repeatable extracts. PR20a is a mandatory evidence spike before file-based parallel-run/delta semantics are approved. If identity is absent or incomplete, implementation must surface that limitation and require renewed adjudication among degraded review-only file deltas, an API lane for those object families, or a narrower parallel-run promise.
 
-### Q3. How much history must migrate?
+### Q3. How much history must migrate? — DECIDED: A
 
 **Options:**
 
@@ -53,9 +53,9 @@ A. **Hybrid — recommended.** Import complete journal history when the export i
 B. Full journal history always. Best drilldown but highest export inconsistency/period-lock/multicurrency risk.
 C. Opening balances only. Fastest cutover but weak audit drilldown and weak parallel-run comparison.
 
-**Recommendation:** A. The batch must declare which mode was used; verification reports must not pretend opening-balance-only migration preserves transaction-level history.
+**Decision:** A is binding. Hybrid history depth is required. Options B and C are rejected as universal v1 policy. The batch must declare which mode was used; verification reports must not pretend opening-balance-only migration preserves transaction-level history.
 
-### Q4. How long and how strictly does parallel run operate?
+### Q4. How long and how strictly does parallel run operate? — DECIDED: A
 
 **Options:**
 
@@ -63,9 +63,9 @@ A. **One full monthly close plus at least four weekly comparison cycles, whichev
 B. Fixed 30 days. Simple but may miss month-close defects.
 C. User-selected duration. Flexible but weakens cutover discipline.
 
-**Recommendation:** A. Cutover requires zero unresolved critical exceptions and explicit owner/accountant signoff, not merely elapsed time.
+**Decision:** A is binding. Parallel run lasts one full monthly close plus at least four weekly comparison cycles, whichever is longer, with QuickBooks authoritative until signoff. Options B and C are rejected. Cutover requires zero unresolved critical exceptions and explicit owner/accountant signoff, not merely elapsed time.
 
-### Q5. What happens to historical reconciliation state?
+### Q5. What happens to historical reconciliation state? — DECIDED: A
 
 **Options:**
 
@@ -73,9 +73,9 @@ A. **Report-only reconstruction — recommended.** Preserve source reconciliatio
 B. Best-effort reconstruction. Create matches by amount/date/reference inference.
 C. Ignore reconciliation history entirely.
 
-**Recommendation:** A. Fabricated matches corrupt accounting evidence. Post-cutoff reconciliation can use the existing reconciliation machinery truthfully.
+**Decision:** A is binding. Historical reconciliation is report-only reconstruction and must never fabricate matches. Options B and C are rejected. Post-cutoff reconciliation can use the existing reconciliation machinery truthfully.
 
-### Q6. Who approves tax/BIR and multicurrency mappings?
+### Q6. Who approves tax/BIR and multicurrency mappings? — DECIDED: A
 
 **Options:**
 
@@ -83,9 +83,9 @@ A. **Accountant or owner explicit signoff required — recommended.** Unknown Qu
 B. Automatic mapping with post-import review.
 C. Exclude tax/mapping data.
 
-**Recommendation:** A. Currency rates, source/home amounts, rounding policy, and BIR tax treatment must be explicit batch evidence.
+**Decision:** A is binding. Accountant or owner explicit signoff is required for tax/BIR and multicurrency mappings. Options B and C are rejected. Currency rates, source/home amounts, rounding policy, and BIR tax treatment must be explicit batch evidence.
 
-### Q7. Are attachments in v1?
+### Q7. Are attachments in v1? — DECIDED: A
 
 **Options:**
 
@@ -93,9 +93,9 @@ A. **Quarantined/non-goal — recommended.** Preserve source references/metadata
 B. Migrate attachments into a new general document model.
 C. Migrate only statement attachments into existing reconciliation documents.
 
-**Recommendation:** A. A general attachment model is a separate product lane.
+**Decision:** A is binding. Attachments are quarantined/non-goals in v1. Options B and C are rejected. A general attachment model is a separate product lane.
 
-### Q8. Is rollback after cutoff in scope?
+### Q8. Is rollback after cutoff in scope? — DECIDED: A
 
 **Options:**
 
@@ -103,9 +103,9 @@ A. **Archive-and-restore runbook, not automated reverse sync — recommended.** 
 B. Automated bidirectional rollback.
 C. No rollback plan.
 
-**Recommendation:** A. Bidirectional sync/rollback is explicitly out of scope.
+**Decision:** A is binding. Rollback is an archive-and-restore operational runbook, not automated reverse synchronization. Options B and C are rejected. Bidirectional sync/rollback is explicitly out of scope.
 
-### Q9. May migration target workspaces that already contain Books data?
+### Q9. May migration target workspaces that already contain Books data? — DECIDED: A
 
 **Options:**
 
@@ -113,9 +113,9 @@ A. Empty/new workspaces only.
 B. **Existing setup/reference data allowed, but no posted journals or committed bank/reconciliation rows — recommended.** Seeded chart-of-accounts, party, tax, dimension, and financial-account rows may be reused only through explicit collision review; the workspace must not already contain production ledger history.
 C. Populated workspaces with existing journals. Requires overlapping-history conflict semantics and is not safe for v1.
 
-**Recommendation:** B. Completely empty workspaces are unrealistic because workspace setup normally seeds reference data, but migration into a populated ledger is a separate conflict-resolution product.
+**Decision:** A is binding: v1 migration targets empty/new workspaces only. Options B and C are rejected for v1, including migration into workspaces that already have seeded reference data. Populated-ledger migration is a separate conflict-resolution product and requires future adjudication.
 
-### Q10. Are migrated operations read-only in Books during parallel run?
+### Q10. Are migrated operations read-only in Books during parallel run? — DECIDED: A
 
 **Options:**
 
@@ -123,7 +123,7 @@ A. **Hard read-only for migrated scope — recommended.** Books blocks migration
 B. Operational writes allowed and reported as drift.
 C. Unrestricted writes with post-hoc comparison.
 
-**Recommendation:** A. Drift reporting is a safety net, not the primary control. The exact enforcement scope must be represented in workspace authority state and reviewed at cutover.
+**Decision:** A is binding. Migrated operations are hard read-only in Books during parallel run; any drift is an operational incident, not ordinary workflow. Options B and C are rejected for v1. Drift reporting is only a safety net. The exact enforcement scope must be represented in workspace authority state and reviewed at cutover.
 
 ## 2. Binding invariants
 
