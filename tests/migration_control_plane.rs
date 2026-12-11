@@ -439,6 +439,59 @@ async fn create_new_mapping_evidence(
     Ok((decision_id, decision_hash, dependency_hash))
 }
 
+async fn insert_reuse_mapping_evidence(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    identity_id: Uuid,
+    account_id: Uuid,
+    signer_user_id: i64,
+    actor_capability: &str,
+) -> laravel::Result<(Uuid, String, String)> {
+    let identity_text = identity_id.to_string();
+    let dependency = json!({"name": "Reused target", "type": "Bank"});
+    let dependency_hash = dependency_input_sha256(&dependency);
+    let correlation_id = str::uuid();
+    let mapping_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, decision_action, status, mapping_version, actor_type, correlation_id
+         ) VALUES (
+             {mapping_id}, {workspace_id}, {root_batch_id}, {root_batch_id}, 'account', {identity_text}, {identity_id},
+             {dependency}, {dependency_hash}, 'account', 'reuse_existing', 'approved', 1, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_mapping_states (
+             id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+             status, current_dependency_input_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {workspace_id}, {root_batch_id}, 'account', {identity_text}, {mapping_id},
+             'approved', {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let decision_id = str::uuid();
+    let decision_hash = sha(42);
+    db::query!(
+        "INSERT INTO migration_mapping_decisions (
+             id, workspace_id, mapping_id, mapping_version, decision_sha256, dependency_input_sha256,
+             decision_type, decision_target_type, decision_target_id, target_diff_json,
+             actor_capability, signed_off_by, signed_off_at, correlation_id
+         ) VALUES (
+             {decision_id}, {workspace_id}, {mapping_id}, 1, {decision_hash}, {dependency_hash},
+             'reuse_existing', 'account', {account_id}, '{{}}'::jsonb, {actor_capability}, {signer_user_id}, now(), {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    Ok((decision_id, decision_hash, dependency_hash))
+}
+
 struct OwnershipLinkInput {
     workspace_id: Uuid,
     root_batch_id: Uuid,
@@ -1627,6 +1680,154 @@ async fn reviewer_probe_mapping_and_object_head_boundaries_now_fail_closed(app: 
         created_over_reused.is_err(),
         "created ownership must respect active reused-existing ownership claims"
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_round2_reused_collision_and_human_signoff_boundaries(app: Application) -> laravel::Result<()> {
+    let _ = app;
+
+    let (ws, user) = setup_workspace("migration-round2-probe-inversion").await?;
+    let root = insert_initial_batch(ws, user, "round2-probe-root").await?;
+    let identity_a = insert_identity(ws, root, "account", "qb-round2-account-a").await?;
+    let identity_b = insert_identity(ws, root, "account", "qb-round2-account-b").await?;
+    let object_a = insert_object(ws, root, identity_a, "account", 1, None).await?;
+    let object_b = insert_object(ws, root, identity_b, "account", 1, None).await?;
+    let account = cash_account(ws).await?;
+
+    insert_account_ownership_link(
+        OwnershipLinkInput {
+            workspace_id: ws,
+            root_batch_id: root,
+            identity_id: identity_a,
+            object_id: object_a,
+            account_id: account,
+        },
+        1,
+        None,
+        "linked",
+    )
+    .await?;
+    let (reuse_decision, reuse_decision_hash, reuse_dependency_hash) =
+        insert_reuse_mapping_evidence(ws, root, identity_b, account, user, "owner").await?;
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity_b}, {object_b}, 'ownership', 'account', 'primary',
+             1, {account}, 'reused_existing', 'linked',
+             {reuse_decision}, 1, {reuse_decision_hash}, {reuse_dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    let viewer_email = "migration-round2-viewer@example.test";
+    let viewer_id: i64 = db::query!(
+        "INSERT INTO users (name, email, password, created_at, updated_at)
+         VALUES ('Migration Viewer', {viewer_email}, 'password', now(), now())
+         RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .expect("viewer user id");
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES (gen_random_uuid(), {ws}, {viewer_id}, 'viewer')"
+    )
+    .insert()
+    .await?;
+
+    let identity_c = insert_identity(ws, root, "account", "qb-round2-account-c").await?;
+    let identity_c_text = identity_c.to_string();
+    let other_account: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {ws} AND account_number = '10200'")
+            .scalar()
+            .await?
+            .expect("second bank account");
+    let dependency = json!({"name": "System viewer target", "type": "Bank"});
+    let dependency_hash = dependency_input_sha256(&dependency);
+    let mapping_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, decision_action, status, mapping_version, actor_type, correlation_id
+         ) VALUES (
+             {mapping_id}, {ws}, {root}, {root}, 'account', {identity_c_text}, {identity_c},
+             {dependency}, {dependency_hash}, 'account', 'reuse_existing', 'approved', 1, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_mapping_states (
+             id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id,
+             status, current_dependency_input_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {root}, 'account', {identity_c_text}, {mapping_id},
+             'approved', {dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let system_capability = "system";
+    let system_viewer_decision = db::query!(
+        "INSERT INTO migration_mapping_decisions (
+             id, workspace_id, mapping_id, mapping_version, decision_sha256, dependency_input_sha256,
+             decision_type, decision_target_type, decision_target_id, target_diff_json,
+             actor_capability, signed_off_by, signed_off_at, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {mapping_id}, 1, {reuse_decision_hash}, {dependency_hash},
+             'reuse_existing', 'account', {other_account}, '{{}}'::jsonb,
+             {system_capability}, {viewer_id}, now(), {correlation_id}
+         )"
+    )
+    .insert()
+    .await;
+    assert!(
+        system_viewer_decision.is_err(),
+        "system-capability reuse approval signed by a viewer must fail closed"
+    );
+
+    let admin_email = "migration-round2-admin@example.test";
+    let admin_id: i64 = db::query!(
+        "INSERT INTO users (name, email, password, created_at, updated_at)
+         VALUES ('Migration Admin', {admin_email}, 'password', now(), now())
+         RETURNING id"
+    )
+    .insert_returning_id()
+    .await?
+    .expect("admin user id");
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES (gen_random_uuid(), {ws}, {admin_id}, 'admin')"
+    )
+    .insert()
+    .await?;
+    let identity_d = insert_identity(ws, root, "account", "qb-round2-account-d").await?;
+    let object_d = insert_object(ws, root, identity_d, "account", 1, None).await?;
+    let (admin_decision, admin_decision_hash, admin_dependency_hash) =
+        insert_reuse_mapping_evidence(ws, root, identity_d, other_account, admin_id, "admin").await?;
+    db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, account_id, action, assertion_state,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, actor_type, correlation_id
+         ) VALUES (
+             gen_random_uuid(), {ws}, {identity_d}, {object_d}, 'ownership', 'account', 'primary',
+             1, {other_account}, 'reused_existing', 'linked',
+             {admin_decision}, 1, {admin_decision_hash}, {admin_dependency_hash}, 'user', {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
     Ok(())
 }
 

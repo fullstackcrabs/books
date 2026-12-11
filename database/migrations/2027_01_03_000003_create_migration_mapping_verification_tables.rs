@@ -362,7 +362,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             target_diff_json JSONB NOT NULL CHECK (
                 jsonb_typeof(target_diff_json) = 'object' AND octet_length(target_diff_json::text) <= 131072
             ),
-            actor_capability TEXT NOT NULL CHECK (actor_capability IN ('owner', 'accountant', 'system')),
+            actor_capability TEXT NOT NULL CHECK (actor_capability IN ('owner', 'admin', 'accountant')),
             signed_off_by BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
             signed_off_at TIMESTAMPTZ NOT NULL,
             accountant_note_sha256 TEXT CHECK (accountant_note_sha256 IS NULL OR accountant_note_sha256 ~ '^[0-9a-f]{{64}}$'),
@@ -395,8 +395,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF NOT FOUND OR version <> NEW.mapping_version OR dependency_hash <> NEW.dependency_input_sha256 THEN
                  RAISE EXCEPTION 'migration mapping decision does not match exact mapping version and dependency hash';
              END IF;
-             IF NEW.actor_capability IN ('owner', 'accountant')
-                AND NOT EXISTS (
+             IF NOT EXISTS (
                     SELECT 1
                     FROM workspace_members members
                     WHERE members.workspace_id = NEW.workspace_id
@@ -1446,6 +1445,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              decision_dependency_hash TEXT;
              decision_version INTEGER;
              decision_type TEXT;
+            decision_actor_capability TEXT;
              decision_target_type TEXT;
              decision_target_id UUID;
              mapping_id UUID;
@@ -1525,10 +1525,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
              IF NEW.approved_mapping_decision_id IS NOT NULL THEN
                  SELECT md.decision_sha256, md.dependency_input_sha256, md.mapping_version,
-                        md.decision_type, md.decision_target_type, md.decision_target_id,
+                        md.decision_type, md.actor_capability, md.decision_target_type, md.decision_target_id,
                         mm.id, mm.subject_type, mm.subject_key, mm.subject_object_identity_id
                    INTO decision_hash, decision_dependency_hash, decision_version,
-                        decision_type, decision_target_type, decision_target_id,
+                        decision_type, decision_actor_capability, decision_target_type, decision_target_id,
                         mapping_id, mapping_subject_type, mapping_subject_key, mapping_subject_identity
                    FROM migration_mapping_decisions md
                    JOIN migration_mappings mm
@@ -1539,6 +1539,9 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                     OR decision_dependency_hash <> NEW.approved_mapping_dependency_sha256
                     OR decision_version <> NEW.approved_mapping_version THEN
                      RAISE EXCEPTION 'migration target link mapping evidence does not match exact approved decision';
+                 END IF;
+                 IF decision_actor_capability NOT IN ('owner', 'admin', 'accountant') THEN
+                     RAISE EXCEPTION 'migration target link approval evidence must use authorized human capability';
                  END IF;
                  IF mapping_subject_identity IS DISTINCT FROM NEW.object_identity_id THEN
                      RAISE EXCEPTION 'migration target link mapping evidence belongs to a different source object';
@@ -1612,8 +1615,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  WHERE object_identity_id <> NEW.object_identity_id
                    AND assertion_state = 'linked'
                    AND (
-                       (NEW.action IN ('created', 'linked_existing') AND action IN ('created', 'reused_existing', 'linked_existing'))
-                       OR (NEW.action = 'reused_existing' AND action IN ('created', 'linked_existing'))
+                       NEW.action IN ('created', 'linked_existing')
+                       AND action IN ('created', 'reused_existing', 'linked_existing')
                    )
                    AND CASE NEW.target_type
                        WHEN 'account' THEN latest.account_id = NEW.account_id
