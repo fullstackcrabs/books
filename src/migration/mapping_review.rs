@@ -15,7 +15,7 @@ use crate::accounting::money::normalize_currency;
 use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::{MAX_SNAPSHOT_OBJECTS, parse_migration_date};
 
-const MAPPING_REVIEW_VERSION: &str = "mapping-review-v1";
+const MAPPING_REVIEW_VERSION: &str = "mapping-review-v2";
 const MAX_COLLISION_CANDIDATES: usize = 20;
 const MAX_ACCOUNTANT_NOTE_BYTES: usize = 8192;
 const MAX_COLLISION_TARGET_ROWS: usize = 50_000;
@@ -118,18 +118,29 @@ impl MigrationMappingReviewService {
                         supersedes_mapping_id: None,
                         actor_user_id,
                         existing_state_id: None,
+                        state_status_override: None,
                     })
                     .await?;
                     created += 1;
                 }
                 Some(state) => {
-                    if state.current_dependency_input_sha256 == subject.dependency_input_sha256 {
+                    let dependency_unchanged = state.current_dependency_input_sha256 == subject.dependency_input_sha256;
+                    let evidence_schema_stale =
+                        state.current_proposal_version.as_deref() != Some(MAPPING_REVIEW_VERSION);
+                    if dependency_unchanged && !evidence_schema_stale {
                         unchanged += 1;
                         continue;
                     }
                     let next_version = state.current_mapping_version + 1;
                     let mut refreshed_proposal = proposal.clone();
-                    if state.status == "approved" {
+                    let mut state_status_override = None;
+                    if dependency_unchanged {
+                        // Evidence-only refresh never carries or creates signoff intent on the new row;
+                        // the terminal state belongs to the immutable approval/rejection chain.
+                        if matches!(state.status.as_str(), "approved" | "rejected") {
+                            state_status_override = Some(state.status.clone());
+                        }
+                    } else if state.status == "approved" {
                         refreshed_proposal.status = "stale_requires_reapproval".to_string();
                         refreshed_proposal.resolution_reason = Some(
                             "source mapping dependency input changed materially; explicit reapproval is required"
@@ -146,6 +157,7 @@ impl MigrationMappingReviewService {
                         supersedes_mapping_id: Some(state.current_mapping_id),
                         actor_user_id,
                         existing_state_id: Some(state.id),
+                        state_status_override,
                     })
                     .await?;
                     refreshed += 1;
@@ -395,84 +407,86 @@ impl MigrationMappingReviewService {
                     current.mapping_version,
                     current.confidence_basis_points,
                     current.evidence_metadata,
-                    current.resolution_reason,
-                    decision.id AS decision_id,
-                    decision.decision_sha256,
-                    decision.decision_type,
-                    decision.decision_target_type,
-                    decision.decision_target_id,
-                    decision.target_diff_json,
-                    decision.actor_capability,
-                    decision.signed_off_by,
-                    decision.signed_off_at,
-                    decision.accountant_note_sha256
+                    current.resolution_reason
              FROM migration_mapping_states state
              JOIN migration_mappings current
                ON current.workspace_id = state.workspace_id
               AND current.id = state.current_mapping_id
-             LEFT JOIN migration_mapping_decisions decision
-               ON decision.workspace_id = state.workspace_id
-              AND decision.mapping_id = current.id
              WHERE state.workspace_id = {workspace_id}
                AND state.root_batch_id = {batch.root_batch_id}
-             ORDER BY state.subject_type ASC, state.subject_key ASC, decision.id ASC
+             ORDER BY state.subject_type ASC, state.subject_key ASC
              LIMIT {limit} OFFSET {offset}"
         )
         .select_as()
         .await?;
 
-        let mut grouped: BTreeMap<(String, String), Vec<MappingListRow>> = BTreeMap::new();
+        let mut mappings = Vec::new();
         for row in rows {
-            grouped
-                .entry((row.subject_type.clone(), row.subject_key.clone()))
-                .or_default()
-                .push(row);
-        }
-        let mappings = grouped
-            .into_values()
-            .map(|versions| {
-                let first = versions.first().expect("grouped mapping rows are never empty");
-                let decisions = versions
-                    .iter()
-                    .filter(|row| row.decision_id.is_some())
-                    .map(|row| {
-                        json!({
-                            "id": row.decision_id,
-                            "decision_sha256": row.decision_sha256,
-                            "decision_type": row.decision_type,
-                            "decision_target_type": row.decision_target_type,
-                            "decision_target_id": row.decision_target_id,
-                            "target_diff_json": row.target_diff_json,
-                            "actor_capability": row.actor_capability,
-                            "signed_off_by": row.signed_off_by,
-                            "signed_off_at": row.signed_off_at.map(|value| value.to_string()),
-                            "accountant_note_sha256": row.accountant_note_sha256,
-                        })
+            let root_batch_id = row.root_batch_id;
+            let subject_type = row.subject_type.as_str();
+            let subject_key = row.subject_key.as_str();
+            let decision_rows: Vec<MappingDecisionRow> = db::query!(
+                "SELECT decision.id AS decision_id,
+                        decision.decision_sha256,
+                        decision.decision_type,
+                        decision.decision_target_type,
+                        decision.decision_target_id,
+                        decision.target_diff_json,
+                        decision.actor_capability,
+                        decision.signed_off_by,
+                        decision.signed_off_at,
+                        decision.accountant_note_sha256
+                 FROM migration_mappings decision_mapping
+                 JOIN migration_mapping_decisions decision
+                   ON decision.workspace_id = decision_mapping.workspace_id
+                  AND decision.mapping_id = decision_mapping.id
+                 WHERE decision_mapping.workspace_id = {workspace_id}
+                   AND decision_mapping.root_batch_id = {root_batch_id}
+                   AND decision_mapping.subject_type = {subject_type}
+                   AND decision_mapping.subject_key = {subject_key}
+                 ORDER BY decision_mapping.mapping_version ASC, decision.signed_off_at ASC, decision.id ASC"
+            )
+            .select_as()
+            .await?;
+            let decisions = decision_rows
+                .into_iter()
+                .map(|decision| {
+                    json!({
+                        "id": decision.decision_id,
+                        "decision_sha256": decision.decision_sha256,
+                        "decision_type": decision.decision_type,
+                        "decision_target_type": decision.decision_target_type,
+                        "decision_target_id": decision.decision_target_id,
+                        "target_diff_json": decision.target_diff_json,
+                        "actor_capability": decision.actor_capability,
+                        "signed_off_by": decision.signed_off_by,
+                        "signed_off_at": decision.signed_off_at.to_string(),
+                        "accountant_note_sha256": decision.accountant_note_sha256,
                     })
-                    .collect::<Vec<_>>();
-                json!({
-                    "state_id": first.state_id,
-                    "mapping_id": first.mapping_id,
-                    "root_batch_id": first.root_batch_id,
-                    "introduced_batch_id": first.introduced_batch_id,
-                    "subject_type": first.subject_type,
-                    "subject_key": first.subject_key,
-                    "subject_object_identity_id": first.subject_object_identity_id,
-                    "source_display_metadata": first.source_display_metadata,
-                    "dependency_input_json": first.dependency_input_json,
-                    "dependency_input_sha256": first.dependency_input_sha256,
-                    "proposed_target_type": first.proposed_target_type,
-                    "proposed_target_id": first.proposed_target_id,
-                    "decision_action": first.decision_action,
-                    "status": first.status,
-                    "mapping_version": first.mapping_version,
-                    "confidence_basis_points": first.confidence_basis_points,
-                    "evidence_metadata": first.evidence_metadata,
-                    "resolution_reason": first.resolution_reason,
-                    "decisions": decisions,
                 })
-            })
-            .collect::<Vec<_>>();
+                .collect::<Vec<_>>();
+            mappings.push(json!({
+                "state_id": row.state_id,
+                "mapping_id": row.mapping_id,
+                "root_batch_id": row.root_batch_id,
+                "introduced_batch_id": row.introduced_batch_id,
+                "subject_type": row.subject_type,
+                "subject_key": row.subject_key,
+                "subject_object_identity_id": row.subject_object_identity_id,
+                "source_display_metadata": row.source_display_metadata,
+                "dependency_input_json": row.dependency_input_json,
+                "dependency_input_sha256": row.dependency_input_sha256,
+                "proposed_target_type": row.proposed_target_type,
+                "proposed_target_id": row.proposed_target_id,
+                "decision_action": row.decision_action,
+                "status": row.status,
+                "mapping_version": row.mapping_version,
+                "confidence_basis_points": row.confidence_basis_points,
+                "evidence_metadata": row.evidence_metadata,
+                "resolution_reason": row.resolution_reason,
+                "decisions": decisions,
+            }));
+        }
         let total_count: i64 = db::query!(
             "SELECT COUNT(*) FROM migration_mapping_states
              WHERE workspace_id = {workspace_id} AND root_batch_id = {batch.root_batch_id}"
@@ -2060,6 +2074,7 @@ struct MappingStateRow {
     status: String,
     current_dependency_input_sha256: String,
     current_mapping_version: i32,
+    current_proposal_version: Option<String>,
 }
 
 async fn load_mapping_state(
@@ -2070,7 +2085,8 @@ async fn load_mapping_state(
 ) -> laravel::Result<Option<MappingStateRow>> {
     db::query!(
         "SELECT state.id, state.current_mapping_id, state.status, state.current_dependency_input_sha256,
-                current.mapping_version AS current_mapping_version
+                current.mapping_version AS current_mapping_version,
+                current.evidence_metadata->>'proposal_version' AS current_proposal_version
          FROM migration_mapping_states state
          JOIN migration_mappings current
            ON current.workspace_id = state.workspace_id
@@ -2095,6 +2111,7 @@ struct MappingVersionInsert<'a> {
     supersedes_mapping_id: Option<Uuid>,
     actor_user_id: i64,
     existing_state_id: Option<Uuid>,
+    state_status_override: Option<String>,
 }
 
 async fn insert_mapping_version(input: MappingVersionInsert<'_>) -> laravel::Result<Uuid> {
@@ -2108,6 +2125,7 @@ async fn insert_mapping_version(input: MappingVersionInsert<'_>) -> laravel::Res
         supersedes_mapping_id,
         actor_user_id,
         existing_state_id,
+        state_status_override,
     } = input;
     let mapping_id = str::uuid();
     let correlation_id = str::uuid();
@@ -2121,6 +2139,7 @@ async fn insert_mapping_version(input: MappingVersionInsert<'_>) -> laravel::Res
     let proposed_target_id = proposal.proposed_target_id;
     let decision_action = proposal.decision_action.as_str();
     let status = proposal.status.as_str();
+    let state_status = state_status_override.as_deref().unwrap_or(status);
     let confidence = proposal.confidence_basis_points;
     let evidence = proposal.evidence_metadata.clone();
     let reason = proposal.resolution_reason.as_deref();
@@ -2160,7 +2179,7 @@ async fn insert_mapping_version(input: MappingVersionInsert<'_>) -> laravel::Res
             existing_state_id.ok_or_else(|| laravel::Error::msg("mapping state missing for version refresh"))?;
         let updated: Option<Uuid> = db::query!(
             "UPDATE migration_mapping_states
-             SET current_mapping_id = {mapping_id}, status = {status}, current_dependency_input_sha256 = {dependency_hash},
+             SET current_mapping_id = {mapping_id}, status = {state_status}, current_dependency_input_sha256 = {dependency_hash},
                  version = version + 1, actor_type = 'user', actor_user_id = {actor_user_id}, correlation_id = {correlation_id}, updated_at = now()
              WHERE workspace_id = {workspace_id} AND id = {state_id}
              RETURNING id"
@@ -3027,14 +3046,18 @@ struct MappingListRow {
     confidence_basis_points: Option<i32>,
     evidence_metadata: Value,
     resolution_reason: Option<String>,
-    decision_id: Option<Uuid>,
-    decision_sha256: Option<String>,
-    decision_type: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct MappingDecisionRow {
+    decision_id: Uuid,
+    decision_sha256: String,
+    decision_type: String,
     decision_target_type: Option<String>,
     decision_target_id: Option<Uuid>,
-    target_diff_json: Option<Value>,
-    actor_capability: Option<String>,
-    signed_off_by: Option<i64>,
-    signed_off_at: Option<laravel::time::Timestamp>,
+    target_diff_json: Value,
+    actor_capability: String,
+    signed_off_by: i64,
+    signed_off_at: laravel::time::Timestamp,
     accountant_note_sha256: Option<String>,
 }

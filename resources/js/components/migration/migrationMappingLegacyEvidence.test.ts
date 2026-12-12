@@ -24,7 +24,7 @@ const baseMapping = {
     confidence_basis_points: 7000,
 } as MigrationMapping;
 
-describe('PR109 round-3 legacy evidence probe', () => {
+describe('migration mapping legacy evidence', () => {
     it('does not enable create for an exact legacy unique-key collision whose key contains the summary delimiter', () => {
         const legacyCollisionMapping = {
             ...baseMapping,
@@ -41,6 +41,8 @@ describe('PR109 round-3 legacy evidence probe', () => {
                 ],
             },
         };
-        expect(signoffOptions(legacyCollisionMapping, 'owner').find((option) => option.value === 'create_new')?.enabled).toBe(false);
+        expect(
+            signoffOptions(legacyCollisionMapping, 'owner').find((option) => option.value === 'create_new')?.enabled,
+        ).toBe(false);
     });
 });

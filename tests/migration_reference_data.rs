@@ -1716,3 +1716,230 @@ async fn reference_data_party_application_waits_for_reference_creation_lock(_app
     assert_eq!(result.target_link_count, 1);
     Ok(())
 }
+
+async fn insert_legacy_account_mapping(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<(Uuid, Uuid)> {
+    let root_batch_id: Uuid = db::query!(
+        "SELECT root_batch_id FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("migration batch root");
+    let object: Option<(Uuid, Uuid)> = db::query!(
+        "SELECT id, object_identity_id FROM migration_objects
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND source_object_type = 'account'
+         ORDER BY object_version_number DESC, created_at DESC LIMIT 1"
+    )
+    .select_one_as()
+    .await?;
+    let (migration_object_id, object_identity_id) = object.expect("imported account object");
+    let target_account_id: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '10100'")
+            .scalar()
+            .await?
+            .expect("preset reuse target account");
+    let dependency = json!({
+        "account_number": "10100",
+        "currency": "php",
+        "name": "cash on hand",
+        "presence_state": "present",
+        "subtype": "cash",
+        "type": "asset",
+    });
+    let dependency_hash = dependency_input_sha256(&dependency);
+    let source_display_metadata = json!({
+        "migration_object_id": migration_object_id,
+        "object_identity_id": object_identity_id,
+        "object_type": "account",
+        "presence_state": "present",
+        "proposed_target_attributes": {
+            "account_number": "10100",
+            "account_type": "asset",
+            "currency_code": "PHP",
+            "name": "Cash on Hand",
+            "subtype": "cash",
+        },
+    });
+    let evidence_metadata = json!({
+        "proposal_version": "mapping-review-v1",
+        "collision_candidates": [],
+        "duplicate_subject_keys": [],
+    });
+    let mapping_id = str::uuid();
+    let state_id = str::uuid();
+    let correlation_id = str::uuid();
+    let actor_user_id = user.id as i64;
+    let subject_key = object_identity_id.to_string();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, source_display_metadata, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, proposed_target_id, decision_action, status, confidence_basis_points,
+             evidence_metadata, resolution_reason, mapping_version, supersedes_mapping_id,
+             actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {mapping_id}, {workspace_id}, {root_batch_id}, {batch_id}, 'account', {subject_key},
+             {object_identity_id}, {source_display_metadata}, {dependency}, {dependency_hash},
+             'account', {target_account_id}, 'reuse_existing', 'proposed', 8000,
+             {evidence_metadata}, 'legacy pre-correction proposal evidence', 1, NULL,
+             'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "INSERT INTO migration_mapping_states (
+             id, workspace_id, root_batch_id, subject_type, subject_key, current_mapping_id, status,
+             current_dependency_input_sha256, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {state_id}, {workspace_id}, {root_batch_id}, 'account', {subject_key}, {mapping_id}, 'proposed',
+             {dependency_hash}, 'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    Ok((mapping_id, target_account_id))
+}
+
+#[laravel::test]
+async fn generation_refreshes_stale_proposal_evidence_without_dependency_change(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "mapping-evidence-refresh").await;
+    let batch_id = import_fixture(workspace_id, &user, "mapping-evidence-refresh-import").await?;
+    let (legacy_mapping_id, _) = insert_legacy_account_mapping(workspace_id, batch_id, &user).await?;
+
+    let first = generate(workspace_id, batch_id, user.id as i64).await?;
+    assert_eq!(first.refreshed_count, 1);
+    assert_eq!(first.review_version, "mapping-review-v2");
+
+    let versions: Vec<(i32, String, Value)> = db::query!(
+        "SELECT mapping_version, dependency_input_sha256, evidence_metadata
+         FROM migration_mappings
+         WHERE workspace_id = {workspace_id} AND subject_type = 'account'
+         ORDER BY mapping_version ASC"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].0, 1);
+    assert_eq!(versions[1].0, 2);
+    assert_eq!(versions[0].1, versions[1].1);
+    assert_eq!(versions[0].2["proposal_version"].as_str(), Some("mapping-review-v1"));
+    assert_eq!(versions[1].2["proposal_version"].as_str(), Some("mapping-review-v2"));
+    let v2_candidates = versions[1].2["collision_candidates"]
+        .as_array()
+        .expect("v2 collision candidates");
+    assert!(!v2_candidates.is_empty());
+    assert!(
+        v2_candidates
+            .iter()
+            .all(|candidate| candidate["exact_unique_key_conflict"].is_boolean())
+    );
+
+    let stale_signoff = signoff(
+        workspace_id,
+        &user,
+        legacy_mapping_id,
+        "reuse_existing",
+        Some("account".to_string()),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        stale_signoff.is_err(),
+        "signoff intent for the superseded legacy version must fail closed"
+    );
+
+    let second = generate(workspace_id, batch_id, user.id as i64).await?;
+    assert_eq!(second.refreshed_count, 0);
+    assert!(second.idempotent_replay);
+    Ok(())
+}
+
+#[laravel::test]
+async fn evidence_refresh_preserves_exact_approved_version_chain_for_application(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "mapping-approved-evidence-refresh").await;
+    let batch_id = import_fixture(workspace_id, &user, "mapping-approved-evidence-import").await?;
+    let (legacy_mapping_id, target_account_id) = insert_legacy_account_mapping(workspace_id, batch_id, &user).await?;
+
+    signoff(
+        workspace_id,
+        &user,
+        legacy_mapping_id,
+        "reuse_existing",
+        Some("account".to_string()),
+        Some(target_account_id),
+        None,
+    )
+    .await?;
+
+    let refreshed = generate(workspace_id, batch_id, user.id as i64).await?;
+    assert_eq!(refreshed.refreshed_count, 1);
+    let state: (String, i32, String) = db::query!(
+        "SELECT state.status, current.mapping_version, current.status
+         FROM migration_mapping_states state
+         JOIN migration_mappings current
+           ON current.workspace_id = state.workspace_id AND current.id = state.current_mapping_id
+         WHERE state.workspace_id = {workspace_id} AND state.subject_type = 'account'"
+    )
+    .select_one_as()
+    .await?
+    .expect("account mapping state");
+    assert_eq!(state.0, "approved");
+    assert_eq!(state.1, 3);
+    assert_ne!(state.2, "approved");
+
+    let listed = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationMappingReviewService::list_mappings(workspace_id, batch_id, 100, 0).await,
+    )
+    .await?;
+    let account = listed["mappings"]
+        .as_array()
+        .expect("mapping list")
+        .iter()
+        .find(|mapping| mapping["subject_type"].as_str() == Some("account"))
+        .expect("account mapping projection");
+    assert_eq!(account["status"].as_str(), Some("approved"));
+    assert_eq!(account["mapping_version"].as_i64(), Some(3));
+    let decisions = account["decisions"].as_array().expect("chain decision history");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["decision_type"].as_str(), Some("reuse_existing"));
+    assert_eq!(
+        decisions[0]["target_diff_json"]["action"].as_str(),
+        Some("reuse_existing")
+    );
+
+    advance_to_committing(workspace_id, batch_id).await?;
+    let result = apply_reference_data(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.reused_existing_count, 1);
+    assert_eq!(result.target_link_count, 1);
+
+    let link: Option<(i32, Uuid)> = db::query!(
+        "SELECT approved_mapping_version, approved_mapping_decision_id
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id} AND target_type = 'account'"
+    )
+    .select_one_as()
+    .await?;
+    let (approved_version, approved_decision_id) = link.expect("account ownership link");
+    assert_eq!(approved_version, 2);
+    let decision_version: i32 = db::query!(
+        "SELECT mapping_version FROM migration_mapping_decisions
+         WHERE workspace_id = {workspace_id} AND id = {approved_decision_id}"
+    )
+    .scalar()
+    .await?
+    .expect("approval decision version");
+    assert_eq!(decision_version, 2);
+    Ok(())
+}
