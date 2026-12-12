@@ -370,6 +370,106 @@ async fn journal_idempotency_replay_survives_operation_expiry(_app: Application)
     Ok(())
 }
 
+async fn fx_tie_break_amounts(
+    slug: &str,
+    reverse_tie_lines: bool,
+    tie_on_debit: bool,
+) -> laravel::Result<Vec<(String, String, String)>> {
+    let owner_id = create_test_user("FX Tie Owner", &format!("{slug}@journal-engine.test")).await?;
+    let ws_id = setup_workspace_with_owner(slug, "PHP", owner_id).await?;
+    let cash_id = account_by_number(ws_id, "10100").await?;
+    let bank_id = account_by_number(ws_id, "10200").await?;
+    let rev_id = account_by_number(ws_id, "40100").await?;
+    let zero = Decimal::from(0_i64);
+    let small = Decimal::from_str("0.00000001").expect("exact small amount");
+    let small_total = Decimal::from_str("0.00000002").expect("exact total amount");
+    let line = |account_id, debit: Decimal, credit: Decimal| app::accounting::journal::JournalLineInput {
+        account_id,
+        description: None,
+        debit,
+        credit,
+        party_id: None,
+        tax_code_id: None,
+        dimension_id: None,
+    };
+    let (cash_line, bank_line, balancing_line) = if tie_on_debit {
+        (
+            line(cash_id, small.clone(), zero.clone()),
+            line(bank_id, small.clone(), zero.clone()),
+            line(rev_id, zero.clone(), small_total),
+        )
+    } else {
+        (
+            line(cash_id, zero.clone(), small.clone()),
+            line(bank_id, zero.clone(), small.clone()),
+            line(rev_id, small_total, zero.clone()),
+        )
+    };
+    let mut lines = if reverse_tie_lines {
+        vec![bank_line, cash_line]
+    } else {
+        vec![cash_line, bank_line]
+    };
+    lines.push(balancing_line);
+    let input = CreateJournalInput {
+        entry_date: Date::new(2026, 12, 5).expect("valid date"),
+        transaction_type: TransactionKind::Journal,
+        description: "FX tie-break ordering regression".into(),
+        reference: Some(format!("FX-TIE-{slug}")),
+        currency_code: "USD".into(),
+        exchange_rate: Some(Decimal::from_str("1.4").expect("exact rate")),
+        party_id: None,
+        idempotency_key: Some(format!("fx-tie-{slug}")),
+        lines,
+    };
+    let created = with_workspace_context(ws_id, Some(owner_id), WorkspaceRole::Accountant, async move |_ctx| {
+        JournalService::create_journal(ws_id, "PHP", owner_id, input, true).await
+    })
+    .await?;
+    let amounts: Vec<(String, String, String)> = db::query!(
+        "SELECT accounts.account_number, journal_lines.debit::text, journal_lines.credit::text
+         FROM journal_lines
+         JOIN accounts ON accounts.id = journal_lines.account_id
+         WHERE journal_lines.workspace_id = {ws_id}
+           AND journal_lines.journal_header_id = {created.header.id}
+         ORDER BY accounts.account_number"
+    )
+    .select_as()
+    .await?;
+    Ok(amounts)
+}
+
+#[laravel::test]
+async fn journal_fx_rounding_residual_tie_break_is_order_invariant(_app: Application) -> laravel::Result<()> {
+    for (side, expected) in [
+        (
+            true,
+            vec![
+                ("10100".to_string(), "0.00000002".to_string(), "0.00000000".to_string()),
+                ("10200".to_string(), "0.00000001".to_string(), "0.00000000".to_string()),
+                ("40100".to_string(), "0.00000000".to_string(), "0.00000003".to_string()),
+            ],
+        ),
+        (
+            false,
+            vec![
+                ("10100".to_string(), "0.00000000".to_string(), "0.00000002".to_string()),
+                ("10200".to_string(), "0.00000000".to_string(), "0.00000001".to_string()),
+                ("40100".to_string(), "0.00000003".to_string(), "0.00000000".to_string()),
+            ],
+        ),
+    ] {
+        let forward = fx_tie_break_amounts(&format!("je-fx-tie-forward-{side}"), false, side).await?;
+        let reversed = fx_tie_break_amounts(&format!("je-fx-tie-reversed-{side}"), true, side).await?;
+        assert_eq!(
+            forward, expected,
+            "canonical tie-break target changed on the shorter side"
+        );
+        assert_eq!(forward, reversed, "FX residual allocation depended on input line order");
+    }
+    Ok(())
+}
+
 #[laravel::test]
 async fn journal_lifecycle_sugar_builders_multicurrency_rounding_and_idempotency(
     _app: Application,

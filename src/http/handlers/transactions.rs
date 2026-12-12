@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::accounting::{
     AccountService, AmendJournalInput, CreateJournalInput, DEFAULT_GROUP_LIMIT, JournalLineInput, JournalListFilter,
-    JournalService, JournalWithLines, LedgerQueryFilter, LedgerReadContext, LedgerReadService, PeriodCloseService,
+    JournalService, JournalWithLines, LedgerQueryFilter, LedgerReadContext, LedgerReadService,
     PostedLineMetadataUpdate, TransactionKind, UpdateDraftInput, UpdatePostedMetadataInput, parse_csv_strings,
     parse_csv_uuids, parse_optional_date, parse_optional_decimal as parse_query_decimal, parse_strict_decimal,
 };
@@ -746,7 +746,6 @@ pub async fn batch(
     let res = with_workspace_context(ws_id, Some(actor_id), role, async move |_ctx| {
         let mut created = Vec::with_capacity(parsed.len());
         for (item, should_post) in parsed {
-            PeriodCloseService::assert_date_open(ws_id, item.entry_date).await?;
             let jwl = JournalService::create_journal(ws_id, &func_ccy, actor_id, item, should_post).await?;
             created.push(jwl);
         }

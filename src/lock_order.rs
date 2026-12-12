@@ -3,6 +3,8 @@
 //! Canonical order for reconciliation, ingestion, migration reference-data, and ordinary
 //! reference-data creation writers is:
 //!
+//! 0. the workspace migration authority state row when an operational journal-writing writer
+//!    serializes with migration authority transitions,
 //! 1. the statement-extraction row for extraction-scoped commit writers,
 //! 2. financial-account scope advisory token (multiple tokens are acquired in key order),
 //! 3. the financial-account row when the account itself is mutated,
@@ -23,7 +25,14 @@
 //! because those writers do not create reference rows. Within migration reference-data
 //! application, the workspace-scoped application advisory token and migration batch/control rows
 //! are acquired before this level-9 party token; ordinary party creation does not acquire those
-//! migration tokens, so it cannot invert that order. Rule-proposal generation, simulation
+//! migration tokens, so it cannot invert that order. Migration journal/history commit acquires
+//! its distinct workspace-keyed journal-history advisory token first, then migration batch/control
+//! rows, workspace guard rows, mapped reference-target rows in canonical target-type/target-id order,
+//! and finally journal rows. That token serializes only journal-history commit operations
+//! for the workspace; it is distinct from the reference-data application token because journal
+//! commit has an explicit completed-operation dependency and never holds the reference-application
+//! token while posting. Ordinary journal writers do not acquire migration control-plane tokens,
+//! so they cannot invert that migration order. Rule-proposal generation, simulation
 //! materialization, and all business-rule mutation writers that lock an existing rule
 //! (lifecycle transitions and edits) use workspace-before-business-rule/proposal order, but the
 //! workspace lock is always the mutex-strength
@@ -36,6 +45,22 @@
 //! cannot be locked before it exists; creation serializes on the financial-account token first,
 //! which is also the token acquired by writers that later lock an existing reconciliation for the
 //! same account.
+//!
+//!
+//! Migration onboarding transitions the workspace authority state while holding that level-0 row
+//! lock and revalidates the empty-ledger precondition inside the serialization point. Later
+//! write-policy and cutover-freeze authority transitions use the same row as their serialization
+//! point. Ordinary journal creation, journal mutation, and journal-writing import commits acquire
+//! a shared lock on the same row before their canonical write order, so operational writers do not
+//! serialize against each other but do serialize against onboarding, parallel-run write-policy, and
+//! cutover-freeze authority transitions. Batch ledger mutation entry points preflight that level-0
+//! guard before any period-close workspace-row check. Journal mutation methods then acquire the
+//! level-5 workspace row before the level-10 journal row; the shared journal fetch-for-update
+//! helper owns that ordering, including migration-owned capability-token calls that skip level 0.
+//! Migration-owned journal writes use a capability token and do not take the operational-write
+//! guard. Once held, writers must not acquire the level-0 row again out of order; reacquisition
+//! inside the same journal service, batch ledger mutation, or journal-writing import commit call
+//! chain is reentrant because an outer public operational entry point already holds it.
 //!
 //! These tokens are advisory so validation paths do not take row locks on `financial_accounts`
 //! in an order inverse to another bridge. Cooperative financial-account updates, reconciliation

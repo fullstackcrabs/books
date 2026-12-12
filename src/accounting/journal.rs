@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use laravel::db;
+use laravel::http::StatusCode;
 use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
@@ -13,6 +14,7 @@ use crate::accounting::exchange_rate::ExchangeRateService;
 use crate::accounting::money::{MONEY_SCALE, normalize_currency};
 use crate::accounting::period_close::PeriodCloseService;
 use crate::accounting::sequences::NumberSequenceService;
+use crate::migration::write_authority::MigrationJournalWriteAuthority;
 use crate::models::{JournalHeader, JournalLine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +132,12 @@ pub struct AmendJournalInput {
     pub replacement: Option<CreateJournalInput>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MigrationJournalReversalMetadata {
+    pub description: Option<String>,
+    pub reference: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct JournalWithLines {
     pub header: JournalHeader,
@@ -175,6 +183,7 @@ struct LineNumberLocationRow {
 #[derive(laravel::db::FromRow)]
 struct AccountCheckRow {
     id: Uuid,
+    account_number: String,
     account_type: String,
     is_active: bool,
 }
@@ -189,6 +198,29 @@ pub struct SugarLine {
 }
 
 pub struct JournalService;
+
+pub(crate) async fn assert_operational_ledger_write_allowed(workspace_id: Uuid) -> laravel::Result<()> {
+    let state: Option<(String, Option<String>)> = db::query!(
+        "SELECT migration_interaction_mode, parallel_run_write_policy
+         FROM workspace_migration_states
+         WHERE workspace_id = {workspace_id}
+         FOR SHARE"
+    )
+    .select_one_as()
+    .await?;
+    let Some((mode, write_policy)) = state else {
+        return Err(laravel::Error::msg("workspace migration state missing"));
+    };
+    let hard_read_only_shadow =
+        mode == "quickbooks_authoritative_shadow" && write_policy.as_deref() == Some("hard_read_only");
+    if matches!(mode.as_str(), "migration_trial" | "cutover_frozen") || hard_read_only_shadow {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            "operational journal writes are hard-blocked while the workspace is a QuickBooks migration trial, hard-read-only shadow, or cutover freeze",
+        ));
+    }
+    Ok(())
+}
 
 impl JournalService {
     /// Builds balanced lines for a `pay_in` (Debit bank/asset account, Credit revenue/category lines).
@@ -343,6 +375,69 @@ impl JournalService {
         input: CreateJournalInput,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "manual",
+        )
+        .await
+    }
+
+    /// Creates a migration-import journal through the same validation and posting path while
+    /// recording immutable source metadata at insert time.
+    pub async fn create_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "import",
+        )
+        .await
+    }
+
+    /// Creates migration-owned import journals without the operational-write block. The
+    /// authority token can only be issued inside the migration module, so HTTP handlers and
+    /// ordinary ingestion writers cannot reach this bypass.
+    pub(crate) async fn create_migration_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "import",
+        )
+        .await
+    }
+
+    async fn create_journal_with_source(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+        source: &str,
+    ) -> laravel::Result<JournalWithLines> {
         let req_hash = compute_request_hash(&input, post_immediately)?;
         if let Some(ref key) = input.idempotency_key
             && let Some(existing) =
@@ -391,11 +486,11 @@ impl JournalService {
         let header: JournalHeader = db::query!(
             "INSERT INTO journal_headers (
                  id, workspace_id, entry_number, entry_date, transaction_type, status,
-                 description, reference, currency_code, party_id, idempotency_key, created_by
+                 description, reference, currency_code, party_id, idempotency_key, created_by, source
              )
              VALUES (
                  {header_id}, {workspace_id}, {entry_number}, {entry_date}, {tx_type}, 'draft',
-                 {description}, {reference}, {currency}, {party_id}, {idem_key}, {actor_user_id}
+                 {description}, {reference}, {currency}, {party_id}, {idem_key}, {actor_user_id}, {source}
              )
              RETURNING id, workspace_id, entry_number, entry_date, transaction_type, status,
                        description, reference, currency_code, party_id,
@@ -443,6 +538,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdateDraftInput,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg(
@@ -538,6 +634,7 @@ impl JournalService {
     }
 
     pub async fn delete_draft(workspace_id: Uuid, actor_user_id: i64, journal_id: Uuid) -> laravel::Result<()> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg("Only draft journals can be deleted"));
@@ -589,6 +686,24 @@ impl JournalService {
     }
 
     pub async fn post_draft(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
+        Self::post_draft_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    pub(crate) async fn post_migration_draft(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::post_draft_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    async fn post_draft_inner(
         workspace_id: Uuid,
         actor_user_id: i64,
         journal_id: Uuid,
@@ -655,6 +770,24 @@ impl JournalService {
     }
 
     pub async fn void_journal(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
+        Self::void_journal_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    pub(crate) async fn void_migration_journal(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::void_journal_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    async fn void_journal_inner(
         workspace_id: Uuid,
         actor_user_id: i64,
         journal_id: Uuid,
@@ -738,6 +871,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdatePostedMetadataInput,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "posted" {
             return Err(laravel::Error::msg(
@@ -909,6 +1043,52 @@ impl JournalService {
         original_id: Uuid,
         input: AmendJournalInput,
     ) -> laravel::Result<AmendJournalResult> {
+        assert_operational_ledger_write_allowed(workspace_id).await?;
+        Self::amend_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            original_id,
+            input,
+            "manual",
+            None,
+        )
+        .await
+    }
+
+    /// Amends a migration-import journal through the same reversal machinery while recording
+    /// immutable import provenance on the generated reversal at insert time.
+    pub(crate) async fn amend_migration_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        original_id: Uuid,
+        input: AmendJournalInput,
+        reversal_metadata: MigrationJournalReversalMetadata,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<AmendJournalResult> {
+        Self::amend_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            original_id,
+            input,
+            "import",
+            Some((reversal_metadata.description, reversal_metadata.reference)),
+        )
+        .await
+    }
+
+    async fn amend_journal_with_source(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        original_id: Uuid,
+        input: AmendJournalInput,
+        source: &str,
+        reversal_overrides: Option<(Option<String>, Option<String>)>,
+    ) -> laravel::Result<AmendJournalResult> {
+        let (reversal_description, reversal_reference) = reversal_overrides.unwrap_or((None, None));
         let reason = input.reason.trim().to_string();
         if reason.is_empty() {
             return Err(laravel::Error::msg("Amendment reason is required"));
@@ -932,23 +1112,27 @@ impl JournalService {
 
         let rev_entry_number = NumberSequenceService::next_number(workspace_id, "reversal", "REV-").await?;
         let rev_id = str::uuid();
-        let rev_description = format!("Reversal of {}: {}", original.entry_number, original.description);
+        let rev_description = reversal_description
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("Reversal of {}: {}", original.entry_number, original.description));
 
         let amend_date = input.amendment_date;
         let orig_tx_type = original.transaction_type;
         let orig_reference = original.reference;
+        let rev_reference = reversal_reference.or_else(|| orig_reference.clone());
         let orig_currency = original.currency_code;
         let orig_party_id = original.party_id;
         db::query!(
             "INSERT INTO journal_headers (
                  id, workspace_id, entry_number, entry_date, transaction_type, status,
                  description, reference, currency_code, party_id,
-                 reverses_journal_id, amendment_reason, created_by
+                 reverses_journal_id, amendment_reason, created_by, source
              )
              VALUES (
                  {rev_id}, {workspace_id}, {rev_entry_number}, {amend_date}, {orig_tx_type}, 'draft',
-                 {rev_description}, {orig_reference}, {orig_currency}, {orig_party_id},
-                 {original_id}, {reason}, {actor_user_id}
+                 {rev_description}, {rev_reference}, {orig_currency}, {orig_party_id},
+                 {original_id}, {reason}, {actor_user_id}, {source}
              )"
         )
         .insert()
@@ -1037,12 +1221,12 @@ impl JournalService {
                 "INSERT INTO journal_headers (
                      id, workspace_id, entry_number, entry_date, transaction_type, status,
                      description, reference, currency_code, party_id,
-                     replaces_journal_id, amendment_reason, created_by
+                     replaces_journal_id, amendment_reason, created_by, source
                  )
                  VALUES (
                      {rep_id}, {workspace_id}, {rep_number}, {rep_entry_date}, {rep_tx_type}, 'draft',
                      {rep_desc}, {rep_reference}, {rep_currency}, {rep_party_id},
-                     {original_id}, {reason}, {actor_user_id}
+                     {original_id}, {reason}, {actor_user_id}, {source}
                  )"
             )
             .insert()
@@ -1162,9 +1346,10 @@ impl JournalService {
         }
 
         let mut acct_types = std::collections::HashMap::new();
+        let mut acct_numbers = std::collections::HashMap::new();
         for acct_id in account_ids {
             let row: Option<AccountCheckRow> = db::query!(
-                "SELECT id, account_type, is_active
+                "SELECT id, account_number, account_type, is_active
                  FROM accounts
                  WHERE id = {acct_id} AND workspace_id = {workspace_id}"
             )
@@ -1182,6 +1367,7 @@ impl JournalService {
                 )));
             }
             acct_types.insert(row.id, row.account_type);
+            acct_numbers.insert(row.id, row.account_number);
         }
 
         if kind == TransactionKind::Transfer {
@@ -1245,7 +1431,7 @@ impl JournalService {
         // When the foreign-currency entry itself is balanced, allocate any sub-unit FX rounding
         // residual to the largest line on the shorter side so functional debits == functional credits.
         if tx_currency != func_currency && foreign_debits_total == foreign_credits_total {
-            allocate_fx_rounding_residual(&mut resolved);
+            allocate_fx_rounding_residual(&mut resolved, &acct_numbers);
         }
 
         if require_balanced {
@@ -1357,6 +1543,7 @@ impl JournalService {
     }
 
     async fn fetch_header_for_update(workspace_id: Uuid, journal_id: Uuid) -> laravel::Result<JournalHeader> {
+        PeriodCloseService::lock_workspace_for_share(workspace_id).await?;
         let header: Option<JournalHeader> = db::query!(
             "SELECT id, workspace_id, entry_number, entry_date, transaction_type, status,
                     description, reference, currency_code, party_id,
@@ -1667,7 +1854,41 @@ impl JournalService {
 
 /// Allocates any sub-unit FX rounding residual (`sum_debit - sum_credit`) onto the largest line
 /// of the shorter side so a balanced foreign-currency journal always balances in functional currency.
-fn allocate_fx_rounding_residual(lines: &mut [ResolvedLine]) {
+/// Exact amount ties use the canonical ascending stable line identity below, never input position:
+/// account number, account UUID, exact foreign debit, exact foreign credit, party UUID, tax-code UUID,
+/// dimension UUID, then description (`None` sorts before `Some` for optional values). Dimension and
+/// description are allocation-time input identity only; later metadata edits never re-run allocation.
+/// Lines identical in all of those attributes are interchangeable to this engine. Callers that attach
+/// additional out-of-band line identity after posting must canonicalize input order before calling.
+fn compare_rounding_residual_identity(
+    left: &ResolvedLine,
+    right: &ResolvedLine,
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) -> std::cmp::Ordering {
+    account_number_for_rounding_tie_break(left, account_numbers)
+        .cmp(account_number_for_rounding_tie_break(right, account_numbers))
+        .then_with(|| left.account_id.cmp(&right.account_id))
+        .then_with(|| left.foreign_debit.cmp(&right.foreign_debit))
+        .then_with(|| left.foreign_credit.cmp(&right.foreign_credit))
+        .then_with(|| left.party_id.cmp(&right.party_id))
+        .then_with(|| left.tax_code_id.cmp(&right.tax_code_id))
+        .then_with(|| left.dimension_id.cmp(&right.dimension_id))
+        .then_with(|| left.description.cmp(&right.description))
+}
+
+fn account_number_for_rounding_tie_break<'a>(
+    line: &ResolvedLine,
+    account_numbers: &'a std::collections::HashMap<Uuid, String>,
+) -> &'a str {
+    account_numbers
+        .get(&line.account_id)
+        .expect("validated journal line account number")
+}
+
+fn allocate_fx_rounding_residual(
+    lines: &mut [ResolvedLine],
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) {
     let zero = Decimal::from(0_i64);
     let mut sum_d = zero.clone();
     let mut sum_c = zero.clone();
@@ -1682,20 +1903,22 @@ fn allocate_fx_rounding_residual(lines: &mut [ResolvedLine]) {
 
     if sum_d > sum_c {
         let diff = (&sum_d - &sum_c).round(MONEY_SCALE);
-        if let Some(target) = lines
-            .iter_mut()
-            .filter(|l| l.credit > zero)
-            .max_by(|a, b| a.credit.cmp(&b.credit))
-        {
+        if let Some(target) = lines.iter_mut().filter(|l| l.credit > zero).max_by(|a, b| {
+            // Reverse the ascending identity order so `max_by` selects its first canonical element.
+            a.credit
+                .cmp(&b.credit)
+                .then_with(|| compare_rounding_residual_identity(a, b, account_numbers).reverse())
+        }) {
             target.credit = (&target.credit + &diff).round(MONEY_SCALE);
         }
     } else {
         let diff = (&sum_c - &sum_d).round(MONEY_SCALE);
-        if let Some(target) = lines
-            .iter_mut()
-            .filter(|l| l.debit > zero)
-            .max_by(|a, b| a.debit.cmp(&b.debit))
-        {
+        if let Some(target) = lines.iter_mut().filter(|l| l.debit > zero).max_by(|a, b| {
+            // Reverse the ascending identity order so `max_by` selects its first canonical element.
+            a.debit
+                .cmp(&b.debit)
+                .then_with(|| compare_rounding_residual_identity(a, b, account_numbers).reverse())
+        }) {
             target.debit = (&target.debit + &diff).round(MONEY_SCALE);
         }
     }

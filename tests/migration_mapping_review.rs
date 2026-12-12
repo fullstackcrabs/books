@@ -623,7 +623,7 @@ async fn signoff_rejects_cross_tenant_reuse_targets_and_unauthorized_roles(app: 
         "rate_source": "QuickBooks source transaction rates with batch review",
         "source_amount_basis": "source currency amounts preserved exactly",
         "home_amount_basis": "home amounts use explicit batch rates",
-        "rounding_policy": "round half away from zero to scale 8"
+        "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values); migration canonicalizes source lines before posting by canonical location identity, source member, source sheet, and positional-independent row-content hash"
     }));
     let err = with_workspace_context(workspace_id, Some(admin_id), WorkspaceRole::Admin, async move |_ctx| {
         MigrationMappingReviewService::signoff(admin_currency).await
@@ -1005,7 +1005,7 @@ async fn mapping_review_http_requires_manage_permission_and_supports_list_genera
             "rate_source": "QuickBooks source transaction rates with batch review",
             "source_amount_basis": "source currency amounts preserved exactly",
             "home_amount_basis": "home amounts use explicit batch rates",
-            "rounding_policy": "round half away from zero to scale 8"
+            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values); migration canonicalizes source lines before posting by canonical location identity, source member, source sheet, and positional-independent row-content hash"
         },
         "idempotency_key": "http-usd-signoff"
     });

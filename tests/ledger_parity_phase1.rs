@@ -201,7 +201,7 @@ async fn test_ledger_phase1_grouped_flat_running_balance_and_dimensions(app: App
             JournalService::post_draft(ws_id, owner_id, j2_id).await?;
 
             // 3. Nov 10 expense (-100.25) marked source = 'import'
-            let j3 = JournalService::create_journal(
+            let j3 = JournalService::create_import_journal(
                 ws_id,
                 "PHP",
                 owner_id,
@@ -239,12 +239,6 @@ async fn test_ledger_phase1_grouped_flat_running_balance_and_dimensions(app: App
             )
             .await?;
             let j3_id = j3.header.id;
-            db::query!(
-                "UPDATE journal_headers SET source = 'import'
-                 WHERE workspace_id = {ws_id} AND id = {j3_id}"
-            )
-            .update()
-            .await?;
             JournalService::post_draft(ws_id, owner_id, j3_id).await?;
 
             Ok((party_id, dept_id, loc_id))
