@@ -16,6 +16,7 @@ use crate::accounting::period_close::PeriodCloseService;
 use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::parse_migration_date;
 use crate::migration::mapping_review::{canonical_mapping_text, load_reference_target_snapshot};
+use crate::migration::write_authority::MigrationJournalWriteAuthority;
 
 const JOURNAL_HISTORY_VERSION: &str = "journal-history-import-v1";
 const COMMIT_OPERATION_KEY: &str = "commit-journal-history";
@@ -137,6 +138,7 @@ impl MigrationJournalHistoryService {
         let resolver = ReferenceResolver::load(workspace_id, batch.root_batch_id).await?;
         let materialized = materialize_journals(&batch, rows, &resolver)?;
         validate_materialized_batch(workspace_id, batch.root_batch_id, &batch, &materialized).await?;
+        assert_no_operational_ledger_effects(workspace_id).await?;
 
         let posted = post_materialized_journals(
             workspace_id,
@@ -358,25 +360,13 @@ async fn validate_commit_prerequisites(workspace_id: Uuid, batch_id: Uuid, batch
     }
     if batch.migration_mode != "full_history" {
         let subject_key = format!("opening_balance_policy:{}:{}", batch.migration_mode, batch.cutoff_date);
-        let approved: bool = db::query!(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM migration_mapping_states state
-                JOIN migration_mappings mapping
-                  ON mapping.workspace_id = state.workspace_id
-                 AND mapping.id = state.current_mapping_id
-                WHERE state.workspace_id = {workspace_id}
-                  AND state.root_batch_id = {batch.root_batch_id}
-                  AND state.subject_type = 'opening_balance_policy'
-                  AND state.subject_key = {subject_key}
-                  AND state.status = 'approved'
-                  AND mapping.status = 'approved'
-                  AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
-            )"
+        let approved = approved_policy_mapping_exists(
+            workspace_id,
+            batch.root_batch_id,
+            "opening_balance_policy",
+            &subject_key,
         )
-        .scalar()
-        .await?
-        .unwrap_or(false);
+        .await?;
         if !approved {
             return Err(conflict(
                 "opening-balance journal commit requires an approved opening-balance policy mapping for the exact mode and cutoff",
@@ -384,6 +374,54 @@ async fn validate_commit_prerequisites(workspace_id: Uuid, batch_id: Uuid, batch
         }
     }
     Ok(())
+}
+
+async fn approved_policy_mapping_exists(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    subject_type: &str,
+    subject_key: &str,
+) -> laravel::Result<bool> {
+    let approved: bool = db::query!(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM migration_mapping_states state
+            -- Evidence-only successors are unsigned. Policy prerequisites must use the latest
+            -- approved immutable version whose exact dependency evidence still matches the chain head.
+            JOIN migration_mappings mapping
+              ON mapping.workspace_id = state.workspace_id
+             AND mapping.root_batch_id = state.root_batch_id
+             AND mapping.subject_type = state.subject_type
+             AND mapping.subject_key = state.subject_key
+            JOIN migration_mapping_decisions decision
+              ON decision.workspace_id = mapping.workspace_id
+             AND decision.mapping_id = mapping.id
+             AND decision.mapping_version = mapping.mapping_version
+             AND decision.dependency_input_sha256 = mapping.dependency_input_sha256
+            WHERE state.workspace_id = {workspace_id}
+              AND state.root_batch_id = {root_batch_id}
+              AND state.subject_type = {subject_type}
+              AND state.subject_key = {subject_key}
+              AND state.status = 'approved'
+              AND mapping.status = 'approved'
+              AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
+              AND decision.decision_type IN ('create_new', 'reuse_existing')
+              AND mapping.mapping_version = (
+                  SELECT max(head.mapping_version)
+                  FROM migration_mappings head
+                  WHERE head.workspace_id = mapping.workspace_id
+                    AND head.root_batch_id = mapping.root_batch_id
+                    AND head.subject_type = mapping.subject_type
+                    AND head.subject_key = mapping.subject_key
+                    AND head.status = 'approved'
+                    AND head.dependency_input_sha256 = mapping.dependency_input_sha256
+              )
+        )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    Ok(approved)
 }
 
 async fn insert_prior_operation_dependencies(
@@ -1876,6 +1914,32 @@ fn validate_batch_balances(planned: &[PlannedJournal]) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Defense-in-depth for Q9: even though operational writers are hard-blocked after migration
+/// onboarding, commit rechecks inside its serialized transaction that no production ledger or
+/// committed bank/reconciliation effect exists. Migration staging rows are deliberately ignored
+/// until they enter a committed state; this lane itself has not written any journals yet.
+async fn assert_no_operational_ledger_effects(workspace_id: Uuid) -> laravel::Result<()> {
+    let (journal_count, committed_ingestion_count, reconciliation_count, statement_line_count): (i64, i64, i64, i64) =
+        db::query!(
+            "SELECT
+             (SELECT COUNT(*)::bigint FROM journal_headers WHERE workspace_id = {workspace_id}),
+             (SELECT COUNT(*)::bigint FROM ingestion_items
+              WHERE workspace_id = {workspace_id}
+                AND commit_state IN ('journal_draft_committed', 'journal_post_committed', 'statement_line_committed')),
+             (SELECT COUNT(*)::bigint FROM reconciliations WHERE workspace_id = {workspace_id}),
+             (SELECT COUNT(*)::bigint FROM statement_lines WHERE workspace_id = {workspace_id})"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("operational ledger revalidation query missing"))?;
+    if journal_count != 0 || committed_ingestion_count != 0 || reconciliation_count != 0 || statement_line_count != 0 {
+        return Err(conflict(format!(
+            "journal-history commit requires the migration workspace to remain empty of production ledger effects; found {journal_count} journals, {committed_ingestion_count} committed ingestion rows, {reconciliation_count} reconciliations, and {statement_line_count} statement lines"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_materialized_batch(
     workspace_id: Uuid,
     root_batch_id: Uuid,
@@ -1912,25 +1976,7 @@ async fn validate_currency_approval(
     currency_code: &str,
 ) -> laravel::Result<()> {
     let subject_key = format!("currency:{currency_code}");
-    let approved: bool = db::query!(
-        "SELECT EXISTS(
-            SELECT 1
-            FROM migration_mapping_states state
-            JOIN migration_mappings mapping
-              ON mapping.workspace_id = state.workspace_id
-             AND mapping.id = state.current_mapping_id
-            WHERE state.workspace_id = {workspace_id}
-              AND state.root_batch_id = {root_batch_id}
-              AND state.subject_type = 'currency'
-              AND state.subject_key = {subject_key}
-              AND state.status = 'approved'
-              AND mapping.status = 'approved'
-              AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
-        )"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(false);
+    let approved = approved_policy_mapping_exists(workspace_id, root_batch_id, "currency", &subject_key).await?;
     if !approved {
         return Err(conflict(format!(
             "journal currency {currency_code} lacks an approved current currency-policy mapping"
@@ -2013,6 +2059,7 @@ async fn post_materialized_journals(
     actor_user_id: i64,
     planned: &[PlannedJournal],
 ) -> laravel::Result<Vec<PostedJournal>> {
+    let authority = MigrationJournalWriteAuthority::issue();
     let order = posting_order(planned)?;
     let indexes = planned
         .iter()
@@ -2035,14 +2082,17 @@ async fn post_materialized_journals(
                     reason: format!("QuickBooks migration reversal for source journal group {original_group_key}"),
                     replacement: None,
                 };
-                let result = JournalService::amend_import_journal(
+                let result = JournalService::amend_migration_import_journal(
                     workspace_id,
                     functional_currency,
                     actor_user_id,
                     original.journal_header_id,
                     input,
-                    Some(journal.description.clone()),
-                    journal.reference.clone(),
+                    crate::accounting::journal::MigrationJournalReversalMetadata {
+                        description: Some(journal.description.clone()),
+                        reference: journal.reference.clone(),
+                    },
+                    &authority,
                 )
                 .await
                 .map_err(journal_domain_error)?;
@@ -2077,12 +2127,13 @@ async fn post_materialized_journals(
                     idempotency_key: Some(format!("migration-journal:{batch_id}:{key_hash}")),
                     lines: journal.lines.iter().map(|line| line.input.clone()).collect(),
                 };
-                let draft = JournalService::create_import_journal(
+                let draft = JournalService::create_migration_import_journal(
                     workspace_id,
                     functional_currency,
                     actor_user_id,
                     input,
                     false,
+                    &authority,
                 )
                 .await
                 .map_err(journal_domain_error)?;
@@ -2098,13 +2149,19 @@ async fn post_materialized_journals(
                         .await?;
                     }
                 }
-                let mut posted = JournalService::post_draft(workspace_id, actor_user_id, draft.header.id)
-                    .await
-                    .map_err(journal_domain_error)?;
-                if journal.state == PlannedState::Voided {
-                    posted = JournalService::void_journal(workspace_id, actor_user_id, draft.header.id)
+                let mut posted =
+                    JournalService::post_migration_draft(workspace_id, actor_user_id, draft.header.id, &authority)
                         .await
                         .map_err(journal_domain_error)?;
+                if journal.state == PlannedState::Voided {
+                    posted = JournalService::void_migration_journal(
+                        workspace_id,
+                        actor_user_id,
+                        draft.header.id,
+                        &authority,
+                    )
+                    .await
+                    .map_err(journal_domain_error)?;
                 }
                 let location_by_line_id = load_line_locations(workspace_id, &posted.lines).await?;
                 let lines = journal

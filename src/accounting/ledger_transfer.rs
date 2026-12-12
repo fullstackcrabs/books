@@ -10,6 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::accounting::bank_reference::{BankReferenceMatch, find_bank_reference_match, strong_bank_reference};
+use crate::accounting::journal::assert_operational_ledger_write_allowed;
 use crate::accounting::{
     CreateJournalInput, JournalLineInput, JournalService, LedgerQueryFilter, LedgerReadContext, LedgerReadService,
     LedgerRowItem, PeriodCloseService, ReportService, TransactionKind,
@@ -1202,6 +1203,7 @@ impl LedgerTransferService {
         role: WorkspaceRole,
         req: &BankImportRequest,
     ) -> laravel::Result<BankImportCommitResult> {
+        assert_operational_ledger_write_allowed(ws_id, true).await?;
         if !role.can_draft_journals() {
             return Err(laravel::Error::msg("Forbidden: role cannot import transactions"));
         }
@@ -1752,6 +1754,7 @@ impl LedgerTransferService {
         role: WorkspaceRole,
         req: &JournalImportRequest,
     ) -> laravel::Result<JournalImportCommitResult> {
+        assert_operational_ledger_write_allowed(ws_id, true).await?;
         if !role.can_draft_journals() {
             return Err(laravel::Error::msg("Forbidden: role cannot import journals"));
         }

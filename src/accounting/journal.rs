@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 
 use laravel::db;
+use laravel::http::StatusCode;
 use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use laravel::time::civil::Date;
@@ -13,6 +14,7 @@ use crate::accounting::exchange_rate::ExchangeRateService;
 use crate::accounting::money::{MONEY_SCALE, normalize_currency};
 use crate::accounting::period_close::PeriodCloseService;
 use crate::accounting::sequences::NumberSequenceService;
+use crate::migration::write_authority::MigrationJournalWriteAuthority;
 use crate::models::{JournalHeader, JournalLine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +132,12 @@ pub struct AmendJournalInput {
     pub replacement: Option<CreateJournalInput>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MigrationJournalReversalMetadata {
+    pub description: Option<String>,
+    pub reference: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct JournalWithLines {
     pub header: JournalHeader,
@@ -189,6 +197,40 @@ pub struct SugarLine {
 }
 
 pub struct JournalService;
+
+pub(crate) async fn assert_operational_ledger_write_allowed(
+    workspace_id: Uuid,
+    serialize_with_onboarding: bool,
+) -> laravel::Result<()> {
+    let state: Option<String> = if serialize_with_onboarding {
+        db::query!(
+            "SELECT migration_interaction_mode
+             FROM workspace_migration_states
+             WHERE workspace_id = {workspace_id}
+             FOR SHARE"
+        )
+        .select_one_as()
+        .await?
+    } else {
+        db::query!(
+            "SELECT migration_interaction_mode
+             FROM workspace_migration_states
+             WHERE workspace_id = {workspace_id}"
+        )
+        .select_one_as()
+        .await?
+    };
+    let Some(mode) = state else {
+        return Err(laravel::Error::msg("workspace migration state missing"));
+    };
+    if matches!(mode.as_str(), "migration_trial" | "cutover_frozen") {
+        return Err(laravel::abort_with(
+            StatusCode::CONFLICT,
+            "operational journal writes are hard-blocked while the workspace is a QuickBooks migration trial or cutover freeze; migration targets must remain empty of production ledger effects",
+        ));
+    }
+    Ok(())
+}
 
 impl JournalService {
     /// Builds balanced lines for a `pay_in` (Debit bank/asset account, Credit revenue/category lines).
@@ -343,6 +385,7 @@ impl JournalService {
         input: CreateJournalInput,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, true).await?;
         Self::create_journal_with_source(
             workspace_id,
             functional_currency,
@@ -362,6 +405,29 @@ impl JournalService {
         actor_user_id: i64,
         input: CreateJournalInput,
         post_immediately: bool,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, true).await?;
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "import",
+        )
+        .await
+    }
+
+    /// Creates migration-owned import journals without the operational-write block. The
+    /// authority token can only be issued inside the migration module, so HTTP handlers and
+    /// ordinary ingestion writers cannot reach this bypass.
+    pub(crate) async fn create_migration_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+        _authority: &MigrationJournalWriteAuthority,
     ) -> laravel::Result<JournalWithLines> {
         Self::create_journal_with_source(
             workspace_id,
@@ -482,6 +548,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdateDraftInput,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg(
@@ -577,6 +644,7 @@ impl JournalService {
     }
 
     pub async fn delete_draft(workspace_id: Uuid, actor_user_id: i64, journal_id: Uuid) -> laravel::Result<()> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg("Only draft journals can be deleted"));
@@ -628,6 +696,24 @@ impl JournalService {
     }
 
     pub async fn post_draft(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        Self::post_draft_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    pub(crate) async fn post_migration_draft(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::post_draft_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    async fn post_draft_inner(
         workspace_id: Uuid,
         actor_user_id: i64,
         journal_id: Uuid,
@@ -694,6 +780,24 @@ impl JournalService {
     }
 
     pub async fn void_journal(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+    ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        Self::void_journal_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    pub(crate) async fn void_migration_journal(
+        workspace_id: Uuid,
+        actor_user_id: i64,
+        journal_id: Uuid,
+        _authority: &MigrationJournalWriteAuthority,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::void_journal_inner(workspace_id, actor_user_id, journal_id).await
+    }
+
+    async fn void_journal_inner(
         workspace_id: Uuid,
         actor_user_id: i64,
         journal_id: Uuid,
@@ -777,6 +881,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdatePostedMetadataInput,
     ) -> laravel::Result<JournalWithLines> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "posted" {
             return Err(laravel::Error::msg(
@@ -948,6 +1053,7 @@ impl JournalService {
         original_id: Uuid,
         input: AmendJournalInput,
     ) -> laravel::Result<AmendJournalResult> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
         Self::amend_journal_with_source(
             workspace_id,
             functional_currency,
@@ -962,14 +1068,14 @@ impl JournalService {
 
     /// Amends a migration-import journal through the same reversal machinery while recording
     /// immutable import provenance on the generated reversal at insert time.
-    pub(crate) async fn amend_import_journal(
+    pub(crate) async fn amend_migration_import_journal(
         workspace_id: Uuid,
         functional_currency: &str,
         actor_user_id: i64,
         original_id: Uuid,
         input: AmendJournalInput,
-        reversal_description: Option<String>,
-        reversal_reference: Option<String>,
+        reversal_metadata: MigrationJournalReversalMetadata,
+        _authority: &MigrationJournalWriteAuthority,
     ) -> laravel::Result<AmendJournalResult> {
         Self::amend_journal_with_source(
             workspace_id,
@@ -978,7 +1084,7 @@ impl JournalService {
             original_id,
             input,
             "import",
-            Some((reversal_description, reversal_reference)),
+            Some((reversal_metadata.description, reversal_metadata.reference)),
         )
         .await
     }

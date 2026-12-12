@@ -293,6 +293,10 @@ async fn transition_workspace_to_migration_trial(workspace_id: Uuid, actor_user_
             "workspace authority state does not permit initial QuickBooks migration onboarding",
         ));
     }
+    // Operational journal creation locks this same state row before writing. Recheck Q9 after
+    // acquiring it so either this onboarding observes the winning operational write and fails,
+    // or the operational writer observes migration_trial after this transaction commits.
+    enforce_empty_workspace(workspace_id).await?;
 
     let event_id = str::uuid();
     let correlation_id = str::uuid();

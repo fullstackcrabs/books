@@ -6,6 +6,7 @@ use laravel::str::Uuid;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::accounting::journal::assert_operational_ledger_write_allowed;
 use crate::accounting::{
     AmendJournalInput, CreateJournalInput, JournalLineInput, JournalService, JournalWithLines, LedgerQueryFilter,
     LedgerReadContext, LedgerReadService, LedgerRowItem, PeriodCloseService, PostedLineMetadataUpdate, TransactionKind,
@@ -765,6 +766,7 @@ impl LedgerBatchService {
         reason: &str,
         idempotency_key: &str,
     ) -> laravel::Result<DuplicateMatchResult> {
+        assert_operational_ledger_write_allowed(workspace_id, false).await?;
         let trimmed_reason = reason.trim();
         if trimmed_reason.is_empty() {
             return Err(laravel::Error::msg("A reason is required to match duplicate journals"));

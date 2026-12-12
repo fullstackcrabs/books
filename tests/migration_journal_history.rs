@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
 
 use app::accounting::period_close::PeriodCloseService;
@@ -1375,4 +1376,353 @@ async fn journal_history_commit_rejects_mixed_strong_identity_field_evidence(app
         "unexpected error: {message}"
     );
     assert_no_commit_effects(workspace_id, batch_id).await
+}
+
+#[derive(db::FromRow)]
+struct OperationalWriteAccountRow {
+    id: Uuid,
+    account_number: String,
+}
+
+async fn operational_write_input(workspace_id: Uuid) -> laravel::Result<app::accounting::journal::CreateJournalInput> {
+    let accounts: Vec<OperationalWriteAccountRow> = db::query!(
+        "SELECT id, account_number FROM accounts
+         WHERE workspace_id = {workspace_id} AND account_number IN ('10100', '40100')"
+    )
+    .select_as()
+    .await?;
+    let cash_id = accounts
+        .iter()
+        .find(|row| row.account_number == "10100")
+        .expect("cash account")
+        .id;
+    let sales_id = accounts
+        .iter()
+        .find(|row| row.account_number == "40100")
+        .expect("sales account")
+        .id;
+    Ok(app::accounting::journal::CreateJournalInput {
+        entry_date: Date::new(2026, 12, 1).expect("date"),
+        transaction_type: app::accounting::journal::TransactionKind::Journal,
+        description: "Operational write after migration onboarding".to_string(),
+        reference: Some("LIVE-WRITE".to_string()),
+        currency_code: "PHP".to_string(),
+        exchange_rate: None,
+        party_id: None,
+        idempotency_key: Some("reviewer-live-write".to_string()),
+        lines: vec![
+            app::accounting::journal::JournalLineInput {
+                account_id: cash_id,
+                description: None,
+                debit: laravel::numeric::Decimal::from(25_i64),
+                credit: laravel::numeric::Decimal::from(0_i64),
+                party_id: None,
+                tax_code_id: None,
+                dimension_id: None,
+            },
+            app::accounting::journal::JournalLineInput {
+                account_id: sales_id,
+                description: None,
+                debit: laravel::numeric::Decimal::from(0_i64),
+                credit: laravel::numeric::Decimal::from(25_i64),
+                party_id: None,
+                tax_code_id: None,
+                dimension_id: None,
+            },
+        ],
+    })
+}
+
+#[laravel::test]
+async fn reviewer_operational_journal_writes_after_import_are_hard_blocked_before_commit(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        prepare_full_history_batch(&app, "reviewer-live-write", balanced_journal_csv()).await?;
+    let actor_user_id = user.id as i64;
+    with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            let input = operational_write_input(workspace_id).await?;
+            let manual_err = app::accounting::journal::JournalService::create_journal(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                input.clone(),
+                true,
+            )
+            .await
+            .expect_err("ordinary manual journal creation must be hard-blocked in migration trial");
+            assert!(
+                manual_err.to_string().contains("hard-blocked") && manual_err.to_string().contains("production ledger"),
+                "unexpected manual-write error: {manual_err}"
+            );
+            let import_err = app::accounting::journal::JournalService::create_import_journal(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                input,
+                true,
+            )
+            .await
+            .expect_err("ordinary import journal creation must be hard-blocked in migration trial");
+            assert!(
+                import_err.to_string().contains("hard-blocked"),
+                "unexpected import-write error: {import_err}"
+            );
+            let bank_import_err = app::accounting::LedgerTransferService::commit_bank_import(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                WorkspaceRole::Owner,
+                &app::accounting::BankImportRequest {
+                    bank_account_id: str::uuid(),
+                    default_category_id: str::uuid(),
+                    date_format: "YYYY-MM-DD".to_string(),
+                    positive_is_inflow: true,
+                    post: false,
+                    rows: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("bank-import commit entry must be hard-blocked before per-row outcome writes");
+            assert!(
+                bank_import_err.to_string().contains("hard-blocked"),
+                "unexpected bank-import error: {bank_import_err}"
+            );
+            let journal_import_err = app::accounting::LedgerTransferService::commit_journal_import(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                WorkspaceRole::Owner,
+                &app::accounting::JournalImportRequest {
+                    date_format: "YYYY-MM-DD".to_string(),
+                    post: false,
+                    rows: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("journal-import commit entry must be hard-blocked before per-group outcome writes");
+            assert!(
+                journal_import_err.to_string().contains("hard-blocked"),
+                "unexpected journal-import error: {journal_import_err}"
+            );
+            Ok(())
+        },
+    )
+    .await?;
+
+    let journal_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM journal_headers WHERE workspace_id = {workspace_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(journal_count, 0);
+
+    let result = commit(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.journal_count, 1);
+    let migration_journal_id = result.outcomes[0].journal_header_id;
+    with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            let void_err = app::accounting::journal::JournalService::void_journal(
+                workspace_id,
+                actor_user_id,
+                migration_journal_id,
+            )
+            .await
+            .expect_err("ordinary voiding of a migration journal must remain hard-blocked");
+            assert!(
+                void_err.to_string().contains("hard-blocked"),
+                "unexpected void error: {void_err}"
+            );
+            let post_err =
+                app::accounting::journal::JournalService::post_draft(workspace_id, actor_user_id, migration_journal_id)
+                    .await
+                    .expect_err("ordinary posting through the operational path must remain hard-blocked");
+            assert!(
+                post_err.to_string().contains("hard-blocked"),
+                "unexpected post error: {post_err}"
+            );
+            let amend_err = app::accounting::journal::JournalService::amend_journal(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                migration_journal_id,
+                app::accounting::journal::AmendJournalInput {
+                    amendment_date: Date::new(2026, 12, 2).expect("date"),
+                    reason: "ordinary operational amendment".to_string(),
+                    replacement: None,
+                },
+            )
+            .await
+            .expect_err("ordinary amendment/reversal must remain hard-blocked");
+            assert!(
+                amend_err.to_string().contains("hard-blocked"),
+                "unexpected amend error: {amend_err}"
+            );
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn journal_history_commit_revalidates_no_operational_ledger_effects_fail_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        prepare_full_history_batch(&app, "journal-live-defense", balanced_journal_csv()).await?;
+    db::query!(
+        "INSERT INTO journal_headers (
+             id, workspace_id, entry_number, entry_date, transaction_type, status, description,
+             reference, currency_code, created_by, source
+         ) VALUES (
+             gen_random_uuid(), {workspace_id}, 'LIVE-LEAK-1', DATE '2026-12-01', 'journal', 'draft',
+             'raced operational ledger write', 'LIVE-WRITE', 'PHP', {user.id}, 'manual'
+         )"
+    )
+    .insert()
+    .await?;
+
+    let err = commit(workspace_id, batch_id, &user)
+        .await
+        .expect_err("commit must reject leaked operational ledger effects");
+    assert!(
+        err.to_string().contains("empty of production ledger effects"),
+        "unexpected error: {err}"
+    );
+    let operation_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_type = 'commit_journal_history'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(operation_count, 0);
+    let journal_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM journal_headers WHERE workspace_id = {workspace_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(journal_count, 1);
+    Ok(())
+}
+
+async fn insert_unsigned_policy_successor(
+    workspace_id: Uuid,
+    actor_user_id: i64,
+    subject_type: &str,
+    subject_key: &str,
+) -> laravel::Result<Uuid> {
+    let successor = str::uuid();
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_mappings (
+             id, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+             subject_object_identity_id, source_display_metadata, dependency_input_json, dependency_input_sha256,
+             proposed_target_type, proposed_target_id, decision_action, status, confidence_basis_points,
+             evidence_metadata, resolution_reason, mapping_version, supersedes_mapping_id,
+             actor_type, actor_user_id, correlation_id
+         )
+         SELECT {successor}, workspace_id, root_batch_id, introduced_batch_id, subject_type, subject_key,
+                subject_object_identity_id, source_display_metadata, dependency_input_json, dependency_input_sha256,
+                proposed_target_type, proposed_target_id, decision_action, 'proposed', confidence_basis_points,
+                evidence_metadata, NULL, mapping_version + 1, id,
+                'user', {actor_user_id}, {correlation_id}
+         FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = {subject_type}
+           AND subject_key = {subject_key}
+           AND status = 'approved'
+           AND mapping_version = (
+               SELECT max(head.mapping_version)
+               FROM migration_mappings head
+               WHERE head.workspace_id = migration_mappings.workspace_id
+                 AND head.root_batch_id = migration_mappings.root_batch_id
+                 AND head.subject_type = migration_mappings.subject_type
+                 AND head.subject_key = migration_mappings.subject_key
+           )"
+    )
+    .insert()
+    .await?;
+    let state_correlation_id = str::uuid();
+    let updated_state: Option<Uuid> = db::query!(
+        "UPDATE migration_mapping_states
+         SET current_mapping_id = {successor}, status = 'approved', version = version + 1,
+             actor_type = 'user', actor_user_id = {actor_user_id}, correlation_id = {state_correlation_id}, updated_at = now()
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = {subject_type}
+           AND subject_key = {subject_key}
+         RETURNING id"
+    )
+    .scalar()
+    .await?;
+    if updated_state.is_none() {
+        return Err(laravel::Error::msg("policy mapping state missing"));
+    }
+    Ok(successor)
+}
+
+#[laravel::test]
+async fn journal_policy_prerequisites_use_latest_approved_chain_after_evidence_refresh(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "journal-policy-chain").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "journal-policy-chain-import",
+        fixture_zip(None, Some(opening_csv())),
+        "opening_balance_only",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    approve_opening_policy(workspace_id, &user, "opening_balance_only").await?;
+
+    let actor_user_id = user.id as i64;
+    let opening_key = "opening_balance_policy:opening_balance_only:2026-11-30";
+    let currency_successor =
+        insert_unsigned_policy_successor(workspace_id, actor_user_id, "currency", "currency:PHP").await?;
+    let opening_successor =
+        insert_unsigned_policy_successor(workspace_id, actor_user_id, "opening_balance_policy", opening_key).await?;
+    let successor_rows: Vec<(String, Uuid, i32, String, String)> = db::query!(
+        "SELECT state.subject_type, current.id, current.mapping_version, current.status, state.status
+         FROM migration_mapping_states state
+         JOIN migration_mappings current
+           ON current.workspace_id = state.workspace_id
+          AND current.id = state.current_mapping_id
+         WHERE state.workspace_id = {workspace_id}
+           AND state.subject_type IN ('currency', 'opening_balance_policy')
+         ORDER BY state.subject_type"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(successor_rows.len(), 2);
+    let expected_successors = BTreeSet::from([currency_successor, opening_successor]);
+    let actual_successors = successor_rows
+        .iter()
+        .map(|(_, id, _, _, _)| *id)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual_successors, expected_successors);
+    for (_, _, _, mapping_status, state_status) in &successor_rows {
+        assert_ne!(
+            mapping_status, "approved",
+            "evidence-only successor must remain unsigned"
+        );
+        assert_eq!(state_status, "approved", "terminal approved state carries forward");
+    }
+
+    advance_to_committing(workspace_id, batch_id).await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    let result = commit(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.journal_count, 1);
+    assert!(result.outcomes[0].opening_balance);
+    Ok(())
 }

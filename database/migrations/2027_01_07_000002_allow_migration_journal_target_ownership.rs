@@ -20,7 +20,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              decision_dependency_hash TEXT;
              decision_version INTEGER;
              decision_type TEXT;
-             decision_actor_capability TEXT;
+            decision_actor_capability TEXT;
              decision_target_type TEXT;
              decision_target_id UUID;
              mapping_id UUID;
@@ -28,6 +28,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              mapping_subject_type TEXT;
              mapping_subject_key TEXT;
              mapping_subject_identity UUID;
+             mapping_status TEXT;
              identity_lock_key TEXT;
          BEGIN
              SELECT object_identity_id, batch_id, object_version_number
@@ -100,10 +101,10 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
              IF NEW.approved_mapping_decision_id IS NOT NULL THEN
                  SELECT md.decision_sha256, md.dependency_input_sha256, md.mapping_version,
                         md.decision_type, md.actor_capability, md.decision_target_type, md.decision_target_id,
-                        mm.id, mm.subject_type, mm.subject_key, mm.subject_object_identity_id
+                        mm.id, mm.subject_type, mm.subject_key, mm.subject_object_identity_id, mm.status
                    INTO decision_hash, decision_dependency_hash, decision_version,
                         decision_type, decision_actor_capability, decision_target_type, decision_target_id,
-                        mapping_id, mapping_subject_type, mapping_subject_key, mapping_subject_identity
+                        mapping_id, mapping_subject_type, mapping_subject_key, mapping_subject_identity, mapping_status
                    FROM migration_mapping_decisions md
                    JOIN migration_mappings mm
                      ON mm.workspace_id = md.workspace_id AND mm.id = md.mapping_id
@@ -117,33 +118,33 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
                  IF decision_actor_capability NOT IN ('owner', 'admin', 'accountant') THEN
                      RAISE EXCEPTION 'migration target link approval evidence must use authorized human capability';
                  END IF;
+                 IF mapping_status <> 'approved' THEN
+                     RAISE EXCEPTION 'migration target link mapping evidence must come from an approved immutable mapping version';
+                 END IF;
                  IF mapping_subject_identity IS DISTINCT FROM NEW.object_identity_id THEN
                      RAISE EXCEPTION 'migration target link mapping evidence belongs to a different source object';
                  END IF;
                  SELECT state.id INTO mapping_state_id
                    FROM migration_mapping_states state
-                   JOIN migration_mappings current
-                     ON current.workspace_id = state.workspace_id
-                    AND current.id = state.current_mapping_id
                   WHERE state.workspace_id = NEW.workspace_id
                     AND state.root_batch_id = identity_root
                     AND state.subject_type = mapping_subject_type
                     AND state.subject_key = mapping_subject_key
-                    AND state.current_mapping_id = mapping_id
                     AND state.status = 'approved'
                     AND state.current_dependency_input_sha256 = decision_dependency_hash
-                    AND current.status = 'approved'
-                    AND current.mapping_version = (
+                    AND decision_version = (
                         SELECT max(head.mapping_version)
                         FROM migration_mappings head
                         WHERE head.workspace_id = NEW.workspace_id
                           AND head.root_batch_id = identity_root
                           AND head.subject_type = mapping_subject_type
                           AND head.subject_key = mapping_subject_key
+                          AND head.status = 'approved'
+                          AND head.dependency_input_sha256 = decision_dependency_hash
                     )
                   FOR UPDATE OF state;
                  IF mapping_state_id IS NULL THEN
-                     RAISE EXCEPTION 'migration target link mapping evidence must be the approved current mapping chain head';
+                     RAISE EXCEPTION 'migration target link mapping evidence must be the latest approved evidence for its unchanged dependency input';
                  END IF;
                  IF NEW.action = 'created' AND decision_type <> 'create_new' THEN
                      RAISE EXCEPTION 'created ownership links require create-new mapping evidence';
@@ -235,6 +236,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     )
     .statement()
     .await?;
+
 
     db::query!(
         tx,
