@@ -92,7 +92,8 @@ impl MigrationMappingReviewService {
         let objects = load_current_root_objects(workspace_id, batch.root_batch_id).await?;
         let targets = load_collision_targets(workspace_id).await?;
         let functional_currency = load_functional_currency(workspace_id).await?;
-        let subjects = extract_mapping_subjects(&objects, &functional_currency, batch.cutoff_date);
+        let subjects =
+            extract_mapping_subjects(&objects, &functional_currency, batch.cutoff_date, &batch.migration_mode);
         let mut created = 0_i64;
         let mut unchanged = 0_i64;
         let mut refreshed = 0_i64;
@@ -513,11 +514,12 @@ struct BatchRow {
     root_batch_id: Uuid,
     status: String,
     cutoff_date: Date,
+    migration_mode: String,
 }
 
 async fn load_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
     db::query!(
-        "SELECT root_batch_id, status, cutoff_date FROM migration_batches
+        "SELECT root_batch_id, status, cutoff_date, migration_mode FROM migration_batches
          WHERE workspace_id = {workspace_id} AND id = {batch_id}"
     )
     .select_one_as()
@@ -527,7 +529,7 @@ async fn load_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Batch
 
 async fn lock_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
     db::query!(
-        "SELECT root_batch_id, status, cutoff_date FROM migration_batches
+        "SELECT root_batch_id, status, cutoff_date, migration_mode FROM migration_batches
          WHERE workspace_id = {workspace_id} AND id = {batch_id}
          FOR NO KEY UPDATE"
     )
@@ -558,10 +560,12 @@ async fn revalidate_mapping_actor(
             "only owner, admin, or accountant workspace members may review migration mappings",
         ));
     }
-    if matches!(subject_type, Some("tax_code" | "currency")) && !matches!(role.as_str(), "owner" | "accountant") {
+    if matches!(subject_type, Some("tax_code" | "currency" | "opening_balance_policy"))
+        && !matches!(role.as_str(), "owner" | "accountant")
+    {
         return Err(laravel::abort_with(
             StatusCode::FORBIDDEN,
-            "tax and currency migration mappings require owner or accountant signoff",
+            "tax, currency, and opening-balance policy migration mappings require owner or accountant signoff",
         ));
     }
     Ok(role)
@@ -574,6 +578,8 @@ struct CurrentObjectRow {
     source_object_type: String,
     canonical_payload_json: Value,
     presence_state: String,
+    parse_status: String,
+    normalization_status: String,
 }
 
 async fn load_current_root_objects(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Vec<CurrentObjectRow>> {
@@ -583,7 +589,9 @@ async fn load_current_root_objects(workspace_id: Uuid, root_batch_id: Uuid) -> l
                 objects.id AS migration_object_id,
                 objects.source_object_type,
                 objects.canonical_payload_json,
-                objects.presence_state
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status
          FROM migration_object_states states
          JOIN migration_objects objects
            ON objects.workspace_id = states.workspace_id
@@ -862,6 +870,7 @@ fn extract_mapping_subjects(
     objects: &[CurrentObjectRow],
     functional_currency: &str,
     cutoff_date: Date,
+    migration_mode: &str,
 ) -> BTreeMap<(String, String), MappingSubject> {
     let mut subjects = BTreeMap::<(String, String), MappingSubject>::new();
     let mut currency_evidence: BTreeMap<String, Vec<Value>> = BTreeMap::new();
@@ -920,6 +929,39 @@ fn extract_mapping_subjects(
                 },
             );
         }
+    }
+
+    if migration_mode != "full_history" {
+        let opening_balance_row_count = objects
+            .iter()
+            .filter(|object| {
+                object.source_object_type == "opening_balance"
+                    && object.presence_state == "present"
+                    && object.parse_status == "parsed"
+                    && object.normalization_status == "normalized"
+            })
+            .count() as i64;
+        let dependency = json!({
+            "cutoff_date": cutoff_date.to_string(),
+            "migration_mode": migration_mode,
+            "opening_balance_row_count": opening_balance_row_count,
+        });
+        let subject_key = format!("opening_balance_policy:{migration_mode}:{cutoff_date}");
+        subjects.insert(
+            ("opening_balance_policy".to_string(), subject_key.clone()),
+            MappingSubject {
+                subject_type: "opening_balance_policy".to_string(),
+                subject_key,
+                subject_object_identity_id: None,
+                dependency_input_sha256: dependency_input_sha256(&dependency),
+                dependency_input_json: dependency.clone(),
+                source_display_metadata: json!({
+                    "object_type": "opening_balance_policy",
+                    "proposed_target_attributes": dependency,
+                }),
+                duplicate_subject_keys: Vec::new(),
+            },
+        );
     }
 
     for (currency, references) in currency_evidence {
@@ -1060,6 +1102,25 @@ struct MappingProposal {
 }
 
 fn propose_mapping(subject: &MappingSubject, targets: &CollisionTargets, functional_currency: &str) -> MappingProposal {
+    if subject.subject_type == "opening_balance_policy" {
+        return MappingProposal {
+            proposed_target_type: Some("policy".to_string()),
+            proposed_target_id: None,
+            decision_action: "create_new".to_string(),
+            status: "proposed".to_string(),
+            confidence_basis_points: Some(9000),
+            evidence_metadata: json!({
+                "collision_candidates": [],
+                "opening_balance_policy": {
+                    "requires_explicit_opening_balance_evidence": true,
+                },
+                "proposal_version": MAPPING_REVIEW_VERSION,
+            }),
+            resolution_reason: None,
+        }
+        .with_create_attributes(&subject.source_display_metadata["proposed_target_attributes"]);
+    }
+
     if subject.subject_type == "currency" {
         let code = subject.dependency_input_json["currency_code"]
             .as_str()
@@ -2481,10 +2542,10 @@ async fn validate_signoff_decision(
             validate_create_target_applicability(input.workspace_id, mapping).await?;
         }
         "reuse_existing" => {
-            if mapping.subject_type == "currency" {
+            if matches!(mapping.subject_type.as_str(), "currency" | "opening_balance_policy") {
                 return Err(laravel::abort_with(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "currency policy mappings cannot reuse a typed reference-data target",
+                    "policy mappings cannot reuse a typed reference-data target",
                 ));
             }
             if input.decision_target_type.as_deref() != Some(mapping.subject_type.as_str())
@@ -2546,6 +2607,30 @@ fn validate_policy_evidence(input: &MappingSignoffInput, mapping: &MappingRow) -
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "tax/BIR mapping approval evidence requires a non-empty bounded bir_tax_treatment",
             ));
+        }
+    }
+
+    if mapping.subject_type == "opening_balance_policy" && input.decision_type == "create_new" {
+        let Some(evidence) = input.decision_evidence_json.as_ref().and_then(Value::as_object) else {
+            return Err(laravel::abort_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "opening-balance approval requires explicit controlled-opening journal and period-lock evidence",
+            ));
+        };
+        for key in [
+            "opening_balance_date_basis",
+            "opening_balance_equity_treatment",
+            "period_lock_policy",
+        ] {
+            let valid = evidence.get(key).and_then(Value::as_str).is_some_and(|value| {
+                !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+            });
+            if !valid {
+                return Err(laravel::abort_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "opening-balance approval evidence requires non-empty bounded opening_balance_date_basis, opening_balance_equity_treatment, and period_lock_policy",
+                ));
+            }
         }
     }
 

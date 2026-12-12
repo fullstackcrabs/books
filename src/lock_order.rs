@@ -23,7 +23,14 @@
 //! because those writers do not create reference rows. Within migration reference-data
 //! application, the workspace-scoped application advisory token and migration batch/control rows
 //! are acquired before this level-9 party token; ordinary party creation does not acquire those
-//! migration tokens, so it cannot invert that order. Rule-proposal generation, simulation
+//! migration tokens, so it cannot invert that order. Migration journal/history commit acquires
+//! its distinct workspace-keyed journal-history advisory token first, then migration batch/control
+//! rows, workspace guard rows, mapped reference-target rows in canonical target-type/target-id order,
+//! and finally journal rows. That token serializes only journal-history commit operations
+//! for the workspace; it is distinct from the reference-data application token because journal
+//! commit has an explicit completed-operation dependency and never holds the reference-application
+//! token while posting. Ordinary journal writers do not acquire migration control-plane tokens,
+//! so they cannot invert that migration order. Rule-proposal generation, simulation
 //! materialization, and all business-rule mutation writers that lock an existing rule
 //! (lifecycle transitions and edits) use workspace-before-business-rule/proposal order, but the
 //! workspace lock is always the mutex-strength

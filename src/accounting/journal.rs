@@ -343,6 +343,45 @@ impl JournalService {
         input: CreateJournalInput,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "manual",
+        )
+        .await
+    }
+
+    /// Creates a migration-import journal through the same validation and posting path while
+    /// recording immutable source metadata at insert time.
+    pub async fn create_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+    ) -> laravel::Result<JournalWithLines> {
+        Self::create_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            input,
+            post_immediately,
+            "import",
+        )
+        .await
+    }
+
+    async fn create_journal_with_source(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        input: CreateJournalInput,
+        post_immediately: bool,
+        source: &str,
+    ) -> laravel::Result<JournalWithLines> {
         let req_hash = compute_request_hash(&input, post_immediately)?;
         if let Some(ref key) = input.idempotency_key
             && let Some(existing) =
@@ -391,11 +430,11 @@ impl JournalService {
         let header: JournalHeader = db::query!(
             "INSERT INTO journal_headers (
                  id, workspace_id, entry_number, entry_date, transaction_type, status,
-                 description, reference, currency_code, party_id, idempotency_key, created_by
+                 description, reference, currency_code, party_id, idempotency_key, created_by, source
              )
              VALUES (
                  {header_id}, {workspace_id}, {entry_number}, {entry_date}, {tx_type}, 'draft',
-                 {description}, {reference}, {currency}, {party_id}, {idem_key}, {actor_user_id}
+                 {description}, {reference}, {currency}, {party_id}, {idem_key}, {actor_user_id}, {source}
              )
              RETURNING id, workspace_id, entry_number, entry_date, transaction_type, status,
                        description, reference, currency_code, party_id,
@@ -909,6 +948,51 @@ impl JournalService {
         original_id: Uuid,
         input: AmendJournalInput,
     ) -> laravel::Result<AmendJournalResult> {
+        Self::amend_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            original_id,
+            input,
+            "manual",
+            None,
+        )
+        .await
+    }
+
+    /// Amends a migration-import journal through the same reversal machinery while recording
+    /// immutable import provenance on the generated reversal at insert time.
+    pub(crate) async fn amend_import_journal(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        original_id: Uuid,
+        input: AmendJournalInput,
+        reversal_description: Option<String>,
+        reversal_reference: Option<String>,
+    ) -> laravel::Result<AmendJournalResult> {
+        Self::amend_journal_with_source(
+            workspace_id,
+            functional_currency,
+            actor_user_id,
+            original_id,
+            input,
+            "import",
+            Some((reversal_description, reversal_reference)),
+        )
+        .await
+    }
+
+    async fn amend_journal_with_source(
+        workspace_id: Uuid,
+        functional_currency: &str,
+        actor_user_id: i64,
+        original_id: Uuid,
+        input: AmendJournalInput,
+        source: &str,
+        reversal_overrides: Option<(Option<String>, Option<String>)>,
+    ) -> laravel::Result<AmendJournalResult> {
+        let (reversal_description, reversal_reference) = reversal_overrides.unwrap_or((None, None));
         let reason = input.reason.trim().to_string();
         if reason.is_empty() {
             return Err(laravel::Error::msg("Amendment reason is required"));
@@ -932,23 +1016,27 @@ impl JournalService {
 
         let rev_entry_number = NumberSequenceService::next_number(workspace_id, "reversal", "REV-").await?;
         let rev_id = str::uuid();
-        let rev_description = format!("Reversal of {}: {}", original.entry_number, original.description);
+        let rev_description = reversal_description
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("Reversal of {}: {}", original.entry_number, original.description));
 
         let amend_date = input.amendment_date;
         let orig_tx_type = original.transaction_type;
         let orig_reference = original.reference;
+        let rev_reference = reversal_reference.or_else(|| orig_reference.clone());
         let orig_currency = original.currency_code;
         let orig_party_id = original.party_id;
         db::query!(
             "INSERT INTO journal_headers (
                  id, workspace_id, entry_number, entry_date, transaction_type, status,
                  description, reference, currency_code, party_id,
-                 reverses_journal_id, amendment_reason, created_by
+                 reverses_journal_id, amendment_reason, created_by, source
              )
              VALUES (
                  {rev_id}, {workspace_id}, {rev_entry_number}, {amend_date}, {orig_tx_type}, 'draft',
-                 {rev_description}, {orig_reference}, {orig_currency}, {orig_party_id},
-                 {original_id}, {reason}, {actor_user_id}
+                 {rev_description}, {rev_reference}, {orig_currency}, {orig_party_id},
+                 {original_id}, {reason}, {actor_user_id}, {source}
              )"
         )
         .insert()
@@ -1037,12 +1125,12 @@ impl JournalService {
                 "INSERT INTO journal_headers (
                      id, workspace_id, entry_number, entry_date, transaction_type, status,
                      description, reference, currency_code, party_id,
-                     replaces_journal_id, amendment_reason, created_by
+                     replaces_journal_id, amendment_reason, created_by, source
                  )
                  VALUES (
                      {rep_id}, {workspace_id}, {rep_number}, {rep_entry_date}, {rep_tx_type}, 'draft',
                      {rep_desc}, {rep_reference}, {rep_currency}, {rep_party_id},
-                     {original_id}, {reason}, {actor_user_id}
+                     {original_id}, {reason}, {actor_user_id}, {source}
                  )"
             )
             .insert()

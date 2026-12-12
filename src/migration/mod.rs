@@ -1,4 +1,5 @@
 pub mod file_import;
+pub mod journal_history;
 pub mod mapping_review;
 pub mod reference_data;
 pub mod snapshot_import;

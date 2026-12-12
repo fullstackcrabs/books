@@ -1405,7 +1405,7 @@ impl LedgerTransferService {
                     }
 
                     let created =
-                        JournalService::create_journal(ws_id, functional_currency, actor_user_id, input, false)
+                        JournalService::create_import_journal(ws_id, functional_currency, actor_user_id, input, false)
                             .await
                             .map_err(|e| e.to_string())?;
                     (created, BankImportRowOutcome::Created)
@@ -1414,13 +1414,6 @@ impl LedgerTransferService {
                 let mut final_status = journal.header.status.clone();
                 if row_outcome == BankImportRowOutcome::Created && journal.header.status == "draft" {
                     let jid = journal.header.id;
-                    db::query!(
-                        "UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}"
-                    )
-                    .statement()
-                    .await
-                    .map_err(|e| e.to_string())?;
-
                     if let Some(lid) = loc_id {
                         db::query!(
                             "UPDATE journal_lines SET location_dimension_id = {lid}
@@ -1890,7 +1883,7 @@ impl LedgerTransferService {
                     &(ws_id, &ref_num, entry_date.to_string(), &line_inputs, &line_locations),
                 );
 
-                let created = JournalService::create_journal(
+                let created = JournalService::create_import_journal(
                     ws_id,
                     functional_currency,
                     actor_user_id,
@@ -1912,13 +1905,6 @@ impl LedgerTransferService {
 
                 if created.header.status == "draft" {
                     let jid = created.header.id;
-                    db::query!(
-                        "UPDATE journal_headers SET source = 'import' WHERE workspace_id = {ws_id} AND id = {jid}"
-                    )
-                    .statement()
-                    .await
-                    .map_err(|e| e.to_string())?;
-
                     if line_locations.iter().any(Option::is_some) {
                         let inserted: Vec<LineIdNumberRow> = db::query!(
                             "SELECT id, line_number FROM journal_lines
