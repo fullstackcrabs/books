@@ -577,10 +577,17 @@ async fn retract_bank_operation_links(
                 "corrective bank remediation cannot extend already-retracted staging lineage",
             ));
         }
-        if matches!(
-            target_type.as_str(),
-            "ingestion_envelope" | "ingestion_item" | "financial_account"
-        ) {
+        let is_remediation_artifact_evidence = head.link_kind == "evidence"
+            && matches!(
+                head.link_role.as_str(),
+                "remediated_ingestion_item" | "remediated_ingestion_envelope"
+            );
+        if !is_remediation_artifact_evidence
+            && matches!(
+                target_type.as_str(),
+                "ingestion_envelope" | "ingestion_item" | "financial_account"
+            )
+        {
             let new_id = str::uuid();
             let old_id = head.id;
             let reason = "corrective remediation retracts erroneous generated bank staging lineage";
@@ -625,6 +632,32 @@ async fn insert_bank_evidence_link(
     actor_user_id: i64,
     correlation_id: Uuid,
 ) -> laravel::Result<Uuid> {
+    #[derive(db::FromRow)]
+    struct EvidenceHeadRow {
+        id: Uuid,
+        link_version: i32,
+        assertion_state: String,
+    }
+    let head: Option<EvidenceHeadRow> = db::query!(
+        "SELECT id, link_version, assertion_state
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {object_identity_id}
+           AND link_kind = 'evidence'
+           AND target_type = {target_type}
+           AND link_role = {link_role}
+         ORDER BY link_version DESC
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?;
+    if head.as_ref().is_some_and(|row| row.assertion_state != "linked") {
+        return Err(conflict(
+            "corrective bank remediation cannot extend retracted rejected-effect evidence lineage",
+        ));
+    }
+    let link_version = head.as_ref().map_or(1, |row| row.link_version + 1);
+    let supersedes_link_id = head.as_ref().map(|row| row.id);
     let id = str::uuid();
     let reason = "corrective remediation immutable rejected-effect evidence";
     match target_type {
@@ -632,11 +665,11 @@ async fn insert_bank_evidence_link(
             db::query!(
                 "INSERT INTO migration_target_links (
                      id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-                     link_version, ingestion_item_id, target_hash_sha256, action, assertion_state, reason,
+                     link_version, supersedes_link_id, ingestion_item_id, target_hash_sha256, action, assertion_state, reason,
                      operation_id, actor_type, actor_user_id, correlation_id
                  ) VALUES (
                      {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'evidence', 'ingestion_item', {link_role},
-                     1, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
                      {operation_id}, 'user', {actor_user_id}, {correlation_id}
                  )"
             )
@@ -647,11 +680,11 @@ async fn insert_bank_evidence_link(
             db::query!(
                 "INSERT INTO migration_target_links (
                      id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-                     link_version, ingestion_envelope_id, target_hash_sha256, action, assertion_state, reason,
+                     link_version, supersedes_link_id, ingestion_envelope_id, target_hash_sha256, action, assertion_state, reason,
                      operation_id, actor_type, actor_user_id, correlation_id
                  ) VALUES (
                      {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'evidence', 'ingestion_envelope', {link_role},
-                     1, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
                      {operation_id}, 'user', {actor_user_id}, {correlation_id}
                  )"
             )
@@ -1483,8 +1516,15 @@ async fn stage_row(
         "schema": BANK_STAGING_VERSION,
         "source": plan.canonical_payload_json["source"].clone(),
     });
+    let root_batch_id: Uuid = db::query!(
+        "SELECT root_batch_id FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| conflict("migration batch is missing during bank staging"))?;
     let duplicate_metadata = duplicate_metadata(
         workspace_id,
+        root_batch_id,
         envelope.id,
         &plan,
         duplicate_evidence.dedupe_object_ids,
@@ -1606,6 +1646,7 @@ async fn stage_row(
 
 async fn duplicate_metadata(
     workspace_id: Uuid,
+    root_batch_id: Uuid,
     envelope_id: Uuid,
     plan: &StagedRowPlan,
     duplicate_object_ids: Option<&Vec<Uuid>>,
@@ -1624,6 +1665,20 @@ async fn duplicate_metadata(
            AND envelope_id <> {envelope_id}
            AND dedupe_hash = {dedupe_hash}
            AND ({excluded_staging_item_id}::uuid IS NULL OR id <> {excluded_staging_item_id})
+           AND NOT EXISTS (
+               SELECT 1
+               FROM migration_target_links artifact_links
+               JOIN migration_object_identities artifact_identities
+                 ON artifact_identities.workspace_id = artifact_links.workspace_id
+                AND artifact_identities.id = artifact_links.object_identity_id
+               WHERE artifact_links.workspace_id = ingestion_items.workspace_id
+                 AND artifact_identities.root_batch_id = {root_batch_id}
+                 AND artifact_links.link_kind = 'evidence'
+                 AND artifact_links.target_type = 'ingestion_item'
+                 AND artifact_links.link_role = 'remediated_ingestion_item'
+                 AND artifact_links.assertion_state = 'linked'
+                 AND artifact_links.ingestion_item_id = ingestion_items.id
+           )
          ORDER BY created_at ASC, id ASC
          LIMIT 10"
     )

@@ -572,7 +572,11 @@ async fn retract_original_operation_links(
                     "corrective remediation cannot retract already-retracted {link_kind}/{target_type}/{link_role} lineage for journal group {group_key}"
                 )));
             }
-            if target_type == "journal_line" || target_type == "journal_header" || link_kind == "usage" {
+            let is_remediation_artifact_evidence =
+                link_kind == "evidence" && matches!(link_role.as_str(), "remediated_journal" | "remediation_reversal");
+            if !is_remediation_artifact_evidence
+                && (target_type == "journal_line" || target_type == "journal_header" || link_kind == "usage")
+            {
                 let new_id = str::uuid();
                 let old_id = head.id;
                 let reason = format!(

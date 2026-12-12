@@ -4377,6 +4377,7 @@ struct RemediationJournalArtifacts {
 struct JournalRemediationArtifactLinkRow {
     object_identity_id: Uuid,
     link_role: String,
+    link_version: i32,
     assertion_state: String,
     target_hash_sha256: Option<String>,
     operation_id: Option<Uuid>,
@@ -4409,6 +4410,7 @@ async fn inspect_remediation_journal_artifacts(
     let rows: Vec<JournalRemediationArtifactLinkRow> = db::query!(
         "SELECT links.object_identity_id,
                 links.link_role,
+                links.link_version,
                 links.assertion_state,
                 links.target_hash_sha256,
                 links.operation_id,
@@ -4435,21 +4437,45 @@ async fn inspect_remediation_journal_artifacts(
     )
     .select_as()
     .await?;
-    let mut latest = BTreeMap::<(Uuid, String), JournalRemediationArtifactLinkRow>::new();
+    let mut versions_by_object_role = BTreeMap::<(Uuid, String), Vec<i32>>::new();
+    let mut cycles = BTreeMap::<(Uuid, Option<Uuid>), BTreeMap<String, JournalRemediationArtifactLinkRow>>::new();
+    let mut duplicate_cycle_roles = Vec::new();
     for row in rows {
-        latest
+        versions_by_object_role
             .entry((row.object_identity_id, row.link_role.clone()))
-            .or_insert(row);
-    }
-    let mut by_object = BTreeMap::<Uuid, BTreeMap<String, JournalRemediationArtifactLinkRow>>::new();
-    for ((object_identity_id, role), row) in latest {
-        by_object.entry(object_identity_id).or_default().insert(role, row);
+            .or_default()
+            .push(row.link_version);
+        let key = (row.object_identity_id, row.operation_id);
+        if cycles
+            .entry(key)
+            .or_default()
+            .insert(row.link_role.clone(), row)
+            .is_some()
+        {
+            duplicate_cycle_roles.push(key);
+        }
     }
 
     let mut artifacts = RemediationJournalArtifacts::default();
     let mut problems = Vec::new();
+    for key in duplicate_cycle_roles {
+        problems.push(format!(
+            "corrective journal artifact lineage for source object {} contains duplicate role evidence in one remediation operation",
+            key.0
+        ));
+    }
+    for ((object_identity_id, role), mut versions) in versions_by_object_role {
+        versions.sort_unstable();
+        let contiguous = (1..=versions.len() as i32).collect::<Vec<_>>();
+        if versions != contiguous {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} role {role} is not a contiguous versioned remediation chain"
+            ));
+        }
+    }
     let mut pairs = BTreeMap::<(Option<Uuid>, Uuid, Uuid), Vec<Uuid>>::new();
-    for (object_identity_id, roles) in &by_object {
+    for ((object_identity_id, _cycle_operation), roles) in &cycles {
+        let object_identity_id = *object_identity_id;
         let original = roles.get("remediated_journal");
         let reversal = roles.get("remediation_reversal");
         let (Some(original), Some(reversal)) = (original, reversal) else {
@@ -4489,7 +4515,7 @@ async fn inspect_remediation_journal_artifacts(
         pairs
             .entry((original.operation_id, original_id, reversal_id))
             .or_default()
-            .push(*object_identity_id);
+            .push(object_identity_id);
     }
 
     let mut artifact_objects_by_operation = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
@@ -4544,8 +4570,8 @@ async fn inspect_remediation_journal_artifacts(
         let original_hash = journal_header_target_hash(&original_header);
         let reversal_hash = journal_header_target_hash(&reversal_header);
         for object_identity_id in &object_ids {
-            if let Some(link) = by_object
-                .get(object_identity_id)
+            if let Some(link) = cycles
+                .get(&(*object_identity_id, operation_id))
                 .and_then(|roles| roles.get("remediated_journal"))
                 && link.target_hash_sha256.as_deref() != Some(original_hash.as_str())
             {
@@ -4553,8 +4579,8 @@ async fn inspect_remediation_journal_artifacts(
                     "corrective remediated journal evidence for source object {object_identity_id} does not match the exact current original header state"
                 ));
             }
-            if let Some(link) = by_object
-                .get(object_identity_id)
+            if let Some(link) = cycles
+                .get(&(*object_identity_id, operation_id))
                 .and_then(|roles| roles.get("remediation_reversal"))
                 && link.target_hash_sha256.as_deref() != Some(reversal_hash.as_str())
             {
@@ -6553,6 +6579,7 @@ async fn validate_bank_object_item_lineage(
 #[derive(db::FromRow, Clone)]
 struct BankRemediationArtifactLinkRow {
     object_identity_id: Uuid,
+    link_version: i32,
     assertion_state: String,
     target_hash_sha256: Option<String>,
     operation_id: Option<Uuid>,
@@ -6602,6 +6629,7 @@ struct BankRemediationEnvelopeRow {
 async fn inspect_remediation_bank_artifacts(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Vec<String>> {
     let rows: Vec<BankRemediationArtifactLinkRow> = db::query!(
         "SELECT links.object_identity_id,
+                links.link_version,
                 links.assertion_state,
                 links.target_hash_sha256,
                 links.operation_id,
@@ -6629,37 +6657,49 @@ async fn inspect_remediation_bank_artifacts(workspace_id: Uuid, root_batch_id: U
     )
     .select_as()
     .await?;
-    let mut latest = BTreeMap::<(Uuid, String), BankRemediationArtifactLinkRow>::new();
+    let mut versions_by_object_type = BTreeMap::<(Uuid, String), Vec<i32>>::new();
+    let mut cycles = BTreeMap::<(Uuid, Option<Uuid>), BTreeMap<String, BankRemediationArtifactLinkRow>>::new();
+    let mut duplicate_cycle_types = Vec::new();
     for row in rows {
-        let key_type = if row.ingestion_item_id.is_some() {
-            "ingestion_item"
+        let target_type = if row.ingestion_item_id.is_some() {
+            "ingestion_item".to_string()
         } else {
-            "ingestion_envelope"
+            "ingestion_envelope".to_string()
         };
-        latest
-            .entry((row.object_identity_id, key_type.to_string()))
-            .or_insert(row);
-    }
-    let mut by_object = BTreeMap::<Uuid, BTreeMap<String, BankRemediationArtifactLinkRow>>::new();
-    for ((object_identity_id, target_type), row) in latest {
-        by_object
-            .entry(object_identity_id)
+        versions_by_object_type
+            .entry((row.object_identity_id, target_type.clone()))
             .or_default()
-            .insert(target_type, row);
+            .push(row.link_version);
+        let key = (row.object_identity_id, row.operation_id);
+        if cycles.entry(key).or_default().insert(target_type, row).is_some() {
+            duplicate_cycle_types.push(key);
+        }
     }
 
     let mut artifact_objects_by_operation = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
-    for (object_identity_id, links) in &by_object {
+    let mut problems = Vec::new();
+    for key in duplicate_cycle_types {
+        problems.push(format!(
+            "corrective bank artifact lineage for source object {} contains duplicate target evidence in one remediation operation",
+            key.0
+        ));
+    }
+    for ((object_identity_id, target_type), mut versions) in versions_by_object_type {
+        versions.sort_unstable();
+        let contiguous = (1..=versions.len() as i32).collect::<Vec<_>>();
+        if versions != contiguous {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} target {target_type} is not a contiguous versioned remediation chain"
+            ));
+        }
+    }
+    for ((object_identity_id, _cycle_operation), links) in cycles {
         if let Some(operation_id) = links.get("ingestion_item").and_then(|link| link.operation_id) {
             artifact_objects_by_operation
                 .entry(operation_id)
                 .or_default()
-                .insert(*object_identity_id);
+                .insert(object_identity_id);
         }
-    }
-
-    let mut problems = Vec::new();
-    for (object_identity_id, links) in by_object {
         let Some(item_link) = links.get("ingestion_item") else {
             problems.push(format!(
                 "corrective bank artifact lineage for source object {object_identity_id} is missing remediated ingestion-item evidence"
@@ -6940,15 +6980,6 @@ async fn load_bank_evidence(
                  AND artifact_links.target_type = 'ingestion_item'
                  AND artifact_links.link_role = 'remediated_ingestion_item'
                  AND artifact_links.assertion_state = 'linked'
-                 AND artifact_links.link_version = (
-                     SELECT max(artifact_latest.link_version)
-                     FROM migration_target_links artifact_latest
-                     WHERE artifact_latest.workspace_id = artifact_links.workspace_id
-                       AND artifact_latest.object_identity_id = artifact_links.object_identity_id
-                       AND artifact_latest.link_kind = artifact_links.link_kind
-                       AND artifact_latest.target_type = artifact_links.target_type
-                       AND artifact_latest.link_role = artifact_links.link_role
-                 )
                  AND artifact_links.ingestion_item_id = items.id
            )"
     )

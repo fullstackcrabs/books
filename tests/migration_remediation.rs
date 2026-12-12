@@ -6,6 +6,7 @@ use app::migration::mapping_review::{MappingSignoffInput, MigrationMappingReview
 use app::migration::reference_data::ReferenceDataApplicationService;
 use app::migration::remediation::{
     CorrectiveRemediationCommitInput, CorrectiveRemediationCreateInput, MigrationRemediationService,
+    TerminalRemediationInput,
 };
 use app::migration::snapshot_import::{MigrationSnapshotImportInput, MigrationSnapshotImportService};
 use app::migration::verification::{MigrationVerificationService, VerificationRunResult};
@@ -461,6 +462,55 @@ async fn commit_corrective(
         WorkspaceRole::Owner,
         async move |_ctx| MigrationRemediationService::commit_corrective_batch(input).await,
     )
+    .await
+}
+
+async fn verify_remediated(
+    workspace_id: Uuid,
+    parent_batch_id: Uuid,
+    corrective_batch_id: Uuid,
+    remediates_report_id: Uuid,
+    user: &User,
+) -> laravel::Result<VerificationRunResult> {
+    let actor_user_id = user.id as i64;
+    with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::verify_remediated_post_commit(
+                workspace_id,
+                parent_batch_id,
+                corrective_batch_id,
+                remediates_report_id,
+                actor_user_id,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn reject_terminal_remediation(
+    workspace_id: Uuid,
+    parent_batch_id: Uuid,
+    report_id: Uuid,
+    user: &User,
+    role: WorkspaceRole,
+    terminal_status: &str,
+    reason: &str,
+) -> laravel::Result<app::migration::remediation::TerminalRemediationResult> {
+    let input = TerminalRemediationInput {
+        workspace_id,
+        parent_batch_id,
+        remediates_verification_report_id: report_id,
+        terminal_status: terminal_status.to_string(),
+        reason: reason.to_string(),
+        actor_user_id: user.id as i64,
+    };
+    with_workspace_context(workspace_id, Some(user.id as i64), role, async move |_ctx| {
+        MigrationRemediationService::reject_terminal_remediation(input).await
+    })
     .await
 }
 
@@ -1274,5 +1324,592 @@ async fn reviewer_corrective_journal_replacement_uses_corrected_mapping_not_stal
         "replacement journal must be materially corrected to the newly approved account target"
     );
 
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_second_corrective_bank_remediation_can_replace_a_defective_replacement(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_bank_batch(&app, "reviewer-bank-second-remediation").await?;
+    let bank_object_identity_id: Uuid = db::query!(
+        "SELECT object_identity_id FROM migration_objects
+         WHERE workspace_id = {workspace_id} AND batch_id = {parent_batch_id} AND source_object_type = 'bank_transaction'
+         ORDER BY object_identity_id LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("bank object identity");
+    let original_item_id: Uuid = db::query!(
+        "SELECT ingestion_item_id FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {bank_object_identity_id}
+           AND target_type = 'ingestion_item'
+           AND assertion_state = 'linked'
+         ORDER BY link_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .flatten()
+    .expect("original ingestion item");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE ingestion_items SET amount = amount + 1
+         WHERE workspace_id = {workspace_id} AND id = {original_item_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let first_failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(first_failed.overall_result, "failed");
+
+    let first_child = create_corrective(
+        workspace_id,
+        parent_batch_id,
+        first_failed.verification_report_id,
+        &user,
+        Vec::new(),
+        vec![bank_object_identity_id],
+        Vec::new(),
+    )
+    .await?;
+    let first_precommit = validate_precommit(workspace_id, first_child.corrective_batch_id, &user).await?;
+    assert_eq!(first_precommit.overall_result, "passed");
+    commit_corrective(workspace_id, first_child.corrective_batch_id, &user).await?;
+    let first_replacement_item_id: Uuid = db::query!(
+        "SELECT links.ingestion_item_id
+         FROM migration_target_links links
+         WHERE links.workspace_id = {workspace_id}
+           AND links.object_identity_id = {bank_object_identity_id}
+           AND links.target_type = 'ingestion_item'
+           AND links.link_kind = 'ownership'
+           AND links.assertion_state = 'linked'
+           AND links.ingestion_item_id IS DISTINCT FROM {original_item_id}
+         ORDER BY links.link_version DESC, links.id ASC
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("first replacement ingestion item");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE ingestion_items SET amount = amount + 1
+         WHERE workspace_id = {workspace_id} AND id = {first_replacement_item_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let child_failed = verify_postcommit(workspace_id, first_child.corrective_batch_id, &user).await?;
+    assert_eq!(child_failed.overall_result, "failed");
+    assert_eq!(child_failed.batch_status, "remediation_required");
+
+    let second_child = create_corrective(
+        workspace_id,
+        first_child.corrective_batch_id,
+        child_failed.verification_report_id,
+        &user,
+        Vec::new(),
+        vec![bank_object_identity_id],
+        Vec::new(),
+    )
+    .await?;
+    let second_precommit = validate_precommit(workspace_id, second_child.corrective_batch_id, &user).await?;
+    assert_eq!(second_precommit.overall_result, "passed");
+    commit_corrective(workspace_id, second_child.corrective_batch_id, &user)
+        .await
+        .expect("nested corrective remediation must be able to replace a defective bank replacement");
+    let second_replacement: (Uuid, String, String) = db::query!(
+        "SELECT id, review_state, duplicate_metadata ->> 'duplicate_detected'
+         FROM ingestion_items
+         WHERE workspace_id = {workspace_id}
+           AND id <> {original_item_id}
+           AND id <> {first_replacement_item_id}
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?
+    .expect("second replacement ingestion item");
+    assert_eq!(second_replacement.1, "unreviewed");
+    assert_eq!(second_replacement.2, "false");
+    let second_verification = verify_postcommit(workspace_id, second_child.corrective_batch_id, &user).await?;
+    let exception_reasons: Vec<String> = db::query!(
+        "SELECT reason_code || ':' || owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {second_verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(
+        second_verification.overall_result, "passed",
+        "a nested corrective bank chain must verify after replacing the defective replacement; exceptions: {exception_reasons:?}"
+    );
+    let first_reverification = verify_remediated(
+        workspace_id,
+        first_child.corrective_batch_id,
+        second_child.corrective_batch_id,
+        child_failed.verification_report_id,
+        &user,
+    )
+    .await?;
+    assert_eq!(first_reverification.overall_result, "passed_with_remediation");
+    assert_eq!(first_reverification.batch_status, "verified");
+    let root_reverification = verify_remediated(
+        workspace_id,
+        parent_batch_id,
+        first_child.corrective_batch_id,
+        first_failed.verification_report_id,
+        &user,
+    )
+    .await?;
+    assert_eq!(root_reverification.overall_result, "passed_with_remediation");
+    assert_eq!(root_reverification.batch_status, "verified");
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_second_corrective_journal_remediation_verifies_root_chain(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_journal_batch(&app, "reviewer-journal-second-remediation").await?;
+    let original_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let first_failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(first_failed.overall_result, "failed");
+
+    let first_child = create_corrective(
+        workspace_id,
+        parent_batch_id,
+        first_failed.verification_report_id,
+        &user,
+        vec!["T-1".to_string()],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await?;
+    let first_precommit = validate_precommit(workspace_id, first_child.corrective_batch_id, &user).await?;
+    assert_eq!(first_precommit.overall_result, "passed");
+    commit_corrective(workspace_id, first_child.corrective_batch_id, &user).await?;
+    let first_replacement_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id}
+           AND source = 'import'
+           AND transaction_type = 'journal'
+           AND reverses_journal_id IS NULL
+           AND id <> {original_id}
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("first replacement journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-02'
+         WHERE workspace_id = {workspace_id} AND id = {first_replacement_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let child_failed = verify_postcommit(workspace_id, first_child.corrective_batch_id, &user).await?;
+    assert_eq!(child_failed.overall_result, "failed");
+    assert_eq!(child_failed.batch_status, "remediation_required");
+
+    let second_child = create_corrective(
+        workspace_id,
+        first_child.corrective_batch_id,
+        child_failed.verification_report_id,
+        &user,
+        vec!["T-1".to_string()],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await?;
+    let second_precommit = validate_precommit(workspace_id, second_child.corrective_batch_id, &user).await?;
+    assert_eq!(second_precommit.overall_result, "passed");
+    commit_corrective(workspace_id, second_child.corrective_batch_id, &user).await?;
+    let second_verification = verify_postcommit(workspace_id, second_child.corrective_batch_id, &user).await?;
+    let exception_reasons: Vec<String> = db::query!(
+        "SELECT reason_code || ':' || owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {second_verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(
+        second_verification.overall_result, "passed",
+        "a nested corrective journal chain must verify after replacing the defective replacement; exceptions: {exception_reasons:?}"
+    );
+    let first_reverification = verify_remediated(
+        workspace_id,
+        first_child.corrective_batch_id,
+        second_child.corrective_batch_id,
+        child_failed.verification_report_id,
+        &user,
+    )
+    .await?;
+    assert_eq!(first_reverification.overall_result, "passed_with_remediation");
+    assert_eq!(first_reverification.batch_status, "verified");
+    let root_reverification = verify_remediated(
+        workspace_id,
+        parent_batch_id,
+        first_child.corrective_batch_id,
+        first_failed.verification_report_id,
+        &user,
+    )
+    .await?;
+    assert_eq!(root_reverification.overall_result, "passed_with_remediation");
+    assert_eq!(root_reverification.batch_status, "verified");
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_remediation_rejection_is_evidence_bound_idempotent_and_immutable(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_journal_batch(&app, "terminal-remediation-rejection").await?;
+    let original_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(failed.overall_result, "failed");
+    assert_eq!(failed.batch_status, "remediation_required");
+
+    let accountant = create_user("terminal-remediation-accountant@example.com").await;
+    let member_id = str::uuid();
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({member_id}, {workspace_id}, {accountant.id}, 'accountant')"
+    )
+    .insert()
+    .await?;
+    let result = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        failed.verification_report_id,
+        &accountant,
+        WorkspaceRole::Accountant,
+        "quarantined",
+        "source export is contradictory and cannot be corrected without replacing immutable evidence",
+    )
+    .await?;
+    assert!(!result.idempotent_replay);
+    assert_eq!(result.previous_status, "remediation_required");
+    assert_eq!(result.terminal_status, "quarantined");
+    assert_eq!(result.terminal_chain_effect, "blocking_unresolved");
+
+    let batch_state: (String, Option<String>) = db::query!(
+        "SELECT status, terminal_chain_effect FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {parent_batch_id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("terminal parent batch");
+    assert_eq!(batch_state.0, "quarantined");
+    assert_eq!(
+        batch_state.1.as_deref().unwrap_or("blocking_unresolved"),
+        "blocking_unresolved"
+    );
+    let exact_events: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_batch_events
+         WHERE workspace_id = {workspace_id}
+           AND batch_id = {parent_batch_id}
+           AND verification_report_id = {failed.verification_report_id}
+           AND reason = 'source export is contradictory and cannot be corrected without replacing immutable evidence'
+           AND metadata -> 'terminal_remediation_rejection' ->> 'capability' = 'accountant'
+           AND metadata -> 'terminal_remediation_rejection' ->> 'terminal_status' = 'quarantined'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(exact_events, 3);
+
+    let replay = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        failed.verification_report_id,
+        &accountant,
+        WorkspaceRole::Accountant,
+        "quarantined",
+        "source export is contradictory and cannot be corrected without replacing immutable evidence",
+    )
+    .await?;
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.status_transition_event_id, result.status_transition_event_id);
+
+    let conflicting = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        failed.verification_report_id,
+        &accountant,
+        WorkspaceRole::Accountant,
+        "failed",
+        "different terminal disposition",
+    )
+    .await;
+    assert!(conflicting.is_err());
+    let unchanged: String = db::query!(
+        "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {parent_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("terminal status");
+    assert_eq!(unchanged, "quarantined");
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_remediation_rejection_requires_owner_or_accountant_capability(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_journal_batch(&app, "terminal-remediation-capability").await?;
+    let original_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(failed.overall_result, "failed");
+
+    let admin = create_user("terminal-remediation-admin@example.com").await;
+    let member_id = str::uuid();
+    db::query!(
+        "INSERT INTO workspace_members (id, workspace_id, user_id, role)
+         VALUES ({member_id}, {workspace_id}, {admin.id}, 'admin')"
+    )
+    .insert()
+    .await?;
+    let rejected = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        failed.verification_report_id,
+        &admin,
+        WorkspaceRole::Admin,
+        "failed",
+        "administrative convenience is not accounting terminal-rejection capability",
+    )
+    .await;
+    assert!(rejected.is_err());
+    let status: String = db::query!(
+        "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {parent_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("parent status");
+    assert_eq!(status, "remediation_required");
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_remediation_rejection_http_endpoint_executes_owner_rejection(
+    app: Application,
+) -> laravel::Result<()> {
+    let slug = "terminal-remediation-http";
+    let (workspace_id, user, parent_batch_id) = prepare_committed_journal_batch(&app, slug).await?;
+    let original_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(failed.overall_result, "failed");
+
+    let response = app
+        .post(format!(
+            "/w/{slug}/migration/batches/{parent_batch_id}/terminal-remediation-rejection"
+        ))
+        .acting_as(&user)
+        .json(json!({
+            "remediates_verification_report_id": failed.verification_report_id,
+            "terminal_status": "failed",
+            "reason": "owner determines correction is impossible from the available source evidence",
+        }))
+        .await;
+    response.assert_status(201);
+    assert_eq!(
+        response.json()["terminal_remediation_rejection"]["terminal_status"].as_str(),
+        Some("failed")
+    );
+    assert_eq!(
+        response.json()["terminal_remediation_rejection"]["terminal_chain_effect"].as_str(),
+        Some("blocking_unresolved")
+    );
+    let status: String = db::query!(
+        "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {parent_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("parent status");
+    assert_eq!(status, "failed");
+    Ok(())
+}
+
+#[laravel::test]
+async fn terminal_remediation_rejection_can_close_remediating_parent_after_terminal_child(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_journal_batch(&app, "terminal-remediating-parent").await?;
+    let original_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let parent_failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(parent_failed.overall_result, "failed");
+
+    let child = create_corrective(
+        workspace_id,
+        parent_batch_id,
+        parent_failed.verification_report_id,
+        &user,
+        vec!["T-1".to_string()],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await?;
+    let child_precommit = validate_precommit(workspace_id, child.corrective_batch_id, &user).await?;
+    assert_eq!(child_precommit.overall_result, "passed");
+    commit_corrective(workspace_id, child.corrective_batch_id, &user).await?;
+    let replacement_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id}
+           AND source = 'import'
+           AND transaction_type = 'journal'
+           AND reverses_journal_id IS NULL
+           AND id <> {original_id}
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("replacement journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-02'
+         WHERE workspace_id = {workspace_id} AND id = {replacement_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let child_failed = verify_postcommit(workspace_id, child.corrective_batch_id, &user).await?;
+    assert_eq!(child_failed.overall_result, "failed");
+    assert_eq!(child_failed.batch_status, "remediation_required");
+    let root_status: String = db::query!(
+        "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {parent_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("root status");
+    assert_eq!(root_status, "remediating");
+
+    let premature_root_rejection = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        parent_failed.verification_report_id,
+        &user,
+        WorkspaceRole::Owner,
+        "failed",
+        "cannot close the root while its corrective child is still nonterminal",
+    )
+    .await;
+    assert!(premature_root_rejection.is_err());
+
+    let child_terminal = reject_terminal_remediation(
+        workspace_id,
+        child.corrective_batch_id,
+        child_failed.verification_report_id,
+        &user,
+        WorkspaceRole::Owner,
+        "quarantined",
+        "the defective corrective replacement cannot be corrected from contradictory source evidence",
+    )
+    .await?;
+    assert_eq!(child_terminal.previous_status, "remediation_required");
+    assert_eq!(child_terminal.terminal_status, "quarantined");
+
+    let root_terminal = reject_terminal_remediation(
+        workspace_id,
+        parent_batch_id,
+        parent_failed.verification_report_id,
+        &user,
+        WorkspaceRole::Owner,
+        "failed",
+        "the root migration chain cannot be corrected after terminal corrective failure",
+    )
+    .await?;
+    assert_eq!(root_terminal.previous_status, "remediating");
+    assert_eq!(root_terminal.terminal_status, "failed");
+    let states: Vec<(Uuid, String)> = db::query!(
+        "SELECT id, status FROM migration_batches
+         WHERE workspace_id = {workspace_id}
+           AND id IN ({parent_batch_id}, {child.corrective_batch_id})
+         ORDER BY id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(states.len(), 2);
+    assert!(
+        states
+            .iter()
+            .all(|(_, status)| matches!(status.as_str(), "failed" | "quarantined"))
+    );
     Ok(())
 }

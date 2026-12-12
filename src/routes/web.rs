@@ -189,6 +189,12 @@ pub fn routes(route: &mut Router) {
                 .middleware(laravel::http::middleware::LimitBody::megabytes(1));
             route
                 .post(
+                    "/migration/batches/{batch_id}/terminal-remediation-rejection",
+                    migration_remediation::store_terminal_rejection,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
                     "/migration/batches/{batch_id}/remediated-post-commit-verification",
                     migration_remediation::store_remediated_verification,
                 )

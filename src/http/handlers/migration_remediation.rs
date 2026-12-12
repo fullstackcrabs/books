@@ -9,9 +9,10 @@ use crate::http::handlers::workspaces::current_workspace;
 use crate::http::json::parse_json;
 use crate::migration::remediation::{
     CorrectiveRemediationCommitInput, CorrectiveRemediationCreateInput, MigrationRemediationService,
+    TerminalRemediationInput,
 };
 use crate::migration::verification::MigrationVerificationService;
-use crate::models::{User, WorkspacePolicy};
+use crate::models::{User, WorkspacePolicy, WorkspaceRole};
 use crate::tenancy::with_workspace_context;
 
 #[derive(Deserialize)]
@@ -36,6 +37,13 @@ pub struct CreateCorrectiveRemediationPayload {
 pub struct RemediatedVerificationPayload {
     pub corrective_batch_id: Uuid,
     pub remediates_verification_report_id: Uuid,
+}
+
+#[derive(Deserialize)]
+pub struct TerminalRemediationRejectionPayload {
+    pub remediates_verification_report_id: Uuid,
+    pub terminal_status: String,
+    pub reason: String,
 }
 
 fn migration_error_response(err: laravel::Error) -> laravel::Result<Response> {
@@ -165,6 +173,52 @@ pub async fn store_remediated_verification(
                 StatusCode::CREATED
             };
             Ok((status, Json(json!({ "verification": verification }))).into_response())
+        }
+        Err(err) => migration_error_response(err),
+    }
+}
+
+pub async fn store_terminal_rejection(
+    auth: Auth<User>,
+    Params(params): Params<WorkspaceMigrationBatchParam>,
+    request: Request,
+) -> laravel::Result<Response> {
+    let Some(user) = auth.user().await? else {
+        laravel::abort!(401, "Authentication required");
+    };
+    let current = current_workspace(&request)?;
+    user.authorize(WorkspacePolicy::manage_migration, &current.workspace)
+        .await?;
+    if !matches!(current.role, WorkspaceRole::Owner | WorkspaceRole::Accountant) {
+        laravel::abort!(
+            403,
+            "Terminal remediation rejection requires owner or accountant capability"
+        );
+    }
+    let payload: TerminalRemediationRejectionPayload = parse_json(&request)?;
+    let workspace_id = current.workspace.id;
+    let actor_user_id = user.id as i64;
+    let role = current.role;
+    let input = TerminalRemediationInput {
+        workspace_id,
+        parent_batch_id: params.batch_id,
+        remediates_verification_report_id: payload.remediates_verification_report_id,
+        terminal_status: payload.terminal_status,
+        reason: payload.reason,
+        actor_user_id,
+    };
+    let result = with_workspace_context(workspace_id, Some(actor_user_id), role, async move |_ctx| {
+        MigrationRemediationService::reject_terminal_remediation(input).await
+    })
+    .await;
+    match result {
+        Ok(remediation) => {
+            let status = if remediation.idempotent_replay {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            Ok((status, Json(json!({ "terminal_remediation_rejection": remediation }))).into_response())
         }
         Err(err) => migration_error_response(err),
     }

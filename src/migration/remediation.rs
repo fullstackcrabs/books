@@ -67,6 +67,30 @@ pub struct CorrectiveRemediationCommitResult {
     pub idempotent_replay: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TerminalRemediationInput {
+    pub workspace_id: Uuid,
+    pub parent_batch_id: Uuid,
+    pub remediates_verification_report_id: Uuid,
+    pub terminal_status: String,
+    pub reason: String,
+    pub actor_user_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TerminalRemediationResult {
+    pub parent_batch_id: Uuid,
+    pub previous_status: String,
+    pub terminal_status: String,
+    pub terminal_chain_effect: String,
+    pub status_transition_event_id: Uuid,
+    pub terminal_classification_event_id: Uuid,
+    pub cancellation_event_id: Uuid,
+    pub idempotent_replay: bool,
+}
+
 pub struct MigrationRemediationService;
 
 #[derive(db::FromRow)]
@@ -75,6 +99,7 @@ struct BatchRow {
     root_batch_id: Uuid,
     batch_kind: String,
     status: String,
+    terminal_chain_effect: Option<String>,
     source_system: String,
     import_lane: String,
     migration_mode: String,
@@ -721,6 +746,225 @@ impl MigrationRemediationService {
             idempotent_replay: false,
         })
     }
+
+    /// Must run inside `with_workspace_context`. Terminal rejection is intentionally limited to a
+    /// remediation-required parent, or a remediating parent once every corrective child is terminal.
+    /// Terminal parents are immutable and barred from cutover candidacy.
+    pub async fn reject_terminal_remediation(
+        input: TerminalRemediationInput,
+    ) -> laravel::Result<TerminalRemediationResult> {
+        let actor_capability = validate_terminal_actor(input.workspace_id, input.actor_user_id).await?;
+        let terminal_status = input.terminal_status.trim().to_string();
+        if !matches!(terminal_status.as_str(), "failed" | "quarantined" | "cancelled") {
+            return Err(unprocessable(
+                "terminal remediation rejection status must be failed, quarantined, or cancelled",
+            ));
+        }
+        let reason = input.reason.trim().to_string();
+        if reason.is_empty() || reason.len() > 1800 {
+            return Err(unprocessable(
+                "terminal remediation rejection requires a bounded non-empty reason",
+            ));
+        }
+        let lock_key = format!("migration-terminal-remediation:{}", input.workspace_id);
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+            .statement()
+            .await?;
+        let batch = load_batch_for_update(input.workspace_id, input.parent_batch_id).await?;
+        let report: Option<ParentVerificationRow> = db::query!(
+            "SELECT batch_id, verification_type, overall_result
+             FROM migration_verification_reports
+             WHERE workspace_id = {input.workspace_id}
+               AND id = {input.remediates_verification_report_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(report) = report else {
+            return Err(unprocessable(
+                "terminal remediation rejection requires an existing parent verification report",
+            ));
+        };
+        if report.batch_id != input.parent_batch_id
+            || report.verification_type != "post_commit_verification"
+            || !matches!(report.overall_result.as_str(), "failed" | "unresolved")
+        {
+            return Err(unprocessable(
+                "terminal remediation rejection must bind the parent's failed or unresolved post-commit verification report",
+            ));
+        }
+        let metadata = json!({
+            "terminal_remediation_rejection": {
+                "terminal_status": terminal_status,
+                "terminal_chain_effect": "blocking_unresolved",
+                "capability": actor_capability,
+                "remediates_verification_report_id": input.remediates_verification_report_id,
+                "root_batch_id": batch.root_batch_id,
+            }
+        });
+        if matches!(batch.status.as_str(), "failed" | "quarantined" | "cancelled") {
+            let replay: Option<(Uuid, Uuid, Uuid, String)> = db::query!(
+                "SELECT status_events.id, terminal_events.id, cancellation_events.id, status_events.previous_status
+                 FROM migration_batch_events status_events
+                 JOIN migration_batch_events terminal_events
+                   ON terminal_events.workspace_id = status_events.workspace_id
+                  AND terminal_events.batch_id = status_events.batch_id
+                  AND terminal_events.event_type = 'terminal_chain_effect_classified'
+                  AND terminal_events.next_terminal_chain_effect = 'blocking_unresolved'
+                  AND terminal_events.batch_version = status_events.batch_version
+                  AND terminal_events.metadata = status_events.metadata
+                 JOIN migration_batch_events cancellation_events
+                   ON cancellation_events.workspace_id = status_events.workspace_id
+                  AND cancellation_events.batch_id = status_events.batch_id
+                  AND cancellation_events.event_type = 'cancellation'
+                  AND cancellation_events.batch_version = status_events.batch_version
+                  AND cancellation_events.metadata = status_events.metadata
+                 WHERE status_events.workspace_id = {input.workspace_id}
+                   AND status_events.batch_id = {input.parent_batch_id}
+                   AND status_events.event_type = 'status_transition'
+                   AND status_events.next_status = {terminal_status}
+                   AND status_events.verification_report_id = {input.remediates_verification_report_id}
+                   AND status_events.reason = {reason}
+                   AND status_events.metadata = {metadata}
+                   AND status_events.actor_user_id = {input.actor_user_id}
+                 ORDER BY status_events.created_at DESC, status_events.id DESC
+                 LIMIT 1"
+            )
+            .select_one_as()
+            .await?;
+            let effective_terminal_effect = batch.terminal_chain_effect.as_deref().unwrap_or("blocking_unresolved");
+            if batch.status == terminal_status
+                && effective_terminal_effect == "blocking_unresolved"
+                && let Some((status_event_id, terminal_event_id, cancellation_event_id, previous_status)) = replay
+            {
+                return Ok(TerminalRemediationResult {
+                    parent_batch_id: input.parent_batch_id,
+                    previous_status,
+                    terminal_status,
+                    terminal_chain_effect: "blocking_unresolved".to_string(),
+                    status_transition_event_id: status_event_id,
+                    terminal_classification_event_id: terminal_event_id,
+                    cancellation_event_id,
+                    idempotent_replay: true,
+                });
+            }
+            return Err(conflict(
+                "terminal migration remediation state is immutable and does not match the requested rejection evidence",
+            ));
+        }
+        if !matches!(batch.status.as_str(), "remediation_required" | "remediating") {
+            return Err(conflict(
+                "terminal remediation rejection requires the parent batch to be in remediation_required or remediating",
+            ));
+        }
+        if batch.status == "remediating" {
+            let active_corrective_count: i64 = db::query!(
+                "SELECT COUNT(*)::bigint
+                 FROM migration_batches
+                 WHERE workspace_id = {input.workspace_id}
+                   AND root_batch_id = {batch.root_batch_id}
+                   AND batch_kind = 'corrective_remediation'
+                   AND id <> {input.parent_batch_id}
+                   AND status NOT IN ('failed', 'quarantined', 'cancelled')"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if active_corrective_count != 0 {
+                return Err(conflict(
+                    "terminal remediation rejection of a remediating parent requires every corrective child in the root chain to reach a terminal state first",
+                ));
+            }
+        }
+        if batch.terminal_chain_effect.is_some() {
+            return Err(conflict(
+                "terminal remediation rejection cannot reclassify existing terminal-chain evidence",
+            ));
+        }
+        let previous_status = batch.status.clone();
+        let correlation_id = str::uuid();
+        let cancellation_event_id = str::uuid();
+        let status_transition_event_id = str::uuid();
+        let terminal_classification_event_id = str::uuid();
+        db::query!(
+            "INSERT INTO migration_batch_events (
+                 id, workspace_id, batch_id, event_type, previous_status, next_status,
+                 batch_version, verification_report_id, reason, metadata, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {cancellation_event_id}, {input.workspace_id}, {input.parent_batch_id}, 'cancellation', {previous_status}, {terminal_status},
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {input.workspace_id} AND id = {input.parent_batch_id}),
+                 {input.remediates_verification_report_id}, {reason}, {metadata}, 'user', {input.actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "INSERT INTO migration_batch_events (
+                 id, workspace_id, batch_id, event_type, previous_status, next_status,
+                 batch_version, verification_report_id, reason, metadata, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {status_transition_event_id}, {input.workspace_id}, {input.parent_batch_id}, 'status_transition', {previous_status}, {terminal_status},
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {input.workspace_id} AND id = {input.parent_batch_id}),
+                 {input.remediates_verification_report_id}, {reason}, {metadata}, 'user', {input.actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            "INSERT INTO migration_batch_events (
+                 id, workspace_id, batch_id, event_type,
+                 previous_terminal_chain_effect, next_terminal_chain_effect,
+                 batch_version, verification_report_id, reason, metadata, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {terminal_classification_event_id}, {input.workspace_id}, {input.parent_batch_id}, 'terminal_chain_effect_classified',
+                 NULL, 'blocking_unresolved',
+                 (SELECT version + 1 FROM migration_batches WHERE workspace_id = {input.workspace_id} AND id = {input.parent_batch_id}),
+                 {input.remediates_verification_report_id}, {reason}, {metadata}, 'user', {input.actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        let transitioned: Option<Uuid> = if batch.parent_batch_id.is_some() {
+            db::query!(
+                "UPDATE migration_batches
+                 SET status = {terminal_status}, terminal_chain_effect = 'blocking_unresolved',
+                     version = version + 1, updated_at = now()
+                 WHERE workspace_id = {input.workspace_id}
+                   AND id = {input.parent_batch_id}
+                   AND status = {previous_status}
+                   AND terminal_chain_effect IS NULL
+                 RETURNING id"
+            )
+            .scalar()
+            .await?
+        } else {
+            db::query!(
+                "UPDATE migration_batches
+                 SET status = {terminal_status}, version = version + 1, updated_at = now()
+                 WHERE workspace_id = {input.workspace_id}
+                   AND id = {input.parent_batch_id}
+                   AND status = {previous_status}
+                   AND terminal_chain_effect IS NULL
+                 RETURNING id"
+            )
+            .scalar()
+            .await?
+        };
+        if transitioned.is_none() {
+            return Err(conflict(
+                "migration parent batch changed before terminal remediation rejection could be serialized",
+            ));
+        }
+        Ok(TerminalRemediationResult {
+            parent_batch_id: input.parent_batch_id,
+            previous_status,
+            terminal_status,
+            terminal_chain_effect: "blocking_unresolved".to_string(),
+            status_transition_event_id,
+            terminal_classification_event_id,
+            cancellation_event_id,
+            idempotent_replay: false,
+        })
+    }
 }
 
 fn sorted_unique_strings(values: &[String]) -> Vec<String> {
@@ -770,9 +1014,29 @@ async fn validate_actor(workspace_id: Uuid, actor_user_id: i64) -> laravel::Resu
     Ok(())
 }
 
+async fn validate_terminal_actor(workspace_id: Uuid, actor_user_id: i64) -> laravel::Result<String> {
+    let role: Option<String> = db::query!(
+        "SELECT role FROM workspace_members
+         WHERE workspace_id = {workspace_id} AND user_id = {actor_user_id}"
+    )
+    .scalar()
+    .await?;
+    let Some(role) = role else {
+        return Err(unprocessable(
+            "terminal remediation rejection actor is not a workspace member",
+        ));
+    };
+    if !matches!(role.as_str(), "owner" | "accountant") {
+        return Err(unprocessable(
+            "terminal remediation rejection requires owner or accountant capability",
+        ));
+    }
+    Ok(role)
+}
+
 async fn load_batch_for_update(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
     db::query!(
-        "SELECT parent_batch_id, root_batch_id, batch_kind, status, source_system, import_lane,
+        "SELECT parent_batch_id, root_batch_id, batch_kind, status, terminal_chain_effect, source_system, import_lane,
                 migration_mode, cutoff_date, functional_currency, timezone, source_snapshot_sha256, batch_config_json
          FROM migration_batches
          WHERE workspace_id = {workspace_id} AND id = {batch_id}
