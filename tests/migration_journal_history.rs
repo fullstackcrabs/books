@@ -3541,6 +3541,208 @@ async fn postcommit_verification_fails_closed_when_reference_target_mutates_afte
 }
 
 #[laravel::test]
+async fn postcommit_verification_fails_when_reference_link_departs_from_immutable_oracle(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "verify-link-oracle").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "verify-link-oracle-import",
+        create_new_account_fixture_zip(),
+        "full_history",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    for mapping in mapping_ids_for_dependency(workspace_id, "account", "account_number", "x900").await? {
+        signoff(workspace_id, &user, mapping, "create_new", None, None, None).await?;
+    }
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+
+    let object_identity_id: Uuid = db::query!(
+        "SELECT object_identity_id FROM migration_objects
+         WHERE workspace_id = {workspace_id}
+           AND batch_id = {batch_id}
+           AND source_object_type = 'account'
+           AND canonical_payload_json -> 'fields' ->> 'account_number' = 'x900'
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("x900 object identity");
+    let wrong_target = str::uuid();
+    db::query!(
+        "INSERT INTO accounts (
+             id, workspace_id, parent_id, account_number, name, account_type, subtype,
+             normal_balance, currency_code, description, is_system, is_active,
+             bir_income_category, vat_classification, is_vat_exempt, default_atc_code
+         ) VALUES (
+             {wrong_target}, {workspace_id}, NULL, '99999', 'Unlinked Expense', 'expense', NULL,
+             'debit', 'PHP', NULL, FALSE, TRUE, NULL, NULL, FALSE, NULL
+         )"
+    )
+    .insert()
+    .await?;
+    let wrong_hash = dependency_input_sha256(&json!({
+        "id": wrong_target,
+        "account_number": "99999",
+        "account_type": "expense",
+        "currency_code": "PHP",
+        "is_active": true,
+        "name": "Unlinked Expense",
+        "subtype": Value::Null,
+    }));
+    let wrong_link_id = str::uuid();
+    let wrong_correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, supersedes_link_id, account_id, target_hash_sha256, action, assertion_state, reason,
+             approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+             approved_mapping_dependency_sha256, operation_id, actor_type, actor_user_id, correlation_id
+         )
+         SELECT {wrong_link_id}, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                link_version + 1, id, {wrong_target}, {wrong_hash}, action, assertion_state, 'simulated reference application defect',
+                approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+                approved_mapping_dependency_sha256, operation_id, actor_type, actor_user_id, {wrong_correlation_id}
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {object_identity_id}
+           AND link_kind = 'ownership'
+           AND target_type = 'account'
+           AND link_role = 'primary'
+         ORDER BY link_version DESC
+         LIMIT 1"
+    )
+    .insert()
+    .await?;
+
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_ne!(
+        verification.overall_result, "passed",
+        "verification must independently reject committed reference lineage that departs from immutable approved evidence"
+    );
+    let mismatch_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND reason_code = 'reference_target_link_oracle_mismatch'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let verification_exceptions: Vec<(String, String)> = db::query!(
+        "SELECT reason_code, owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert!(mismatch_exceptions > 0, "{verification_exceptions:?}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_fails_when_journal_reference_usage_link_departs_from_oracle(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-usage-link-oracle", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+
+    let object_identity_id: Uuid = db::query!(
+        "SELECT object_identity_id FROM migration_objects
+         WHERE workspace_id = {workspace_id}
+           AND batch_id = {batch_id}
+           AND source_object_type = 'journal_entry'
+         ORDER BY object_identity_id
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("journal source object identity");
+    let wrong_target = str::uuid();
+    db::query!(
+        "INSERT INTO accounts (
+             id, workspace_id, parent_id, account_number, name, account_type, subtype,
+             normal_balance, currency_code, description, is_system, is_active,
+             bir_income_category, vat_classification, is_vat_exempt, default_atc_code
+         ) VALUES (
+             {wrong_target}, {workspace_id}, NULL, '99998', 'Wrong Usage Account', 'expense', NULL,
+             'debit', 'PHP', NULL, FALSE, TRUE, NULL, NULL, FALSE, NULL
+         )"
+    )
+    .insert()
+    .await?;
+    let wrong_hash = dependency_input_sha256(&json!({
+        "id": wrong_target,
+        "account_number": "99998",
+        "account_type": "expense",
+        "currency_code": "PHP",
+        "is_active": true,
+        "name": "Wrong Usage Account",
+        "subtype": Value::Null,
+    }));
+    let wrong_link_id = str::uuid();
+    let wrong_correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_target_links (
+             id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+             link_version, supersedes_link_id, account_id, target_hash_sha256, action, assertion_state, reason,
+             operation_id, actor_type, actor_user_id, correlation_id
+         )
+         SELECT {wrong_link_id}, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                link_version + 1, id, {wrong_target}, {wrong_hash}, action, assertion_state, 'simulated journal usage lineage defect',
+                operation_id, actor_type, actor_user_id, {wrong_correlation_id}
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {object_identity_id}
+           AND link_kind = 'usage'
+           AND target_type = 'account'
+           AND link_role = 'account'
+         ORDER BY link_version DESC
+         LIMIT 1"
+    )
+    .insert()
+    .await?;
+
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_ne!(
+        verification.overall_result, "passed",
+        "verification must independently reject committed journal reference usage lineage that departs from the immutable oracle"
+    );
+    let mismatch_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND reason_code = 'journal_reference_link_oracle_mismatch'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let verification_exceptions: Vec<(String, String)> = db::query!(
+        "SELECT reason_code, owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert!(mismatch_exceptions > 0, "{verification_exceptions:?}");
+    Ok(())
+}
+
+#[laravel::test]
 async fn postcommit_verification_matches_reversal_and_voided_lifecycle_evidence(
     app: Application,
 ) -> laravel::Result<()> {
@@ -3586,7 +3788,14 @@ async fn postcommit_verification_snapshot_carries_forward_links_across_nonmateri
     transition_batch(workspace_id, batch_id, "committed").await?;
 
     let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
-    assert_eq!(verification.overall_result, "passed");
+    let verification_exceptions: Vec<(String, String)> = db::query!(
+        "SELECT reason_code, owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(verification.overall_result, "passed", "{verification_exceptions:?}");
     let object_identity = object_identity_id.to_string();
     let head_version: i32 = db::query!(
         "SELECT (head.value ->> 'object_version_number')::integer
@@ -3619,7 +3828,9 @@ async fn postcommit_verification_snapshot_carries_forward_links_across_nonmateri
 }
 
 #[laravel::test]
-async fn final_cutover_verification_is_distinct_and_checks_archive_readiness(app: Application) -> laravel::Result<()> {
+async fn final_cutover_verification_is_distinct_evidence_only_and_explicitly_incomplete(
+    app: Application,
+) -> laravel::Result<()> {
     let (workspace_id, user, root_batch_id) =
         import_generate_and_approve(&app, "verify-final", balanced_journal_csv()).await?;
     let precommit = validate_precommit(workspace_id, root_batch_id, &user).await?;
@@ -3643,9 +3854,45 @@ async fn final_cutover_verification_is_distinct_and_checks_archive_readiness(app
     )
     .await?;
     assert_eq!(final_verification.verification_type, "final_cutover_verification");
-    assert_eq!(final_verification.overall_result, "passed");
+    let final_exceptions: Vec<(String, String)> = db::query!(
+        "SELECT reason_code, owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {final_verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(final_verification.overall_result, "unresolved", "{final_exceptions:?}");
     assert_eq!(final_verification.batch_status, "verified");
+    assert_eq!(final_verification.critical_count, 5);
     assert_ne!(final_verification.input_snapshot_id, postcommit.input_snapshot_id);
+    let criterion_controls: Vec<(String, String)> = db::query!(
+        "SELECT controls.subject_key, controls.result
+         FROM migration_control_totals controls
+         JOIN migration_exceptions exceptions
+           ON exceptions.workspace_id = controls.workspace_id
+          AND exceptions.control_total_id = controls.id
+         WHERE controls.workspace_id = {workspace_id}
+           AND controls.verification_report_id = {final_verification.verification_report_id}
+           AND exceptions.reason_code = 'final_cutover_criterion_not_evaluated'
+         ORDER BY controls.subject_key"
+    )
+    .select_as()
+    .await?;
+    let criterion_keys = criterion_controls
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        criterion_keys,
+        vec![
+            "cutover_criterion:archive_manifest",
+            "cutover_criterion:authority_epoch",
+            "cutover_criterion:cutoff_acknowledgment",
+            "cutover_criterion:runbook",
+            "cutover_criterion:tax_signoff_gate",
+        ]
+    );
+    assert!(criterion_controls.iter().all(|(_, result)| result == "unresolved"));
 
     let final_batch_status: String = db::query!(
         "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {final_batch_id}"
@@ -3677,9 +3924,7 @@ async fn final_cutover_verification_is_distinct_and_checks_archive_readiness(app
 }
 
 #[laravel::test]
-async fn final_cutover_verification_fails_closed_without_final_archive_inventory(
-    app: Application,
-) -> laravel::Result<()> {
+async fn final_cutover_verification_retry_remains_explicitly_incomplete(app: Application) -> laravel::Result<()> {
     let (workspace_id, user, root_batch_id) =
         import_generate_and_approve(&app, "verify-final-missing-archive", balanced_journal_csv()).await?;
     let precommit = validate_precommit(workspace_id, root_batch_id, &user).await?;
@@ -3728,9 +3973,9 @@ async fn final_cutover_verification_fails_closed_without_final_archive_inventory
         },
     )
     .await?;
-    assert_eq!(final_verification.overall_result, "failed");
+    assert_eq!(final_verification.overall_result, "unresolved");
     assert_eq!(final_verification.batch_status, "verified");
-    assert!(final_verification.critical_count > 0);
+    assert_eq!(final_verification.critical_count, 5);
     let inventory_exceptions: i64 = db::query!(
         "SELECT COUNT(*)::bigint FROM migration_exceptions
          WHERE workspace_id = {workspace_id}
@@ -3740,7 +3985,7 @@ async fn final_cutover_verification_fails_closed_without_final_archive_inventory
     .scalar()
     .await?
     .unwrap_or(0);
-    assert_eq!(inventory_exceptions, 1);
+    assert_eq!(inventory_exceptions, 0);
     let operation_state: (String, i32) = db::query!(
         "SELECT status, attempt_count FROM migration_operations
          WHERE workspace_id = {workspace_id} AND id = {final_verification.operation_id}"
@@ -3756,7 +4001,8 @@ async fn final_cutover_verification_fails_closed_without_final_archive_inventory
     let retry = verify_final_cutover(workspace_id, final_batch_id, &user).await?;
     assert_eq!(retry.operation_id, final_verification.operation_id);
     assert_ne!(retry.verification_report_id, final_verification.verification_report_id);
-    assert_eq!(retry.overall_result, "passed");
+    assert_eq!(retry.overall_result, "unresolved");
+    assert_eq!(retry.batch_status, "verified");
     let retry_operation_state: (String, i32) = db::query!(
         "SELECT status, attempt_count FROM migration_operations
          WHERE workspace_id = {workspace_id} AND id = {final_verification.operation_id}"
@@ -3766,17 +4012,16 @@ async fn final_cutover_verification_fails_closed_without_final_archive_inventory
     .into_iter()
     .next()
     .expect("retried final verification operation state");
-    assert_eq!(retry_operation_state, ("succeeded".to_string(), 2));
-    let resolved_inventory_exceptions: i64 = db::query!(
-        "SELECT COUNT(*)::bigint FROM migration_exceptions
+    assert_eq!(retry_operation_state, ("failed".to_string(), 2));
+    let cutover_ready_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_batches
          WHERE workspace_id = {workspace_id}
-           AND verification_report_id = {final_verification.verification_report_id}
-           AND reason_code = 'final_archive_inventory_incomplete'
-           AND status = 'resolved'"
+           AND root_batch_id = {root_batch_id}
+           AND status IN ('cutover_ready', 'cutover_committed')"
     )
     .scalar()
     .await?
     .unwrap_or(0);
-    assert_eq!(resolved_inventory_exceptions, 1);
+    assert_eq!(cutover_ready_count, 0);
     Ok(())
 }

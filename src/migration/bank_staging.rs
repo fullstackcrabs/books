@@ -781,8 +781,23 @@ fn resolve_financial_account<'a>(
     row: &BankObjectRow,
     candidates: &'a [FinancialAccountCandidate],
 ) -> laravel::Result<&'a FinancialAccountCandidate> {
+    let keyed_candidates = candidates
+        .iter()
+        .map(|candidate| (candidate.financial_account_id, &candidate.keys))
+        .collect::<Vec<_>>();
+    let financial_account_id = resolve_financial_account_id_from_keys(&row.canonical_payload_json, &keyed_candidates)?;
+    candidates
+        .iter()
+        .find(|candidate| candidate.financial_account_id == financial_account_id)
+        .ok_or_else(|| unprocessable("migration bank row resolved financial-account scope is not an applied mapping"))
+}
+
+pub(crate) fn resolve_financial_account_id_from_keys(
+    canonical_payload_json: &Value,
+    candidates: &[(Uuid, &BTreeSet<String>)],
+) -> laravel::Result<Uuid> {
     let explicit_values = payload_text_values(
-        &row.canonical_payload_json,
+        canonical_payload_json,
         &[
             "financial_account",
             "financial_account_name",
@@ -808,8 +823,8 @@ fn resolve_financial_account<'a>(
         for value in explicit_values {
             let value_matches = candidates
                 .iter()
-                .filter(|candidate| candidate.keys.contains(&value))
-                .map(|candidate| candidate.financial_account_id)
+                .filter(|(_, keys)| keys.contains(&value))
+                .map(|(financial_account_id, _)| *financial_account_id)
                 .collect::<BTreeSet<_>>();
             if value_matches.is_empty() {
                 return Err(unprocessable(
@@ -827,22 +842,16 @@ fn resolve_financial_account<'a>(
                 "migration bank row financial-account scope evidence does not identify one applied account",
             ));
         }
-        let financial_account_id = matching_ids.into_iter().next().expect("one scoped account");
-        return candidates
-            .iter()
-            .find(|candidate| candidate.financial_account_id == financial_account_id)
-            .ok_or_else(|| {
-                unprocessable("migration bank row resolved financial-account scope is not an applied mapping")
-            });
+        return Ok(matching_ids.into_iter().next().expect("one scoped account"));
     }
 
     let mut structural_evidence = BTreeSet::new();
     for key in ["section_name", "sheet_name"] {
-        if let Some(value) = row.canonical_payload_json["source"][key].as_str() {
+        if let Some(value) = canonical_payload_json["source"][key].as_str() {
             structural_evidence.insert(canonical_mapping_text(value));
         }
     }
-    if let Some(member_name) = row.canonical_payload_json["source"]["member_name"].as_str() {
+    if let Some(member_name) = canonical_payload_json["source"]["member_name"].as_str() {
         let stem = member_name.rsplit_once('.').map_or(member_name, |(stem, _)| stem);
         structural_evidence.insert(canonical_mapping_text(stem));
     }
@@ -850,10 +859,10 @@ fn resolve_financial_account<'a>(
 
     let matches = candidates
         .iter()
-        .filter(|candidate| !structural_evidence.is_disjoint(&candidate.keys))
+        .filter(|(_, keys)| !structural_evidence.is_disjoint(*keys))
         .collect::<Vec<_>>();
     match matches.len() {
-        1 => Ok(matches[0]),
+        1 => Ok(matches[0].0),
         0 => Err(unprocessable(
             "migration bank row has no unique financial-account scope evidence among applied mappings",
         )),

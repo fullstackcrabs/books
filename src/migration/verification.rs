@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 
 use crate::accounting::money::MONEY_SCALE;
 use crate::accounting::period_close::PeriodCloseService;
+use crate::migration::bank_staging::resolve_financial_account_id_from_keys;
 use crate::migration::dependency_input_sha256;
 use crate::migration::journal_history::{
     self, BatchRow as JournalBatchRow, PlannedState, ReferenceResolver, ReferenceResolverSeed, SourceLine,
-    exact_scale8_decimal, grouping_key, payload_text, source_order,
+    exact_scale8_decimal, grouping_key, payload_text, payload_text_values, source_order,
 };
-use crate::migration::mapping_review::load_reference_target_snapshot_for_read;
+use crate::migration::mapping_review::{canonical_mapping_text, load_reference_target_snapshot_for_read};
 
 const VERIFIER_VERSION: &str = "migration-verification-v1";
 const RULE_VERSION: &str = "quickbooks-control-totals-v1";
@@ -403,28 +404,7 @@ impl MigrationVerificationService {
                     .await?;
                     "verified".to_string()
                 }
-                ("final_cutover_verification", "verified") => {
-                    let batch_kind: Option<String> = db::query!(
-                        "SELECT batch_kind FROM migration_batches
-                         WHERE workspace_id = {workspace_id} AND id = {report.batch_id}"
-                    )
-                    .scalar()
-                    .await?;
-                    if batch_kind.as_deref() == Some("cutover") {
-                        transition_batch(
-                            workspace_id,
-                            report.batch_id,
-                            "verified",
-                            "cutover_ready",
-                            actor_user_id,
-                            Some(report_id),
-                        )
-                        .await?;
-                        "cutover_ready".to_string()
-                    } else {
-                        "verified".to_string()
-                    }
-                }
+                ("final_cutover_verification", _) => batch_status,
                 _ => batch_status,
             }
         };
@@ -933,11 +913,29 @@ async fn load_operation(
     .await
 }
 
+fn final_cutover_evidence_status_eligible(status: &str) -> bool {
+    matches!(
+        status,
+        "received"
+            | "normalizing"
+            | "mapping_review"
+            | "validating"
+            | "ready_for_commit"
+            | "committing"
+            | "committed"
+            | "verifying"
+            | "verified"
+            | "remediation_required"
+            | "remediating"
+            | "parallel_running"
+    )
+}
+
 fn validate_batch_status_for_retry(kind: VerificationKind, batch: &BatchRow) -> laravel::Result<()> {
     let valid = match kind {
         VerificationKind::PreCommit => batch.status == "validating",
         VerificationKind::PostCommit => matches!(batch.status.as_str(), "committed" | "verifying"),
-        VerificationKind::FinalCutover => batch.status == "verified",
+        VerificationKind::FinalCutover => final_cutover_evidence_status_eligible(&batch.status),
     };
     if !valid {
         return Err(conflict(format!(
@@ -994,9 +992,9 @@ async fn prepare_batch_for_first_run(
                     "final-cutover verification requires a final archive or cutover batch",
                 ));
             }
-            if batch.status != "verified" {
+            if !final_cutover_evidence_status_eligible(&batch.status) {
                 return Err(unprocessable(
-                    "final-cutover verification requires the dedicated archive/cutover batch to be post-commit verified first",
+                    "final-cutover evidence verification requires a nonterminal archive/cutover batch and never asserts final readiness",
                 ));
             }
         }
@@ -1074,6 +1072,32 @@ async fn validate_operation_prerequisites(
         if precommit_operation_missing {
             return Err(conflict(
                 "post-commit verification requires a successful same-batch pre-commit validation operation",
+            ));
+        }
+    }
+
+    if kind == VerificationKind::FinalCutover {
+        let unverified_batch_count: i64 = db::query!(
+            "SELECT COUNT(*)::bigint
+             FROM migration_batches batches
+             WHERE batches.workspace_id = {workspace_id}
+               AND batches.root_batch_id = {batch.root_batch_id}
+               AND batches.batch_kind IN ('initial_migration', 'delta_refresh', 'corrective_remediation')
+               AND COALESCE(batches.terminal_chain_effect, '') NOT IN ('non_authoritative', 'superseded')
+               AND NOT EXISTS (
+                   SELECT 1 FROM migration_operations operations
+                   WHERE operations.workspace_id = batches.workspace_id
+                     AND operations.batch_id = batches.id
+                     AND operations.operation_type = 'verify_post_commit'
+                     AND operations.status = 'succeeded'
+               )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if unverified_batch_count != 0 {
+            return Err(conflict(
+                "final-cutover evidence verification requires successful post-commit verification for every effective migration batch in the root chain",
             ));
         }
     }
@@ -1238,7 +1262,7 @@ async fn apply_batch_truth_transition(
     batch_id: Uuid,
     actor_user_id: i64,
     kind: VerificationKind,
-    batch_kind: &str,
+    _batch_kind: &str,
     overall_result: &str,
     report_id: Uuid,
 ) -> laravel::Result<String> {
@@ -1284,22 +1308,7 @@ async fn apply_batch_truth_transition(
             .await?;
             Ok("remediation_required".to_string())
         }
-        (VerificationKind::FinalCutover, "verified", "passed") => {
-            if batch_kind == "cutover" {
-                transition_batch(
-                    workspace_id,
-                    batch_id,
-                    "verified",
-                    "cutover_ready",
-                    actor_user_id,
-                    Some(report_id),
-                )
-                .await?;
-                Ok("cutover_ready".to_string())
-            } else {
-                Ok("verified".to_string())
-            }
-        }
+        (VerificationKind::FinalCutover, _, _) => Ok(current_status),
         _ => Ok(current_status),
     }
 }
@@ -2835,13 +2844,658 @@ async fn load_preview_reference_resolver(workspace_id: Uuid, batch: &BatchRow) -
     ReferenceResolver::from_seeds(seeds)
 }
 
+#[derive(db::FromRow)]
+struct OracleMappingRow {
+    mapping_version: i32,
+    subject_type: String,
+    object_identity_id: Uuid,
+    source_object_type: Option<String>,
+    canonical_payload_json: Option<Value>,
+    decision_id: Uuid,
+    decision_sha256: String,
+    decision_dependency_input_sha256: String,
+    decision_type: String,
+    decision_target_type: Option<String>,
+    decision_target_id: Option<Uuid>,
+    target_diff_json: Value,
+}
+
+#[derive(Clone, PartialEq)]
+struct OracleTarget {
+    target_id: Uuid,
+    mapping_version: i32,
+    decision_id: Uuid,
+    decision_type: String,
+    decision_sha256: String,
+    decision_dependency_input_sha256: String,
+}
+
+struct OracleFinancialCandidate {
+    financial_account_id: Uuid,
+    keys: BTreeSet<String>,
+}
+
+struct VerificationOracle {
+    resolver: ReferenceResolver,
+    targets: BTreeMap<(Uuid, String), OracleTarget>,
+    financial_candidates: Vec<OracleFinancialCandidate>,
+    problems: Vec<String>,
+}
+
+fn record_oracle_target(
+    targets: &mut BTreeMap<(Uuid, String), OracleTarget>,
+    problems: &mut Vec<String>,
+    row: &OracleMappingRow,
+    target_id: Uuid,
+) -> bool {
+    let key = (row.object_identity_id, row.subject_type.clone());
+    let candidate = OracleTarget {
+        target_id,
+        mapping_version: row.mapping_version,
+        decision_id: row.decision_id,
+        decision_type: row.decision_type.clone(),
+        decision_sha256: row.decision_sha256.clone(),
+        decision_dependency_input_sha256: row.decision_dependency_input_sha256.clone(),
+    };
+    match targets.entry(key) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(candidate);
+            true
+        }
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            if entry.get() != &candidate {
+                problems.push(format!(
+                    "approved {} mapping evidence for source object {} contains conflicting immutable target decisions",
+                    row.subject_type, row.object_identity_id
+                ));
+            }
+            false
+        }
+    }
+}
+
+async fn load_verification_oracle(workspace_id: Uuid, batch: &BatchRow) -> laravel::Result<VerificationOracle> {
+    let rows: Vec<OracleMappingRow> = db::query!(
+        "SELECT mapping.mapping_version,
+                mapping.subject_type,
+                mapping.subject_object_identity_id AS object_identity_id,
+                objects.source_object_type,
+                objects.canonical_payload_json,
+                decision.id AS decision_id,
+                decision.decision_sha256,
+                decision.dependency_input_sha256 AS decision_dependency_input_sha256,
+                decision.decision_type,
+                decision.decision_target_type,
+                decision.decision_target_id,
+                decision.target_diff_json
+         FROM migration_mapping_states state
+         JOIN migration_mappings mapping
+           ON mapping.workspace_id = state.workspace_id
+          AND mapping.root_batch_id = state.root_batch_id
+          AND mapping.subject_type = state.subject_type
+          AND mapping.subject_key = state.subject_key
+         JOIN migration_mapping_decisions decision
+           ON decision.workspace_id = mapping.workspace_id
+          AND decision.mapping_id = mapping.id
+          AND decision.mapping_version = mapping.mapping_version
+          AND decision.dependency_input_sha256 = mapping.dependency_input_sha256
+         LEFT JOIN migration_objects objects
+           ON objects.workspace_id = mapping.workspace_id
+          AND objects.id = NULLIF(mapping.source_display_metadata ->> 'migration_object_id', '')::uuid
+         WHERE state.workspace_id = {workspace_id}
+           AND state.root_batch_id = {batch.root_batch_id}
+           AND state.status = 'approved'
+           AND mapping.status = 'approved'
+           AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
+           AND mapping.subject_type IN ('account', 'party', 'tax_code', 'dimension', 'financial_account')
+           AND decision.decision_type IN ('create_new', 'reuse_existing')
+           AND mapping.mapping_version = (
+               SELECT max(head.mapping_version)
+               FROM migration_mappings head
+               WHERE head.workspace_id = mapping.workspace_id
+                 AND head.root_batch_id = mapping.root_batch_id
+                 AND head.subject_type = mapping.subject_type
+                 AND head.subject_key = mapping.subject_key
+                 AND head.status = 'approved'
+                 AND head.dependency_input_sha256 = mapping.dependency_input_sha256
+           )
+         ORDER BY CASE WHEN mapping.subject_type = 'account' THEN 0
+                     WHEN mapping.subject_type = 'financial_account' THEN 2
+                     ELSE 1 END,
+                  mapping.subject_type ASC,
+                  mapping.subject_key ASC"
+    )
+    .select_as()
+    .await?;
+
+    let mut problems = Vec::new();
+    let mut targets = BTreeMap::<(Uuid, String), OracleTarget>::new();
+    let mut account_targets = BTreeMap::<Uuid, Uuid>::new();
+    let mut seeds = Vec::new();
+    for row in rows.iter().filter(|row| row.subject_type != "financial_account") {
+        let attrs = oracle_source_attributes(row);
+        let Some(canonical_payload_json) = row.canonical_payload_json.clone() else {
+            problems.push(format!(
+                "approved {} mapping for source object {} cannot load the immutable object payload version named by its mapping evidence",
+                row.subject_type, row.object_identity_id
+            ));
+            continue;
+        };
+        let Some(source_object_type) = row.source_object_type.clone() else {
+            problems.push(format!(
+                "approved {} mapping for source object {} has missing immutable source-object type evidence",
+                row.subject_type, row.object_identity_id
+            ));
+            continue;
+        };
+        let target_type = match row.subject_type.as_str() {
+            "account" => "account",
+            "party" => "party",
+            "tax_code" => "tax_code",
+            "dimension" => "dimension",
+            other => {
+                problems.push(format!("unsupported oracle reference target type {other}"));
+                continue;
+            }
+        };
+        let target_id = match oracle_target_id(workspace_id, row, &attrs).await {
+            Ok(Some(target_id)) => target_id,
+            Ok(None) => {
+                problems.push(format!(
+                    "approved {} create_new target for source object {} cannot be independently resolved from immutable target evidence",
+                    row.subject_type, row.object_identity_id
+                ));
+                continue;
+            }
+            Err(problem) => {
+                problems.push(problem);
+                continue;
+            }
+        };
+        if row.decision_type == "reuse_existing" && row.decision_target_type.as_deref() != Some(target_type) {
+            problems.push(format!(
+                "approved {} reuse decision for source object {} has inconsistent immutable target-type evidence",
+                row.subject_type, row.object_identity_id
+            ));
+            continue;
+        }
+        if row.decision_type == "create_new" {
+            problems.extend(
+                validate_oracle_created_target_attributes(workspace_id, batch, row, &attrs, target_id, None).await,
+            );
+        } else {
+            problems.extend(validate_oracle_reuse_target_snapshot(workspace_id, row, target_id).await);
+        }
+        if row.subject_type == "account" {
+            account_targets.insert(row.object_identity_id, target_id);
+        }
+        if record_oracle_target(&mut targets, &mut problems, row, target_id) {
+            seeds.push(ReferenceResolverSeed {
+                target_type,
+                target_id,
+                target_hash_sha256: format!("oracle-target:{target_type}:{target_id}"),
+                source_object_type,
+                canonical_payload_json,
+            });
+        }
+    }
+
+    let mut financial_candidates: Vec<OracleFinancialCandidate> = Vec::new();
+    for row in rows.iter().filter(|row| row.subject_type == "financial_account") {
+        let attrs = oracle_source_attributes(row);
+        let Some(canonical_payload_json) = row.canonical_payload_json.clone() else {
+            problems.push(format!(
+                "approved financial-account mapping for source object {} cannot load the immutable object payload version named by its mapping evidence",
+                row.object_identity_id
+            ));
+            continue;
+        };
+        let mut create_ledger_account_id = None;
+        let target_id = if row.decision_type == "reuse_existing" {
+            match row.decision_target_id {
+                Some(target_id) => target_id,
+                None => {
+                    problems.push(format!(
+                        "approved financial-account reuse decision for source object {} is missing its immutable target id",
+                        row.object_identity_id
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            let Some(ledger_account_id) = account_targets.get(&row.object_identity_id).copied() else {
+                problems.push(format!(
+                    "approved financial-account create_new target for source object {} cannot resolve its same-object ledger account oracle",
+                    row.object_identity_id
+                ));
+                continue;
+            };
+            create_ledger_account_id = Some(ledger_account_id);
+            match oracle_lookup_created_financial_account(workspace_id, ledger_account_id).await {
+                Ok(Some(target_id)) => target_id,
+                Ok(None) => {
+                    problems.push(format!(
+                        "approved financial-account create_new target for source object {} cannot be independently resolved through its immutable ledger-account key",
+                        row.object_identity_id
+                    ));
+                    continue;
+                }
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            }
+        };
+        if row.decision_type == "create_new" {
+            problems.extend(
+                validate_oracle_created_target_attributes(
+                    workspace_id,
+                    batch,
+                    row,
+                    &attrs,
+                    target_id,
+                    create_ledger_account_id,
+                )
+                .await,
+            );
+        } else {
+            problems.extend(validate_oracle_reuse_target_snapshot(workspace_id, row, target_id).await);
+        }
+        record_oracle_target(&mut targets, &mut problems, row, target_id);
+        let keys = oracle_financial_candidate_keys(row, &attrs, &canonical_payload_json);
+        if let Some(existing) = financial_candidates
+            .iter_mut()
+            .find(|candidate| candidate.financial_account_id == target_id)
+        {
+            existing.keys.extend(keys);
+        } else {
+            financial_candidates.push(OracleFinancialCandidate {
+                financial_account_id: target_id,
+                keys,
+            });
+        }
+    }
+
+    let resolver = match ReferenceResolver::from_seeds(seeds) {
+        Ok(resolver) => resolver,
+        Err(error) => {
+            problems.push(format!(
+                "independent immutable mapping evidence cannot be converted into a deterministic reference oracle: {error}"
+            ));
+            ReferenceResolver::from_seeds(Vec::new())?
+        }
+    };
+    Ok(VerificationOracle {
+        resolver,
+        targets,
+        financial_candidates,
+        problems,
+    })
+}
+
+fn oracle_source_attributes(row: &OracleMappingRow) -> Value {
+    row.target_diff_json["source_attributes"].clone()
+}
+
+fn oracle_attr_text(attrs: &Value, key: &str) -> Option<String> {
+    attrs[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn oracle_required_attr(attrs: &Value, key: &str, subject_type: &str) -> Result<String, String> {
+    attrs[key]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!("approved {subject_type} create_new target evidence is missing immutable attribute {key}")
+        })
+}
+
+fn unique_oracle_lookup(rows: Vec<(Uuid,)>, description: String) -> Result<Option<Uuid>, String> {
+    let mut ids = rows.into_iter().map(|row| row.0).collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    match ids.len() {
+        0 => Ok(None),
+        1 => Ok(Some(ids[0])),
+        _ => Err(format!(
+            "approved create_new target evidence is ambiguous for {description}: multiple live targets match the immutable natural key"
+        )),
+    }
+}
+
+async fn oracle_target_id(workspace_id: Uuid, row: &OracleMappingRow, attrs: &Value) -> Result<Option<Uuid>, String> {
+    if row.decision_type == "reuse_existing" {
+        return row.decision_target_id.map(Some).ok_or_else(|| {
+            format!(
+                "approved {} reuse decision for source object {} is missing its immutable target id",
+                row.subject_type, row.object_identity_id
+            )
+        });
+    }
+    let subject_type = row.subject_type.as_str();
+    let description = format!("{} source object {}", subject_type, row.object_identity_id);
+    let result = match subject_type {
+        "account" => {
+            let account_number = oracle_required_attr(attrs, "account_number", subject_type)?;
+            db::query!(
+                "SELECT id FROM accounts
+                 WHERE workspace_id = {workspace_id} AND account_number = {account_number}
+                 ORDER BY id ASC"
+            )
+            .select_as::<(Uuid,)>()
+            .await
+        }
+        "party" => {
+            let party_type = oracle_required_attr(attrs, "party_type", subject_type)?;
+            let name = oracle_required_attr(attrs, "name", subject_type)?;
+            let tax_id = oracle_attr_text(attrs, "tax_id");
+            let email = oracle_attr_text(attrs, "email");
+            let phone = oracle_attr_text(attrs, "phone");
+            db::query!(
+                "SELECT id FROM parties
+                 WHERE workspace_id = {workspace_id}
+                   AND party_type = {party_type}
+                   AND name = {name}
+                   AND tax_id IS NOT DISTINCT FROM {tax_id}
+                   AND email IS NOT DISTINCT FROM {email}
+                   AND phone IS NOT DISTINCT FROM {phone}
+                 ORDER BY id ASC"
+            )
+            .select_as::<(Uuid,)>()
+            .await
+        }
+        "tax_code" => {
+            let code = oracle_required_attr(attrs, "code", subject_type)?;
+            db::query!(
+                "SELECT id FROM tax_codes
+                 WHERE workspace_id = {workspace_id} AND code = {code}
+                 ORDER BY id ASC"
+            )
+            .select_as::<(Uuid,)>()
+            .await
+        }
+        "dimension" => {
+            let dimension_type = oracle_required_attr(attrs, "dimension_type", subject_type)?;
+            let code = oracle_required_attr(attrs, "code", subject_type)?;
+            db::query!(
+                "SELECT id FROM dimensions
+                 WHERE workspace_id = {workspace_id}
+                   AND dimension_type = {dimension_type}
+                   AND code = {code}
+                 ORDER BY id ASC"
+            )
+            .select_as::<(Uuid,)>()
+            .await
+        }
+        other => {
+            return Err(format!("unsupported oracle create_new target type {other}"));
+        }
+    };
+    let rows = result.map_err(|error| format!("independent {description} oracle target lookup failed: {error}"))?;
+    unique_oracle_lookup(rows, description)
+}
+
+async fn oracle_lookup_created_financial_account(
+    workspace_id: Uuid,
+    ledger_account_id: Uuid,
+) -> Result<Option<Uuid>, String> {
+    let rows = db::query!(
+        "SELECT id FROM financial_accounts
+         WHERE workspace_id = {workspace_id} AND account_id = {ledger_account_id}
+         ORDER BY id ASC"
+    )
+    .select_as::<(Uuid,)>()
+    .await
+    .map_err(|error| format!("independent financial-account oracle lookup failed: {error}"))?;
+    unique_oracle_lookup(
+        rows,
+        format!("financial account for ledger account {ledger_account_id}"),
+    )
+}
+
+fn oracle_text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+fn oracle_decimal_text(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .and_then(|raw| raw.parse::<Decimal>().ok())
+        .map(|decimal| decimal.normalized().to_string())
+}
+
+fn expect_snapshot_value(mismatches: &mut Vec<String>, attrs: &Value, snapshot: &Value, key: &str) {
+    let expected = if matches!(
+        key,
+        "subtype"
+            | "email"
+            | "tax_id"
+            | "phone"
+            | "atc_code"
+            | "vat_classification"
+            | "effective_to"
+            | "account_mask"
+            | "institution_name"
+    ) {
+        oracle_attr_text(attrs, key)
+    } else {
+        oracle_text(&attrs[key])
+    };
+    let actual = oracle_text(&snapshot[key]);
+    if expected != actual {
+        mismatches.push(format!("{key} expected {expected:?} but live target has {actual:?}"));
+    }
+}
+
+fn expect_snapshot_decimal(mismatches: &mut Vec<String>, attrs: &Value, snapshot: &Value, key: &str) {
+    let expected = oracle_decimal_text(&attrs[key]);
+    let actual = oracle_decimal_text(&snapshot[key]);
+    if expected != actual {
+        mismatches.push(format!("{key} expected {expected:?} but live target has {actual:?}"));
+    }
+}
+
+async fn validate_oracle_reuse_target_snapshot(
+    workspace_id: Uuid,
+    row: &OracleMappingRow,
+    target_id: Uuid,
+) -> Vec<String> {
+    let snapshot_result =
+        match load_reference_target_snapshot_for_read(workspace_id, &row.subject_type, target_id).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return vec![format!(
+                    "approved {} reuse target snapshot for source object {} could not be independently loaded: {error}",
+                    row.subject_type, row.object_identity_id
+                )];
+            }
+        };
+    let Some((snapshot, active)) = snapshot_result else {
+        return vec![format!(
+            "approved {} reuse target {} for source object {} is missing",
+            row.subject_type, target_id, row.object_identity_id
+        )];
+    };
+    let immutable = &row.target_diff_json["target"];
+    if !active || snapshot != *immutable {
+        return vec![format!(
+            "approved {} reuse target {} for source object {} no longer matches its immutable approved target snapshot",
+            row.subject_type, target_id, row.object_identity_id
+        )];
+    }
+    Vec::new()
+}
+
+async fn validate_oracle_created_target_attributes(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    row: &OracleMappingRow,
+    attrs: &Value,
+    target_id: Uuid,
+    ledger_account_id: Option<Uuid>,
+) -> Vec<String> {
+    let snapshot_result = match load_reference_target_snapshot_for_read(workspace_id, &row.subject_type, target_id)
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return vec![format!(
+                "approved {} create_new target attributes for source object {} could not be independently loaded: {error}",
+                row.subject_type, row.object_identity_id
+            )];
+        }
+    };
+    let Some((snapshot, _active)) = snapshot_result else {
+        return vec![format!(
+            "approved {} create_new oracle target {} for source object {} is missing",
+            row.subject_type, target_id, row.object_identity_id
+        )];
+    };
+    let mut mismatches = Vec::new();
+    match row.subject_type.as_str() {
+        "account" => {
+            for key in ["account_number", "account_type", "name", "subtype"] {
+                expect_snapshot_value(&mut mismatches, attrs, &snapshot, key);
+            }
+            let expected_currency = oracle_attr_text(attrs, "currency_code")
+                .unwrap_or_else(|| batch.functional_currency.trim().to_ascii_uppercase());
+            if oracle_text(&snapshot["currency_code"]) != Some(expected_currency.clone()) {
+                mismatches.push(format!(
+                    "currency_code expected {expected_currency:?} but live target has {:?}",
+                    oracle_text(&snapshot["currency_code"])
+                ));
+            }
+        }
+        "party" => {
+            for key in ["email", "name", "party_type", "phone", "tax_id"] {
+                expect_snapshot_value(&mut mismatches, attrs, &snapshot, key);
+            }
+        }
+        "tax_code" => {
+            for key in [
+                "atc_code",
+                "code",
+                "effective_from",
+                "effective_to",
+                "name",
+                "tax_type",
+                "vat_classification",
+            ] {
+                expect_snapshot_value(&mut mismatches, attrs, &snapshot, key);
+            }
+            expect_snapshot_decimal(&mut mismatches, attrs, &snapshot, "rate");
+        }
+        "dimension" => {
+            for key in ["code", "dimension_type", "name"] {
+                expect_snapshot_value(&mut mismatches, attrs, &snapshot, key);
+            }
+        }
+        "financial_account" => {
+            for key in ["account_kind", "account_mask", "institution_name", "name"] {
+                expect_snapshot_value(&mut mismatches, attrs, &snapshot, key);
+            }
+            let expected_currency = oracle_attr_text(attrs, "currency_code")
+                .unwrap_or_else(|| batch.functional_currency.trim().to_ascii_uppercase());
+            if oracle_text(&snapshot["currency_code"]) != Some(expected_currency.clone()) {
+                mismatches.push(format!(
+                    "currency_code expected {expected_currency:?} but live target has {:?}",
+                    oracle_text(&snapshot["currency_code"])
+                ));
+            }
+            if let Some(expected_ledger_account_id) = ledger_account_id {
+                let actual = snapshot["account_id"].as_str().and_then(|raw| raw.parse::<Uuid>().ok());
+                if actual != Some(expected_ledger_account_id) {
+                    mismatches.push(format!(
+                        "account_id expected {expected_ledger_account_id} but live target has {actual:?}"
+                    ));
+                }
+            }
+            let expected_ledger_key =
+                oracle_attr_text(attrs, "ledger_account_key").map(|value| canonical_mapping_text(&value));
+            let actual_ledger_key =
+                oracle_text(&snapshot["ledger_account_key"]).map(|value| canonical_mapping_text(&value));
+            if expected_ledger_key != actual_ledger_key {
+                mismatches.push("ledger_account_key does not match immutable approved evidence".to_string());
+            }
+        }
+        _ => {}
+    }
+    if mismatches.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "approved {} create_new target {} for source object {} does not match immutable approved target attributes: {}",
+            row.subject_type,
+            target_id,
+            row.object_identity_id,
+            mismatches.join("; ")
+        )]
+    }
+}
+
+fn oracle_financial_candidate_keys(
+    row: &OracleMappingRow,
+    attrs: &Value,
+    canonical_payload_json: &Value,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for key in ["ledger_account_key", "name", "account_mask"] {
+        if let Some(value) = oracle_attr_text(attrs, key) {
+            let canonical = canonical_mapping_text(&value);
+            if !canonical.is_empty() {
+                keys.insert(canonical);
+            }
+        }
+    }
+    if row.decision_type == "reuse_existing" {
+        for key in ["name", "account_mask"] {
+            if let Some(value) = row.target_diff_json["target"][key].as_str() {
+                let canonical = canonical_mapping_text(value);
+                if !canonical.is_empty() {
+                    keys.insert(canonical);
+                }
+            }
+        }
+    }
+    for value in payload_text_values(
+        canonical_payload_json,
+        &[
+            "name",
+            "account",
+            "account_name",
+            "account_number",
+            "account_no",
+            "number",
+            "num",
+            "acctnum",
+            "ledger_account_key",
+            "ledger_account_number",
+            "account_mask",
+            "mask",
+            "account_number_last4",
+            "last4",
+        ],
+    ) {
+        let canonical = canonical_mapping_text(&value);
+        if !canonical.is_empty() {
+            keys.insert(canonical);
+        }
+    }
+    keys
+}
+
 async fn build_expected_journals(
     workspace_id: Uuid,
     batch: &BatchRow,
     rows: &[SourceObjectRow],
+    oracle: &VerificationOracle,
 ) -> laravel::Result<Vec<ExpectedJournal>> {
-    let resolver = ReferenceResolver::load(workspace_id, batch.root_batch_id).await?;
-    build_expected_journals_with_resolver(workspace_id, batch, rows, &resolver).await
+    build_expected_journals_with_resolver(workspace_id, batch, rows, &oracle.resolver).await
 }
 
 async fn build_expected_journals_with_resolver(
@@ -3495,17 +4149,378 @@ impl BankAmounts {
 }
 
 #[derive(db::FromRow)]
-struct BankUsageRow {
-    object_identity_id: Uuid,
-    financial_account_id: Uuid,
-}
-
-#[derive(db::FromRow)]
 struct ActualBankRow {
     object_identity_id: Uuid,
     financial_account_id: Uuid,
     amount: Decimal,
     direction: String,
+}
+
+#[derive(db::FromRow)]
+struct CommittedReferenceLinkRow {
+    object_identity_id: Uuid,
+    target_type: String,
+    assertion_state: String,
+    action: String,
+    account_id: Option<Uuid>,
+    party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+    financial_account_id: Option<Uuid>,
+    approved_mapping_decision_id: Option<Uuid>,
+    approved_mapping_version: Option<i32>,
+    approved_mapping_sha256: Option<String>,
+    approved_mapping_dependency_sha256: Option<String>,
+}
+
+fn committed_reference_target_id(row: &CommittedReferenceLinkRow) -> Option<Uuid> {
+    match row.target_type.as_str() {
+        "account" => row.account_id,
+        "party" => row.party_id,
+        "tax_code" => row.tax_code_id,
+        "dimension" => row.dimension_id,
+        "financial_account" => row.financial_account_id,
+        _ => None,
+    }
+}
+
+async fn validate_committed_reference_links(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    oracle: &VerificationOracle,
+) -> laravel::Result<Vec<String>> {
+    let rows: Vec<CommittedReferenceLinkRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.target_type,
+                links.assertion_state,
+                links.action,
+                links.account_id,
+                links.party_id,
+                links.tax_code_id,
+                links.dimension_id,
+                links.financial_account_id,
+                links.approved_mapping_decision_id,
+                links.approved_mapping_version,
+                links.approved_mapping_sha256,
+                links.approved_mapping_dependency_sha256
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.target_type IN ('account', 'party', 'tax_code', 'dimension', 'financial_account')
+           AND links.link_role = 'primary'
+         ORDER BY links.object_identity_id ASC, links.target_type ASC, links.link_version ASC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<(Uuid, String), CommittedReferenceLinkRow>::new();
+    for row in rows {
+        latest.insert((row.object_identity_id, row.target_type.clone()), row);
+    }
+
+    let mut problems = Vec::new();
+    for ((object_identity_id, subject_type), expected) in &oracle.targets {
+        let key = (*object_identity_id, subject_type.clone());
+        let Some(actual) = latest.get(&key) else {
+            problems.push(format!(
+                "approved {subject_type} target evidence for source object {object_identity_id} has no committed ownership target link"
+            ));
+            continue;
+        };
+        if actual.assertion_state != "linked" {
+            problems.push(format!(
+                "approved {subject_type} target evidence for source object {object_identity_id} is superseded by a retracted ownership link"
+            ));
+            continue;
+        }
+        let mut mismatches = Vec::new();
+        if committed_reference_target_id(actual) != Some(expected.target_id) {
+            mismatches.push(format!(
+                "target id {:?} differs from immutable oracle target {}",
+                committed_reference_target_id(actual),
+                expected.target_id
+            ));
+        }
+        let expected_action = if expected.decision_type == "create_new" {
+            "created"
+        } else {
+            "reused_existing"
+        };
+        if actual.action != expected_action {
+            mismatches.push(format!(
+                "link action {} differs from immutable decision action {expected_action}",
+                actual.action
+            ));
+        }
+        if actual.approved_mapping_decision_id != Some(expected.decision_id) {
+            mismatches.push("approved mapping decision id differs".to_string());
+        }
+        if actual.approved_mapping_version != Some(expected.mapping_version) {
+            mismatches.push("approved immutable mapping version differs".to_string());
+        }
+        if actual.approved_mapping_sha256.as_deref() != Some(expected.decision_sha256.as_str()) {
+            mismatches.push("approved immutable decision hash differs".to_string());
+        }
+        if actual.approved_mapping_dependency_sha256.as_deref()
+            != Some(expected.decision_dependency_input_sha256.as_str())
+        {
+            mismatches.push("approved immutable dependency-evidence hash differs".to_string());
+        }
+        if !mismatches.is_empty() {
+            problems.push(format!(
+                "committed {subject_type} ownership link for source object {object_identity_id} does not match immutable approved mapping evidence: {}",
+                mismatches.join("; ")
+            ));
+        }
+    }
+
+    for ((object_identity_id, target_type), actual) in latest {
+        if actual.assertion_state == "linked"
+            && !oracle.targets.contains_key(&(object_identity_id, target_type.clone()))
+        {
+            problems.push(format!(
+                "committed {target_type} ownership link for source object {object_identity_id} has no matching approved immutable mapping oracle evidence"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+#[derive(db::FromRow)]
+struct CommittedJournalReferenceRow {
+    object_identity_id: Uuid,
+    target_type: String,
+    link_role: String,
+    assertion_state: String,
+    target_hash_sha256: Option<String>,
+    account_id: Option<Uuid>,
+    party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+}
+
+fn committed_journal_reference_target_id(row: &CommittedJournalReferenceRow) -> Option<Uuid> {
+    match row.target_type.as_str() {
+        "account" => row.account_id,
+        "party" => row.party_id,
+        "tax_code" => row.tax_code_id,
+        "dimension" => row.dimension_id,
+        _ => None,
+    }
+}
+
+async fn validate_committed_journal_reference_links(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    expected_journals: &[ExpectedJournal],
+) -> laravel::Result<Vec<String>> {
+    let mut expected = BTreeMap::<(Uuid, String, String), Uuid>::new();
+    let mut problems = Vec::new();
+    for journal in expected_journals {
+        for line in &journal.lines {
+            let mut insert_expected = |target_type: &str, link_role: &str, target_id: Uuid| {
+                let key = (line.object_identity_id, target_type.to_string(), link_role.to_string());
+                if let Some(existing) = expected.insert(key.clone(), target_id)
+                    && existing != target_id
+                {
+                    problems.push(format!(
+                        "journal source object {} has conflicting independently recomputed {target_type} reference targets",
+                        line.object_identity_id
+                    ));
+                }
+            };
+            insert_expected("account", "account", line.account_id);
+            if let Some(target_id) = line.party_id {
+                insert_expected("party", "party", target_id);
+            }
+            if let Some(target_id) = line.tax_code_id {
+                insert_expected("tax_code", "tax_code", target_id);
+            }
+            if let Some(target_id) = line.dimension_id {
+                insert_expected("dimension", "dimension", target_id);
+            }
+            if let Some(target_id) = line.location_dimension_id {
+                insert_expected("dimension", "location_dimension", target_id);
+            }
+        }
+    }
+
+    let rows: Vec<CommittedJournalReferenceRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.target_type,
+                links.link_role,
+                links.assertion_state,
+                links.target_hash_sha256,
+                links.account_id,
+                links.party_id,
+                links.tax_code_id,
+                links.dimension_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'usage'
+           AND links.target_type IN ('account', 'party', 'tax_code', 'dimension')
+           AND links.link_role IN ('account', 'party', 'tax_code', 'dimension', 'location_dimension')
+         ORDER BY links.object_identity_id ASC, links.target_type ASC, links.link_role ASC, links.link_version ASC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<(Uuid, String, String), CommittedJournalReferenceRow>::new();
+    for row in rows {
+        latest.insert(
+            (row.object_identity_id, row.target_type.clone(), row.link_role.clone()),
+            row,
+        );
+    }
+
+    for (key, expected_target_id) in &expected {
+        let (object_identity_id, target_type, link_role) = key;
+        let Some(actual) = latest.get(key) else {
+            problems.push(format!(
+                "journal source object {object_identity_id} is missing committed {target_type}/{link_role} reference usage lineage"
+            ));
+            continue;
+        };
+        if actual.assertion_state != "linked" {
+            problems.push(format!(
+                "journal source object {object_identity_id} committed {target_type}/{link_role} reference usage lineage is retracted"
+            ));
+            continue;
+        }
+        if committed_journal_reference_target_id(actual) != Some(*expected_target_id) {
+            problems.push(format!(
+                "journal source object {object_identity_id} committed {target_type}/{link_role} reference target {:?} does not match the independent immutable mapping oracle target {expected_target_id}",
+                committed_journal_reference_target_id(actual)
+            ));
+        }
+        if let Some(target_id) = committed_journal_reference_target_id(actual) {
+            match load_reference_target_snapshot_for_read(workspace_id, target_type, target_id).await {
+                Ok(Some((snapshot, _active))) => {
+                    let current_hash = dependency_input_sha256(&snapshot);
+                    if actual.target_hash_sha256.as_deref() != Some(current_hash.as_str()) {
+                        problems.push(format!(
+                            "journal source object {object_identity_id} committed {target_type}/{link_role} reference target hash does not match independently verified target evidence"
+                        ));
+                    }
+                }
+                Ok(None) => problems.push(format!(
+                    "journal source object {object_identity_id} committed {target_type}/{link_role} reference target is missing"
+                )),
+                Err(error) => problems.push(format!(
+                    "journal source object {object_identity_id} committed {target_type}/{link_role} reference target evidence could not be loaded: {error}"
+                )),
+            }
+        } else {
+            problems.push(format!(
+                "journal source object {object_identity_id} committed {target_type}/{link_role} reference usage lineage is missing its typed target id"
+            ));
+        }
+    }
+
+    for ((object_identity_id, target_type, link_role), actual) in latest {
+        if actual.assertion_state == "linked"
+            && !expected.contains_key(&(object_identity_id, target_type.clone(), link_role.clone()))
+        {
+            problems.push(format!(
+                "committed {target_type}/{link_role} reference usage lineage for journal source object {object_identity_id} has no independently recomputed oracle expectation"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+#[derive(db::FromRow)]
+struct CommittedBankUsageRow {
+    object_identity_id: Uuid,
+    financial_account_id: Option<Uuid>,
+    target_hash_sha256: Option<String>,
+    assertion_state: String,
+}
+
+async fn validate_committed_bank_usage_links(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    expected_usage: &BTreeMap<Uuid, Uuid>,
+) -> laravel::Result<Vec<String>> {
+    let rows: Vec<CommittedBankUsageRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.financial_account_id,
+                links.target_hash_sha256,
+                links.assertion_state
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'usage'
+           AND links.target_type = 'financial_account'
+           AND links.link_role = 'financial-account-scope'
+         ORDER BY links.object_identity_id ASC, links.link_version ASC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<Uuid, CommittedBankUsageRow>::new();
+    for row in rows {
+        latest.insert(row.object_identity_id, row);
+    }
+    let mut problems = Vec::new();
+    for (object_identity_id, expected_financial_account_id) in expected_usage {
+        let Some(actual) = latest.get(object_identity_id) else {
+            problems.push(format!(
+                "bank source object {object_identity_id} is missing committed financial-account usage lineage"
+            ));
+            continue;
+        };
+        if actual.assertion_state != "linked" {
+            problems.push(format!(
+                "bank source object {object_identity_id} financial-account usage lineage is retracted"
+            ));
+            continue;
+        }
+        if actual.financial_account_id != Some(*expected_financial_account_id) {
+            problems.push(format!(
+                "bank source object {object_identity_id} committed financial-account usage target {:?} does not match the independent immutable mapping oracle target {expected_financial_account_id}",
+                actual.financial_account_id
+            ));
+        }
+        if let Some(financial_account_id) = actual.financial_account_id {
+            match load_reference_target_snapshot_for_read(workspace_id, "financial_account", financial_account_id).await {
+                Ok(Some((snapshot, _active))) => {
+                    let current_hash = dependency_input_sha256(&snapshot);
+                    if actual.target_hash_sha256.as_deref() != Some(current_hash.as_str()) {
+                        problems.push(format!(
+                            "bank source object {object_identity_id} committed financial-account usage target hash does not match independently verified target evidence"
+                        ));
+                    }
+                }
+                Ok(None) => problems.push(format!(
+                    "bank source object {object_identity_id} committed financial-account usage target is missing"
+                )),
+                Err(error) => problems.push(format!(
+                    "bank source object {object_identity_id} committed financial-account usage target evidence could not be loaded: {error}"
+                )),
+            }
+        } else {
+            problems.push(format!(
+                "bank source object {object_identity_id} committed financial-account usage lineage is missing its typed target id"
+            ));
+        }
+    }
+    for (object_identity_id, actual) in latest {
+        if actual.assertion_state == "linked" && !expected_usage.contains_key(&object_identity_id) {
+            problems.push(format!(
+                "committed financial-account usage lineage for source object {object_identity_id} has no usable immutable bank-row oracle evidence"
+            ));
+        }
+    }
+    Ok(problems)
 }
 
 #[derive(db::FromRow)]
@@ -3589,41 +4604,37 @@ async fn load_bank_evidence(
     workspace_id: Uuid,
     root_batch_id: Uuid,
     rows: &[SourceObjectRow],
-) -> laravel::Result<(BTreeMap<Uuid, BankAmounts>, BTreeMap<Uuid, BankAmounts>, Vec<String>)> {
+    oracle: &VerificationOracle,
+) -> laravel::Result<(
+    BTreeMap<Uuid, BankAmounts>,
+    BTreeMap<Uuid, BankAmounts>,
+    Vec<String>,
+    BTreeMap<Uuid, Uuid>,
+)> {
     let mut problems = Vec::new();
-    let usage_rows: Vec<BankUsageRow> = db::query!(
-        "SELECT DISTINCT ON (links.object_identity_id)
-                links.object_identity_id,
-                links.financial_account_id
-         FROM migration_target_links links
-         JOIN migration_object_identities identities
-           ON identities.workspace_id = links.workspace_id
-          AND identities.id = links.object_identity_id
-         WHERE links.workspace_id = {workspace_id}
-           AND identities.root_batch_id = {root_batch_id}
-           AND links.link_kind = 'usage'
-           AND links.target_type = 'financial_account'
-           AND links.link_role = 'financial-account-scope'
-           AND links.assertion_state = 'linked'
-         ORDER BY links.object_identity_id ASC, links.link_version DESC"
-    )
-    .select_as()
-    .await?;
-    let usage = usage_rows
-        .into_iter()
-        .map(|row| (row.object_identity_id, row.financial_account_id))
-        .collect::<BTreeMap<_, _>>();
+    let keyed_candidates = oracle
+        .financial_candidates
+        .iter()
+        .map(|candidate| (candidate.financial_account_id, &candidate.keys))
+        .collect::<Vec<_>>();
     let mut expected = BTreeMap::<Uuid, BankAmounts>::new();
+    let mut expected_usage = BTreeMap::<Uuid, Uuid>::new();
     for row in rows
         .iter()
         .filter(|row| row.source_object_type == "bank_transaction" && row.usable())
     {
-        let Some(financial_account_id) = usage.get(&row.object_identity_id).copied() else {
-            problems.push(format!(
-                "bank source object {} is missing immutable financial-account usage lineage",
-                row.object_identity_id
-            ));
-            continue;
+        let financial_account_id = match resolve_financial_account_id_from_keys(
+            &row.canonical_payload_json,
+            &keyed_candidates,
+        ) {
+            Ok(financial_account_id) => financial_account_id,
+            Err(error) => {
+                problems.push(format!(
+                    "bank source object {} cannot be independently scoped by immutable canonical row evidence and approved mapping decisions: {error}",
+                    row.object_identity_id
+                ));
+                continue;
+            }
         };
         let Some(raw_amount) = payload_text(&row.canonical_payload_json, &["amount"]) else {
             problems.push(format!(
@@ -3645,6 +4656,7 @@ async fn load_bank_evidence(
             ));
             continue;
         };
+        expected_usage.insert(row.object_identity_id, financial_account_id);
         expected
             .entry(financial_account_id)
             .or_insert_with(BankAmounts::zero)
@@ -3719,7 +4731,7 @@ async fn load_bank_evidence(
             .or_insert_with(BankAmounts::zero)
             .add(&row.amount, &row.direction);
     }
-    Ok((expected, actual, problems))
+    Ok((expected, actual, problems, expected_usage))
 }
 
 #[derive(db::FromRow)]
@@ -3729,159 +4741,61 @@ struct FinancialAccountRow {
     currency_code: String,
 }
 
-async fn validate_final_cutover_readiness(
-    workspace_id: Uuid,
+fn add_final_cutover_incomplete_controls(
     batch: &BatchRow,
+    period: (Option<Date>, Option<Date>),
+    control_specs: &mut Vec<ControlSpec>,
     exception_specs: &mut Vec<ExceptionSpec>,
-) -> laravel::Result<()> {
-    let unresolved_critical_count: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM migration_exceptions exceptions
-         JOIN migration_batches batches
-           ON batches.workspace_id = exceptions.workspace_id
-          AND batches.id = exceptions.batch_id
-         JOIN migration_verification_reports reports
-           ON reports.workspace_id = exceptions.workspace_id
-          AND reports.id = exceptions.verification_report_id
-         WHERE exceptions.workspace_id = {workspace_id}
-           AND batches.root_batch_id = {batch.root_batch_id}
-           AND exceptions.severity = 'critical'
-           AND exceptions.status IN ('open', 'acknowledged')
-           AND NOT (
-               exceptions.batch_id = {batch.id}
-               AND reports.verification_type = 'final_cutover_verification'
-           )"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if unresolved_critical_count != 0 {
-        exception_specs.push(ExceptionSpec::critical(
-            "cutover_unresolved_critical_exceptions",
-            format!(
-                "final cutover verification found {unresolved_critical_count} unresolved critical exceptions in the migration root chain"
+) {
+    for (criterion, label) in [
+        (
+            "archive_manifest",
+            "final export archive manifest completeness and hash authority",
+        ),
+        (
+            "tax_signoff_gate",
+            "tax signoff gate and accountant tax-package approval",
+        ),
+        (
+            "cutoff_acknowledgment",
+            "explicit cutoff acknowledgment and ordinary-write freeze boundary",
+        ),
+        (
+            "runbook",
+            "approved cutover runbook, rollback ownership, and operator attestation",
+        ),
+        (
+            "authority_epoch",
+            "Books-authoritative authority epoch and final flip proof",
+        ),
+    ] {
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            ControlSpec::unresolved(
+                "custom_control",
+                "batch",
+                format!("cutover_criterion:{criterion}"),
+                "value",
+                period,
+                Some(batch.functional_currency.clone()),
+                None,
+                None,
+                None,
+                None,
+                json!({
+                    "evaluated": false,
+                    "blueprint_criterion": label,
+                    "owner_lane": "PR31",
+                    "truthfulness": "PR27 emits evidence-only final-cutover verification and never claims final cutover readiness",
+                }),
             ),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    let unverified_batch_count: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM migration_batches batches
-         WHERE batches.workspace_id = {workspace_id}
-           AND batches.root_batch_id = {batch.root_batch_id}
-           AND batches.batch_kind IN ('initial_migration', 'delta_refresh', 'corrective_remediation')
-           AND COALESCE(batches.terminal_chain_effect, '') NOT IN ('non_authoritative', 'superseded')
-           AND (
-               batches.status NOT IN ('verified', 'parallel_running')
-               OR NOT EXISTS (
-                   SELECT 1 FROM migration_operations operations
-                   WHERE operations.workspace_id = batches.workspace_id
-                     AND operations.batch_id = batches.id
-                     AND operations.operation_type = 'verify_post_commit'
-                     AND operations.status = 'succeeded'
-               )
-           )"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if unverified_batch_count != 0 {
-        exception_specs.push(ExceptionSpec::critical(
-            "cutover_unverified_migration_batch",
+            "final_cutover_criterion_not_evaluated",
             format!(
-                "final cutover verification found {unverified_batch_count} migration or remediation batches without a successful verified post-commit lifecycle"
+                "final-cutover blueprint criterion '{label}' is not evaluated by PR27; it is owned by the PR31 final-cutover lane"
             ),
-            None,
-            None,
-            None,
-        ));
+        );
     }
-
-    let blocking_batch_count: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM migration_batches
-         WHERE workspace_id = {workspace_id}
-           AND root_batch_id = {batch.root_batch_id}
-           AND status IN ('remediation_required', 'remediating', 'failed', 'quarantined')"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if blocking_batch_count != 0 {
-        exception_specs.push(ExceptionSpec::critical(
-            "cutover_blocking_terminal_chain_effect",
-            format!(
-                "final cutover verification found {blocking_batch_count} failed, quarantined, or unremediated batches in the migration root chain"
-            ),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    let active_operation_count: i64 = db::query!(
-        "SELECT COUNT(*)::bigint
-         FROM migration_operations operations
-         JOIN migration_batches batches
-           ON batches.workspace_id = operations.workspace_id
-          AND batches.id = operations.batch_id
-         WHERE operations.workspace_id = {workspace_id}
-           AND batches.root_batch_id = {batch.root_batch_id}
-           AND operations.status IN ('pending', 'running')
-           AND NOT (
-               operations.batch_id = {batch.id}
-               AND operations.operation_type = 'verify_final_cutover'
-           )"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if active_operation_count != 0 {
-        exception_specs.push(ExceptionSpec::critical(
-            "cutover_background_operation_active",
-            format!(
-                "final cutover verification found {active_operation_count} pending or running migration operations in the migration root chain"
-            ),
-            None,
-            None,
-            None,
-        ));
-    }
-
-    #[derive(db::FromRow)]
-    struct ArchiveInventoryRow {
-        artifact_count: i64,
-        unhashed_count: i64,
-    }
-    let inventory: ArchiveInventoryRow = db::query!(
-        "SELECT COUNT(*)::bigint AS artifact_count,
-                COUNT(*) FILTER (WHERE artifacts.payload_sha256 IS NULL OR artifacts.parser_version IS NULL)::bigint AS unhashed_count
-         FROM migration_source_artifacts artifacts
-         JOIN migration_batches batches
-           ON batches.workspace_id = artifacts.workspace_id
-          AND batches.id = artifacts.batch_id
-         WHERE artifacts.workspace_id = {workspace_id}
-           AND batches.id = {batch.id}"
-    )
-    .select_one_as()
-    .await?
-    .ok_or_else(|| laravel::Error::msg("final archive inventory aggregate did not return a row"))?;
-    if inventory.artifact_count == 0 || inventory.unhashed_count != 0 {
-        exception_specs.push(ExceptionSpec::critical(
-            "final_archive_inventory_incomplete",
-            format!(
-                "final archive inventory has {} artifacts and {} unhash-verified artifact rows; cutover requires complete hash-verified final export evidence",
-                inventory.artifact_count, inventory.unhashed_count
-            ),
-            None,
-            None,
-            None,
-        ));
-    }
-    Ok(())
 }
 
 async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: VerificationKind) -> Computation {
@@ -3921,20 +4835,70 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
         )),
     }
 
-    let expected_journals = match build_expected_journals(workspace_id, batch, &rows).await {
-        Ok(journals) => Some(journals),
+    let oracle = match load_verification_oracle(workspace_id, batch).await {
+        Ok(oracle) => {
+            for problem in &oracle.problems {
+                exception_specs.push(ExceptionSpec::critical(
+                    "immutable_mapping_oracle_unresolved",
+                    format!("independent immutable mapping oracle is unresolved: {problem}"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            match validate_committed_reference_links(workspace_id, batch.root_batch_id, &oracle).await {
+                Ok(problems) => {
+                    for problem in problems {
+                        exception_specs.push(ExceptionSpec::critical(
+                            "reference_target_link_oracle_mismatch",
+                            problem,
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
+                Err(error) => exception_specs.push(ExceptionSpec::critical(
+                    "reference_target_link_oracle_load_failed",
+                    format!(
+                        "committed reference target links could not be compared against the immutable oracle: {error}"
+                    ),
+                    None,
+                    None,
+                    None,
+                )),
+            }
+            Some(oracle)
+        }
         Err(error) => {
             exception_specs.push(ExceptionSpec::critical(
-                "expected_control_recompute_failed",
-                format!(
-                    "expected ledger controls could not be recomputed independently from immutable source evidence: {error}"
-                ),
+                "immutable_mapping_oracle_load_failed",
+                format!("independent immutable mapping oracle could not be constructed: {error}"),
                 None,
                 None,
                 None,
             ));
             None
         }
+    };
+
+    let expected_journals = match oracle.as_ref() {
+        Some(oracle) => match build_expected_journals(workspace_id, batch, &rows, oracle).await {
+            Ok(journals) => Some(journals),
+            Err(error) => {
+                exception_specs.push(ExceptionSpec::critical(
+                    "expected_control_recompute_failed",
+                    format!(
+                        "expected ledger controls could not be recomputed independently from immutable source evidence: {error}"
+                    ),
+                    None,
+                    None,
+                    None,
+                ));
+                None
+            }
+        },
+        None => None,
     };
     let actual = match load_actual_ledger(workspace_id, batch.root_batch_id).await {
         Ok(actual) => Some(actual),
@@ -4124,47 +5088,95 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
         }
     }
 
-    match load_bank_evidence(workspace_id, batch.root_batch_id, &rows).await {
-        Ok((expected_bank, actual_bank, problems)) => {
-            for problem in problems {
-                exception_specs.push(ExceptionSpec::critical(
-                    "bank_lineage_unresolved",
-                    problem,
-                    None,
-                    None,
-                    None,
-                ));
+    if let Some(expected) = expected_journals.as_ref() {
+        match validate_committed_journal_reference_links(workspace_id, batch.root_batch_id, expected).await {
+            Ok(problems) => {
+                for problem in problems {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "journal_reference_link_oracle_mismatch",
+                        problem,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
             }
-            if let Err(error) = compare_bank_controls(
-                workspace_id,
-                &expected_bank,
-                &actual_bank,
-                period,
-                batch,
-                &mut control_specs,
-                &mut exception_specs,
-            )
-            .await
-            {
+            Err(error) => exception_specs.push(ExceptionSpec::critical(
+                "journal_reference_link_oracle_load_failed",
+                format!(
+                    "committed journal reference usage links could not be compared against the immutable oracle: {error}"
+                ),
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+
+    if let Some(oracle) = oracle.as_ref() {
+        match load_bank_evidence(workspace_id, batch.root_batch_id, &rows, oracle).await {
+            Ok((expected_bank, actual_bank, problems, expected_usage)) => {
+                for problem in problems {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "bank_lineage_unresolved",
+                        problem,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                match validate_committed_bank_usage_links(workspace_id, batch.root_batch_id, &expected_usage).await {
+                    Ok(problems) => {
+                        for problem in problems {
+                            exception_specs.push(ExceptionSpec::critical(
+                                "bank_usage_link_oracle_mismatch",
+                                problem,
+                                None,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                    Err(error) => exception_specs.push(ExceptionSpec::critical(
+                        "bank_usage_link_oracle_load_failed",
+                        format!(
+                            "committed bank usage links could not be compared against the immutable oracle: {error}"
+                        ),
+                        None,
+                        None,
+                        None,
+                    )),
+                }
+                if let Err(error) = compare_bank_controls(
+                    workspace_id,
+                    &expected_bank,
+                    &actual_bank,
+                    period,
+                    batch,
+                    &mut control_specs,
+                    &mut exception_specs,
+                )
+                .await
+                {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "bank_control_load_failed",
+                        format!("bank financial-account control metadata could not be loaded: {error}"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            Err(error) => {
                 exception_specs.push(ExceptionSpec::critical(
                     "bank_control_load_failed",
-                    format!("bank financial-account control metadata could not be loaded: {error}"),
+                    format!("bank staging controls could not be recomputed or loaded: {error}"),
                     None,
                     None,
                     None,
                 ));
-            }
-        }
-        Err(error) => {
-            exception_specs.push(ExceptionSpec::critical(
-                "bank_control_load_failed",
-                format!("bank staging controls could not be recomputed or loaded: {error}"),
-                None,
-                None,
-                None,
-            ));
-            for measure in ["count", "inflow_total", "outflow_total"] {
-                control_specs.push(ControlSpec::unresolved(
+                for measure in ["count", "inflow_total", "outflow_total"] {
+                    control_specs.push(ControlSpec::unresolved(
                     "bank_transaction_count",
                     "batch",
                     "batch".to_string(),
@@ -4177,7 +5189,31 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
                     None,
                     json!({"reason": "bank controls unresolved because source or staging evidence could not be loaded"}),
                 ));
+                }
             }
+        }
+    } else {
+        exception_specs.push(ExceptionSpec::critical(
+            "bank_control_load_failed",
+            "bank staging controls could not be recomputed because the independent immutable mapping oracle is unavailable",
+            None,
+            None,
+            None,
+        ));
+        for measure in ["count", "inflow_total", "outflow_total"] {
+            control_specs.push(ControlSpec::unresolved(
+                "bank_transaction_count",
+                "batch",
+                "batch".to_string(),
+                measure,
+                period,
+                Some(batch.functional_currency.clone()),
+                None,
+                None,
+                None,
+                None,
+                json!({"reason": "bank controls unresolved because the immutable mapping oracle could not be constructed"}),
+            ));
         }
     }
 
@@ -4233,16 +5269,8 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
         json!({"reason": "QuickBooks file intake does not yet provide explicit reconciliation statement control evidence"}),
     ));
 
-    if kind == VerificationKind::FinalCutover
-        && let Err(error) = validate_final_cutover_readiness(workspace_id, batch, &mut exception_specs).await
-    {
-        exception_specs.push(ExceptionSpec::critical(
-            "cutover_readiness_load_failed",
-            format!("final cutover readiness evidence could not be loaded: {error}"),
-            None,
-            None,
-            None,
-        ));
+    if kind == VerificationKind::FinalCutover {
+        add_final_cutover_incomplete_controls(batch, period, &mut control_specs, &mut exception_specs);
     }
 
     let mut unmigrated = Vec::new();
