@@ -4,10 +4,10 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
-    ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_batches,
-    migration_imports, migration_journal_history, migration_mappings, migration_reference_data, periods, proposals,
-    reconciliations, reference, reports, rule_feedback, statement_extractions, transactions, webhooks, welcome,
-    workspaces,
+    ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_bank_staging,
+    migration_batches, migration_imports, migration_journal_history, migration_mappings, migration_reference_data,
+    periods, proposals, reconciliations, reference, reports, rule_feedback, statement_extractions, transactions,
+    webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -155,6 +155,12 @@ pub fn routes(route: &mut Router) {
                 .post(
                     "/migration/batches/{batch_id}/journal-history-commit",
                     migration_journal_history::store,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/bank-transaction-staging",
+                    migration_bank_staging::store,
                 )
                 .middleware(laravel::http::middleware::LimitBody::megabytes(1));
             route.post("/ingestion/bank-import-commits", ingestion::store_bank_import_commit);
