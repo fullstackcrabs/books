@@ -1313,6 +1313,8 @@ fn materialize_opening_journal(
         }
         planned_lines.push(plan_line(line, resolver)?);
     }
+    let currency_code = group_currency(&rows, batch, OPENING_GROUP_KEY)?;
+    let exchange_rate = group_exchange_rate(&rows, &currency_code, &batch.functional_currency, OPENING_GROUP_KEY)?;
     validate_group_balance(&planned_lines, OPENING_GROUP_KEY)?;
     let mut opening_grains = BTreeSet::new();
     for line in &planned_lines {
@@ -1336,8 +1338,8 @@ fn materialize_opening_journal(
         entry_date: batch.cutoff_date,
         description: format!("QuickBooks migration opening balances as of {}", batch.cutoff_date),
         reference: Some(format!("QB-OPENING-{}", batch.cutoff_date)),
-        currency_code: batch.functional_currency.clone(),
-        exchange_rate: None,
+        currency_code,
+        exchange_rate,
         state: PlannedState::Normal,
         reversed_evidence: None,
         lines: planned_lines,

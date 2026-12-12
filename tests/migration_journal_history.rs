@@ -1142,6 +1142,277 @@ async fn journal_history_import_source_provenance_cannot_be_rewritten(app: Appli
     Ok(())
 }
 
+fn foreign_rounding_accounts_csv() -> &'static str {
+    concat!(
+        "QuickBooks Accounts Export\n",
+        "name,account_number,account_type,subtype,currency,institution_name,account_mask\n",
+        "Cash on Hand,10100,asset,cash,php,Bank of the Philippine Islands,8821\n",
+        "Cash in Bank,10200,asset,bank,php,,\n",
+        "Sales Revenue - Vatable,40100,revenue,sales,php,,\n"
+    )
+}
+
+fn foreign_rounding_opening_csv() -> &'static str {
+    concat!(
+        "account,debit,credit,currency,exchange_rate\n",
+        "Cash on Hand,0.00000001,,USD,1.4\n",
+        "Cash in Bank,0.00000001,,USD,1.4\n",
+        "Sales Revenue - Vatable,,0.00000002,USD,1.4\n"
+    )
+}
+
+fn foreign_rounding_fixture_zip(journal_csv: Option<&str>) -> Vec<u8> {
+    let mut files = reference_files();
+    files[0].1 = foreign_rounding_accounts_csv().as_bytes().to_vec();
+    if let Some(csv) = journal_csv {
+        files.push(("Journal.csv", csv.as_bytes().to_vec()));
+    }
+    files.push((
+        "Opening Balance.csv",
+        foreign_rounding_opening_csv().as_bytes().to_vec(),
+    ));
+    zip_files(files)
+}
+
+async fn approve_cash_in_bank_mapping(workspace_id: Uuid, user: &User) -> laravel::Result<()> {
+    for mapping in mapping_ids_for_dependency(workspace_id, "account", "account_number", "10200").await? {
+        let (_, _, proposed_target) = mapping_details(workspace_id, mapping).await?;
+        signoff(
+            workspace_id,
+            user,
+            mapping,
+            "reuse_existing",
+            Some("account".to_string()),
+            proposed_target,
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn approve_explicit_usd_currency(workspace_id: Uuid, user: &User) -> laravel::Result<()> {
+    let usd_mapping = mapping_ids_for_subject_key(workspace_id, "currency", "currency:USD")
+        .await?
+        .into_iter()
+        .next()
+        .expect("USD currency mapping");
+    signoff(
+        workspace_id,
+        user,
+        usd_mapping,
+        "create_new",
+        None,
+        None,
+        Some(json!({
+            "rate_source": "explicit source opening-balance rate",
+            "source_amount_basis": "transaction currency debit and credit amounts",
+            "home_amount_basis": "Books derives functional amounts through the existing journal service",
+            "rounding_policy": "Books exact scale-8 rounding policy",
+        })),
+    )
+    .await
+}
+
+type ForeignLineAmounts = Vec<(String, String, String, String, String, String)>;
+
+async fn foreign_opening_amounts_for_mode(
+    app: &Application,
+    slug: &str,
+    mode: &str,
+    journal_csv: Option<&str>,
+) -> laravel::Result<ForeignLineAmounts> {
+    let (workspace_id, user) = workspace(app, slug).await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        &format!("{slug}-import"),
+        foreign_rounding_fixture_zip(journal_csv),
+        mode,
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    approve_cash_in_bank_mapping(workspace_id, &user).await?;
+    approve_explicit_usd_currency(workspace_id, &user).await?;
+    approve_opening_policy(workspace_id, &user, mode).await?;
+    advance_to_committing(workspace_id, batch_id).await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+
+    let result = commit(workspace_id, batch_id, &user).await?;
+    let journal_id = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.opening_balance)
+        .expect("opening-balance journal outcome")
+        .journal_header_id;
+    let amounts: ForeignLineAmounts = db::query!(
+        "SELECT debit::text, credit::text, foreign_debit::text, foreign_credit::text, currency_code, exchange_rate::text
+         FROM journal_lines
+         WHERE workspace_id = {workspace_id} AND journal_header_id = {journal_id}
+         ORDER BY line_number ASC"
+    )
+    .select_as()
+    .await?;
+    Ok(amounts)
+}
+
+async fn manual_foreign_opening_amounts(app: &Application) -> laravel::Result<ForeignLineAmounts> {
+    let (workspace_id, user) = workspace(app, "manual-opening-fx-compare").await;
+    let actor_user_id = user.id as i64;
+    let accounts: Vec<OperationalWriteAccountRow> = db::query!(
+        "SELECT id, account_number FROM accounts
+         WHERE workspace_id = {workspace_id} AND account_number IN ('10100', '10200', '40100')"
+    )
+    .select_as()
+    .await?;
+    let account_id = |number: &str| {
+        accounts
+            .iter()
+            .find(|row| row.account_number == number)
+            .unwrap_or_else(|| panic!("account {number} missing"))
+            .id
+    };
+    let zero = laravel::numeric::Decimal::from(0_i64);
+    let small: laravel::numeric::Decimal = "0.00000001".parse().expect("exact small debit");
+    let small_credit: laravel::numeric::Decimal = "0.00000002".parse().expect("exact small credit");
+    let rate: laravel::numeric::Decimal = "1.4".parse().expect("exact rate");
+    let input = app::accounting::journal::CreateJournalInput {
+        entry_date: Date::new(2026, 11, 30).expect("date"),
+        transaction_type: app::accounting::journal::TransactionKind::Journal,
+        description: "Manual foreign-currency opening comparison".to_string(),
+        reference: Some("MANUAL-FX-OPENING".to_string()),
+        currency_code: "USD".to_string(),
+        exchange_rate: Some(rate),
+        party_id: None,
+        idempotency_key: Some("manual-opening-fx-compare".to_string()),
+        lines: vec![
+            app::accounting::journal::JournalLineInput {
+                account_id: account_id("10100"),
+                description: None,
+                debit: small.clone(),
+                credit: zero.clone(),
+                party_id: None,
+                tax_code_id: None,
+                dimension_id: None,
+            },
+            app::accounting::journal::JournalLineInput {
+                account_id: account_id("10200"),
+                description: None,
+                debit: small,
+                credit: zero.clone(),
+                party_id: None,
+                tax_code_id: None,
+                dimension_id: None,
+            },
+            app::accounting::journal::JournalLineInput {
+                account_id: account_id("40100"),
+                description: None,
+                debit: zero,
+                credit: small_credit,
+                party_id: None,
+                tax_code_id: None,
+                dimension_id: None,
+            },
+        ],
+    };
+    let created = with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            app::accounting::journal::JournalService::create_journal(workspace_id, "PHP", actor_user_id, input, true)
+                .await
+        },
+    )
+    .await?;
+    let amounts: ForeignLineAmounts = db::query!(
+        "SELECT debit::text, credit::text, foreign_debit::text, foreign_credit::text, currency_code, exchange_rate::text
+         FROM journal_lines
+         WHERE workspace_id = {workspace_id} AND journal_header_id = {created.header.id}
+         ORDER BY line_number ASC"
+    )
+    .select_as()
+    .await?;
+    Ok(amounts)
+}
+
+#[laravel::test]
+async fn opening_balance_commit_preserves_foreign_currency_exactly_and_matches_manual_journal(
+    app: Application,
+) -> laravel::Result<()> {
+    let opening_only = foreign_opening_amounts_for_mode(&app, "opening-fx-only", "opening_balance_only", None).await?;
+    let plus_archive = foreign_opening_amounts_for_mode(
+        &app,
+        "opening-fx-plus-archive",
+        "opening_balance_plus_archive",
+        Some(balanced_journal_csv()),
+    )
+    .await?;
+    let manual = manual_foreign_opening_amounts(&app).await?;
+
+    assert_eq!(
+        opening_only, manual,
+        "opening_balance_only reinterpreted manual journal conversion"
+    );
+    assert_eq!(
+        plus_archive, manual,
+        "opening_balance_plus_archive reinterpreted manual journal conversion"
+    );
+    assert_eq!(manual.len(), 3);
+    assert!(
+        manual
+            .iter()
+            .all(|(_, _, _, _, currency, rate)| currency == "USD" && rate == "1.40000000"),
+        "manual comparison did not preserve exact currency and rate: {manual:?}"
+    );
+    assert_eq!(manual[0].2, "0.00000001");
+    assert_eq!(manual[1].2, "0.00000001");
+    assert_eq!(manual[2].3, "0.00000002");
+    let mut functional_debits = vec![manual[0].0.clone(), manual[1].0.clone()];
+    functional_debits.sort();
+    assert_eq!(
+        functional_debits,
+        vec!["0.00000001".to_string(), "0.00000002".to_string()],
+        "FX rounding residual was not allocated through the ordinary journal boundary"
+    );
+    assert_eq!(manual[2].1, "0.00000003");
+    Ok(())
+}
+
+#[laravel::test]
+async fn opening_balance_commit_rejects_contradictory_currency_evidence(app: Application) -> laravel::Result<()> {
+    let csv = concat!(
+        "account,debit,credit,currency,exchange_rate\n",
+        "Cash on Hand,10,,USD,2\n",
+        "Sales Revenue - Vatable,,20,PHP,1\n"
+    );
+    let (workspace_id, user) = workspace(&app, "opening-fx-conflict").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "opening-fx-conflict-import",
+        fixture_zip(None, Some(csv)),
+        "opening_balance_only",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    approve_explicit_usd_currency(workspace_id, &user).await?;
+    approve_opening_policy(workspace_id, &user, "opening_balance_only").await?;
+    advance_to_committing(workspace_id, batch_id).await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+
+    let err = commit(workspace_id, batch_id, &user)
+        .await
+        .expect_err("contradictory opening-balance currencies must fail closed");
+    assert!(
+        err.to_string().contains("conflicting currency evidence"),
+        "unexpected error: {err}"
+    );
+    assert_no_commit_effects(workspace_id, batch_id).await
+}
+
 #[laravel::test]
 async fn opening_balance_commit_rejects_duplicate_account_grains(app: Application) -> laravel::Result<()> {
     let duplicate_opening = concat!(
