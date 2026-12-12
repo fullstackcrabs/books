@@ -1177,3 +1177,102 @@ async fn corrective_journal_remediation_external_database_end_to_end() -> larave
     let cleanup = cleanup_external_remediation_database(database).await;
     result.and(cleanup)
 }
+
+#[laravel::test]
+async fn reviewer_corrective_journal_replacement_uses_corrected_mapping_not_stale_links(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, parent_batch_id) =
+        prepare_committed_journal_batch(&app, "reviewer-corrected-mapping").await?;
+    let original: (Uuid,) = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND source = 'import' ORDER BY created_at ASC LIMIT 1"
+    )
+    .select_one_as()
+    .await?
+    .expect("original import journal");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {original.0}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    let failed = verify_postcommit(workspace_id, parent_batch_id, &user).await?;
+    assert_eq!(failed.overall_result, "failed");
+    let failed_report_id = failed.verification_report_id;
+
+    let mapping_id: Uuid = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = 'account'
+           AND dependency_input_json ->> 'account_number' = '10100'
+           AND status = 'approved'
+         ORDER BY mapping_version DESC, created_at DESC, id DESC
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("approved cash account mapping");
+    let corrected_target: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '10200'")
+            .scalar()
+            .await?
+            .expect("cash-in-bank corrective target");
+    let (_corrected_mapping_id, corrective_decision_id) = signoff(
+        workspace_id,
+        &user,
+        mapping_id,
+        "reuse_existing",
+        Some("account".to_string()),
+        Some(corrected_target),
+        Some(json!({"corrective_remediation": {
+            "parent_batch_id": parent_batch_id,
+            "remediates_verification_report_id": failed_report_id,
+        }})),
+    )
+    .await?;
+
+    let created = create_corrective(
+        workspace_id,
+        parent_batch_id,
+        failed_report_id,
+        &user,
+        vec!["T-1".to_string()],
+        Vec::new(),
+        vec![corrective_decision_id],
+    )
+    .await?;
+    let precommit = validate_precommit(workspace_id, created.corrective_batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    let committed = commit_corrective(workspace_id, created.corrective_batch_id, &user).await?;
+    assert!(committed.journal_operation_id.is_some());
+
+    let replacement_id: Uuid = db::query!(
+        "SELECT id FROM journal_headers
+         WHERE workspace_id = {workspace_id}
+           AND source = 'import'
+           AND transaction_type = 'journal'
+           AND reverses_journal_id IS NULL
+           AND id <> {original.0}
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("replacement import journal");
+    let replacement_account_ids: Vec<Uuid> = db::query!(
+        "SELECT account_id FROM journal_lines
+         WHERE workspace_id = {workspace_id} AND journal_header_id = {replacement_id}
+         ORDER BY line_number ASC"
+    )
+    .select_as()
+    .await?;
+    assert!(
+        replacement_account_ids.contains(&corrected_target),
+        "replacement journal must be materially corrected to the newly approved account target"
+    );
+
+    Ok(())
+}

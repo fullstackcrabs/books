@@ -277,6 +277,7 @@ pub(crate) async fn remediate_groups(
     batch_id: Uuid,
     operation_id: Uuid,
     group_keys: &[String],
+    corrective_targets: &[CorrectiveReferenceTarget],
     actor_user_id: i64,
     operation_correlation_id: Uuid,
 ) -> laravel::Result<Vec<JournalRemediationOutcome>> {
@@ -300,7 +301,8 @@ pub(crate) async fn remediate_groups(
         };
         rows_by_group.entry(group_key).or_default().push(row);
     }
-    let resolver = ReferenceResolver::load(workspace_id, batch.root_batch_id).await?;
+    let resolver =
+        ReferenceResolver::load_with_corrective_targets(workspace_id, batch.root_batch_id, corrective_targets).await?;
     let authority = MigrationJournalWriteAuthority::issue();
     let mut outcomes = Vec::new();
     for group_key in group_keys {
@@ -1194,6 +1196,14 @@ struct ReferenceOwnershipRow {
     canonical_payload_json: Value,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CorrectiveReferenceTarget {
+    pub(crate) object_identity_id: Uuid,
+    pub(crate) target_type: String,
+    pub(crate) target_id: Uuid,
+    pub(crate) target_hash_sha256: String,
+}
+
 pub(crate) struct ReferenceResolverSeed {
     pub(crate) target_type: &'static str,
     pub(crate) target_id: Uuid,
@@ -1218,6 +1228,17 @@ pub(crate) struct ReferenceResolver {
 
 impl ReferenceResolver {
     pub(crate) async fn load(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Self> {
+        Self::load_with_corrective_targets(workspace_id, root_batch_id, &[]).await
+    }
+
+    /// Ownership rows are the fallback lineage. Exact corrective evidence replaces only the
+    /// object/target pairs carried by the same corrective child specification; all other
+    /// references still resolve through the existing ownership chain.
+    pub(crate) async fn load_with_corrective_targets(
+        workspace_id: Uuid,
+        root_batch_id: Uuid,
+        corrective_targets: &[CorrectiveReferenceTarget],
+    ) -> laravel::Result<Self> {
         let rows: Vec<ReferenceOwnershipRow> = db::query!(
             "SELECT links.object_identity_id,
                     links.target_type,
@@ -1260,14 +1281,24 @@ impl ReferenceResolver {
         }
         let mut seeds = Vec::new();
         for row in latest.into_values().filter(|row| row.assertion_state == "linked") {
-            let Some((target_type, target_id)) = row.typed_target() else {
+            let Some((target_type, lineage_target_id)) = row.typed_target() else {
                 continue;
             };
-            let Some(target_hash_sha256) = row.target_hash_sha256.clone() else {
-                return Err(conflict(format!(
-                    "reference ownership link for migration object {} is missing immutable target hash evidence",
-                    row.object_identity_id
-                )));
+            let corrective = corrective_targets.iter().find(|target| {
+                row.link_role == "primary"
+                    && target.object_identity_id == row.object_identity_id
+                    && target.target_type == target_type
+            });
+            let target_id = corrective.map_or(lineage_target_id, |target| target.target_id);
+            let target_hash_sha256 = if let Some(target) = corrective {
+                target.target_hash_sha256.clone()
+            } else {
+                row.target_hash_sha256.clone().ok_or_else(|| {
+                    conflict(format!(
+                        "reference ownership link for migration object {} is missing immutable target hash evidence",
+                        row.object_identity_id
+                    ))
+                })?
             };
             seeds.push(ReferenceResolverSeed {
                 target_type,

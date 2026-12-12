@@ -161,7 +161,7 @@ struct CorrectiveMappingDecisionRow {
     subject_object_identity_id: Option<Uuid>,
 }
 
-#[derive(db::FromRow)]
+#[derive(db::FromRow, Clone)]
 struct OwnershipLinkHeadRow {
     id: Uuid,
     link_version: i32,
@@ -171,6 +171,17 @@ struct OwnershipLinkHeadRow {
     tax_code_id: Option<Uuid>,
     dimension_id: Option<Uuid>,
     financial_account_id: Option<Uuid>,
+}
+
+#[derive(Clone)]
+struct ResolvedCorrectiveMapping {
+    decision: CorrectiveMappingDecisionRow,
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    ownership_head: OwnershipLinkHeadRow,
+    target_id: Uuid,
+    target_hash_sha256: String,
+    action: &'static str,
 }
 
 impl MigrationRemediationService {
@@ -547,6 +558,20 @@ impl MigrationRemediationService {
             ));
         }
 
+        // Resolve immutable corrective evidence before any effect materializes so journal
+        // replacement resolution is independent of corrective operation ordering.
+        let corrective_decisions = validate_corrective_mapping_decisions(
+            input.workspace_id,
+            batch.root_batch_id,
+            batch.parent_batch_id,
+            remediates_verification_report_id,
+            &mapping_decision_ids,
+        )
+        .await?;
+        let resolved_corrective_mappings =
+            resolve_corrective_mappings(input.workspace_id, input.corrective_batch_id, &corrective_decisions).await?;
+        let corrective_reference_targets = corrective_reference_targets(&resolved_corrective_mappings);
+
         transition_batch(
             input.workspace_id,
             input.corrective_batch_id,
@@ -564,6 +589,7 @@ impl MigrationRemediationService {
 
         if !journal_group_keys.is_empty() {
             let journal_group_keys_for_operation = journal_group_keys.clone();
+            let corrective_reference_targets_for_operation = corrective_reference_targets.clone();
             let operation_id = execute_corrective_operation(
                 input.workspace_id,
                 input.corrective_batch_id,
@@ -578,6 +604,7 @@ impl MigrationRemediationService {
                         input.corrective_batch_id,
                         operation_id,
                         &journal_group_keys_for_operation,
+                        &corrective_reference_targets_for_operation,
                         input.actor_user_id,
                         correlation_id,
                     )
@@ -643,6 +670,7 @@ impl MigrationRemediationService {
 
         if !mapping_decision_ids.is_empty() {
             let mapping_decision_ids_for_operation = mapping_decision_ids.clone();
+            let resolved_mappings_for_operation = resolved_corrective_mappings.clone();
             let operation_id = execute_corrective_operation(
                 input.workspace_id,
                 input.corrective_batch_id,
@@ -652,19 +680,10 @@ impl MigrationRemediationService {
                 &spec,
                 input.actor_user_id,
                 |workspace_id, operation_id, correlation_id| async move {
-                    let decisions = validate_corrective_mapping_decisions(
-                        workspace_id,
-                        batch.root_batch_id,
-                        batch.parent_batch_id,
-                        remediates_verification_report_id,
-                        &mapping_decision_ids_for_operation,
-                    )
-                    .await?;
                     let applied = apply_corrective_mapping_links(
                         workspace_id,
-                        input.corrective_batch_id,
                         operation_id,
-                        &decisions,
+                        &resolved_mappings_for_operation,
                         input.actor_user_id,
                         correlation_id,
                     )
@@ -1085,15 +1104,12 @@ async fn insert_corrective_operation_dependencies(
     Ok(())
 }
 
-async fn apply_corrective_mapping_links(
+async fn resolve_corrective_mappings(
     workspace_id: Uuid,
     corrective_batch_id: Uuid,
-    operation_id: Uuid,
     decisions: &[CorrectiveMappingDecisionRow],
-    actor_user_id: i64,
-    correlation_id: Uuid,
-) -> laravel::Result<usize> {
-    let mut applied = 0usize;
+) -> laravel::Result<Vec<ResolvedCorrectiveMapping>> {
+    let mut resolved = Vec::new();
     for decision in decisions {
         let object_identity_id = decision
             .subject_object_identity_id
@@ -1176,6 +1192,11 @@ async fn apply_corrective_mapping_links(
                 "corrective mapping target is inactive and cannot receive corrected lineage",
             ));
         }
+        if decision.decision_type == "reuse_existing" && snapshot != decision.target_diff_json["target"] {
+            return Err(conflict(
+                "corrective reuse mapping target no longer matches the immutable signoff target evidence",
+            ));
+        }
         if decision.decision_type == "create_new" {
             let source_attributes = decision.target_diff_json["source_attributes"]
                 .as_object()
@@ -1193,15 +1214,55 @@ async fn apply_corrective_mapping_links(
                 ));
             }
         }
-        let target_hash = dependency_input_sha256(&snapshot);
-        let action = if decision.decision_type == "create_new" {
-            "created"
-        } else {
-            "reused_existing"
-        };
+        resolved.push(ResolvedCorrectiveMapping {
+            decision: decision.clone(),
+            object_identity_id,
+            migration_object_id,
+            ownership_head: head,
+            target_id,
+            target_hash_sha256: if decision.decision_type == "reuse_existing" {
+                dependency_input_sha256(&decision.target_diff_json["target"])
+            } else {
+                dependency_input_sha256(&snapshot)
+            },
+            action: if decision.decision_type == "create_new" {
+                "created"
+            } else {
+                "reused_existing"
+            },
+        });
+    }
+    Ok(resolved)
+}
+
+fn corrective_reference_targets(
+    resolved: &[ResolvedCorrectiveMapping],
+) -> Vec<journal_history::CorrectiveReferenceTarget> {
+    resolved
+        .iter()
+        .filter(|corrective| corrective.decision.subject_type != "financial_account")
+        .map(|corrective| journal_history::CorrectiveReferenceTarget {
+            object_identity_id: corrective.object_identity_id,
+            target_type: corrective.decision.subject_type.clone(),
+            target_id: corrective.target_id,
+            target_hash_sha256: corrective.target_hash_sha256.clone(),
+        })
+        .collect()
+}
+
+async fn apply_corrective_mapping_links(
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    resolved_mappings: &[ResolvedCorrectiveMapping],
+    actor_user_id: i64,
+    correlation_id: Uuid,
+) -> laravel::Result<usize> {
+    let mut applied = 0usize;
+    for corrective in resolved_mappings {
+        let decision = &corrective.decision;
         let link_id = str::uuid();
-        let link_version = head.link_version + 1;
-        let supersedes_link_id = head.id;
+        let link_version = corrective.ownership_head.link_version + 1;
+        let supersedes_link_id = corrective.ownership_head.id;
         let reason =
             "corrective remediation advanced ownership lineage to the newly approved immutable mapping evidence";
         let mut account_id = None;
@@ -1210,11 +1271,11 @@ async fn apply_corrective_mapping_links(
         let mut dimension_id = None;
         let mut financial_account_id = None;
         match decision.subject_type.as_str() {
-            "account" => account_id = Some(target_id),
-            "party" => party_id = Some(target_id),
-            "tax_code" => tax_code_id = Some(target_id),
-            "dimension" => dimension_id = Some(target_id),
-            "financial_account" => financial_account_id = Some(target_id),
+            "account" => account_id = Some(corrective.target_id),
+            "party" => party_id = Some(corrective.target_id),
+            "tax_code" => tax_code_id = Some(corrective.target_id),
+            "dimension" => dimension_id = Some(corrective.target_id),
+            "financial_account" => financial_account_id = Some(corrective.target_id),
             _ => unreachable!("validated corrective ownership target type"),
         }
         let approved_mapping_decision_id = decision.id;
@@ -1222,6 +1283,10 @@ async fn apply_corrective_mapping_links(
         let approved_mapping_sha256 = decision.decision_sha256.clone();
         let approved_mapping_dependency_sha256 = decision.dependency_input_sha256.clone();
         let target_type = decision.subject_type.clone();
+        let object_identity_id = corrective.object_identity_id;
+        let migration_object_id = corrective.migration_object_id;
+        let target_hash = corrective.target_hash_sha256.clone();
+        let action = corrective.action;
         db::query!(
             "INSERT INTO migration_target_links (
                  id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
