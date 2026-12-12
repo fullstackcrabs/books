@@ -2,6 +2,7 @@ use std::io::{Cursor, Write};
 
 use app::migration::bank_staging::{BankStagingResult, BankTransactionStagingService};
 use app::migration::dependency_input_sha256;
+use app::migration::journal_history::{JournalHistoryCommitResult, MigrationJournalHistoryService};
 use app::migration::mapping_review::{MappingSignoffInput, MigrationMappingReviewService};
 use app::migration::reference_data::ReferenceDataApplicationService;
 use app::migration::snapshot_import::{MigrationSnapshotImportInput, MigrationSnapshotImportService};
@@ -1005,5 +1006,240 @@ async fn bank_transaction_staging_rejects_premature_batches(app: Application) ->
         .await
         .expect_err("premature batch must fail");
     assert!(err.to_string().contains("committing status"), "{err}");
+    Ok(())
+}
+
+#[laravel::test]
+async fn reviewer_strong_reference_only_within_batch_duplicates_are_flagged(app: Application) -> laravel::Result<()> {
+    let strong_reference_conflicts = concat!(
+        "transaction_id,date,description,amount,reference,payee,account,currency\n",
+        "BTXN-STRONG01,2026-11-01,First deposit,10.00000001,QBREF-9X7K2Z,Customer Co,Cash on Hand,php\n",
+        "BTXN-STRONG02,2026-11-01,Second deposit,11.00000001,qbref 9x7k2z,Customer Co,Cash on Hand,php\n"
+    );
+    let (workspace_id, user, batch_id) = prepare_batch(
+        &app,
+        "bank-stage-strong-dup",
+        accounts_csv(),
+        strong_reference_conflicts,
+        &["10100"],
+    )
+    .await?;
+    let result = stage(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.item_count, 2);
+    let rows: Vec<(String, Value)> = db::query!(
+        "SELECT review_state, duplicate_metadata
+         FROM ingestion_items WHERE workspace_id = {workspace_id} ORDER BY external_line_id ASC"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(rows.len(), 2);
+    for (review_state, metadata) in rows {
+        assert_eq!(
+            review_state, "needs_review",
+            "same strong bank reference across distinct migration rows must require review: {metadata}"
+        );
+        assert_eq!(metadata["duplicate_detected"], json!(true), "{metadata}");
+        assert_eq!(
+            metadata["migration"]["batch_strong_reference_object_identity_ids"]
+                .as_array()
+                .map(Vec::len),
+            Some(2),
+            "{metadata}"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test]
+async fn strong_reference_duplicate_grouping_is_scoped_to_the_financial_account(
+    app: Application,
+) -> laravel::Result<()> {
+    let shared_reference_across_accounts = concat!(
+        "transaction_id,date,description,amount,reference,payee,account,currency\n",
+        "BTXN-CASHR01,2026-11-01,Transfer in,10.00000001,QBREF-SHARED-7X,Customer Co,Cash on Hand,php\n",
+        "BTXN-SAVER01,2026-11-01,Transfer out,-10.00000001,qbref shared 7x,Customer Co,Savings Account,php\n"
+    );
+    let (workspace_id, user, batch_id) = prepare_batch(
+        &app,
+        "bank-stage-strong-scope",
+        two_account_csv(),
+        shared_reference_across_accounts,
+        &["10100", "10200"],
+    )
+    .await?;
+    let result = stage(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.item_count, 2);
+    let rows: Vec<(String, String, Value)> = db::query!(
+        "SELECT external_line_id, review_state, duplicate_metadata
+         FROM ingestion_items WHERE workspace_id = {workspace_id} ORDER BY external_line_id ASC"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].2["strong_reference_normalized"],
+        rows[1].2["strong_reference_normalized"]
+    );
+    for (_, review_state, metadata) in rows {
+        assert_eq!(review_state, "unreviewed", "{metadata}");
+        assert_eq!(metadata["duplicate_detected"], json!(false), "{metadata}");
+        assert_eq!(
+            metadata["migration"]["batch_strong_reference_object_identity_ids"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{metadata}"
+        );
+    }
+    Ok(())
+}
+
+async fn commit_journal_history(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<JournalHistoryCommitResult> {
+    with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| MigrationJournalHistoryService::commit(workspace_id, batch_id, user.id as i64).await,
+    )
+    .await
+}
+
+async fn mapping_ids_for_subject_key(
+    workspace_id: Uuid,
+    subject_type: &str,
+    subject_key: &str,
+) -> laravel::Result<Vec<Uuid>> {
+    let ids: Vec<Uuid> = db::query!(
+        "SELECT id FROM migration_mappings
+         WHERE workspace_id = {workspace_id}
+           AND subject_type = {subject_type}
+           AND subject_key = {subject_key}
+         ORDER BY root_batch_id, mapping_version, created_at, id"
+    )
+    .select_as()
+    .await?;
+    if ids.is_empty() {
+        return Err(laravel::Error::msg("mapping missing"));
+    }
+    Ok(ids)
+}
+
+#[laravel::test]
+async fn reviewer_journal_history_commit_must_precede_bank_staging_and_exposes_duplicate(
+    app: Application,
+) -> laravel::Result<()> {
+    let accounts = concat!(
+        "QuickBooks Accounts Export\n",
+        "name,account_number,account_type,subtype,currency,institution_name,account_mask\n",
+        "Cash on Hand,10100,asset,cash,php,Bank of the Philippine Islands,8821\n",
+        "Sales Revenue - Vatable,40100,revenue,sales,php,,\n"
+    );
+    let bank = concat!(
+        "transaction_id,date,description,amount,reference,payee,account,currency\n",
+        "BTXN-MATCH01,2026-11-01,Matching deposit,12.34000000,QBREF-MATCH01,Customer Co,Cash on Hand,php\n"
+    );
+    let journal = concat!(
+        "date,transaction_type,transaction_id,memo,account,debit,credit,reference,status,reversal_of\n",
+        "2026-11-01,Journal,J-MATCH01,Matching deposit,Cash on Hand,12.34000000,,QBREF-MATCH01,posted,\n",
+        "2026-11-01,Journal,J-MATCH01,Matching deposit,Sales Revenue - Vatable,,12.34000000,QBREF-MATCH01,posted,\n"
+    );
+    let (workspace_id, user) = workspace(&app, "bank-stage-order").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "bank-stage-order-import",
+        zip_files(vec![
+            ("Accounts.csv", accounts.as_bytes().to_vec()),
+            ("Bank.csv", bank.as_bytes().to_vec()),
+            ("Journal.csv", journal.as_bytes().to_vec()),
+        ]),
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_financial_fixture(workspace_id, &user, &["10100"]).await?;
+    for mapping in mapping_ids_for_dependency(workspace_id, "account", "account_number", "40100").await? {
+        let target: Option<Uuid> =
+            db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '40100'")
+                .scalar()
+                .await?;
+        signoff(
+            workspace_id,
+            &user,
+            mapping,
+            "reuse_existing",
+            Some("account".to_string()),
+            target,
+        )
+        .await?;
+    }
+    for currency_mapping in mapping_ids_for_subject_key(workspace_id, "currency", "currency:PHP").await? {
+        signoff(workspace_id, &user, currency_mapping, "create_new", None, None).await?;
+    }
+    advance_to_committing(workspace_id, batch_id).await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+
+    let premature = stage(workspace_id, batch_id, &user)
+        .await
+        .expect_err("staging must fail closed before journal-history commit");
+    assert!(
+        premature.to_string().contains("successful journal-history commit"),
+        "unexpected premature staging error: {premature}"
+    );
+    let premature_items: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM ingestion_items WHERE workspace_id = {workspace_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    let premature_operations: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_type = 'stage_bank_transactions'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(premature_items, 0);
+    assert_eq!(premature_operations, 0);
+
+    commit_journal_history(workspace_id, batch_id, &user).await?;
+    let result = stage(workspace_id, batch_id, &user).await?;
+    assert_eq!(result.item_count, 1);
+    let journal_dependency_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM migration_operation_dependencies dependencies
+         JOIN migration_operations dependency
+           ON dependency.workspace_id = dependencies.workspace_id
+          AND dependency.batch_id = dependencies.batch_id
+          AND dependency.id = dependencies.depends_on_operation_id
+         WHERE dependencies.workspace_id = {workspace_id}
+           AND dependencies.batch_id = {batch_id}
+           AND dependencies.operation_id = {result.operation_id}
+           AND dependency.operation_type = 'commit_journal_history'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(journal_dependency_count, 1);
+
+    let rows: Vec<(String, Value)> = db::query!(
+        "SELECT review_state, duplicate_metadata
+         FROM ingestion_items WHERE workspace_id = {workspace_id} ORDER BY external_line_id ASC"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(rows.len(), 1);
+    let (review_state, metadata) = &rows[0];
+    assert_eq!(
+        review_state, "needs_review",
+        "a migration journal committed before staging carries the same strong bank reference: {metadata}"
+    );
+    assert_eq!(
+        metadata["existing_journal_match"]["match_type"],
+        json!("duplicate"),
+        "{metadata}"
+    );
     Ok(())
 }

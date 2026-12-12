@@ -102,6 +102,7 @@ impl BankTransactionStagingService {
         }
         validate_precommit_report(workspace_id, batch_id).await?;
         load_succeeded_reference_operation(workspace_id, batch_id).await?;
+        validate_journal_history_dependency(workspace_id, batch_id).await?;
 
         let operation_id = str::uuid();
         let operation_correlation_id = str::uuid();
@@ -150,24 +151,40 @@ impl BankTransactionStagingService {
         revalidate_financial_accounts(workspace_id, &plans).await?;
 
         let mut duplicate_groups: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+        // Strong references only identify duplicates within one financial-account scope;
+        // amount, date, direction, and description differences still require human review there.
+        let mut strong_reference_groups: BTreeMap<(Uuid, String), Vec<Uuid>> = BTreeMap::new();
         for plan in &plans {
             duplicate_groups
                 .entry(plan.dedupe_hash.clone())
                 .or_default()
                 .push(plan.object_identity_id);
+            if let Some(strong_reference) = &plan.strong_reference {
+                strong_reference_groups
+                    .entry((plan.financial_account_id, strong_reference.clone()))
+                    .or_default()
+                    .push(plan.object_identity_id);
+            }
         }
 
         let actor = IngestionActor::user(actor_user_id, operation_correlation_id);
         let mut outcomes = Vec::new();
         for plan in plans {
             let duplicate_object_ids = duplicate_groups.get(&plan.dedupe_hash);
+            let strong_reference_object_ids = plan
+                .strong_reference
+                .as_ref()
+                .and_then(|reference| strong_reference_groups.get(&(plan.financial_account_id, reference.clone())));
             let outcome = stage_row(
                 workspace_id,
                 batch_id,
                 operation_id,
                 actor,
                 plan,
-                duplicate_object_ids,
+                DuplicateEvidence {
+                    dedupe_object_ids: duplicate_object_ids,
+                    strong_reference_object_ids,
+                },
                 operation_correlation_id,
             )
             .await?;
@@ -303,12 +320,47 @@ async fn load_succeeded_reference_operation(workspace_id: Uuid, batch_id: Uuid) 
     })
 }
 
+async fn validate_journal_history_dependency(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<()> {
+    let journal_object_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_objects
+         WHERE workspace_id = {workspace_id}
+           AND batch_id = {batch_id}
+           AND source_object_type IN ('journal_entry', 'opening_balance')"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    // Initial snapshot membership is immutable. With no journal source objects, no
+    // migration journal can appear later, so the journal-first dependency is trivially satisfied.
+    if journal_object_count == 0 {
+        return Ok(());
+    }
+    let committed: bool = db::query!(
+        "SELECT EXISTS(
+             SELECT 1 FROM migration_operations
+             WHERE workspace_id = {workspace_id}
+               AND batch_id = {batch_id}
+               AND operation_type = 'commit_journal_history'
+               AND status = 'succeeded'
+         )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    if !committed {
+        return Err(unprocessable(
+            "bank-transaction staging requires successful journal-history commit before staging because the batch contains journal source objects",
+        ));
+    }
+    Ok(())
+}
+
 async fn insert_operation_dependencies(workspace_id: Uuid, batch_id: Uuid, operation_id: Uuid) -> laravel::Result<()> {
     let dependencies: Vec<Uuid> = db::query!(
         "SELECT id FROM migration_operations
          WHERE workspace_id = {workspace_id}
            AND batch_id = {batch_id}
-           AND operation_type IN ('normalize', 'refresh_delta', 'validate_pre_commit', 'apply_reference_data')
+           AND operation_type IN ('normalize', 'refresh_delta', 'validate_pre_commit', 'apply_reference_data', 'commit_journal_history')
            AND ordering_index < {STAGE_ORDERING_INDEX}
          ORDER BY ordering_index ASC, id ASC"
     )
@@ -858,13 +910,18 @@ async fn revalidate_financial_accounts(workspace_id: Uuid, plans: &[StagedRowPla
     Ok(())
 }
 
+struct DuplicateEvidence<'a> {
+    dedupe_object_ids: Option<&'a Vec<Uuid>>,
+    strong_reference_object_ids: Option<&'a Vec<Uuid>>,
+}
+
 async fn stage_row(
     workspace_id: Uuid,
     batch_id: Uuid,
     operation_id: Uuid,
     actor: IngestionActor,
     plan: StagedRowPlan,
-    duplicate_object_ids: Option<&Vec<Uuid>>,
+    duplicate_evidence: DuplicateEvidence<'_>,
     operation_correlation_id: Uuid,
 ) -> laravel::Result<BankStagingOutcome> {
     let ingestion_key = format!(
@@ -918,7 +975,14 @@ async fn stage_row(
         "schema": BANK_STAGING_VERSION,
         "source": plan.canonical_payload_json["source"].clone(),
     });
-    let duplicate_metadata = duplicate_metadata(workspace_id, envelope.id, &plan, duplicate_object_ids).await?;
+    let duplicate_metadata = duplicate_metadata(
+        workspace_id,
+        envelope.id,
+        &plan,
+        duplicate_evidence.dedupe_object_ids,
+        duplicate_evidence.strong_reference_object_ids,
+    )
+    .await?;
     let needs_review = duplicate_metadata["duplicate_detected"].as_bool().unwrap_or(false);
     let item = IngestionService::create_item(
         NewItem {
@@ -1036,6 +1100,7 @@ async fn duplicate_metadata(
     envelope_id: Uuid,
     plan: &StagedRowPlan,
     duplicate_object_ids: Option<&Vec<Uuid>>,
+    strong_reference_object_ids: Option<&Vec<Uuid>>,
 ) -> laravel::Result<Value> {
     #[derive(db::FromRow)]
     struct ExistingStagingMatch {
@@ -1086,7 +1151,11 @@ async fn duplicate_metadata(
         Value::Null
     };
     let within_batch = duplicate_object_ids.cloned().unwrap_or_default();
-    let duplicate_detected = !existing_staging.is_empty() || within_batch.len() > 1 || !existing_journal.is_null();
+    let within_strong_reference = strong_reference_object_ids.cloned().unwrap_or_default();
+    let duplicate_detected = !existing_staging.is_empty()
+        || within_batch.len() > 1
+        || within_strong_reference.len() > 1
+        || !existing_journal.is_null();
     Ok(json!({
         "schema": "books.quickbooks-migration.bank-staging-duplicate-metadata.v1",
         "dedupe_hash": plan.dedupe_hash,
@@ -1099,6 +1168,8 @@ async fn duplicate_metadata(
         })).collect::<Vec<_>>(),
         "migration": {
             "batch_duplicate_object_identity_ids": within_batch,
+            "batch_strong_reference_object_identity_ids": within_strong_reference,
+            "financial_account_id": plan.financial_account_id,
             "object_identity_id": plan.object_identity_id,
             "payload_sha256": plan.payload_sha256,
         },
