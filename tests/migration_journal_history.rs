@@ -1088,7 +1088,7 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
             "rate_source": "explicit source transaction rate",
             "source_amount_basis": "transaction currency debit and credit amounts",
             "home_amount_basis": "Books derives functional amounts through the existing journal service",
-            "rounding_policy": "Books exact scale-8 rounding policy",
+            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values)",
         })),
     )
     .await?;
@@ -1208,7 +1208,7 @@ async fn approve_explicit_usd_currency(workspace_id: Uuid, user: &User) -> larav
             "rate_source": "explicit source opening-balance rate",
             "source_amount_basis": "transaction currency debit and credit amounts",
             "home_amount_basis": "Books derives functional amounts through the existing journal service",
-            "rounding_policy": "Books exact scale-8 rounding policy",
+            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values)",
         })),
     )
     .await

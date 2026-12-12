@@ -183,6 +183,7 @@ struct LineNumberLocationRow {
 #[derive(laravel::db::FromRow)]
 struct AccountCheckRow {
     id: Uuid,
+    account_number: String,
     account_type: String,
     is_active: bool,
 }
@@ -1345,9 +1346,10 @@ impl JournalService {
         }
 
         let mut acct_types = std::collections::HashMap::new();
+        let mut acct_numbers = std::collections::HashMap::new();
         for acct_id in account_ids {
             let row: Option<AccountCheckRow> = db::query!(
-                "SELECT id, account_type, is_active
+                "SELECT id, account_number, account_type, is_active
                  FROM accounts
                  WHERE id = {acct_id} AND workspace_id = {workspace_id}"
             )
@@ -1365,6 +1367,7 @@ impl JournalService {
                 )));
             }
             acct_types.insert(row.id, row.account_type);
+            acct_numbers.insert(row.id, row.account_number);
         }
 
         if kind == TransactionKind::Transfer {
@@ -1428,7 +1431,7 @@ impl JournalService {
         // When the foreign-currency entry itself is balanced, allocate any sub-unit FX rounding
         // residual to the largest line on the shorter side so functional debits == functional credits.
         if tx_currency != func_currency && foreign_debits_total == foreign_credits_total {
-            allocate_fx_rounding_residual(&mut resolved);
+            allocate_fx_rounding_residual(&mut resolved, &acct_numbers);
         }
 
         if require_balanced {
@@ -1851,7 +1854,40 @@ impl JournalService {
 
 /// Allocates any sub-unit FX rounding residual (`sum_debit - sum_credit`) onto the largest line
 /// of the shorter side so a balanced foreign-currency journal always balances in functional currency.
-fn allocate_fx_rounding_residual(lines: &mut [ResolvedLine]) {
+/// Exact amount ties use the canonical ascending stable line identity below, never input position:
+/// account number, account UUID, exact foreign debit, exact foreign credit, party UUID, tax-code UUID,
+/// dimension UUID, then description (`None` sorts before `Some` for optional values). Dimension and
+/// description are allocation-time input identity only; later metadata edits never re-run allocation.
+/// Lines identical in all of those attributes are interchangeable.
+fn compare_rounding_residual_identity(
+    left: &ResolvedLine,
+    right: &ResolvedLine,
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) -> std::cmp::Ordering {
+    account_number_for_rounding_tie_break(left, account_numbers)
+        .cmp(account_number_for_rounding_tie_break(right, account_numbers))
+        .then_with(|| left.account_id.cmp(&right.account_id))
+        .then_with(|| left.foreign_debit.cmp(&right.foreign_debit))
+        .then_with(|| left.foreign_credit.cmp(&right.foreign_credit))
+        .then_with(|| left.party_id.cmp(&right.party_id))
+        .then_with(|| left.tax_code_id.cmp(&right.tax_code_id))
+        .then_with(|| left.dimension_id.cmp(&right.dimension_id))
+        .then_with(|| left.description.cmp(&right.description))
+}
+
+fn account_number_for_rounding_tie_break<'a>(
+    line: &ResolvedLine,
+    account_numbers: &'a std::collections::HashMap<Uuid, String>,
+) -> &'a str {
+    account_numbers
+        .get(&line.account_id)
+        .expect("validated journal line account number")
+}
+
+fn allocate_fx_rounding_residual(
+    lines: &mut [ResolvedLine],
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) {
     let zero = Decimal::from(0_i64);
     let mut sum_d = zero.clone();
     let mut sum_c = zero.clone();
@@ -1866,20 +1902,22 @@ fn allocate_fx_rounding_residual(lines: &mut [ResolvedLine]) {
 
     if sum_d > sum_c {
         let diff = (&sum_d - &sum_c).round(MONEY_SCALE);
-        if let Some(target) = lines
-            .iter_mut()
-            .filter(|l| l.credit > zero)
-            .max_by(|a, b| a.credit.cmp(&b.credit))
-        {
+        if let Some(target) = lines.iter_mut().filter(|l| l.credit > zero).max_by(|a, b| {
+            // Reverse the ascending identity order so `max_by` selects its first canonical element.
+            a.credit
+                .cmp(&b.credit)
+                .then_with(|| compare_rounding_residual_identity(a, b, account_numbers).reverse())
+        }) {
             target.credit = (&target.credit + &diff).round(MONEY_SCALE);
         }
     } else {
         let diff = (&sum_c - &sum_d).round(MONEY_SCALE);
-        if let Some(target) = lines
-            .iter_mut()
-            .filter(|l| l.debit > zero)
-            .max_by(|a, b| a.debit.cmp(&b.debit))
-        {
+        if let Some(target) = lines.iter_mut().filter(|l| l.debit > zero).max_by(|a, b| {
+            // Reverse the ascending identity order so `max_by` selects its first canonical element.
+            a.debit
+                .cmp(&b.debit)
+                .then_with(|| compare_rounding_residual_identity(a, b, account_numbers).reverse())
+        }) {
             target.debit = (&target.debit + &diff).round(MONEY_SCALE);
         }
     }
