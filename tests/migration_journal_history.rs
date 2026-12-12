@@ -1812,6 +1812,39 @@ async fn shadow_hard_read_only_blocks_every_ordinary_journal_mutation_path(app: 
                 amend_err.to_string().contains("hard-read-only shadow"),
                 "unexpected amend error: {amend_err}"
             );
+            let batch_update_err = app::accounting::ledger_batch::LedgerBatchService::batch_update(
+                app::accounting::ledger_batch::BatchUpdateRequest {
+                    workspace_id,
+                    functional_currency: "PHP".to_string(),
+                    actor_user_id,
+                    role: WorkspaceRole::Owner,
+                    ids: vec![migration_journal_id],
+                    updates: app::accounting::ledger_batch::BatchJournalUpdates {
+                        party_id: Some(None),
+                        ..Default::default()
+                    },
+                    line_account_id: None,
+                    reason: Some("shadow batch probe".to_string()),
+                },
+            )
+            .await
+            .expect_err("batch update must fail at its authority-guarded entry in hard-read-only shadow mode");
+            assert!(
+                batch_update_err.to_string().contains("hard-read-only shadow"),
+                "unexpected batch-update error: {batch_update_err}"
+            );
+            let batch_delete_err = app::accounting::ledger_batch::LedgerBatchService::batch_delete(
+                workspace_id,
+                actor_user_id,
+                WorkspaceRole::Owner,
+                vec![migration_journal_id],
+            )
+            .await
+            .expect_err("batch delete must fail at its authority-guarded entry in hard-read-only shadow mode");
+            assert!(
+                batch_delete_err.to_string().contains("hard-read-only shadow"),
+                "unexpected batch-delete error: {batch_delete_err}"
+            );
             let match_err = app::accounting::ledger_batch::LedgerBatchService::match_confirm(
                 workspace_id,
                 actor_user_id,
@@ -1969,6 +2002,92 @@ async fn wait_for_authority_state_lock_wait(app: &Application) -> laravel::Resul
     .await
 }
 
+async fn hold_journal_row_lock(
+    app: Application,
+    workspace_id: Uuid,
+    journal_id: Uuid,
+) -> laravel::Result<(
+    tokio::task::JoinHandle<laravel::Result<()>>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        app.scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            conn.transaction(async move |tx| {
+                let locked: Option<Uuid> = db::query!(
+                    tx,
+                    "SELECT id FROM journal_headers
+                     WHERE workspace_id = {workspace_id} AND id = {journal_id}
+                     FOR UPDATE"
+                )
+                .scalar()
+                .await?;
+                if locked.is_none() {
+                    return Err(laravel::Error::msg("journal row missing for lock-order fixture"));
+                }
+                let _ = locked_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+            .await
+        })
+        .await
+    });
+    Ok((holder, locked_rx, release_tx))
+}
+
+async fn wait_for_workspace_lock_before_journal_wait(app: &Application) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..100 {
+            let waiting_pid: Option<i32> = db::query!(
+                conn.clone(),
+                "SELECT pid
+                 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND position('journal_headers' in query) > 0
+                 ORDER BY backend_start DESC
+                 LIMIT 1"
+            )
+            .scalar()
+            .await?;
+            if let Some(pid) = waiting_pid {
+                let holds_workspace_lock: bool = db::query!(
+                    conn.clone(),
+                    "SELECT EXISTS(
+                        SELECT 1
+                        FROM pg_locks locks
+                        JOIN pg_class relation ON relation.oid = locks.relation
+                        WHERE locks.pid = {pid}
+                          AND locks.locktype IN ('relation', 'tuple')
+                          AND locks.mode IN ('RowShareLock', 'ShareLock')
+                          AND locks.granted
+                          AND relation.relname = 'workspaces'
+                    )"
+                )
+                .scalar()
+                .await?
+                .unwrap_or(false);
+                if holds_workspace_lock {
+                    return Ok(());
+                }
+                return Err(laravel::Error::msg(
+                    "journal mutation reached its journal-row wait without holding the workspace row lock",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(laravel::Error::msg(
+            "timed out waiting for journal mutation to reach its journal-row lock wait",
+        ))
+    })
+    .await
+}
+
 #[laravel::test]
 async fn journal_mutation_serializes_with_cutover_freeze_authority_transition(
     _app: Application,
@@ -2050,6 +2169,86 @@ async fn journal_mutation_serializes_with_cutover_freeze_authority_transition(
             status, "posted",
             "raced cutover freeze did not prevent the operational void"
         );
+        Ok(())
+    }
+    .await;
+    drop(external_app);
+    cleanup_external_journal_history_database(external_database).await?;
+    result
+}
+
+#[laravel::test]
+async fn journal_mutation_locks_workspace_before_journal_row(_app: Application) -> laravel::Result<()> {
+    let (external_app, external_database) = external_journal_history_app().await?;
+    let result = async {
+        let fixture_app = external_app.clone();
+        let slug = format!("workspace-journal-lock-order-{}", str::uuid().simple());
+        let (workspace_id, actor_user_id, migration_journal_id) = external_app
+            .scope(async move || {
+                let (workspace_id, user, batch_id) =
+                    prepare_full_history_batch(&fixture_app, &slug, balanced_journal_csv()).await?;
+                let actor_user_id = user.id as i64;
+                let result = commit(workspace_id, batch_id, &user).await?;
+                transition_authority_mode(
+                    workspace_id,
+                    actor_user_id,
+                    "quickbooks_authoritative_shadow",
+                    Some("drift_allowed"),
+                )
+                .await?;
+                Ok::<(Uuid, i64, Uuid), laravel::Error>((
+                    workspace_id,
+                    actor_user_id,
+                    result.outcomes[0].journal_header_id,
+                ))
+            })
+            .await?;
+
+        let (holder, locked_rx, release_tx) =
+            hold_journal_row_lock(external_app.clone(), workspace_id, migration_journal_id).await?;
+        locked_rx
+            .await
+            .map_err(|_| laravel::Error::msg("journal-row lock signal missing"))?;
+
+        let mutation_app = external_app.clone();
+        let mutation = tokio::spawn(async move {
+            mutation_app
+                .scope(async move || {
+                    with_workspace_context(
+                        workspace_id,
+                        Some(actor_user_id),
+                        WorkspaceRole::Owner,
+                        async move |_ctx| {
+                            app::accounting::journal::JournalService::void_journal(
+                                workspace_id,
+                                actor_user_id,
+                                migration_journal_id,
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                })
+                .await
+        });
+        wait_for_workspace_lock_before_journal_wait(&external_app).await?;
+        let _ = release_tx.send(());
+        let outcome = mutation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+        outcome?;
+        holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+
+        let status = external_app
+            .scope(async move || {
+                let status: String = db::query!(
+                    "SELECT status FROM journal_headers WHERE workspace_id = {workspace_id} AND id = {migration_journal_id}"
+                )
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("migration journal missing"))?;
+                Ok::<String, laravel::Error>(status)
+            })
+            .await?;
+        assert_eq!(status, "void", "mutation did not complete after the journal-row lock released");
         Ok(())
     }
     .await;

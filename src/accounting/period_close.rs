@@ -8,6 +8,15 @@ use crate::events::{PeriodClosed, PeriodReopened, now_iso8601};
 pub struct PeriodCloseService;
 
 impl PeriodCloseService {
+    /// Locks the workspace row at the canonical period/currency guard level before a mutation
+    /// takes row-level journal locks. Reacquisition inside one transaction is reentrant.
+    pub(crate) async fn lock_workspace_for_share(workspace_id: Uuid) -> laravel::Result<()> {
+        db::query!("SELECT id FROM workspaces WHERE id = {workspace_id} FOR SHARE")
+            .statement()
+            .await?;
+        Ok(())
+    }
+
     /// Centralized period-lock guard. Selects the workspace row `FOR SHARE` inside the active
     /// transaction so a concurrent period close cannot race a posting/amendment.
     pub async fn assert_date_open(workspace_id: Uuid, date: Date) -> laravel::Result<()> {

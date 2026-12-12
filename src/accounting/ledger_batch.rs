@@ -119,6 +119,7 @@ impl LedgerBatchService {
         }
 
         let ws_id = req.workspace_id;
+        assert_operational_ledger_write_allowed(ws_id).await?;
         Self::validate_update_references(ws_id, &req.updates).await?;
 
         let accounts: Vec<Account> = crate::accounting::AccountService::list(ws_id).await?;
@@ -282,6 +283,7 @@ impl LedgerBatchService {
         accounts_by_id: &HashMap<Uuid, &Account>,
     ) -> laravel::Result<()> {
         let ws_id = req.workspace_id;
+        assert_operational_ledger_write_allowed(ws_id).await?;
         let jwl = JournalService::get_journal(ws_id, journal_id).await?;
         let header = &jwl.header;
 
@@ -582,6 +584,7 @@ impl LedgerBatchService {
         if !role.can_draft_journals() {
             return Err(laravel::Error::msg("You do not have permission to delete transactions"));
         }
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let mut seen = HashSet::new();
         let mut deleted_count = 0usize;
         let mut skipped_ids = Vec::new();

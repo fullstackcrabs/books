@@ -1540,6 +1540,7 @@ impl JournalService {
     }
 
     async fn fetch_header_for_update(workspace_id: Uuid, journal_id: Uuid) -> laravel::Result<JournalHeader> {
+        PeriodCloseService::lock_workspace_for_share(workspace_id).await?;
         let header: Option<JournalHeader> = db::query!(
             "SELECT id, workspace_id, entry_number, entry_date, transaction_type, status,
                     description, reference, currency_code, party_id,

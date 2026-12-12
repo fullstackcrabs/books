@@ -53,10 +53,14 @@
 //! point. Ordinary journal creation, journal mutation, and journal-writing import commits acquire
 //! a shared lock on the same row before their canonical write order, so operational writers do not
 //! serialize against each other but do serialize against onboarding, parallel-run write-policy, and
-//! cutover-freeze authority transitions. Migration-owned journal writes use a capability token and
-//! do not take the operational-write guard. Once held, writers must not acquire the level-0 row
-//! again out of order; reacquisition inside the same journal service call is reentrant because the
-//! public commit entry point already holds it.
+//! cutover-freeze authority transitions. Batch ledger mutation entry points preflight that level-0
+//! guard before any period-close workspace-row check. Journal mutation methods then acquire the
+//! level-5 workspace row before the level-10 journal row; the shared journal fetch-for-update
+//! helper owns that ordering, including migration-owned capability-token calls that skip level 0.
+//! Migration-owned journal writes use a capability token and do not take the operational-write
+//! guard. Once held, writers must not acquire the level-0 row again out of order; reacquisition
+//! inside the same journal service, batch ledger mutation, or journal-writing import commit call
+//! chain is reentrant because an outer public operational entry point already holds it.
 //!
 //! These tokens are advisory so validation paths do not take row locks on `financial_accounts`
 //! in an order inverse to another bridge. Cooperative financial-account updates, reconciliation
