@@ -1,6 +1,6 @@
 //! Cooperative lock-order tokens for cross-resource accounting writes.
 //!
-//! Canonical order for reconciliation, ingestion, migration reference-data, and ordinary
+//! Canonical order for reconciliation, ingestion, migration reference-data/bank-staging, and ordinary
 //! reference-data creation writers is:
 //!
 //! 0. the workspace migration authority state row when an operational journal-writing writer
@@ -31,7 +31,13 @@
 //! and finally journal rows. That token serializes only journal-history commit operations
 //! for the workspace; it is distinct from the reference-data application token because journal
 //! commit has an explicit completed-operation dependency and never holds the reference-application
-//! token while posting. Ordinary journal writers do not acquire migration control-plane tokens,
+//! token while posting. Migration bank-transaction staging acquires its own distinct
+//! workspace-keyed staging advisory token first, then migration batch/object control rows, then the
+//! level-2 financial-account scope tokens in canonical key order before financial-account,
+//! ingestion-envelope, and ingestion-item writes. That staging token serializes only bank-staging
+//! operations for the workspace; it is distinct because staging has an explicit completed
+//! reference-application dependency and never holds the reference-application token while writing
+//! ingestion rows. Ordinary journal writers do not acquire migration control-plane tokens,
 //! so they cannot invert that migration order. Rule-proposal generation, simulation
 //! materialization, and all business-rule mutation writers that lock an existing rule
 //! (lifecycle transitions and edits) use workspace-before-business-rule/proposal order, but the
