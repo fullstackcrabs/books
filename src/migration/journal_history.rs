@@ -261,13 +261,13 @@ async fn revalidate_commit_actor(workspace_id: Uuid, actor_user_id: i64) -> lara
 }
 
 #[derive(db::FromRow)]
-struct BatchRow {
-    status: String,
-    root_batch_id: Uuid,
-    batch_kind: String,
-    migration_mode: String,
-    cutoff_date: Date,
-    functional_currency: String,
+pub(crate) struct BatchRow {
+    pub(crate) status: String,
+    pub(crate) root_batch_id: Uuid,
+    pub(crate) batch_kind: String,
+    pub(crate) migration_mode: String,
+    pub(crate) cutoff_date: Date,
+    pub(crate) functional_currency: String,
 }
 
 async fn load_batch_for_update(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
@@ -536,7 +536,7 @@ async fn load_journal_source_rows(workspace_id: Uuid, batch_id: Uuid) -> laravel
     .await
 }
 
-fn payload_text(payload: &Value, aliases: &[&str]) -> Option<String> {
+pub(crate) fn payload_text(payload: &Value, aliases: &[&str]) -> Option<String> {
     for container in ["normalized", "fields"] {
         let Some(object) = payload[container].as_object() else {
             continue;
@@ -553,7 +553,7 @@ fn payload_text(payload: &Value, aliases: &[&str]) -> Option<String> {
     None
 }
 
-fn payload_text_values(payload: &Value, aliases: &[&str]) -> Vec<String> {
+pub(crate) fn payload_text_values(payload: &Value, aliases: &[&str]) -> Vec<String> {
     let normalized = payload["normalized"].as_object();
     let fields = payload["fields"].as_object();
     aliases
@@ -570,7 +570,7 @@ fn payload_text_values(payload: &Value, aliases: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn source_order(payload: &Value) -> (String, String, i64, i64) {
+pub(crate) fn source_order(payload: &Value) -> (String, String, i64, i64) {
     let source = &payload["source"];
     (
         source["member_name"].as_str().unwrap_or_default().to_string(),
@@ -580,7 +580,7 @@ fn source_order(payload: &Value) -> (String, String, i64, i64) {
     )
 }
 
-fn exact_scale8_decimal(raw: &str, field: &str) -> laravel::Result<Decimal> {
+pub(crate) fn exact_scale8_decimal(raw: &str, field: &str) -> laravel::Result<Decimal> {
     let trimmed = raw.trim();
     let unsigned = trimmed
         .strip_prefix('-')
@@ -603,7 +603,7 @@ fn exact_scale8_decimal(raw: &str, field: &str) -> laravel::Result<Decimal> {
         .map_err(|_| unprocessable(format!("migration journal {field} value is not an exact decimal")))
 }
 
-fn decimal_key(value: &Decimal) -> String {
+pub(crate) fn decimal_key(value: &Decimal) -> String {
     value.round(MONEY_SCALE).normalized().to_string()
 }
 
@@ -647,7 +647,7 @@ fn strong_grouping_key(payload: &Value) -> laravel::Result<Option<String>> {
     Ok(strong_grouping_key_evidence(payload)?.map(|(_, value)| value))
 }
 
-fn grouping_key(payload: &Value) -> laravel::Result<Option<String>> {
+pub(crate) fn grouping_key(payload: &Value) -> laravel::Result<Option<String>> {
     if let Some(key) = strong_grouping_key(payload)? {
         return Ok(Some(key));
     }
@@ -655,20 +655,20 @@ fn grouping_key(payload: &Value) -> laravel::Result<Option<String>> {
 }
 
 #[derive(Clone)]
-struct SourceLine {
-    object_identity_id: Uuid,
-    migration_object_id: Uuid,
-    payload: Value,
-    object_dedupe_sha256: String,
-    order: (String, String, i64, i64),
+pub(crate) struct SourceLine {
+    pub(crate) object_identity_id: Uuid,
+    pub(crate) migration_object_id: Uuid,
+    pub(crate) payload: Value,
+    pub(crate) object_dedupe_sha256: String,
+    pub(crate) order: (String, String, i64, i64),
 }
 
 #[derive(Clone)]
-struct LineReference {
-    target_type: &'static str,
-    link_role: &'static str,
-    target_id: Uuid,
-    target_hash_sha256: String,
+pub(crate) struct LineReference {
+    pub(crate) target_type: &'static str,
+    pub(crate) link_role: &'static str,
+    pub(crate) target_id: Uuid,
+    pub(crate) target_hash_sha256: String,
 }
 
 #[derive(Clone)]
@@ -681,7 +681,7 @@ struct PlannedLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PlannedState {
+pub(crate) enum PlannedState {
     Normal,
     Voided,
     Reversal(String),
@@ -696,8 +696,8 @@ struct PlannedJournal {
     reference: Option<String>,
     currency_code: String,
     exchange_rate: Option<Decimal>,
-    state: PlannedState,
-    reversed_evidence: Option<bool>,
+    pub(crate) state: PlannedState,
+    pub(crate) reversed_evidence: Option<bool>,
     lines: Vec<PlannedLine>,
 }
 
@@ -717,8 +717,17 @@ struct ReferenceOwnershipRow {
     canonical_payload_json: Value,
 }
 
-struct ReferenceResolver {
+pub(crate) struct ReferenceResolverSeed {
+    pub(crate) target_type: &'static str,
+    pub(crate) target_id: Uuid,
+    pub(crate) target_hash_sha256: String,
+    pub(crate) source_object_type: String,
+    pub(crate) canonical_payload_json: Value,
+}
+
+pub(crate) struct ReferenceResolver {
     account_numbers: BTreeMap<String, BTreeSet<Uuid>>,
+    account_number_values: BTreeMap<Uuid, BTreeSet<String>>,
     account_names: BTreeMap<String, BTreeSet<Uuid>>,
     party_names: BTreeMap<(String, String), BTreeSet<Uuid>>,
     party_tax_ids: BTreeMap<String, BTreeSet<Uuid>>,
@@ -731,7 +740,7 @@ struct ReferenceResolver {
 }
 
 impl ReferenceResolver {
-    async fn load(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Self> {
+    pub(crate) async fn load(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Self> {
         let rows: Vec<ReferenceOwnershipRow> = db::query!(
             "SELECT links.object_identity_id,
                     links.target_type,
@@ -772,8 +781,32 @@ impl ReferenceResolver {
                 })
                 .or_insert(row);
         }
+        let mut seeds = Vec::new();
+        for row in latest.into_values().filter(|row| row.assertion_state == "linked") {
+            let Some((target_type, target_id)) = row.typed_target() else {
+                continue;
+            };
+            let Some(target_hash_sha256) = row.target_hash_sha256.clone() else {
+                return Err(conflict(format!(
+                    "reference ownership link for migration object {} is missing immutable target hash evidence",
+                    row.object_identity_id
+                )));
+            };
+            seeds.push(ReferenceResolverSeed {
+                target_type,
+                target_id,
+                target_hash_sha256,
+                source_object_type: row.source_object_type,
+                canonical_payload_json: row.canonical_payload_json,
+            });
+        }
+        Self::from_seeds(seeds)
+    }
+
+    pub(crate) fn from_seeds(seeds: Vec<ReferenceResolverSeed>) -> laravel::Result<Self> {
         let mut resolver = Self {
             account_numbers: BTreeMap::new(),
+            account_number_values: BTreeMap::new(),
             account_names: BTreeMap::new(),
             party_names: BTreeMap::new(),
             party_tax_ids: BTreeMap::new(),
@@ -784,26 +817,25 @@ impl ReferenceResolver {
             target_hashes: BTreeMap::new(),
             conflicted_targets: BTreeSet::new(),
         };
-        for row in latest.into_values().filter(|row| row.assertion_state == "linked") {
-            let Some((target_type, target_id)) = row.typed_target() else {
-                continue;
-            };
-            let Some(hash) = row.target_hash_sha256.clone() else {
-                return Err(conflict(format!(
-                    "reference ownership link for migration object {} is missing immutable target hash evidence",
-                    row.object_identity_id
-                )));
-            };
+        for seed in seeds {
+            let target_type = seed.target_type;
+            let target_id = seed.target_id;
+            let hash = seed.target_hash_sha256.clone();
             if let Some(existing) = resolver.target_hashes.get(&(target_type, target_id))
                 && existing != &hash
             {
                 resolver.conflicted_targets.insert((target_type, target_id));
             }
             resolver.target_hashes.insert((target_type, target_id), hash);
-            let payload = &row.canonical_payload_json;
+            let payload = &seed.canonical_payload_json;
             match target_type {
                 "account" => {
                     for value in text_values(payload, &["account_number", "account_no", "number", "num", "acctnum"]) {
+                        resolver
+                            .account_number_values
+                            .entry(target_id)
+                            .or_default()
+                            .insert(value.clone());
                         add_key(&mut resolver.account_numbers, canonical_mapping_text(&value), target_id);
                     }
                     for value in text_values(payload, &["name", "account", "account_name"]) {
@@ -812,7 +844,7 @@ impl ReferenceResolver {
                 }
                 "party" => {
                     let party_type = canonical_optional_text(payload_text(payload, &["party_type"]))
-                        .unwrap_or_else(|| row.source_object_type.clone());
+                        .unwrap_or_else(|| seed.source_object_type.clone());
                     for value in text_values(
                         payload,
                         &["legal_name", "display_name", "name", "customer", "vendor", "employee"],
@@ -837,7 +869,7 @@ impl ReferenceResolver {
                 }
                 "dimension" => {
                     let dimension_type = canonical_optional_text(payload_text(payload, &["dimension_type"]))
-                        .unwrap_or_else(|| row.source_object_type.clone());
+                        .unwrap_or_else(|| seed.source_object_type.clone());
                     for value in text_values(payload, &["code", "dimension_code", "name", "class", "location"]) {
                         let key = (dimension_type.clone(), canonical_mapping_text(&value));
                         add_key(&mut resolver.dimensions, key.clone(), target_id);
@@ -878,7 +910,19 @@ impl ReferenceResolver {
         })
     }
 
-    fn resolve_account(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
+    pub(crate) fn immutable_account_number(&self, target_id: Uuid) -> laravel::Result<Option<String>> {
+        let Some(values) = self.account_number_values.get(&target_id) else {
+            return Ok(None);
+        };
+        if values.len() != 1 {
+            return Err(unprocessable(
+                "reference account target has conflicting immutable account-number evidence",
+            ));
+        }
+        Ok(values.iter().next().cloned())
+    }
+
+    pub(crate) fn resolve_account(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
         let mut candidates = BTreeSet::new();
         collect_candidates(
             &mut candidates,
@@ -909,7 +953,7 @@ impl ReferenceResolver {
         self.unique_target("account", "account", candidates)
     }
 
-    fn resolve_party(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
+    pub(crate) fn resolve_party(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
         let mut candidates = BTreeSet::new();
         let mut saw_evidence = false;
         for (aliases, party_type) in [
@@ -948,7 +992,7 @@ impl ReferenceResolver {
         self.unique_target("party", "party", candidates)
     }
 
-    fn resolve_tax_code(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
+    pub(crate) fn resolve_tax_code(&self, payload: &Value) -> laravel::Result<Option<LineReference>> {
         let mut candidates = BTreeSet::new();
         let values = text_values(payload, &["tax_code", "tax_code_id", "tax_code_name", "tax_name"]);
         let saw_evidence = !values.is_empty();
@@ -969,7 +1013,10 @@ impl ReferenceResolver {
         self.unique_target("tax_code", "tax_code", candidates)
     }
 
-    fn resolve_dimensions(&self, payload: &Value) -> laravel::Result<(Option<LineReference>, Option<LineReference>)> {
+    pub(crate) fn resolve_dimensions(
+        &self,
+        payload: &Value,
+    ) -> laravel::Result<(Option<LineReference>, Option<LineReference>)> {
         let class = self.resolve_dimension(payload, &["class", "class_name", "department", "project"], None)?;
         let location = self.resolve_dimension(payload, &["location", "location_name"], Some("location"))?;
         Ok((class, location))
@@ -1005,7 +1052,7 @@ impl ReferenceResolver {
         self.unique_target("dimension", role, candidates)
     }
 
-    fn canonical_dimension_identity_key(&self, target_id: Uuid) -> Option<String> {
+    pub(crate) fn canonical_dimension_identity_key(&self, target_id: Uuid) -> Option<String> {
         self.dimension_identity_keys
             .get(&target_id)
             .and_then(|keys| keys.iter().next())
@@ -1515,7 +1562,7 @@ fn assert_canonical_positional_line_pairing(
     Ok(())
 }
 
-fn group_date(lines: &[SourceLine], group_key: &str) -> laravel::Result<Date> {
+pub(crate) fn group_date(lines: &[SourceLine], group_key: &str) -> laravel::Result<Date> {
     let mut dates = BTreeSet::new();
     for line in lines {
         let values = payload_text_values(&line.payload, &["date", "transaction_date", "txn_date"])
@@ -1544,7 +1591,7 @@ fn group_date(lines: &[SourceLine], group_key: &str) -> laravel::Result<Date> {
     Ok(dates.into_iter().next().expect("one grouped date"))
 }
 
-fn group_currency(lines: &[SourceLine], batch: &BatchRow, group_key: &str) -> laravel::Result<String> {
+pub(crate) fn group_currency(lines: &[SourceLine], batch: &BatchRow, group_key: &str) -> laravel::Result<String> {
     let mut currencies = BTreeSet::new();
     let mut explicit_currency_rows = 0usize;
     for line in lines {
@@ -1583,7 +1630,7 @@ fn group_currency(lines: &[SourceLine], batch: &BatchRow, group_key: &str) -> la
     Ok(currencies.into_iter().next().expect("one grouped currency"))
 }
 
-fn group_exchange_rate(
+pub(crate) fn group_exchange_rate(
     lines: &[SourceLine],
     currency_code: &str,
     functional_currency: &str,
@@ -1637,7 +1684,7 @@ fn group_exchange_rate(
     exact_scale8_decimal(&rate, "exchange_rate").map(Some)
 }
 
-fn validate_transaction_kind(lines: &[SourceLine], group_key: &str) -> laravel::Result<()> {
+pub(crate) fn validate_transaction_kind(lines: &[SourceLine], group_key: &str) -> laravel::Result<()> {
     for line in lines {
         if let Some(raw) = payload_text(&line.payload, &["transaction_type", "type"]) {
             let kind = canonical_mapping_text(&raw).replace([' ', '-'], "_");
@@ -1651,9 +1698,9 @@ fn validate_transaction_kind(lines: &[SourceLine], group_key: &str) -> laravel::
     Ok(())
 }
 
-struct GroupLifecycle {
-    state: PlannedState,
-    reversed_evidence: Option<bool>,
+pub(crate) struct GroupLifecycle {
+    pub(crate) state: PlannedState,
+    pub(crate) reversed_evidence: Option<bool>,
 }
 
 fn boolean_evidence(values: Vec<String>, group_key: &str, name: &str) -> laravel::Result<Option<bool>> {
@@ -1681,7 +1728,7 @@ fn boolean_evidence(values: Vec<String>, group_key: &str, name: &str) -> laravel
     Ok(evidence.into_iter().next())
 }
 
-fn group_state(lines: &[SourceLine], group_key: &str) -> laravel::Result<GroupLifecycle> {
+pub(crate) fn group_state(lines: &[SourceLine], group_key: &str) -> laravel::Result<GroupLifecycle> {
     let mut statuses = BTreeSet::new();
     let mut voided_values = Vec::new();
     let mut reversed_values = Vec::new();
@@ -2416,19 +2463,19 @@ struct LineageOutcome {
 }
 
 #[derive(db::FromRow)]
-struct JournalHeaderSnapshot {
-    entry_number: String,
-    entry_date: Date,
-    transaction_type: String,
-    status: String,
-    description: String,
-    reference: Option<String>,
-    currency_code: String,
-    party_id: Option<Uuid>,
-    reverses_journal_id: Option<Uuid>,
-    reversed_by_journal_id: Option<Uuid>,
-    amendment_reason: Option<String>,
-    source: String,
+pub(crate) struct JournalHeaderSnapshot {
+    pub(crate) entry_number: String,
+    pub(crate) entry_date: Date,
+    pub(crate) transaction_type: String,
+    pub(crate) status: String,
+    pub(crate) description: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) currency_code: String,
+    pub(crate) party_id: Option<Uuid>,
+    pub(crate) reverses_journal_id: Option<Uuid>,
+    pub(crate) reversed_by_journal_id: Option<Uuid>,
+    pub(crate) amendment_reason: Option<String>,
+    pub(crate) source: String,
 }
 
 async fn load_header_snapshot(workspace_id: Uuid, journal_header_id: Uuid) -> laravel::Result<JournalHeaderSnapshot> {
@@ -2443,7 +2490,7 @@ async fn load_header_snapshot(workspace_id: Uuid, journal_header_id: Uuid) -> la
     .ok_or_else(|| laravel::Error::msg("migration journal header disappeared inside its transaction"))
 }
 
-fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
+pub(crate) fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
     dependency_input_sha256(&json!({
         "amendment_reason": header.amendment_reason,
         "currency_code": header.currency_code,
@@ -2460,24 +2507,60 @@ fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
     }))
 }
 
+pub(crate) struct JournalLineTargetEvidence {
+    pub(crate) account_id: Uuid,
+    pub(crate) credit: Decimal,
+    pub(crate) currency_code: String,
+    pub(crate) debit: Decimal,
+    pub(crate) description: Option<String>,
+    pub(crate) dimension_id: Option<Uuid>,
+    pub(crate) exchange_rate: Decimal,
+    pub(crate) foreign_credit: Decimal,
+    pub(crate) foreign_debit: Decimal,
+    pub(crate) journal_header_id: Uuid,
+    pub(crate) line_number: i32,
+    pub(crate) location_dimension_id: Option<Uuid>,
+    pub(crate) party_id: Option<Uuid>,
+    pub(crate) tax_code_id: Option<Uuid>,
+}
+
+pub(crate) fn journal_line_target_hash_evidence(evidence: &JournalLineTargetEvidence) -> String {
+    dependency_input_sha256(&json!({
+        "account_id": evidence.account_id,
+        "credit": decimal_key(&evidence.credit),
+        "currency_code": evidence.currency_code,
+        "debit": decimal_key(&evidence.debit),
+        "description": evidence.description,
+        "dimension_id": evidence.dimension_id,
+        "exchange_rate": decimal_key(&evidence.exchange_rate),
+        "foreign_credit": decimal_key(&evidence.foreign_credit),
+        "foreign_debit": decimal_key(&evidence.foreign_debit),
+        "journal_header_id": evidence.journal_header_id,
+        "line_number": evidence.line_number,
+        "location_dimension_id": evidence.location_dimension_id,
+        "party_id": evidence.party_id,
+        "tax_code_id": evidence.tax_code_id,
+    }))
+}
+
 fn journal_line_target_hash(line: &CommittedLine) -> String {
     let model = &line.journal_line;
-    dependency_input_sha256(&json!({
-        "account_id": model.account_id,
-        "credit": decimal_key(&model.credit),
-        "currency_code": model.currency_code,
-        "debit": decimal_key(&model.debit),
-        "description": model.description,
-        "dimension_id": model.dimension_id,
-        "exchange_rate": decimal_key(&model.exchange_rate),
-        "foreign_credit": decimal_key(&model.foreign_credit),
-        "foreign_debit": decimal_key(&model.foreign_debit),
-        "journal_header_id": model.journal_header_id,
-        "line_number": model.line_number,
-        "location_dimension_id": line.location_dimension_id,
-        "party_id": model.party_id,
-        "tax_code_id": model.tax_code_id,
-    }))
+    journal_line_target_hash_evidence(&JournalLineTargetEvidence {
+        account_id: model.account_id,
+        credit: model.credit.clone(),
+        currency_code: model.currency_code.clone(),
+        debit: model.debit.clone(),
+        description: model.description.clone(),
+        dimension_id: model.dimension_id,
+        exchange_rate: model.exchange_rate.clone(),
+        foreign_credit: model.foreign_credit.clone(),
+        foreign_debit: model.foreign_debit.clone(),
+        journal_header_id: model.journal_header_id,
+        line_number: model.line_number,
+        location_dimension_id: line.location_dimension_id,
+        party_id: model.party_id,
+        tax_code_id: model.tax_code_id,
+    })
 }
 
 async fn write_target_lineage(

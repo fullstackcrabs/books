@@ -4,6 +4,7 @@ pub mod journal_history;
 pub mod mapping_review;
 pub mod reference_data;
 pub mod snapshot_import;
+pub mod verification;
 pub(crate) mod write_authority;
 
 use serde_json::Value;

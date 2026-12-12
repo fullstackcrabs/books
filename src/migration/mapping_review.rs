@@ -774,7 +774,7 @@ fn canonical_financial_account_kind_text(value: &str) -> String {
     }
 }
 
-fn inferred_financial_account_kind(payload: &Value) -> Option<String> {
+pub(crate) fn inferred_financial_account_kind(payload: &Value) -> Option<String> {
     if let Some(explicit) = text_field(payload, &["financial_account_kind", "account_kind"]) {
         return Some(canonical_financial_account_kind_text(&explicit));
     }
@@ -1014,7 +1014,7 @@ fn extract_mapping_subjects(
     subjects
 }
 
-fn currency_fields(payload: &Value) -> Vec<String> {
+pub(crate) fn currency_fields(payload: &Value) -> Vec<String> {
     let mut currencies = BTreeSet::new();
     for container in ["normalized", "fields"] {
         if let Some(object) = payload[container].as_object() {

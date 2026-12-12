@@ -22,7 +22,7 @@ use crate::migration::dependency_input_sha256;
 use crate::migration::file_import::parse_migration_date;
 use crate::migration::mapping_review::{canonical_mapping_text, load_reference_target_snapshot};
 
-const BANK_STAGING_VERSION: &str = "bank-transaction-staging-v1";
+pub(crate) const BANK_STAGING_VERSION: &str = "bank-transaction-staging-v1";
 const STAGE_OPERATION_KEY: &str = "stage-bank-transactions";
 const STAGE_ORDERING_INDEX: i32 = 30;
 const LINK_ROLE_PRIMARY: &str = "primary";
@@ -380,20 +380,20 @@ async fn insert_operation_dependencies(workspace_id: Uuid, batch_id: Uuid, opera
 }
 
 #[derive(db::FromRow)]
-struct BankObjectRow {
-    object_identity_id: Uuid,
-    migration_object_id: Uuid,
-    object_version_number: i32,
-    source_object_identity_key: String,
-    identity_basis: String,
-    payload_sha256: String,
-    object_dedupe_sha256: String,
-    canonical_payload_json: Value,
-    raw_artifact_id: Option<Uuid>,
-    presence_state: String,
-    parse_status: String,
-    normalization_status: String,
-    disposition: String,
+pub(crate) struct BankObjectRow {
+    pub(crate) object_identity_id: Uuid,
+    pub(crate) migration_object_id: Uuid,
+    pub(crate) object_version_number: i32,
+    pub(crate) source_object_identity_key: String,
+    pub(crate) identity_basis: String,
+    pub(crate) payload_sha256: String,
+    pub(crate) object_dedupe_sha256: String,
+    pub(crate) canonical_payload_json: Value,
+    pub(crate) raw_artifact_id: Option<Uuid>,
+    pub(crate) presence_state: String,
+    pub(crate) parse_status: String,
+    pub(crate) normalization_status: String,
+    pub(crate) disposition: String,
 }
 
 async fn load_bank_objects(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Vec<BankObjectRow>> {
@@ -459,12 +459,12 @@ struct FinancialCandidateDbRow {
 }
 
 #[derive(Debug)]
-struct FinancialAccountCandidate {
-    financial_account_id: Uuid,
-    ledger_account_id: Uuid,
-    currency_code: String,
-    ownership_target_hash_sha256: String,
-    keys: BTreeSet<String>,
+pub(crate) struct FinancialAccountCandidate {
+    pub(crate) financial_account_id: Uuid,
+    pub(crate) ledger_account_id: Uuid,
+    pub(crate) currency_code: String,
+    pub(crate) ownership_target_hash_sha256: String,
+    pub(crate) keys: BTreeSet<String>,
 }
 
 async fn load_financial_account_candidates(
@@ -579,37 +579,37 @@ async fn load_financial_account_candidates(
     Ok(candidates)
 }
 
-struct StagedRowPlan {
-    object_identity_id: Uuid,
-    migration_object_id: Uuid,
-    object_version_number: i32,
-    source_object_identity_key: String,
-    identity_basis: String,
-    payload_sha256: String,
-    object_dedupe_sha256: String,
-    canonical_payload_json: Value,
-    raw_artifact_id: Option<Uuid>,
-    financial_account_id: Uuid,
-    ledger_account_id: Uuid,
-    transaction_date: laravel::time::civil::Date,
-    description: String,
-    description_normalized: String,
-    reference: Option<String>,
-    reference_normalized: Option<String>,
-    strong_reference: Option<String>,
-    amount: Decimal,
-    currency_code: String,
-    direction: ItemDirection,
-    payee_name: Option<String>,
-    payee_normalized: Option<String>,
-    external_line_id: String,
-    normalized_payload_sha256: String,
-    dedupe_hash: String,
-    source_filename: Option<String>,
-    ownership_target_hash_sha256: String,
+pub(crate) struct StagedRowPlan {
+    pub(crate) object_identity_id: Uuid,
+    pub(crate) migration_object_id: Uuid,
+    pub(crate) object_version_number: i32,
+    pub(crate) source_object_identity_key: String,
+    pub(crate) identity_basis: String,
+    pub(crate) payload_sha256: String,
+    pub(crate) object_dedupe_sha256: String,
+    pub(crate) canonical_payload_json: Value,
+    pub(crate) raw_artifact_id: Option<Uuid>,
+    pub(crate) financial_account_id: Uuid,
+    pub(crate) ledger_account_id: Uuid,
+    pub(crate) transaction_date: laravel::time::civil::Date,
+    pub(crate) description: String,
+    pub(crate) description_normalized: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) reference_normalized: Option<String>,
+    pub(crate) strong_reference: Option<String>,
+    pub(crate) amount: Decimal,
+    pub(crate) currency_code: String,
+    pub(crate) direction: ItemDirection,
+    pub(crate) payee_name: Option<String>,
+    pub(crate) payee_normalized: Option<String>,
+    pub(crate) external_line_id: String,
+    pub(crate) normalized_payload_sha256: String,
+    pub(crate) dedupe_hash: String,
+    pub(crate) source_filename: Option<String>,
+    pub(crate) ownership_target_hash_sha256: String,
 }
 
-fn materialize_row(
+pub(crate) fn materialize_row(
     workspace_id: Uuid,
     batch_id: Uuid,
     row: &BankObjectRow,
@@ -781,8 +781,23 @@ fn resolve_financial_account<'a>(
     row: &BankObjectRow,
     candidates: &'a [FinancialAccountCandidate],
 ) -> laravel::Result<&'a FinancialAccountCandidate> {
+    let keyed_candidates = candidates
+        .iter()
+        .map(|candidate| (candidate.financial_account_id, &candidate.keys))
+        .collect::<Vec<_>>();
+    let financial_account_id = resolve_financial_account_id_from_keys(&row.canonical_payload_json, &keyed_candidates)?;
+    candidates
+        .iter()
+        .find(|candidate| candidate.financial_account_id == financial_account_id)
+        .ok_or_else(|| unprocessable("migration bank row resolved financial-account scope is not an applied mapping"))
+}
+
+pub(crate) fn resolve_financial_account_id_from_keys(
+    canonical_payload_json: &Value,
+    candidates: &[(Uuid, &BTreeSet<String>)],
+) -> laravel::Result<Uuid> {
     let explicit_values = payload_text_values(
-        &row.canonical_payload_json,
+        canonical_payload_json,
         &[
             "financial_account",
             "financial_account_name",
@@ -808,8 +823,8 @@ fn resolve_financial_account<'a>(
         for value in explicit_values {
             let value_matches = candidates
                 .iter()
-                .filter(|candidate| candidate.keys.contains(&value))
-                .map(|candidate| candidate.financial_account_id)
+                .filter(|(_, keys)| keys.contains(&value))
+                .map(|(financial_account_id, _)| *financial_account_id)
                 .collect::<BTreeSet<_>>();
             if value_matches.is_empty() {
                 return Err(unprocessable(
@@ -827,22 +842,16 @@ fn resolve_financial_account<'a>(
                 "migration bank row financial-account scope evidence does not identify one applied account",
             ));
         }
-        let financial_account_id = matching_ids.into_iter().next().expect("one scoped account");
-        return candidates
-            .iter()
-            .find(|candidate| candidate.financial_account_id == financial_account_id)
-            .ok_or_else(|| {
-                unprocessable("migration bank row resolved financial-account scope is not an applied mapping")
-            });
+        return Ok(matching_ids.into_iter().next().expect("one scoped account"));
     }
 
     let mut structural_evidence = BTreeSet::new();
     for key in ["section_name", "sheet_name"] {
-        if let Some(value) = row.canonical_payload_json["source"][key].as_str() {
+        if let Some(value) = canonical_payload_json["source"][key].as_str() {
             structural_evidence.insert(canonical_mapping_text(value));
         }
     }
-    if let Some(member_name) = row.canonical_payload_json["source"]["member_name"].as_str() {
+    if let Some(member_name) = canonical_payload_json["source"]["member_name"].as_str() {
         let stem = member_name.rsplit_once('.').map_or(member_name, |(stem, _)| stem);
         structural_evidence.insert(canonical_mapping_text(stem));
     }
@@ -850,10 +859,10 @@ fn resolve_financial_account<'a>(
 
     let matches = candidates
         .iter()
-        .filter(|candidate| !structural_evidence.is_disjoint(&candidate.keys))
+        .filter(|(_, keys)| !structural_evidence.is_disjoint(*keys))
         .collect::<Vec<_>>();
     match matches.len() {
-        1 => Ok(matches[0]),
+        1 => Ok(matches[0].0),
         0 => Err(unprocessable(
             "migration bank row has no unique financial-account scope evidence among applied mappings",
         )),
@@ -1177,39 +1186,105 @@ async fn duplicate_metadata(
     }))
 }
 
-fn envelope_target_hash(envelope: &crate::models::IngestionEnvelope) -> String {
+pub(crate) struct IngestionEnvelopeTargetEvidence {
+    pub(crate) external_object_id: Option<String>,
+    pub(crate) financial_account_id: Option<Uuid>,
+    pub(crate) id: Uuid,
+    pub(crate) ingestion_idempotency_key: String,
+    pub(crate) normalization_version: Option<String>,
+    pub(crate) normalized_payload_sha256: Option<String>,
+    pub(crate) parser_version: Option<String>,
+    pub(crate) payload_sha256: String,
+    pub(crate) source_channel: String,
+    pub(crate) source_key: String,
+    pub(crate) target_kind: String,
+}
+
+pub(crate) fn envelope_target_hash_evidence(evidence: &IngestionEnvelopeTargetEvidence) -> String {
     dependency_input_sha256(&json!({
-        "external_object_id": envelope.external_object_id,
-        "financial_account_id": envelope.financial_account_id,
-        "id": envelope.id,
-        "ingestion_idempotency_key": envelope.ingestion_idempotency_key,
-        "normalization_version": envelope.normalization_version,
-        "normalized_payload_sha256": envelope.normalized_payload_sha256,
-        "parser_version": envelope.parser_version,
-        "payload_sha256": envelope.payload_sha256,
-        "source_channel": envelope.source_channel,
-        "source_key": envelope.source_key,
-        "target_kind": envelope.target_kind,
+        "external_object_id": evidence.external_object_id,
+        "financial_account_id": evidence.financial_account_id,
+        "id": evidence.id,
+        "ingestion_idempotency_key": evidence.ingestion_idempotency_key,
+        "normalization_version": evidence.normalization_version,
+        "normalized_payload_sha256": evidence.normalized_payload_sha256,
+        "parser_version": evidence.parser_version,
+        "payload_sha256": evidence.payload_sha256,
+        "source_channel": evidence.source_channel,
+        "source_key": evidence.source_key,
+        "target_kind": evidence.target_kind,
     }))
 }
 
-fn item_target_hash(item: &crate::models::IngestionItem) -> String {
+pub(crate) fn envelope_target_hash(envelope: &crate::models::IngestionEnvelope) -> String {
+    envelope_target_hash_evidence(&IngestionEnvelopeTargetEvidence {
+        external_object_id: envelope.external_object_id.clone(),
+        financial_account_id: envelope.financial_account_id,
+        id: envelope.id,
+        ingestion_idempotency_key: envelope.ingestion_idempotency_key.clone(),
+        normalization_version: envelope.normalization_version.clone(),
+        normalized_payload_sha256: envelope.normalized_payload_sha256.clone(),
+        parser_version: envelope.parser_version.clone(),
+        payload_sha256: envelope.payload_sha256.clone(),
+        source_channel: envelope.source_channel.clone(),
+        source_key: envelope.source_key.clone(),
+        target_kind: envelope.target_kind.clone(),
+    })
+}
+
+pub(crate) struct IngestionItemTargetEvidence {
+    pub(crate) amount: Decimal,
+    pub(crate) currency_code: String,
+    pub(crate) dedupe_hash: String,
+    pub(crate) description: String,
+    pub(crate) description_normalized: String,
+    pub(crate) direction: String,
+    pub(crate) envelope_id: Uuid,
+    pub(crate) external_line_id: Option<String>,
+    pub(crate) id: Uuid,
+    pub(crate) payee_name: Option<String>,
+    pub(crate) reference: Option<String>,
+    pub(crate) row_index: i32,
+    pub(crate) strong_reference: Option<String>,
+    pub(crate) transaction_date: laravel::time::civil::Date,
+}
+
+pub(crate) fn item_target_hash_evidence(evidence: &IngestionItemTargetEvidence) -> String {
     dependency_input_sha256(&json!({
-        "amount": item.amount.normalized().to_string(),
-        "currency_code": item.currency_code,
-        "dedupe_hash": item.dedupe_hash,
-        "description": item.description,
-        "description_normalized": item.description_normalized,
-        "direction": item.direction,
-        "envelope_id": item.envelope_id,
-        "external_line_id": item.external_line_id,
-        "id": item.id,
-        "payee_name": item.payee_name,
-        "reference": item.reference,
-        "row_index": item.row_index,
-        "strong_reference": item.strong_reference,
-        "transaction_date": item.transaction_date.to_string(),
+        "amount": evidence.amount.normalized().to_string(),
+        "currency_code": evidence.currency_code,
+        "dedupe_hash": evidence.dedupe_hash,
+        "description": evidence.description,
+        "description_normalized": evidence.description_normalized,
+        "direction": evidence.direction,
+        "envelope_id": evidence.envelope_id,
+        "external_line_id": evidence.external_line_id,
+        "id": evidence.id,
+        "payee_name": evidence.payee_name,
+        "reference": evidence.reference,
+        "row_index": evidence.row_index,
+        "strong_reference": evidence.strong_reference,
+        "transaction_date": evidence.transaction_date.to_string(),
     }))
+}
+
+pub(crate) fn item_target_hash(item: &crate::models::IngestionItem) -> String {
+    item_target_hash_evidence(&IngestionItemTargetEvidence {
+        amount: item.amount.clone(),
+        currency_code: item.currency_code.clone(),
+        dedupe_hash: item.dedupe_hash.clone(),
+        description: item.description.clone(),
+        description_normalized: item.description_normalized.clone(),
+        direction: item.direction.clone(),
+        envelope_id: item.envelope_id,
+        external_line_id: item.external_line_id.clone(),
+        id: item.id,
+        payee_name: item.payee_name.clone(),
+        reference: item.reference.clone(),
+        row_index: item.row_index,
+        strong_reference: item.strong_reference.clone(),
+        transaction_date: item.transaction_date,
+    })
 }
 
 async fn financial_account_target_hash(
