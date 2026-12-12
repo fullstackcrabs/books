@@ -610,7 +610,7 @@ async fn journal_history_commit_posts_exact_scale8_import_and_replays_exactly(ap
     .unwrap_or(0);
     assert_eq!(reference_dependency_count, 1);
 
-    let amounts: Vec<(String, String)> = db::query!(
+    let mut amounts: Vec<(String, String)> = db::query!(
         "SELECT debit::text, credit::text
          FROM journal_lines
          WHERE workspace_id = {workspace_id} AND journal_header_id = {journal_id}
@@ -618,11 +618,12 @@ async fn journal_history_commit_posts_exact_scale8_import_and_replays_exactly(ap
     )
     .select_as()
     .await?;
+    amounts.sort();
     assert_eq!(
         amounts,
         vec![
-            ("100.12345678".to_string(), "0.00000000".to_string()),
             ("0.00000000".to_string(), "100.12345678".to_string()),
+            ("100.12345678".to_string(), "0.00000000".to_string()),
         ]
     );
 
@@ -1088,7 +1089,7 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
             "rate_source": "explicit source transaction rate",
             "source_amount_basis": "transaction currency debit and credit amounts",
             "home_amount_basis": "Books derives functional amounts through the existing journal service",
-            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values)",
+            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values); migration canonicalizes source lines before posting by canonical location identity, source member, source sheet, and positional-independent row-content hash",
         })),
     )
     .await?;
@@ -1097,7 +1098,7 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
 
     let result = commit(workspace_id, batch_id, &user).await?;
     assert_eq!(result.journal_count, 1);
-    let amounts: Vec<(String, String, String, String, String)> = db::query!(
+    let mut amounts: Vec<(String, String, String, String, String)> = db::query!(
         "SELECT debit::text, credit::text, foreign_debit::text, foreign_credit::text, exchange_rate::text
          FROM journal_lines
          WHERE workspace_id = {workspace_id}
@@ -1105,21 +1106,22 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
     )
     .select_as()
     .await?;
+    amounts.sort();
     assert_eq!(
         amounts,
         vec![
             (
+                "0.00000000".to_string(),
                 "20.24691356".to_string(),
                 "0.00000000".to_string(),
                 "10.12345678".to_string(),
-                "0.00000000".to_string(),
                 "2.00000000".to_string(),
             ),
             (
-                "0.00000000".to_string(),
                 "20.24691356".to_string(),
                 "0.00000000".to_string(),
                 "10.12345678".to_string(),
+                "0.00000000".to_string(),
                 "2.00000000".to_string(),
             ),
         ]
@@ -1208,13 +1210,13 @@ async fn approve_explicit_usd_currency(workspace_id: Uuid, user: &User) -> larav
             "rate_source": "explicit source opening-balance rate",
             "source_amount_basis": "transaction currency debit and credit amounts",
             "home_amount_basis": "Books derives functional amounts through the existing journal service",
-            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values)",
+            "rounding_policy": "scale-8 rounding; FX residual absorbs into the largest shorter-side line, with exact amount ties ordered ascending by account number, account UUID, foreign debit, foreign credit, party UUID, tax-code UUID, dimension UUID, and description (None before Some for optional values); migration canonicalizes source lines before posting by canonical location identity, source member, source sheet, and positional-independent row-content hash",
         })),
     )
     .await
 }
 
-type ForeignLineAmounts = Vec<(String, String, String, String, String, String)>;
+type ForeignLineAmounts = Vec<(String, String, String, String, String, String, String)>;
 
 async fn foreign_opening_amounts_for_mode(
     app: &Application,
@@ -1247,10 +1249,11 @@ async fn foreign_opening_amounts_for_mode(
         .expect("opening-balance journal outcome")
         .journal_header_id;
     let amounts: ForeignLineAmounts = db::query!(
-        "SELECT debit::text, credit::text, foreign_debit::text, foreign_credit::text, currency_code, exchange_rate::text
+        "SELECT accounts.account_number, journal_lines.debit::text, journal_lines.credit::text, journal_lines.foreign_debit::text, journal_lines.foreign_credit::text, journal_lines.currency_code, journal_lines.exchange_rate::text
          FROM journal_lines
-         WHERE workspace_id = {workspace_id} AND journal_header_id = {journal_id}
-         ORDER BY line_number ASC"
+         JOIN accounts ON accounts.id = journal_lines.account_id
+         WHERE journal_lines.workspace_id = {workspace_id} AND journal_header_id = {journal_id}
+         ORDER BY accounts.account_number ASC"
     )
     .select_as()
     .await?;
@@ -1327,10 +1330,11 @@ async fn manual_foreign_opening_amounts(app: &Application) -> laravel::Result<Fo
     )
     .await?;
     let amounts: ForeignLineAmounts = db::query!(
-        "SELECT debit::text, credit::text, foreign_debit::text, foreign_credit::text, currency_code, exchange_rate::text
+        "SELECT accounts.account_number, journal_lines.debit::text, journal_lines.credit::text, journal_lines.foreign_debit::text, journal_lines.foreign_credit::text, journal_lines.currency_code, journal_lines.exchange_rate::text
          FROM journal_lines
-         WHERE workspace_id = {workspace_id} AND journal_header_id = {created.header.id}
-         ORDER BY line_number ASC"
+         JOIN accounts ON accounts.id = journal_lines.account_id
+         WHERE journal_lines.workspace_id = {workspace_id} AND journal_header_id = {created.header.id}
+         ORDER BY accounts.account_number ASC"
     )
     .select_as()
     .await?;
@@ -1363,20 +1367,115 @@ async fn opening_balance_commit_preserves_foreign_currency_exactly_and_matches_m
     assert!(
         manual
             .iter()
-            .all(|(_, _, _, _, currency, rate)| currency == "USD" && rate == "1.40000000"),
+            .all(|(_, _, _, _, _, currency, rate)| currency == "USD" && rate == "1.40000000"),
         "manual comparison did not preserve exact currency and rate: {manual:?}"
     );
-    assert_eq!(manual[0].2, "0.00000001");
-    assert_eq!(manual[1].2, "0.00000001");
-    assert_eq!(manual[2].3, "0.00000002");
-    let mut functional_debits = vec![manual[0].0.clone(), manual[1].0.clone()];
-    functional_debits.sort();
+    assert_eq!(manual[0].0, "10100");
+    assert_eq!(manual[1].0, "10200");
+    assert_eq!(manual[2].0, "40100");
+    assert_eq!(manual[0].3, "0.00000001");
+    assert_eq!(manual[1].3, "0.00000001");
+    assert_eq!(manual[2].4, "0.00000002");
+    assert_eq!(manual[0].1, "0.00000002");
+    assert_eq!(manual[1].1, "0.00000001");
+    assert_eq!(manual[2].2, "0.00000003");
+    Ok(())
+}
+
+fn location_order_fixture_zip(reverse_locations: bool) -> Vec<u8> {
+    let mut files = reference_files();
+    files[4].1 = concat!(
+        "QuickBooks Locations Export\n",
+        "name,code\n",
+        "Manila,MNL\n",
+        "Cebu,CEB\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let opening_csv = if reverse_locations {
+        concat!(
+            "account,debit,credit,currency,exchange_rate,location\n",
+            "Cash on Hand,0.00000001,,USD,1.4,Cebu\n",
+            "Cash on Hand,0.00000001,,USD,1.4,Manila\n",
+            "Sales Revenue - Vatable,,0.00000002,USD,1.4,\n"
+        )
+    } else {
+        concat!(
+            "account,debit,credit,currency,exchange_rate,location\n",
+            "Cash on Hand,0.00000001,,USD,1.4,Manila\n",
+            "Cash on Hand,0.00000001,,USD,1.4,Cebu\n",
+            "Sales Revenue - Vatable,,0.00000002,USD,1.4,\n"
+        )
+    };
+    files.push(("Opening Balance.csv", opening_csv.as_bytes().to_vec()));
+    zip_files(files)
+}
+
+async fn approve_dimension_code(workspace_id: Uuid, user: &User, code: &str) -> laravel::Result<()> {
+    for mapping in mapping_ids_for_dependency(workspace_id, "dimension", "code", code).await? {
+        signoff(workspace_id, user, mapping, "create_new", None, None, None).await?;
+    }
+    Ok(())
+}
+
+async fn fx_location_amounts(
+    app: &Application,
+    slug: &str,
+    reverse_locations: bool,
+) -> laravel::Result<Vec<(String, String)>> {
+    let (workspace_id, user) = workspace(app, slug).await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        &format!("{slug}-import"),
+        location_order_fixture_zip(reverse_locations),
+        "opening_balance_only",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    approve_dimension_code(workspace_id, &user, "ceb").await?;
+    approve_explicit_usd_currency(workspace_id, &user).await?;
+    approve_opening_policy(workspace_id, &user, "opening_balance_only").await?;
+    advance_to_committing(workspace_id, batch_id).await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+
+    let result = commit(workspace_id, batch_id, &user).await?;
+    let journal_id = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.opening_balance)
+        .expect("opening-balance journal outcome")
+        .journal_header_id;
+    let amounts: Vec<(String, String)> = db::query!(
+        "SELECT dimensions.code, journal_lines.debit::text
+         FROM journal_lines
+         JOIN dimensions ON dimensions.id = journal_lines.location_dimension_id
+         WHERE journal_lines.workspace_id = {workspace_id}
+           AND journal_lines.journal_header_id = {journal_id}
+         ORDER BY dimensions.code"
+    )
+    .select_as()
+    .await?;
+    Ok(amounts)
+}
+
+#[laravel::test]
+async fn opening_balance_fx_residual_is_order_invariant_across_locations(app: Application) -> laravel::Result<()> {
+    let forward = fx_location_amounts(&app, "opening-fx-location-forward", false).await?;
+    let reversed = fx_location_amounts(&app, "opening-fx-location-reversed", true).await?;
     assert_eq!(
-        functional_debits,
-        vec!["0.00000001".to_string(), "0.00000002".to_string()],
-        "FX rounding residual was not allocated through the ordinary journal boundary"
+        forward, reversed,
+        "migration canonical ordering must make location-dimensional FX residual allocation order-invariant"
     );
-    assert_eq!(manual[2].1, "0.00000003");
+    assert_eq!(
+        forward,
+        vec![
+            ("CEB".to_string(), "0.00000001".to_string()),
+            ("MNL".to_string(), "0.00000002".to_string()),
+        ],
+        "unexpected deterministic canonical residual allocation: {forward:?}"
+    );
     Ok(())
 }
 

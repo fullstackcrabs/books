@@ -1858,7 +1858,8 @@ impl JournalService {
 /// account number, account UUID, exact foreign debit, exact foreign credit, party UUID, tax-code UUID,
 /// dimension UUID, then description (`None` sorts before `Some` for optional values). Dimension and
 /// description are allocation-time input identity only; later metadata edits never re-run allocation.
-/// Lines identical in all of those attributes are interchangeable.
+/// Lines identical in all of those attributes are interchangeable to this engine. Callers that attach
+/// additional out-of-band line identity after posting must canonicalize input order before calling.
 fn compare_rounding_residual_identity(
     left: &ResolvedLine,
     right: &ResolvedLine,

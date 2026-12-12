@@ -508,6 +508,7 @@ struct JournalSourceRow {
     normalization_status: String,
     disposition: String,
     canonical_payload_json: Value,
+    object_dedupe_sha256: String,
 }
 
 async fn load_journal_source_rows(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Vec<JournalSourceRow>> {
@@ -519,7 +520,8 @@ async fn load_journal_source_rows(workspace_id: Uuid, batch_id: Uuid) -> laravel
                 objects.parse_status,
                 objects.normalization_status,
                 states.disposition,
-                objects.canonical_payload_json
+                objects.canonical_payload_json,
+                objects.object_dedupe_sha256
          FROM migration_objects objects
          JOIN migration_object_states states
            ON states.workspace_id = objects.workspace_id
@@ -657,6 +659,7 @@ struct SourceLine {
     object_identity_id: Uuid,
     migration_object_id: Uuid,
     payload: Value,
+    object_dedupe_sha256: String,
     order: (String, String, i64, i64),
 }
 
@@ -673,6 +676,7 @@ struct PlannedLine {
     source: SourceLine,
     input: JournalLineInput,
     location_dimension_id: Option<Uuid>,
+    canonical_location_key: Option<String>,
     references: Vec<LineReference>,
 }
 
@@ -721,6 +725,7 @@ struct ReferenceResolver {
     tax_codes: BTreeMap<String, BTreeSet<Uuid>>,
     tax_names: BTreeMap<String, BTreeSet<Uuid>>,
     dimensions: BTreeMap<(String, String), BTreeSet<Uuid>>,
+    dimension_identity_keys: BTreeMap<Uuid, BTreeSet<(String, String)>>,
     target_hashes: BTreeMap<(&'static str, Uuid), String>,
     conflicted_targets: BTreeSet<(&'static str, Uuid)>,
 }
@@ -775,6 +780,7 @@ impl ReferenceResolver {
             tax_codes: BTreeMap::new(),
             tax_names: BTreeMap::new(),
             dimensions: BTreeMap::new(),
+            dimension_identity_keys: BTreeMap::new(),
             target_hashes: BTreeMap::new(),
             conflicted_targets: BTreeSet::new(),
         };
@@ -833,11 +839,13 @@ impl ReferenceResolver {
                     let dimension_type = canonical_optional_text(payload_text(payload, &["dimension_type"]))
                         .unwrap_or_else(|| row.source_object_type.clone());
                     for value in text_values(payload, &["code", "dimension_code", "name", "class", "location"]) {
-                        add_key(
-                            &mut resolver.dimensions,
-                            (dimension_type.clone(), canonical_mapping_text(&value)),
-                            target_id,
-                        );
+                        let key = (dimension_type.clone(), canonical_mapping_text(&value));
+                        add_key(&mut resolver.dimensions, key.clone(), target_id);
+                        resolver
+                            .dimension_identity_keys
+                            .entry(target_id)
+                            .or_default()
+                            .insert(key);
                     }
                 }
                 _ => {}
@@ -997,6 +1005,13 @@ impl ReferenceResolver {
         self.unique_target("dimension", role, candidates)
     }
 
+    fn canonical_dimension_identity_key(&self, target_id: Uuid) -> Option<String> {
+        self.dimension_identity_keys
+            .get(&target_id)
+            .and_then(|keys| keys.iter().next())
+            .map(|(dimension_type, key)| format!("{dimension_type}\u{001f}{key}"))
+    }
+
     fn unique_target(
         &self,
         target_type: &'static str,
@@ -1083,6 +1098,7 @@ fn materialize_journals(
             object_identity_id: row.object_identity_id,
             migration_object_id: row.migration_object_id,
             payload: row.canonical_payload_json,
+            object_dedupe_sha256: row.object_dedupe_sha256,
             order: (String::new(), String::new(), 0, 0),
         };
         let line = SourceLine {
@@ -1278,6 +1294,7 @@ fn materialize_group(
             .find_map(|line| payload_text(&line.payload, &["num", "journal_number", "journal_entry_number"]))
             .or_else(|| Some(group_key.clone()))
     });
+    canonicalize_planned_line_order(&mut planned_lines);
     validate_group_balance(&planned_lines, &group_key)?;
     Ok(PlannedJournal {
         group_key,
@@ -1315,6 +1332,7 @@ fn materialize_opening_journal(
     }
     let currency_code = group_currency(&rows, batch, OPENING_GROUP_KEY)?;
     let exchange_rate = group_exchange_rate(&rows, &currency_code, &batch.functional_currency, OPENING_GROUP_KEY)?;
+    canonicalize_planned_line_order(&mut planned_lines);
     validate_group_balance(&planned_lines, OPENING_GROUP_KEY)?;
     let mut opening_grains = BTreeSet::new();
     for line in &planned_lines {
@@ -1407,6 +1425,18 @@ fn plan_line(line: &SourceLine, resolver: &ReferenceResolver) -> laravel::Result
     let party = resolver.resolve_party(&line.payload)?;
     let tax_code = resolver.resolve_tax_code(&line.payload)?;
     let (dimension, location_dimension) = resolver.resolve_dimensions(&line.payload)?;
+    let canonical_location_key = location_dimension
+        .as_ref()
+        .map(|reference| {
+            resolver
+                .canonical_dimension_identity_key(reference.target_id)
+                .ok_or_else(|| {
+                    laravel::Error::msg(
+                        "mapped journal location dimension is missing canonical immutable identity evidence",
+                    )
+                })
+        })
+        .transpose()?;
     let mut references = vec![account.clone()];
     if let Some(reference) = &party {
         references.push(reference.clone());
@@ -1432,8 +1462,57 @@ fn plan_line(line: &SourceLine, resolver: &ReferenceResolver) -> laravel::Result
             dimension_id: dimension.as_ref().map(|reference| reference.target_id),
         },
         location_dimension_id: location_dimension.as_ref().map(|reference| reference.target_id),
+        canonical_location_key,
         references,
     })
+}
+
+/// Canonically orders migration lines before they cross the ordinary journal-service boundary.
+/// Location is currently the only attribute migration applies after `JournalService` returns, so it
+/// is explicit here; any future post-applied attribute must be added before the stable source key.
+/// The exact ascending order is: canonical resolved location-dimension identity (`None` before
+/// `Some`), immutable source member name, immutable source sheet name, then the object dedupe hash
+/// over all canonical row content. File row numbers, duplicate ordinals, artifact hashes, generated
+/// target UUIDs, and input order are deliberately excluded. Rows identical in that evidence are
+/// indistinguishable in every migration ledger effect and are therefore interchangeable.
+fn canonicalize_planned_line_order(lines: &mut [PlannedLine]) {
+    lines.sort_by(|left, right| {
+        left.canonical_location_key
+            .cmp(&right.canonical_location_key)
+            .then_with(|| left.source.order.0.cmp(&right.source.order.0))
+            .then_with(|| left.source.order.1.cmp(&right.source.order.1))
+            .then_with(|| left.source.object_dedupe_sha256.cmp(&right.source.object_dedupe_sha256))
+    });
+}
+
+fn assert_canonical_positional_line_pairing(
+    planned_lines: &[PlannedLine],
+    inserted_lines: &[crate::models::JournalLine],
+    boundary: &'static str,
+) -> laravel::Result<()> {
+    if planned_lines.len() != inserted_lines.len() {
+        return Err(laravel::Error::msg(format!(
+            "migration journal {boundary} crossed the journal-service boundary with a changed line count"
+        )));
+    }
+    for (index, (planned, inserted)) in planned_lines.iter().zip(inserted_lines.iter()).enumerate() {
+        let expected_line_number = i32::try_from(index + 1)
+            .map_err(|_| laravel::Error::msg("migration journal line count exceeds ledger representation"))?;
+        if inserted.line_number != expected_line_number
+            || inserted.account_id != planned.input.account_id
+            || inserted.description != planned.input.description
+            || inserted.party_id != planned.input.party_id
+            || inserted.tax_code_id != planned.input.tax_code_id
+            || inserted.dimension_id != planned.input.dimension_id
+            || inserted.foreign_debit != planned.input.debit
+            || inserted.foreign_credit != planned.input.credit
+        {
+            return Err(laravel::Error::msg(format!(
+                "migration journal {boundary} line ordering changed across the journal-service boundary"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn group_date(lines: &[SourceLine], group_key: &str) -> laravel::Result<Date> {
@@ -2139,6 +2218,9 @@ async fn post_materialized_journals(
                 )
                 .await
                 .map_err(journal_domain_error)?;
+                // Locations pair positionally only after proving that draft line numbers and immutable
+                // line identity still exactly match the canonical order passed into JournalService.
+                assert_canonical_positional_line_pairing(&journal.lines, &draft.lines, "draft creation")?;
                 for (planned_line, inserted_line) in journal.lines.iter().zip(draft.lines.iter()) {
                     if let Some(location_dimension_id) = planned_line.location_dimension_id {
                         let line_id = inserted_line.id;
@@ -2166,6 +2248,7 @@ async fn post_materialized_journals(
                     .map_err(journal_domain_error)?;
                 }
                 let location_by_line_id = load_line_locations(workspace_id, &posted.lines).await?;
+                assert_canonical_positional_line_pairing(&journal.lines, &posted.lines, "posting")?;
                 let lines = journal
                     .lines
                     .iter()
