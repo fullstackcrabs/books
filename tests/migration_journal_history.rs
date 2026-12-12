@@ -48,6 +48,24 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
     (workspace_id, user)
 }
 
+async fn external_test_app() -> laravel::Result<Application> {
+    let outside = db::default_connection()?.outside_transaction();
+    let database: String = db::query!(outside, "SELECT current_database()")
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    let url = format!("{prefix}/{database}");
+    Ok(app::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
+        .create())
+}
+
 fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     {
@@ -1384,6 +1402,69 @@ struct OperationalWriteAccountRow {
     account_number: String,
 }
 
+async fn transition_authority_mode(
+    workspace_id: Uuid,
+    actor_user_id: i64,
+    next_interaction_mode: &str,
+    next_write_policy: Option<&str>,
+) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct AuthorityStateRow {
+        id: Uuid,
+        current_authoritative_system: String,
+        migration_interaction_mode: String,
+        parallel_run_write_policy: Option<String>,
+        comparison_epoch: i64,
+    }
+
+    let state: AuthorityStateRow = db::query!(
+        "SELECT id, current_authoritative_system, migration_interaction_mode, parallel_run_write_policy, comparison_epoch
+         FROM workspace_migration_states WHERE workspace_id = {workspace_id}"
+    )
+    .select_one_as()
+    .await?
+    .expect("workspace migration state");
+    let next_epoch = state.comparison_epoch + 1;
+    let event_id = str::uuid();
+    let correlation_id = str::uuid();
+    let current_authoritative_system = state.current_authoritative_system;
+    let previous_interaction_mode = state.migration_interaction_mode;
+    let previous_write_policy = state.parallel_run_write_policy;
+    let next_policy = next_write_policy.map(str::to_string);
+    db::query!(
+        "INSERT INTO workspace_migration_state_events (
+             id, workspace_id, workspace_migration_state_id, event_type,
+             previous_authoritative_system, next_authoritative_system,
+             previous_interaction_mode, next_interaction_mode,
+             previous_write_policy, next_write_policy, comparison_epoch,
+             actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {event_id}, {workspace_id}, {state.id}, 'authority_transition',
+             {current_authoritative_system}, {current_authoritative_system},
+             {previous_interaction_mode}, {next_interaction_mode},
+             {previous_write_policy}, {next_policy}, {next_epoch},
+             'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    db::query!(
+        "UPDATE workspace_migration_states
+         SET migration_interaction_mode = {next_interaction_mode},
+             parallel_run_write_policy = {next_policy},
+             comparison_epoch = {next_epoch},
+             version = version + 1,
+             actor_type = 'user',
+             actor_user_id = {actor_user_id},
+             correlation_id = {correlation_id},
+             updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {state.id}"
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
 async fn operational_write_input(workspace_id: Uuid) -> laravel::Result<app::accounting::journal::CreateJournalInput> {
     let accounts: Vec<OperationalWriteAccountRow> = db::query!(
         "SELECT id, account_number FROM accounts
@@ -1456,7 +1537,7 @@ async fn reviewer_operational_journal_writes_after_import_are_hard_blocked_befor
             .await
             .expect_err("ordinary manual journal creation must be hard-blocked in migration trial");
             assert!(
-                manual_err.to_string().contains("hard-blocked") && manual_err.to_string().contains("production ledger"),
+                manual_err.to_string().contains("hard-blocked") && manual_err.to_string().contains("migration trial"),
                 "unexpected manual-write error: {manual_err}"
             );
             let import_err = app::accounting::journal::JournalService::create_import_journal(
@@ -1569,6 +1650,380 @@ async fn reviewer_operational_journal_writes_after_import_are_hard_blocked_befor
         },
     )
     .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn shadow_hard_read_only_blocks_every_ordinary_journal_mutation_path(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        prepare_full_history_batch(&app, "shadow-hard-readonly", balanced_journal_csv()).await?;
+    let actor_user_id = user.id as i64;
+    let result = commit(workspace_id, batch_id, &user).await?;
+    let migration_journal_id = result.outcomes[0].journal_header_id;
+    transition_authority_mode(
+        workspace_id,
+        actor_user_id,
+        "quickbooks_authoritative_shadow",
+        Some("hard_read_only"),
+    )
+    .await?;
+
+    with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            let input = operational_write_input(workspace_id).await?;
+            for (label, outcome) in [
+                (
+                    "manual create",
+                    app::accounting::journal::JournalService::create_journal(
+                        workspace_id,
+                        "PHP",
+                        actor_user_id,
+                        input.clone(),
+                        true,
+                    )
+                    .await
+                    .map(|_| ()),
+                ),
+                (
+                    "import create",
+                    app::accounting::journal::JournalService::create_import_journal(
+                        workspace_id,
+                        "PHP",
+                        actor_user_id,
+                        input.clone(),
+                        true,
+                    )
+                    .await
+                    .map(|_| ()),
+                ),
+            ] {
+                let err = outcome.expect_err("{label} must be hard-blocked in hard-read-only shadow mode");
+                assert!(
+                    err.to_string().contains("hard-blocked") && err.to_string().contains("hard-read-only shadow"),
+                    "unexpected {label} error: {err}"
+                );
+            }
+
+            let update_input = app::accounting::journal::UpdateDraftInput {
+                entry_date: input.entry_date,
+                description: input.description.clone(),
+                reference: input.reference.clone(),
+                currency_code: input.currency_code.clone(),
+                exchange_rate: input.exchange_rate,
+                party_id: input.party_id,
+                lines: input.lines.clone(),
+            };
+            let update_err = app::accounting::journal::JournalService::update_draft(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                migration_journal_id,
+                update_input,
+            )
+            .await
+            .expect_err("update_draft must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                update_err.to_string().contains("hard-read-only shadow"),
+                "unexpected update error: {update_err}"
+            );
+            let delete_err = app::accounting::journal::JournalService::delete_draft(
+                workspace_id,
+                actor_user_id,
+                migration_journal_id,
+            )
+            .await
+            .expect_err("delete_draft must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                delete_err.to_string().contains("hard-read-only shadow"),
+                "unexpected delete error: {delete_err}"
+            );
+            let post_err =
+                app::accounting::journal::JournalService::post_draft(workspace_id, actor_user_id, migration_journal_id)
+                    .await
+                    .expect_err("post_draft must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                post_err.to_string().contains("hard-read-only shadow"),
+                "unexpected post error: {post_err}"
+            );
+            let void_err = app::accounting::journal::JournalService::void_journal(
+                workspace_id,
+                actor_user_id,
+                migration_journal_id,
+            )
+            .await
+            .expect_err("void_journal must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                void_err.to_string().contains("hard-read-only shadow"),
+                "unexpected void error: {void_err}"
+            );
+            let metadata_err = app::accounting::journal::JournalService::update_posted_metadata(
+                workspace_id,
+                actor_user_id,
+                migration_journal_id,
+                app::accounting::journal::UpdatePostedMetadataInput {
+                    reference: Some("MUTATED".to_string()),
+                    line_updates: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("posted metadata update must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                metadata_err.to_string().contains("hard-read-only shadow"),
+                "unexpected metadata error: {metadata_err}"
+            );
+            let amend_err = app::accounting::journal::JournalService::amend_journal(
+                workspace_id,
+                "PHP",
+                actor_user_id,
+                migration_journal_id,
+                app::accounting::journal::AmendJournalInput {
+                    amendment_date: Date::new(2026, 12, 2).expect("date"),
+                    reason: "ordinary operational amendment".to_string(),
+                    replacement: None,
+                },
+            )
+            .await
+            .expect_err("amendment must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                amend_err.to_string().contains("hard-read-only shadow"),
+                "unexpected amend error: {amend_err}"
+            );
+            let match_err = app::accounting::ledger_batch::LedgerBatchService::match_confirm(
+                workspace_id,
+                actor_user_id,
+                WorkspaceRole::Owner,
+                migration_journal_id,
+                migration_journal_id,
+                "duplicate merge",
+                "shadow-match-probe",
+            )
+            .await
+            .expect_err("duplicate-match voiding must be hard-blocked in hard-read-only shadow mode");
+            assert!(
+                match_err.to_string().contains("hard-read-only shadow"),
+                "unexpected match error: {match_err}"
+            );
+            Ok(())
+        },
+    )
+    .await?;
+
+    let journal_count: i64 =
+        db::query!("SELECT COUNT(*)::bigint FROM journal_headers WHERE workspace_id = {workspace_id}")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(
+        journal_count, 1,
+        "hard-read-only shadow mode allowed a new operational journal"
+    );
+
+    transition_authority_mode(
+        workspace_id,
+        actor_user_id,
+        "quickbooks_authoritative_shadow",
+        Some("drift_allowed"),
+    )
+    .await?;
+    with_workspace_context(
+        workspace_id,
+        Some(actor_user_id),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            let input = operational_write_input(workspace_id).await?;
+            app::accounting::journal::JournalService::create_journal(workspace_id, "PHP", actor_user_id, input, true)
+                .await?;
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn hold_authority_lock_then_freeze(
+    app: Application,
+    workspace_id: Uuid,
+    actor_user_id: i64,
+) -> laravel::Result<(
+    tokio::task::JoinHandle<laravel::Result<()>>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+)> {
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        app.scope(async move || {
+            let conn = db::default_connection()?.outside_transaction();
+            conn.transaction(async move |tx| {
+                let state: Option<(Uuid, String, String, Option<String>, i64)> = db::query!(
+                    tx,
+                    "SELECT id, current_authoritative_system, migration_interaction_mode, parallel_run_write_policy, comparison_epoch
+                     FROM workspace_migration_states
+                     WHERE workspace_id = {workspace_id}
+                     FOR NO KEY UPDATE"
+                )
+                .select_one_as()
+                .await?;
+                let Some((state_id, authoritative_system, previous_mode, previous_policy, epoch)) = state else {
+                    return Err(laravel::Error::msg("workspace migration state missing"));
+                };
+                let _ = locked_tx.send(());
+                let _ = release_rx.await;
+
+                let next_epoch = epoch + 1;
+                let event_id = str::uuid();
+                let correlation_id = str::uuid();
+                let next_mode = "cutover_frozen";
+                let next_policy = Some("hard_read_only".to_string());
+                db::query!(
+                    tx,
+                    "INSERT INTO workspace_migration_state_events (
+                         id, workspace_id, workspace_migration_state_id, event_type,
+                         previous_authoritative_system, next_authoritative_system,
+                         previous_interaction_mode, next_interaction_mode,
+                         previous_write_policy, next_write_policy, comparison_epoch,
+                         actor_type, actor_user_id, correlation_id
+                     ) VALUES (
+                         {event_id}, {workspace_id}, {state_id}, 'authority_transition',
+                         {authoritative_system}, {authoritative_system},
+                         {previous_mode}, {next_mode},
+                         {previous_policy}, {next_policy}, {next_epoch},
+                         'user', {actor_user_id}, {correlation_id}
+                     )"
+                )
+                .insert()
+                .await?;
+                db::query!(
+                    tx,
+                    "UPDATE workspace_migration_states
+                     SET migration_interaction_mode = {next_mode},
+                         parallel_run_write_policy = {next_policy},
+                         comparison_epoch = {next_epoch},
+                         version = version + 1,
+                         actor_type = 'user',
+                         actor_user_id = {actor_user_id},
+                         correlation_id = {correlation_id},
+                         updated_at = now()
+                     WHERE workspace_id = {workspace_id} AND id = {state_id}"
+                )
+                .statement()
+                .await?;
+                Ok(())
+            })
+            .await
+        })
+        .await
+    });
+    Ok((holder, locked_rx, release_tx))
+}
+
+async fn wait_for_authority_state_lock_wait(app: &Application) -> laravel::Result<()> {
+    app.scope(async move || {
+        let conn = db::default_connection()?.outside_transaction();
+        for _ in 0..100 {
+            let waiting: bool = db::query!(
+                conn.clone(),
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
+                      AND position('workspace_migration_states' in query) > 0
+                )"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(false);
+            if waiting {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Err(laravel::Error::msg(
+            "timed out waiting for journal mutation to serialize on the workspace authority state row",
+        ))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn journal_mutation_serializes_with_cutover_freeze_authority_transition(
+    _app: Application,
+) -> laravel::Result<()> {
+    let external_app = external_test_app().await?;
+    let fixture_app = external_app.clone();
+    let slug = format!("cutover-freeze-race-{}", str::uuid().simple());
+    let (workspace_id, actor_user_id, migration_journal_id) = external_app
+        .scope(async move || {
+            let (workspace_id, user, batch_id) =
+                prepare_full_history_batch(&fixture_app, &slug, balanced_journal_csv()).await?;
+            let actor_user_id = user.id as i64;
+            let result = commit(workspace_id, batch_id, &user).await?;
+            transition_authority_mode(
+                workspace_id,
+                actor_user_id,
+                "quickbooks_authoritative_shadow",
+                Some("drift_allowed"),
+            )
+            .await?;
+            Ok::<(Uuid, i64, Uuid), laravel::Error>((workspace_id, actor_user_id, result.outcomes[0].journal_header_id))
+        })
+        .await?;
+
+    let (holder, locked_rx, release_tx) =
+        hold_authority_lock_then_freeze(external_app.clone(), workspace_id, actor_user_id).await?;
+    locked_rx
+        .await
+        .map_err(|_| laravel::Error::msg("authority-state lock signal missing"))?;
+
+    let mutation_app = external_app.clone();
+    let mutation = tokio::spawn(async move {
+        mutation_app
+            .scope(async move || {
+                with_workspace_context(
+                    workspace_id,
+                    Some(actor_user_id),
+                    WorkspaceRole::Owner,
+                    async move |_ctx| {
+                        app::accounting::journal::JournalService::void_journal(
+                            workspace_id,
+                            actor_user_id,
+                            migration_journal_id,
+                        )
+                        .await
+                    },
+                )
+                .await
+            })
+            .await
+    });
+    wait_for_authority_state_lock_wait(&external_app).await?;
+    let _ = release_tx.send(());
+    let outcome = mutation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+    let err = outcome.expect_err("journal mutation must fail closed after the cutover freeze wins the transition");
+    assert!(
+        err.to_string().contains("hard-blocked") && err.to_string().contains("cutover freeze"),
+        "unexpected mutation error: {err}"
+    );
+    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+
+    let status = external_app
+        .scope(async move || {
+            let status: String = db::query!(
+                "SELECT status FROM journal_headers WHERE workspace_id = {workspace_id} AND id = {migration_journal_id}"
+            )
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("migration journal missing"))?;
+            Ok::<String, laravel::Error>(status)
+        })
+        .await?;
+    assert_eq!(
+        status, "posted",
+        "raced cutover freeze did not prevent the operational void"
+    );
     Ok(())
 }
 

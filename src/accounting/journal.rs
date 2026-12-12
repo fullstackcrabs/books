@@ -198,35 +198,24 @@ pub struct SugarLine {
 
 pub struct JournalService;
 
-pub(crate) async fn assert_operational_ledger_write_allowed(
-    workspace_id: Uuid,
-    serialize_with_onboarding: bool,
-) -> laravel::Result<()> {
-    let state: Option<String> = if serialize_with_onboarding {
-        db::query!(
-            "SELECT migration_interaction_mode
-             FROM workspace_migration_states
-             WHERE workspace_id = {workspace_id}
-             FOR SHARE"
-        )
-        .select_one_as()
-        .await?
-    } else {
-        db::query!(
-            "SELECT migration_interaction_mode
-             FROM workspace_migration_states
-             WHERE workspace_id = {workspace_id}"
-        )
-        .select_one_as()
-        .await?
-    };
-    let Some(mode) = state else {
+pub(crate) async fn assert_operational_ledger_write_allowed(workspace_id: Uuid) -> laravel::Result<()> {
+    let state: Option<(String, Option<String>)> = db::query!(
+        "SELECT migration_interaction_mode, parallel_run_write_policy
+         FROM workspace_migration_states
+         WHERE workspace_id = {workspace_id}
+         FOR SHARE"
+    )
+    .select_one_as()
+    .await?;
+    let Some((mode, write_policy)) = state else {
         return Err(laravel::Error::msg("workspace migration state missing"));
     };
-    if matches!(mode.as_str(), "migration_trial" | "cutover_frozen") {
+    let hard_read_only_shadow =
+        mode == "quickbooks_authoritative_shadow" && write_policy.as_deref() == Some("hard_read_only");
+    if matches!(mode.as_str(), "migration_trial" | "cutover_frozen") || hard_read_only_shadow {
         return Err(laravel::abort_with(
             StatusCode::CONFLICT,
-            "operational journal writes are hard-blocked while the workspace is a QuickBooks migration trial or cutover freeze; migration targets must remain empty of production ledger effects",
+            "operational journal writes are hard-blocked while the workspace is a QuickBooks migration trial, hard-read-only shadow, or cutover freeze",
         ));
     }
     Ok(())
@@ -385,7 +374,7 @@ impl JournalService {
         input: CreateJournalInput,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, true).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         Self::create_journal_with_source(
             workspace_id,
             functional_currency,
@@ -406,7 +395,7 @@ impl JournalService {
         input: CreateJournalInput,
         post_immediately: bool,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, true).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         Self::create_journal_with_source(
             workspace_id,
             functional_currency,
@@ -548,7 +537,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdateDraftInput,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg(
@@ -644,7 +633,7 @@ impl JournalService {
     }
 
     pub async fn delete_draft(workspace_id: Uuid, actor_user_id: i64, journal_id: Uuid) -> laravel::Result<()> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "draft" {
             return Err(laravel::Error::msg("Only draft journals can be deleted"));
@@ -700,7 +689,7 @@ impl JournalService {
         actor_user_id: i64,
         journal_id: Uuid,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         Self::post_draft_inner(workspace_id, actor_user_id, journal_id).await
     }
 
@@ -784,7 +773,7 @@ impl JournalService {
         actor_user_id: i64,
         journal_id: Uuid,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         Self::void_journal_inner(workspace_id, actor_user_id, journal_id).await
     }
 
@@ -881,7 +870,7 @@ impl JournalService {
         journal_id: Uuid,
         input: UpdatePostedMetadataInput,
     ) -> laravel::Result<JournalWithLines> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let existing = Self::fetch_header_for_update(workspace_id, journal_id).await?;
         if existing.status != "posted" {
             return Err(laravel::Error::msg(
@@ -1053,7 +1042,7 @@ impl JournalService {
         original_id: Uuid,
         input: AmendJournalInput,
     ) -> laravel::Result<AmendJournalResult> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         Self::amend_journal_with_source(
             workspace_id,
             functional_currency,

@@ -4,7 +4,7 @@
 //! reference-data creation writers is:
 //!
 //! 0. the workspace migration authority state row when an operational journal-writing writer
-//!    serializes with migration onboarding,
+//!    serializes with migration authority transitions,
 //! 1. the statement-extraction row for extraction-scoped commit writers,
 //! 2. financial-account scope advisory token (multiple tokens are acquired in key order),
 //! 3. the financial-account row when the account itself is mutated,
@@ -48,14 +48,15 @@
 //!
 //!
 //! Migration onboarding transitions the workspace authority state while holding that level-0 row
-//! lock and revalidates the empty-ledger precondition inside the serialization point. Ordinary
-//! journal creation and journal-writing import commits acquire a shared lock on the same row before
-//! their canonical write order, so operational writers do not serialize against each other but do
-//! serialize against the onboarding state transition. Journal mutation-only paths perform the same migration-mode check without
-//! taking the lock because they cannot introduce the onboarding race; migration-owned journal writes
-//! use a capability token and do not take the operational-write guard. Once held, writers must not
-//! acquire the level-0 row again out of order; reacquisition inside the same journal service call is
-//! reentrant because the public commit entry point already holds it.
+//! lock and revalidates the empty-ledger precondition inside the serialization point. Later
+//! write-policy and cutover-freeze authority transitions use the same row as their serialization
+//! point. Ordinary journal creation, journal mutation, and journal-writing import commits acquire
+//! a shared lock on the same row before their canonical write order, so operational writers do not
+//! serialize against each other but do serialize against onboarding, parallel-run write-policy, and
+//! cutover-freeze authority transitions. Migration-owned journal writes use a capability token and
+//! do not take the operational-write guard. Once held, writers must not acquire the level-0 row
+//! again out of order; reacquisition inside the same journal service call is reentrant because the
+//! public commit entry point already holds it.
 //!
 //! These tokens are advisory so validation paths do not take row locks on `financial_accounts`
 //! in an order inverse to another bridge. Cooperative financial-account updates, reconciliation

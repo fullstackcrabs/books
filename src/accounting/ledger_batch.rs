@@ -766,7 +766,7 @@ impl LedgerBatchService {
         reason: &str,
         idempotency_key: &str,
     ) -> laravel::Result<DuplicateMatchResult> {
-        assert_operational_ledger_write_allowed(workspace_id, false).await?;
+        assert_operational_ledger_write_allowed(workspace_id).await?;
         let trimmed_reason = reason.trim();
         if trimmed_reason.is_empty() {
             return Err(laravel::Error::msg("A reason is required to match duplicate journals"));

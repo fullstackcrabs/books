@@ -1203,7 +1203,7 @@ impl LedgerTransferService {
         role: WorkspaceRole,
         req: &BankImportRequest,
     ) -> laravel::Result<BankImportCommitResult> {
-        assert_operational_ledger_write_allowed(ws_id, true).await?;
+        assert_operational_ledger_write_allowed(ws_id).await?;
         if !role.can_draft_journals() {
             return Err(laravel::Error::msg("Forbidden: role cannot import transactions"));
         }
@@ -1754,7 +1754,7 @@ impl LedgerTransferService {
         role: WorkspaceRole,
         req: &JournalImportRequest,
     ) -> laravel::Result<JournalImportCommitResult> {
-        assert_operational_ledger_write_allowed(ws_id, true).await?;
+        assert_operational_ledger_write_allowed(ws_id).await?;
         if !role.can_draft_journals() {
             return Err(laravel::Error::msg("Forbidden: role cannot import journals"));
         }
