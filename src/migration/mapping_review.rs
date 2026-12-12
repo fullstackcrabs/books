@@ -255,10 +255,53 @@ impl MigrationMappingReviewService {
                 "mapping version or dependency-input hash does not match the immutable mapping evidence",
             ));
         }
-        if !matches!(
-            state.status.as_str(),
-            "proposed" | "needs_review" | "stale_requires_reapproval"
-        ) {
+        let corrective_evidence = input
+            .decision_evidence_json
+            .as_ref()
+            .and_then(|evidence| evidence.get("corrective_remediation"))
+            .and_then(Value::as_object);
+        let mut corrective_redecision = false;
+        if state.status == "approved"
+            && let Some(evidence) = corrective_evidence
+        {
+            let report_id = evidence
+                .get("remediates_verification_report_id")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok());
+            let parent_batch_id = evidence
+                .get("parent_batch_id")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok());
+            if let (Some(report_id), Some(parent_batch_id)) = (report_id, parent_batch_id) {
+                corrective_redecision = db::query!(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM migration_verification_reports reports
+                         JOIN migration_batches batches
+                           ON batches.workspace_id = reports.workspace_id
+                          AND batches.id = reports.batch_id
+                         WHERE reports.workspace_id = {input.workspace_id}
+                           AND reports.id = {report_id}
+                           AND batches.id = {parent_batch_id}
+                           AND batches.root_batch_id = {base_mapping.root_batch_id}
+                           AND batches.batch_kind IN ('initial_migration', 'corrective_remediation')
+                           AND batches.status IN ('remediation_required', 'remediating')
+                           AND reports.batch_id = {parent_batch_id}
+                           AND reports.verification_type = 'post_commit_verification'
+                           AND reports.overall_result IN ('failed', 'unresolved')
+                     )"
+                )
+                .scalar()
+                .await?
+                .unwrap_or(false);
+            }
+        }
+        if !corrective_redecision
+            && !matches!(
+                state.status.as_str(),
+                "proposed" | "needs_review" | "stale_requires_reapproval"
+            )
+        {
             return Err(laravel::abort_with(
                 StatusCode::CONFLICT,
                 "mapping is already approved, rejected, or superseded",

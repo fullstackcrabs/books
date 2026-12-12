@@ -3541,7 +3541,7 @@ async fn verification_reports_enforce_state_and_operation_prerequisites(app: App
         .await
         .expect_err("post-commit verification before commit must be rejected");
     assert!(
-        err.to_string().contains("committed or verifying"),
+        err.to_string().contains("committed, remediating, or verifying"),
         "unexpected error: {err}"
     );
 

@@ -231,6 +231,437 @@ impl MigrationJournalHistoryService {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct JournalRemediationOutcome {
+    pub(crate) group_key: String,
+    pub(crate) original_journal_header_id: Uuid,
+    pub(crate) reversal_journal_header_id: Uuid,
+    pub(crate) replacement_journal_header_id: Uuid,
+    pub(crate) object_identity_ids: Vec<Uuid>,
+    pub(crate) migration_object_ids: Vec<Uuid>,
+    pub(crate) retracted_link_count: i64,
+    pub(crate) replacement_target_link_count: i64,
+}
+
+#[derive(db::FromRow)]
+struct RemediationOriginalLinkRow {
+    assertion_state: String,
+    operation_id: Option<Uuid>,
+    journal_header_id: Uuid,
+}
+
+#[derive(db::FromRow)]
+struct RemediationHeaderRow {
+    id: Uuid,
+    entry_date: Date,
+    status: String,
+    reversed_by_journal_id: Option<Uuid>,
+    source: String,
+}
+
+#[derive(db::FromRow)]
+struct OperationLinkHeadRow {
+    id: Uuid,
+    link_kind: String,
+    target_type: String,
+    link_role: String,
+    assertion_state: String,
+}
+
+/// Reverses a drifted committed migration journal and reposts the same immutable oracle group
+/// through the ordinary journal machinery. The original journal is never edited; all lineage
+/// correction is append-only retraction plus replacement assertions from the corrective object heads.
+pub(crate) async fn remediate_groups(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    operation_id: Uuid,
+    group_keys: &[String],
+    actor_user_id: i64,
+    operation_correlation_id: Uuid,
+) -> laravel::Result<Vec<JournalRemediationOutcome>> {
+    if group_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch = load_batch_for_update(workspace_id, batch_id).await?;
+    if batch.batch_kind != "corrective_remediation" || batch.status != "committing" {
+        return Err(conflict(
+            "journal remediation requires a corrective-remediation batch in committing status",
+        ));
+    }
+    let rows = load_journal_source_rows(workspace_id, batch_id).await?;
+    let mut rows_by_group = BTreeMap::<String, Vec<JournalSourceRow>>::new();
+    for row in rows {
+        let Some(group_key) = grouping_key(&row.canonical_payload_json)? else {
+            return Err(unprocessable(format!(
+                "corrective journal source object {} is missing its deterministic grouping key",
+                row.object_identity_id
+            )));
+        };
+        rows_by_group.entry(group_key).or_default().push(row);
+    }
+    let resolver = ReferenceResolver::load(workspace_id, batch.root_batch_id).await?;
+    let authority = MigrationJournalWriteAuthority::issue();
+    let mut outcomes = Vec::new();
+    for group_key in group_keys {
+        let group_rows = rows_by_group.remove(group_key).ok_or_else(|| {
+            unprocessable(format!(
+                "corrective remediation batch does not contain copied source evidence for journal group {group_key}"
+            ))
+        })?;
+        let object_identity_ids = group_rows.iter().map(|row| row.object_identity_id).collect::<Vec<_>>();
+        let migration_object_ids = group_rows.iter().map(|row| row.migration_object_id).collect::<Vec<_>>();
+        let original = find_remediation_original(workspace_id, batch.root_batch_id, &object_identity_ids).await?;
+        if original.status != "posted" || original.reversed_by_journal_id.is_some() || original.source != "import" {
+            return Err(conflict(format!(
+                "journal group {group_key} does not resolve to one unreversed posted migration import journal and requires manual remediation review"
+            )));
+        }
+
+        let source_lines = group_rows
+            .into_iter()
+            .map(|row| {
+                let line = SourceLine {
+                    object_identity_id: row.object_identity_id,
+                    migration_object_id: row.migration_object_id,
+                    payload: row.canonical_payload_json,
+                    object_dedupe_sha256: row.object_dedupe_sha256,
+                    order: (String::new(), String::new(), 0, 0),
+                };
+                SourceLine {
+                    order: source_order(&line.payload),
+                    ..line
+                }
+            })
+            .collect::<Vec<_>>();
+        let planned = materialize_grouped_journals(source_lines, &resolver, false, &batch)?;
+        if planned.len() != 1 || planned[0].group_key != *group_key {
+            return Err(unprocessable(format!(
+                "copied corrective source evidence does not recompute exactly one journal group {group_key}"
+            )));
+        }
+        if planned[0].state != PlannedState::Normal {
+            return Err(conflict(format!(
+                "journal group {group_key} has voided or reversal lifecycle evidence; corrective replacement for that lifecycle is not a supported automatic remediation"
+            )));
+        }
+
+        let original_id = original.id;
+        let amendment_reason = format!("QuickBooks corrective remediation reversal for journal group {group_key}");
+        let amendment = JournalService::amend_migration_import_journal(
+            workspace_id,
+            &batch.functional_currency,
+            actor_user_id,
+            original_id,
+            AmendJournalInput {
+                amendment_date: original.entry_date,
+                reason: amendment_reason,
+                replacement: None,
+            },
+            crate::accounting::journal::MigrationJournalReversalMetadata {
+                description: Some(format!(
+                    "Corrective reversal for QuickBooks migration journal {group_key}"
+                )),
+                reference: planned[0].reference.clone(),
+            },
+            &authority,
+        )
+        .await
+        .map_err(journal_domain_error)?;
+        let reversal = amendment.reversal;
+        assert_reversal_exactly_inverts(workspace_id, original_id, &reversal).await?;
+
+        let posted = post_materialized_journals(
+            workspace_id,
+            batch_id,
+            &batch.functional_currency,
+            actor_user_id,
+            &planned,
+        )
+        .await?;
+        if posted.len() != 1 {
+            return Err(laravel::Error::msg(
+                "corrective journal replacement did not post exactly one journal",
+            ));
+        }
+        assert_import_sources(workspace_id, &posted).await?;
+
+        let retracted_link_count = retract_original_operation_links(
+            workspace_id,
+            operation_id,
+            &object_identity_ids,
+            &migration_object_ids,
+            group_key,
+            actor_user_id,
+            operation_correlation_id,
+        )
+        .await?;
+
+        let original_snapshot = load_header_snapshot(workspace_id, original_id).await?;
+        let reversal_snapshot = load_header_snapshot(workspace_id, reversal.header.id).await?;
+        let original_hash = journal_header_target_hash(&original_snapshot);
+        let reversal_hash = journal_header_target_hash(&reversal_snapshot);
+        for row in 0..object_identity_ids.len() {
+            let object_identity_id = object_identity_ids[row];
+            let migration_object_id = migration_object_ids[row];
+            let reason = format!("corrective remediation evidence for journal group {group_key}");
+            insert_target_link(
+                workspace_id,
+                object_identity_id,
+                migration_object_id,
+                "evidence",
+                "journal_header",
+                "remediated_journal",
+                original_id,
+                "evidenced",
+                Some(&original_hash),
+                &reason,
+                operation_id,
+                actor_user_id,
+                operation_correlation_id,
+            )
+            .await?;
+            insert_target_link(
+                workspace_id,
+                object_identity_id,
+                migration_object_id,
+                "evidence",
+                "journal_header",
+                "remediation_reversal",
+                reversal.header.id,
+                "evidenced",
+                Some(&reversal_hash),
+                &reason,
+                operation_id,
+                actor_user_id,
+                operation_correlation_id,
+            )
+            .await?;
+        }
+
+        let lineage = write_target_lineage(
+            workspace_id,
+            batch_id,
+            operation_id,
+            actor_user_id,
+            operation_correlation_id,
+            &planned,
+            &posted,
+        )
+        .await?;
+        let operation_context = CommitOperationContext {
+            batch_id,
+            operation_id,
+            actor_user_id,
+            correlation_id: operation_correlation_id,
+        };
+        write_object_outcomes(workspace_id, &operation_context, &batch, &planned, &posted, &lineage).await?;
+        let replacement_target_link_count = lineage.iter().map(|outcome| outcome.target_link_count).sum();
+        outcomes.push(JournalRemediationOutcome {
+            group_key: group_key.clone(),
+            original_journal_header_id: original_id,
+            reversal_journal_header_id: reversal.header.id,
+            replacement_journal_header_id: posted[0].journal_header_id,
+            object_identity_ids,
+            migration_object_ids,
+            retracted_link_count,
+            replacement_target_link_count,
+        });
+    }
+    Ok(outcomes)
+}
+
+async fn find_remediation_original(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    object_identity_ids: &[Uuid],
+) -> laravel::Result<RemediationHeaderRow> {
+    let mut latest = BTreeMap::<Uuid, RemediationOriginalLinkRow>::new();
+    for object_identity_id in object_identity_ids {
+        let rows: Vec<RemediationOriginalLinkRow> = db::query!(
+            "SELECT links.assertion_state, links.operation_id, lines.journal_header_id
+             FROM migration_target_links links
+             JOIN migration_object_identities identities
+               ON identities.workspace_id = links.workspace_id
+              AND identities.id = links.object_identity_id
+             JOIN journal_lines lines
+               ON lines.workspace_id = links.workspace_id
+              AND lines.id = links.journal_line_id
+             WHERE links.workspace_id = {workspace_id}
+               AND identities.root_batch_id = {root_batch_id}
+               AND links.object_identity_id = {object_identity_id}
+               AND links.link_kind = 'ownership'
+               AND links.target_type = 'journal_line'
+               AND links.link_role = 'primary'
+             ORDER BY links.link_version DESC, links.id ASC"
+        )
+        .select_as()
+        .await?;
+        if let Some(row) = rows.into_iter().next() {
+            latest.insert(*object_identity_id, row);
+        }
+    }
+    if latest.len() != object_identity_ids.len() || latest.values().any(|row| row.assertion_state != "linked") {
+        return Err(conflict(
+            "corrective journal remediation requires complete active generated-line ownership lineage; missing or already-retracted lineage requires manual remediation review",
+        ));
+    }
+    let headers = latest
+        .values()
+        .map(|row| row.journal_header_id)
+        .collect::<BTreeSet<_>>();
+    let operations = latest
+        .values()
+        .filter_map(|row| row.operation_id)
+        .collect::<BTreeSet<_>>();
+    if headers.len() != 1 || operations.len() != 1 {
+        return Err(conflict(
+            "corrective journal remediation requires the drifted group to resolve to one journal produced by one atomic migration operation",
+        ));
+    }
+    let header_id = *headers.iter().next().expect("one header");
+    let header: Option<RemediationHeaderRow> = db::query!(
+        "SELECT id, entry_date, status, reversed_by_journal_id, source
+         FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND id = {header_id}"
+    )
+    .select_one_as()
+    .await?;
+    header.ok_or_else(|| conflict("corrective remediation original journal header is missing"))
+}
+
+async fn retract_original_operation_links(
+    workspace_id: Uuid,
+    corrective_operation_id: Uuid,
+    object_identity_ids: &[Uuid],
+    migration_object_ids: &[Uuid],
+    group_key: &str,
+    actor_user_id: i64,
+    correlation_id: Uuid,
+) -> laravel::Result<i64> {
+    let object_new_version = object_identity_ids
+        .iter()
+        .copied()
+        .zip(migration_object_ids.iter().copied())
+        .collect::<BTreeMap<_, _>>();
+    let mut retracted = 0_i64;
+    for object_identity_id in object_identity_ids {
+        let rows: Vec<OperationLinkHeadRow> = db::query!(
+            "SELECT id, link_kind, target_type, link_role, assertion_state
+             FROM migration_target_links
+             WHERE workspace_id = {workspace_id}
+               AND object_identity_id = {object_identity_id}
+             ORDER BY link_kind ASC, target_type ASC, link_role ASC, link_version DESC, id ASC"
+        )
+        .select_as()
+        .await?;
+        let mut heads = BTreeMap::<(String, String, String), OperationLinkHeadRow>::new();
+        for row in rows {
+            heads
+                .entry((row.link_kind.clone(), row.target_type.clone(), row.link_role.clone()))
+                .or_insert(row);
+        }
+        let new_object_id = *object_new_version
+            .get(object_identity_id)
+            .ok_or_else(|| laravel::Error::msg("corrective object version mapping missing"))?;
+        for ((link_kind, target_type, link_role), head) in heads {
+            if head.assertion_state != "linked" {
+                return Err(conflict(format!(
+                    "corrective remediation cannot retract already-retracted {link_kind}/{target_type}/{link_role} lineage for journal group {group_key}"
+                )));
+            }
+            if target_type == "journal_line" || target_type == "journal_header" || link_kind == "usage" {
+                let new_id = str::uuid();
+                let old_id = head.id;
+                let reason = format!(
+                    "corrective remediation retracts erroneous generated lineage for journal group {group_key}"
+                );
+                db::query!(
+                    "INSERT INTO migration_target_links (
+                         id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                         link_version, supersedes_link_id, account_id, party_id, tax_code_id, dimension_id,
+                         financial_account_id, journal_header_id, journal_line_id, ingestion_envelope_id,
+                         ingestion_item_id, reconciliation_id, statement_line_id, migration_exception_id,
+                         target_hash_sha256, target_version, action, assertion_state, reason,
+                         approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+                         approved_mapping_dependency_sha256, operation_id, actor_type, actor_user_id, correlation_id
+                     )
+                     SELECT {new_id}, workspace_id, object_identity_id, {new_object_id}, link_kind, target_type, link_role,
+                         link_version + 1, id, account_id, party_id, tax_code_id, dimension_id,
+                         financial_account_id, journal_header_id, journal_line_id, ingestion_envelope_id,
+                         ingestion_item_id, reconciliation_id, statement_line_id, migration_exception_id,
+                         target_hash_sha256, target_version, action, 'retracted_error', {reason},
+                         approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+                         approved_mapping_dependency_sha256, {corrective_operation_id}, 'user', {actor_user_id}, {correlation_id}
+                     FROM migration_target_links
+                     WHERE workspace_id = {workspace_id} AND id = {old_id}"
+                )
+                .insert()
+                .await?;
+                retracted += 1;
+            }
+        }
+    }
+    Ok(retracted)
+}
+
+#[derive(db::FromRow)]
+struct RemediationLineEffectRow {
+    account_id: Uuid,
+    debit: Decimal,
+    credit: Decimal,
+    currency_code: String,
+    exchange_rate: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+    location_dimension_id: Option<Uuid>,
+}
+
+async fn assert_reversal_exactly_inverts(
+    workspace_id: Uuid,
+    original_id: Uuid,
+    reversal: &crate::accounting::journal::JournalWithLines,
+) -> laravel::Result<()> {
+    let original_lines: Vec<RemediationLineEffectRow> = db::query!(
+        "SELECT account_id, debit, credit, currency_code, exchange_rate, foreign_debit, foreign_credit,
+                party_id, tax_code_id, dimension_id, location_dimension_id
+         FROM journal_lines
+         WHERE workspace_id = {workspace_id} AND journal_header_id = {original_id}
+         ORDER BY line_number ASC"
+    )
+    .select_as()
+    .await?;
+    if original_lines.len() != reversal.lines.len() {
+        return Err(laravel::Error::msg(
+            "corrective reversal line count does not exactly invert the original journal",
+        ));
+    }
+    let reversal_locations = load_line_locations(workspace_id, &reversal.lines).await?;
+    for (original, reversal_line) in original_lines.iter().zip(reversal.lines.iter()) {
+        let reversal_location = reversal_locations.get(&reversal_line.id).copied().unwrap_or(None);
+        if original.account_id != reversal_line.account_id
+            || original.debit != reversal_line.credit
+            || original.credit != reversal_line.debit
+            || original.foreign_debit != reversal_line.foreign_credit
+            || original.foreign_credit != reversal_line.foreign_debit
+            || original.currency_code != reversal_line.currency_code
+            || original.exchange_rate != reversal_line.exchange_rate
+            || original.party_id != reversal_line.party_id
+            || original.tax_code_id != reversal_line.tax_code_id
+            || original.dimension_id != reversal_line.dimension_id
+            || original.location_dimension_id != reversal_location
+        {
+            return Err(laravel::Error::msg(
+                "corrective reversal does not exactly invert the original journal line effects",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn conflict(message: impl Into<String>) -> laravel::Error {
     laravel::abort_with(StatusCode::CONFLICT, message.into())
 }
@@ -534,6 +965,52 @@ async fn load_journal_source_rows(workspace_id: Uuid, batch_id: Uuid) -> laravel
     )
     .select_as()
     .await
+}
+
+pub(crate) async fn journal_group_object_versions(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    group_keys: &[String],
+) -> laravel::Result<Vec<(Uuid, Uuid)>> {
+    let wanted = group_keys.iter().cloned().collect::<BTreeSet<_>>();
+    let rows: Vec<JournalSourceRow> = db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.source_object_type,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition,
+                objects.canonical_payload_json,
+                objects.object_dedupe_sha256
+         FROM migration_object_states states
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.object_identity_id = states.object_identity_id
+          AND objects.id = states.current_migration_object_id
+         JOIN migration_batches object_batches
+           ON object_batches.workspace_id = objects.workspace_id
+          AND object_batches.id = objects.batch_id
+         WHERE objects.workspace_id = {workspace_id}
+           AND object_batches.root_batch_id = {root_batch_id}
+           AND objects.source_object_type IN ('journal_entry', 'opening_balance')
+         ORDER BY objects.object_identity_id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut selected = BTreeMap::<Uuid, Uuid>::new();
+    for row in rows {
+        if row.presence_state != "present" || row.parse_status != "parsed" || row.normalization_status != "normalized" {
+            continue;
+        }
+        let Some(group_key) = grouping_key(&row.canonical_payload_json)? else {
+            continue;
+        };
+        if wanted.contains(&group_key) {
+            selected.insert(row.object_identity_id, row.migration_object_id);
+        }
+    }
+    Ok(selected.into_iter().collect())
 }
 
 pub(crate) fn payload_text(payload: &Value, aliases: &[&str]) -> Option<String> {

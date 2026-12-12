@@ -114,6 +114,12 @@ impl VerificationKind {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RemediationVerificationProvenance {
+    corrective_batch_id: Uuid,
+    remediates_report_id: Uuid,
+}
+
 pub struct MigrationVerificationService;
 
 impl MigrationVerificationService {
@@ -134,6 +140,176 @@ impl MigrationVerificationService {
         actor_user_id: i64,
     ) -> laravel::Result<VerificationRunResult> {
         run(workspace_id, batch_id, actor_user_id, VerificationKind::PostCommit).await
+    }
+
+    /// Must run inside `with_workspace_context`. This is the root-chain re-verification path
+    /// after a verified corrective child; it records immutable remediation provenance instead
+    /// of overwriting or hiding the original failed report.
+    pub async fn verify_remediated_post_commit(
+        workspace_id: Uuid,
+        batch_id: Uuid,
+        corrective_batch_id: Uuid,
+        remediates_report_id: Uuid,
+        actor_user_id: i64,
+    ) -> laravel::Result<VerificationRunResult> {
+        validate_actor(workspace_id, actor_user_id, VerificationKind::PostCommit).await?;
+        let lock_key = format!("migration-verification:{}:{workspace_id}", "verify_post_commit");
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+            .statement()
+            .await?;
+        let batch = load_batch_for_update(workspace_id, batch_id).await?;
+
+        #[derive(db::FromRow)]
+        struct CorrectiveRow {
+            batch_kind: String,
+            parent_batch_id: Option<Uuid>,
+            root_batch_id: Uuid,
+            status: String,
+            batch_config_json: Value,
+        }
+        let corrective: Option<CorrectiveRow> = db::query!(
+            "SELECT batch_kind, parent_batch_id, root_batch_id, status, batch_config_json
+             FROM migration_batches
+             WHERE workspace_id = {workspace_id} AND id = {corrective_batch_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(corrective) = corrective else {
+            return Err(conflict("corrective remediation batch is missing"));
+        };
+        if corrective.batch_kind != "corrective_remediation"
+            || corrective.parent_batch_id != Some(batch_id)
+            || corrective.root_batch_id != batch.root_batch_id
+            || corrective.status != "verified"
+        {
+            return Err(conflict(
+                "remediated post-commit verification requires a verified corrective child of the same root chain",
+            ));
+        }
+        let corrective_report_id = corrective.batch_config_json["remediates_verification_report_id"]
+            .as_str()
+            .and_then(|value| value.parse::<Uuid>().ok());
+        if corrective_report_id != Some(remediates_report_id) {
+            return Err(conflict(
+                "corrective remediation child is not immutably bound to the failed or unresolved report being remediated",
+            ));
+        }
+
+        #[derive(db::FromRow)]
+        struct RemediatedReportRow {
+            batch_id: Uuid,
+            verification_type: String,
+            overall_result: String,
+        }
+        let remediated: Option<RemediatedReportRow> = db::query!(
+            "SELECT batch_id, verification_type, overall_result
+             FROM migration_verification_reports
+             WHERE workspace_id = {workspace_id} AND id = {remediates_report_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(remediated) = remediated else {
+            return Err(conflict("remediated post-commit verification report is missing"));
+        };
+        if remediated.batch_id != batch_id
+            || remediated.verification_type != "post_commit_verification"
+            || !matches!(remediated.overall_result.as_str(), "failed" | "unresolved")
+        {
+            return Err(conflict(
+                "remediated verification must reference the failed or unresolved post-commit report being remediated",
+            ));
+        }
+
+        let operation_key = format!("verify-post-commit-remediation-{corrective_batch_id}");
+        let request_sha256 = dependency_input_sha256(&json!({
+            "batch_id": batch_id,
+            "corrective_remediation_batch_id": corrective_batch_id,
+            "operation_type": "verify_post_commit",
+            "remediates_verification_report_id": remediates_report_id,
+            "root_chain_reverification": true,
+            "verifier_version": VERIFIER_VERSION,
+            "rule_version": RULE_VERSION,
+            "schema_version": SCHEMA_VERSION,
+        }));
+        let existing: Option<OperationRow> = db::query!(
+            "SELECT id, status, request_sha256, attempt_count
+             FROM migration_operations
+             WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_key = {operation_key}"
+        )
+        .select_one_as()
+        .await?;
+        if let Some(operation) = existing {
+            if operation.request_sha256 != request_sha256 {
+                return Err(conflict(
+                    "remediated verification operation request hash does not match the stored immutable operation",
+                ));
+            }
+            if operation.status == "succeeded" {
+                return load_replay_result(workspace_id, batch_id, operation.id).await;
+            }
+            return Err(conflict(
+                "remediated verification operation exists in a non-terminal state and cannot be replayed exactly",
+            ));
+        }
+
+        prepare_batch_for_first_run(
+            workspace_id,
+            batch_id,
+            actor_user_id,
+            VerificationKind::PostCommit,
+            &batch,
+        )
+        .await?;
+        validate_operation_prerequisites(workspace_id, &batch, VerificationKind::PostCommit).await?;
+        let ordering_index: i32 = db::query!(
+            "SELECT COALESCE(max(ordering_index), 0) + 1
+             FROM migration_operations
+             WHERE workspace_id = {workspace_id} AND batch_id = {batch_id}"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(1);
+        let operation_id = str::uuid();
+        let operation_correlation_id = str::uuid();
+        db::query!(
+            "INSERT INTO migration_operations (
+                 id, workspace_id, batch_id, operation_key, operation_type, ordering_index,
+                 request_sha256, correlation_id, actor_type, actor_user_id
+             ) VALUES (
+                 {operation_id}, {workspace_id}, {batch_id}, {operation_key}, 'verify_post_commit', {ordering_index},
+                 {request_sha256}, {operation_correlation_id}, 'user', {actor_user_id}
+             )"
+        )
+        .insert()
+        .await?;
+        insert_operation_dependencies(workspace_id, batch_id, operation_id, VerificationKind::PostCommit).await?;
+        transition_operation(
+            workspace_id,
+            batch_id,
+            operation_id,
+            "pending",
+            "running",
+            0,
+            1,
+            None,
+            None,
+            actor_user_id,
+        )
+        .await?;
+        execute_verification(
+            workspace_id,
+            batch_id,
+            actor_user_id,
+            VerificationKind::PostCommit,
+            batch,
+            operation_id,
+            1,
+            Some(RemediationVerificationProvenance {
+                corrective_batch_id,
+                remediates_report_id,
+            }),
+        )
+        .await
     }
 
     /// Must run inside `with_workspace_context`.
@@ -435,6 +611,25 @@ async fn run(
         .statement()
         .await?;
     let batch = load_batch_for_update(workspace_id, batch_id).await?;
+    if kind == VerificationKind::PostCommit {
+        let corrective_lineage_exists: bool = db::query!(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM migration_batches corrective
+                 WHERE corrective.workspace_id = {workspace_id}
+                   AND corrective.parent_batch_id = {batch_id}
+                   AND corrective.batch_kind = 'corrective_remediation'
+             )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(false);
+        if corrective_lineage_exists {
+            return Err(conflict(
+                "plain post-commit verification is unavailable once corrective remediation lineage exists; use remediated root-chain verification",
+            ));
+        }
+    }
     let request_sha256 = dependency_input_sha256(&json!({
         "batch_id": batch_id,
         "operation_type": kind.operation_type(),
@@ -480,6 +675,7 @@ async fn run(
             batch,
             operation.id,
             operation.attempt_count + 1,
+            None,
         )
         .await
     } else {
@@ -515,7 +711,17 @@ async fn run(
             actor_user_id,
         )
         .await?;
-        execute_verification(workspace_id, batch_id, actor_user_id, kind, batch, operation_id, 1).await
+        execute_verification(
+            workspace_id,
+            batch_id,
+            actor_user_id,
+            kind,
+            batch,
+            operation_id,
+            1,
+            None,
+        )
+        .await
     }
 }
 
@@ -577,6 +783,7 @@ async fn resolve_superseded_verification_exceptions(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_verification(
     workspace_id: Uuid,
     batch_id: Uuid,
@@ -585,6 +792,7 @@ async fn execute_verification(
     batch: BatchRow,
     operation_id: Uuid,
     attempt_count: i32,
+    remediation_provenance: Option<RemediationVerificationProvenance>,
 ) -> laravel::Result<VerificationRunResult> {
     let correlation_id = str::uuid();
     let input = build_input_snapshot(workspace_id, batch_id, &batch, kind).await?;
@@ -633,7 +841,18 @@ async fn execute_verification(
         .iter()
         .filter(|exception| exception.status == "open" && exception.severity != "info")
         .count() as i32;
-    let overall_result = computation.overall_result();
+    let mut overall_result = computation.overall_result();
+    if remediation_provenance.is_some() && overall_result == "passed" {
+        overall_result = "passed_with_remediation".to_string();
+    }
+    let remediation_disclosure = remediation_provenance.map(|provenance| {
+        json!({
+            "corrective_remediation_batch_id": provenance.corrective_batch_id,
+            "remediates_verification_report_id": provenance.remediates_report_id,
+            "root_chain_scope": "original and corrective batches",
+            "truthfulness": "the original failed report remains immutable; this report is passed_with_remediation rather than plain passed",
+        })
+    });
     let summary_json = json!({
         "operation_id": operation_id,
         "attempt_count": attempt_count,
@@ -644,6 +863,7 @@ async fn execute_verification(
         "rule_version": RULE_VERSION,
         "schema_version": SCHEMA_VERSION,
         "zero_tolerance_policy": ZERO_TOLERANCE_POLICY,
+        "corrective_remediation": remediation_disclosure,
     });
     let report_hash_input = json!({
         "batch_id": batch_id,
@@ -657,14 +877,26 @@ async fn execute_verification(
     let report_sha256 = dependency_input_sha256(&report_hash_input);
     let report_id = str::uuid();
     let verification_type = kind.report_type();
+    let corrective_remediation_batch_id = if overall_result == "passed_with_remediation" {
+        remediation_provenance.map(|provenance| provenance.corrective_batch_id)
+    } else {
+        None
+    };
+    let remediates_verification_report_id = if overall_result == "passed_with_remediation" {
+        remediation_provenance.map(|provenance| provenance.remediates_report_id)
+    } else {
+        None
+    };
     db::query!(
         "INSERT INTO migration_verification_reports (
              id, workspace_id, batch_id, operation_id, verification_type, verifier_version, rules_version,
-             started_at, finished_at, overall_result, critical_count, blocking_count,
+             started_at, finished_at, overall_result, corrective_remediation_batch_id,
+             remediates_verification_report_id, critical_count, blocking_count,
              summary_json, report_sha256, actor_type, actor_user_id, correlation_id
          ) VALUES (
              {report_id}, {workspace_id}, {batch_id}, {operation_id}, {verification_type}, {VERIFIER_VERSION}, {RULE_VERSION},
-             now(), now(), {overall_result}, {critical_count}, {blocking_count},
+             now(), now(), {overall_result}, {corrective_remediation_batch_id},
+             {remediates_verification_report_id}, {critical_count}, {blocking_count},
              {summary_json}, {report_sha256}, 'user', {actor_user_id}, {correlation_id}
          )"
     )
@@ -984,9 +1216,11 @@ async fn prepare_batch_for_first_run(
             }
             if batch.status == "committed" {
                 transition_batch(workspace_id, batch_id, "committed", "verifying", actor_user_id, None).await?;
+            } else if batch.status == "remediating" {
+                transition_batch(workspace_id, batch_id, "remediating", "verifying", actor_user_id, None).await?;
             } else if batch.status != "verifying" {
                 return Err(unprocessable(
-                    "post-commit verification requires the batch to be in committed or verifying status",
+                    "post-commit verification requires the batch to be in committed, remediating, or verifying status",
                 ));
             }
         }
@@ -1015,15 +1249,17 @@ async fn validate_operation_prerequisites(
         return Ok(());
     }
     let root_batch_id = batch.root_batch_id;
-    for (operation_type, object_type_a, object_type_b, label) in [
+    for (operation_type, corrective_operation_type, object_type_a, object_type_b, label) in [
         (
             "commit_journal_history",
+            "reverse_committed_journal",
             "journal_entry",
             "opening_balance",
             "journal-history commit",
         ),
         (
             "stage_bank_transactions",
+            "remediate_committed_staging",
             "bank_transaction",
             "bank_transaction",
             "bank-transaction staging",
@@ -1046,7 +1282,7 @@ async fn validate_operation_prerequisites(
                    SELECT 1 FROM migration_operations operations
                    WHERE operations.workspace_id = objects.workspace_id
                      AND operations.batch_id = objects.batch_id
-                     AND operations.operation_type = {operation_type}
+                     AND operations.operation_type IN ({operation_type}, {corrective_operation_type})
                      AND operations.status = 'succeeded'
                )"
         )
@@ -1120,6 +1356,12 @@ async fn validate_operation_prerequisites(
            AND identities.root_batch_id = {root_batch_id}
            AND objects.source_object_type <> 'unsupported'
            AND NOT EXISTS (
+               SELECT 1 FROM migration_batches object_batches
+               WHERE object_batches.workspace_id = objects.workspace_id
+                 AND object_batches.id = objects.batch_id
+                 AND object_batches.batch_kind = 'corrective_remediation'
+           )
+           AND NOT EXISTS (
                SELECT 1 FROM migration_operations operations
                WHERE operations.workspace_id = objects.workspace_id
                  AND operations.batch_id = objects.batch_id
@@ -1152,6 +1394,8 @@ async fn insert_operation_dependencies(
             "apply_reference_data",
             "commit_journal_history",
             "stage_bank_transactions",
+            "reverse_committed_journal",
+            "remediate_committed_staging",
         ],
         VerificationKind::FinalCutover => vec!["normalize", "verify_post_commit"],
     };
@@ -1288,7 +1532,7 @@ async fn apply_batch_truth_transition(
             .await?;
             Ok("ready_for_commit".to_string())
         }
-        (VerificationKind::PostCommit, "verifying", "passed") => {
+        (VerificationKind::PostCommit, "verifying", "passed" | "passed_with_remediation") => {
             transition_batch(
                 workspace_id,
                 batch_id,
@@ -4045,6 +4289,15 @@ async fn load_actual_journal_fx(
            AND links.target_type = 'journal_header'
            AND links.link_role = 'primary'
            AND links.assertion_state = 'linked'
+           AND links.link_version = (
+               SELECT max(latest.link_version)
+               FROM migration_target_links latest
+               WHERE latest.workspace_id = links.workspace_id
+                 AND latest.object_identity_id = links.object_identity_id
+                 AND latest.link_kind = links.link_kind
+                 AND latest.target_type = links.target_type
+                 AND latest.link_role = links.link_role
+           )
          ORDER BY links.object_identity_id ASC, links.link_version DESC, links.id ASC"
     )
     .select_as()
@@ -4115,6 +4368,321 @@ struct ActualJournalLineRow {
     tax_code_id: Option<Uuid>,
 }
 
+#[derive(Clone, Default)]
+struct RemediationJournalArtifacts {
+    header_ids: BTreeSet<Uuid>,
+}
+
+#[derive(db::FromRow, Clone)]
+struct JournalRemediationArtifactLinkRow {
+    object_identity_id: Uuid,
+    link_role: String,
+    assertion_state: String,
+    target_hash_sha256: Option<String>,
+    operation_id: Option<Uuid>,
+    operation_type: Option<String>,
+    operation_batch_kind: Option<String>,
+    operation_batch_root_id: Option<Uuid>,
+    journal_header_id: Option<Uuid>,
+}
+
+#[derive(db::FromRow)]
+struct ArtifactJournalLineRow {
+    line_number: i32,
+    account_id: Uuid,
+    debit: Decimal,
+    credit: Decimal,
+    currency_code: String,
+    exchange_rate: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+    location_dimension_id: Option<Uuid>,
+}
+
+async fn inspect_remediation_journal_artifacts(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+) -> laravel::Result<(RemediationJournalArtifacts, Vec<String>)> {
+    let rows: Vec<JournalRemediationArtifactLinkRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.link_role,
+                links.assertion_state,
+                links.target_hash_sha256,
+                links.operation_id,
+                operations.operation_type,
+                operation_batches.batch_kind AS operation_batch_kind,
+                operation_batches.root_batch_id AS operation_batch_root_id,
+                links.journal_header_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         LEFT JOIN migration_operations operations
+           ON operations.workspace_id = links.workspace_id
+          AND operations.id = links.operation_id
+         LEFT JOIN migration_batches operation_batches
+           ON operation_batches.workspace_id = operations.workspace_id
+          AND operation_batches.id = operations.batch_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'evidence'
+           AND links.target_type = 'journal_header'
+           AND links.link_role IN ('remediated_journal', 'remediation_reversal')
+         ORDER BY links.object_identity_id ASC, links.link_role ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<(Uuid, String), JournalRemediationArtifactLinkRow>::new();
+    for row in rows {
+        latest
+            .entry((row.object_identity_id, row.link_role.clone()))
+            .or_insert(row);
+    }
+    let mut by_object = BTreeMap::<Uuid, BTreeMap<String, JournalRemediationArtifactLinkRow>>::new();
+    for ((object_identity_id, role), row) in latest {
+        by_object.entry(object_identity_id).or_default().insert(role, row);
+    }
+
+    let mut artifacts = RemediationJournalArtifacts::default();
+    let mut problems = Vec::new();
+    let mut pairs = BTreeMap::<(Option<Uuid>, Uuid, Uuid), Vec<Uuid>>::new();
+    for (object_identity_id, roles) in &by_object {
+        let original = roles.get("remediated_journal");
+        let reversal = roles.get("remediation_reversal");
+        let (Some(original), Some(reversal)) = (original, reversal) else {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} is incomplete"
+            ));
+            continue;
+        };
+        if original.assertion_state != "linked" || reversal.assertion_state != "linked" {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} is retracted"
+            ));
+        }
+        if original.operation_id != reversal.operation_id
+            || original.operation_type.as_deref() != Some("reverse_committed_journal")
+            || reversal.operation_type.as_deref() != Some("reverse_committed_journal")
+        {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} does not bind one corrective journal reversal operation"
+            ));
+        }
+        if original.operation_batch_kind.as_deref() != Some("corrective_remediation")
+            || original.operation_batch_root_id != Some(root_batch_id)
+        {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} does not belong to a corrective child in the verified root chain"
+            ));
+        }
+        let (Some(original_id), Some(reversal_id)) = (original.journal_header_id, reversal.journal_header_id) else {
+            problems.push(format!(
+                "corrective journal artifact lineage for source object {object_identity_id} is missing typed journal-header targets"
+            ));
+            continue;
+        };
+        artifacts.header_ids.insert(original_id);
+        artifacts.header_ids.insert(reversal_id);
+        pairs
+            .entry((original.operation_id, original_id, reversal_id))
+            .or_default()
+            .push(*object_identity_id);
+    }
+
+    let mut artifact_objects_by_operation = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
+    for ((operation_id, _, _), object_ids) in &pairs {
+        if let Some(operation_id) = operation_id {
+            artifact_objects_by_operation
+                .entry(*operation_id)
+                .or_default()
+                .extend(object_ids.iter().copied());
+        }
+    }
+
+    for ((operation_id, original_id, reversal_id), object_ids) in pairs {
+        let original_header = load_artifact_journal_header(workspace_id, original_id).await?;
+        let reversal_header = load_artifact_journal_header(workspace_id, reversal_id).await?;
+        let Some(original_header) = original_header else {
+            problems.push(format!("corrective remediated journal header {original_id} is missing"));
+            continue;
+        };
+        let Some(reversal_header) = reversal_header else {
+            problems.push(format!(
+                "corrective remediation reversal journal header {reversal_id} is missing"
+            ));
+            continue;
+        };
+        if original_header.reversed_by_journal_id != Some(reversal_id)
+            || reversal_header.reverses_journal_id != Some(original_id)
+        {
+            problems.push(format!(
+                "corrective remediation reversal linkage between journal {original_id} and reversal {reversal_id} is not exact"
+            ));
+        }
+        if original_header.status != "posted" || reversal_header.status != "posted" {
+            problems.push(format!(
+                "corrective remediation journal artifact pair {original_id}/{reversal_id} is not fully posted"
+            ));
+        }
+        if original_header.source != "import" || reversal_header.source != "import" {
+            problems.push(format!(
+                "corrective remediation journal artifact pair {original_id}/{reversal_id} is not immutable migration-import sourced"
+            ));
+        }
+        if !reversal_header
+            .amendment_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("QuickBooks corrective remediation reversal for journal group "))
+        {
+            problems.push(format!(
+                "corrective remediation reversal journal {reversal_id} does not carry deterministic corrective amendment evidence"
+            ));
+        }
+        let original_hash = journal_header_target_hash(&original_header);
+        let reversal_hash = journal_header_target_hash(&reversal_header);
+        for object_identity_id in &object_ids {
+            if let Some(link) = by_object
+                .get(object_identity_id)
+                .and_then(|roles| roles.get("remediated_journal"))
+                && link.target_hash_sha256.as_deref() != Some(original_hash.as_str())
+            {
+                problems.push(format!(
+                    "corrective remediated journal evidence for source object {object_identity_id} does not match the exact current original header state"
+                ));
+            }
+            if let Some(link) = by_object
+                .get(object_identity_id)
+                .and_then(|roles| roles.get("remediation_reversal"))
+                && link.target_hash_sha256.as_deref() != Some(reversal_hash.as_str())
+            {
+                problems.push(format!(
+                    "corrective reversal journal evidence for source object {object_identity_id} does not match the exact current reversal header state"
+                ));
+            }
+        }
+        if !reversal_exactly_inverts(workspace_id, original_id, reversal_id).await? {
+            problems.push(format!(
+                "corrective remediation reversal journal {reversal_id} does not exactly invert remediated journal {original_id}"
+            ));
+        }
+        let active_original_ownership: i64 = db::query!(
+            "SELECT COUNT(*)::bigint
+             FROM migration_target_links links
+             JOIN migration_object_identities identities
+               ON identities.workspace_id = links.workspace_id
+              AND identities.id = links.object_identity_id
+             JOIN journal_lines lines
+               ON lines.workspace_id = links.workspace_id
+              AND lines.id = links.journal_line_id
+             WHERE links.workspace_id = {workspace_id}
+               AND identities.root_batch_id = {root_batch_id}
+               AND lines.journal_header_id = {original_id}
+               AND links.link_kind = 'ownership'
+               AND links.target_type = 'journal_line'
+               AND links.link_role = 'primary'
+               AND links.assertion_state = 'linked'
+               AND links.link_version = (
+                   SELECT max(latest.link_version)
+                   FROM migration_target_links latest
+                   WHERE latest.workspace_id = links.workspace_id
+                     AND latest.object_identity_id = links.object_identity_id
+                     AND latest.link_kind = links.link_kind
+                     AND latest.target_type = links.target_type
+                     AND latest.link_role = links.link_role
+               )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if active_original_ownership != 0 {
+            problems.push(format!(
+                "corrective remediated journal {original_id} still has active generated ownership lineage"
+            ));
+        }
+        if operation_id.is_none() {
+            problems.push(format!(
+                "corrective remediation artifact pair {original_id}/{reversal_id} is missing its generating operation"
+            ));
+        }
+    }
+    for (operation_id, artifact_object_ids) in artifact_objects_by_operation {
+        let retracted_object_ids: Vec<Uuid> = db::query!(
+            "SELECT DISTINCT object_identity_id
+             FROM migration_target_links
+             WHERE workspace_id = {workspace_id}
+               AND operation_id = {operation_id}
+               AND assertion_state = 'retracted_error'
+             ORDER BY object_identity_id ASC"
+        )
+        .select_as()
+        .await?;
+        if artifact_object_ids != retracted_object_ids.into_iter().collect::<BTreeSet<_>>() {
+            problems.push(format!(
+                "corrective journal artifact evidence for operation {operation_id} does not cover exactly the source objects whose generated lineage it retracted"
+            ));
+        }
+    }
+    Ok((artifacts, problems))
+}
+
+async fn load_artifact_journal_header(
+    workspace_id: Uuid,
+    journal_header_id: Uuid,
+) -> laravel::Result<Option<JournalHeaderSnapshot>> {
+    db::query!(
+        "SELECT entry_number, entry_date, transaction_type, status, description, reference,
+                currency_code, party_id, reverses_journal_id, reversed_by_journal_id, amendment_reason, source
+         FROM journal_headers
+         WHERE workspace_id = {workspace_id} AND id = {journal_header_id}"
+    )
+    .select_one_as()
+    .await
+}
+
+async fn load_artifact_journal_lines(
+    workspace_id: Uuid,
+    journal_header_id: Uuid,
+) -> laravel::Result<Vec<ArtifactJournalLineRow>> {
+    db::query!(
+        "SELECT line_number, account_id, debit, credit, currency_code, exchange_rate,
+                foreign_debit, foreign_credit, party_id, tax_code_id, dimension_id, location_dimension_id
+         FROM journal_lines
+         WHERE workspace_id = {workspace_id} AND journal_header_id = {journal_header_id}
+         ORDER BY line_number ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn reversal_exactly_inverts(workspace_id: Uuid, original_id: Uuid, reversal_id: Uuid) -> laravel::Result<bool> {
+    let original = load_artifact_journal_lines(workspace_id, original_id).await?;
+    let reversal = load_artifact_journal_lines(workspace_id, reversal_id).await?;
+    if original.len() != reversal.len() {
+        return Ok(false);
+    }
+    for (original, reversal) in original.iter().zip(reversal.iter()) {
+        if original.line_number != reversal.line_number
+            || original.account_id != reversal.account_id
+            || original.debit != reversal.credit
+            || original.credit != reversal.debit
+            || original.currency_code != reversal.currency_code
+            || original.exchange_rate != reversal.exchange_rate
+            || original.foreign_debit != reversal.foreign_credit
+            || original.foreign_credit != reversal.foreign_debit
+            || original.party_id != reversal.party_id
+            || original.tax_code_id != reversal.tax_code_id
+            || original.dimension_id != reversal.dimension_id
+            || original.location_dimension_id != reversal.location_dimension_id
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 struct ActualLedger {
     lines: Vec<ActualJournalLineRow>,
     header_count: i64,
@@ -4125,7 +4693,11 @@ struct ActualLedger {
     draft_header_count: i64,
 }
 
-async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<ActualLedger> {
+async fn load_actual_ledger(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    remediation_artifacts: &RemediationJournalArtifacts,
+) -> laravel::Result<ActualLedger> {
     let lines: Vec<ActualJournalLineRow> = db::query!(
         "SELECT jh.id AS journal_header_id,
                 jh.status,
@@ -4146,6 +4718,10 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
     )
     .select_as()
     .await?;
+    let lines = lines
+        .into_iter()
+        .filter(|line| !remediation_artifacts.header_ids.contains(&line.journal_header_id))
+        .collect::<Vec<_>>();
     let migration_headers: Vec<Uuid> = db::query!(
         "SELECT DISTINCT links.journal_header_id
          FROM migration_target_links links
@@ -4775,9 +5351,12 @@ async fn validate_committed_journal_effects(
                 problems.push(format!(
                     "journal source object {object_identity_id} journal-line ownership lineage is missing its generating operation"
                 ));
-            } else if actual.operation_type.as_deref() != Some("commit_journal_history") {
+            } else if !matches!(
+                actual.operation_type.as_deref(),
+                Some("commit_journal_history" | "reverse_committed_journal")
+            ) {
                 problems.push(format!(
-                    "journal source object {object_identity_id} journal-line ownership lineage does not bind a journal-history commit operation"
+                    "journal source object {object_identity_id} journal-line ownership lineage does not bind a journal-history commit or corrective reversal operation"
                 ));
             }
             if actual.journal_line_id.is_none() {
@@ -5024,9 +5603,14 @@ async fn validate_committed_journal_effects(
             ));
             continue;
         };
-        if link.operation_id.is_some() && link.operation_type.as_deref() != Some("commit_journal_history") {
+        if link.operation_id.is_some()
+            && !matches!(
+                link.operation_type.as_deref(),
+                Some("commit_journal_history" | "reverse_committed_journal")
+            )
+        {
             problems.push(format!(
-                "journal source object {object_identity_id} generated journal-header {link_kind}/{link_role} lineage does not bind a journal-history commit operation"
+                "journal source object {object_identity_id} generated journal-header {link_kind}/{link_role} lineage does not bind a journal-history commit or corrective reversal operation"
             ));
         }
         if link.link_object_identity_id != *object_identity_id {
@@ -5851,9 +6435,12 @@ async fn validate_bank_object_item_lineage(
                 ));
                 continue;
             };
-            if link.operation_type.as_deref() != Some("stage_bank_transactions") {
+            if !matches!(
+                link.operation_type.as_deref(),
+                Some("stage_bank_transactions" | "remediate_committed_staging")
+            ) {
                 problems.push(format!(
-                    "bank source object {object_identity_id} generated {target_type} lineage does not bind a bank-transaction staging operation"
+                    "bank source object {object_identity_id} generated {target_type} lineage does not bind a bank-transaction staging or corrective remediation operation"
                 ));
             }
             let plan = match materialize_row(workspace_id, staging_batch_id, &source_version, &staging_candidates) {
@@ -5963,6 +6550,291 @@ async fn validate_bank_object_item_lineage(
     Ok(problems)
 }
 
+#[derive(db::FromRow, Clone)]
+struct BankRemediationArtifactLinkRow {
+    object_identity_id: Uuid,
+    assertion_state: String,
+    target_hash_sha256: Option<String>,
+    operation_id: Option<Uuid>,
+    operation_type: Option<String>,
+    operation_batch_kind: Option<String>,
+    operation_batch_root_id: Option<Uuid>,
+    ingestion_envelope_id: Option<Uuid>,
+    ingestion_item_id: Option<Uuid>,
+}
+
+#[derive(db::FromRow)]
+struct BankRemediationItemRow {
+    id: Uuid,
+    envelope_id: Uuid,
+    review_state: String,
+    commit_state: String,
+    ingestion_state: String,
+    amount: Decimal,
+    currency_code: String,
+    dedupe_hash: String,
+    description: String,
+    description_normalized: String,
+    direction: String,
+    external_line_id: Option<String>,
+    payee_name: Option<String>,
+    reference: Option<String>,
+    row_index: i32,
+    strong_reference: Option<String>,
+    transaction_date: Date,
+}
+
+#[derive(db::FromRow)]
+struct BankRemediationEnvelopeRow {
+    id: Uuid,
+    external_object_id: Option<String>,
+    financial_account_id: Option<Uuid>,
+    ingestion_idempotency_key: String,
+    normalization_version: Option<String>,
+    normalized_payload_sha256: Option<String>,
+    parser_version: Option<String>,
+    payload_sha256: String,
+    source_channel: String,
+    source_key: String,
+    target_kind: String,
+}
+
+async fn inspect_remediation_bank_artifacts(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Vec<String>> {
+    let rows: Vec<BankRemediationArtifactLinkRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.assertion_state,
+                links.target_hash_sha256,
+                links.operation_id,
+                operations.operation_type,
+                operation_batches.batch_kind AS operation_batch_kind,
+                operation_batches.root_batch_id AS operation_batch_root_id,
+                links.ingestion_envelope_id,
+                links.ingestion_item_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         LEFT JOIN migration_operations operations
+           ON operations.workspace_id = links.workspace_id
+          AND operations.id = links.operation_id
+         LEFT JOIN migration_batches operation_batches
+           ON operation_batches.workspace_id = operations.workspace_id
+          AND operation_batches.id = operations.batch_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'evidence'
+           AND ((links.target_type = 'ingestion_item' AND links.link_role = 'remediated_ingestion_item')
+                OR (links.target_type = 'ingestion_envelope' AND links.link_role = 'remediated_ingestion_envelope'))
+         ORDER BY links.object_identity_id ASC, links.target_type ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<(Uuid, String), BankRemediationArtifactLinkRow>::new();
+    for row in rows {
+        let key_type = if row.ingestion_item_id.is_some() {
+            "ingestion_item"
+        } else {
+            "ingestion_envelope"
+        };
+        latest
+            .entry((row.object_identity_id, key_type.to_string()))
+            .or_insert(row);
+    }
+    let mut by_object = BTreeMap::<Uuid, BTreeMap<String, BankRemediationArtifactLinkRow>>::new();
+    for ((object_identity_id, target_type), row) in latest {
+        by_object
+            .entry(object_identity_id)
+            .or_default()
+            .insert(target_type, row);
+    }
+
+    let mut artifact_objects_by_operation = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
+    for (object_identity_id, links) in &by_object {
+        if let Some(operation_id) = links.get("ingestion_item").and_then(|link| link.operation_id) {
+            artifact_objects_by_operation
+                .entry(operation_id)
+                .or_default()
+                .insert(*object_identity_id);
+        }
+    }
+
+    let mut problems = Vec::new();
+    for (object_identity_id, links) in by_object {
+        let Some(item_link) = links.get("ingestion_item") else {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} is missing remediated ingestion-item evidence"
+            ));
+            continue;
+        };
+        let Some(envelope_link) = links.get("ingestion_envelope") else {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} is missing remediated ingestion-envelope evidence"
+            ));
+            continue;
+        };
+        if item_link.assertion_state != "linked" || envelope_link.assertion_state != "linked" {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} is retracted"
+            ));
+        }
+        if item_link.operation_id != envelope_link.operation_id
+            || item_link.operation_type.as_deref() != Some("remediate_committed_staging")
+            || envelope_link.operation_type.as_deref() != Some("remediate_committed_staging")
+        {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} does not bind one corrective staging remediation operation"
+            ));
+        }
+        if item_link.operation_batch_kind.as_deref() != Some("corrective_remediation")
+            || item_link.operation_batch_root_id != Some(root_batch_id)
+        {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} does not belong to a corrective child in the verified root chain"
+            ));
+        }
+        let (Some(item_id), Some(envelope_id)) = (item_link.ingestion_item_id, envelope_link.ingestion_envelope_id)
+        else {
+            problems.push(format!(
+                "corrective bank artifact lineage for source object {object_identity_id} is missing typed ingestion targets"
+            ));
+            continue;
+        };
+        let item: Option<BankRemediationItemRow> = db::query!(
+            "SELECT id, envelope_id, review_state, commit_state, ingestion_state, amount, currency_code,
+                    dedupe_hash, description, description_normalized, direction, external_line_id,
+                    payee_name, reference, row_index, strong_reference, transaction_date
+             FROM ingestion_items
+             WHERE workspace_id = {workspace_id} AND id = {item_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(item) = item else {
+            problems.push(format!("corrective remediated ingestion item {item_id} is missing"));
+            continue;
+        };
+        let envelope: Option<BankRemediationEnvelopeRow> = db::query!(
+            "SELECT id, external_object_id, financial_account_id, ingestion_idempotency_key, normalization_version,
+                    normalized_payload_sha256, parser_version, payload_sha256, source_channel, source_key, target_kind
+             FROM ingestion_envelopes
+             WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+        )
+        .select_one_as()
+        .await?;
+        let Some(envelope) = envelope else {
+            problems.push(format!(
+                "corrective remediated ingestion envelope {envelope_id} is missing"
+            ));
+            continue;
+        };
+        if item.envelope_id != envelope_id {
+            problems.push(format!(
+                "corrective remediated ingestion item {item_id} is not owned by its evidenced envelope {envelope_id}"
+            ));
+        }
+        if item.review_state != "rejected" || item.commit_state != "commit_not_applicable" {
+            problems.push(format!(
+                "corrective remediated ingestion item {item_id} is not rejected and non-committable through the ordinary ingestion lifecycle"
+            ));
+        }
+        if item.ingestion_state != "normalized" {
+            problems.push(format!(
+                "corrective remediated ingestion item {item_id} does not preserve its original normalized staging-state evidence"
+            ));
+        }
+        let item_hash = item_target_hash_evidence(&IngestionItemTargetEvidence {
+            amount: item.amount.clone(),
+            currency_code: item.currency_code.clone(),
+            dedupe_hash: item.dedupe_hash.clone(),
+            description: item.description.clone(),
+            description_normalized: item.description_normalized.clone(),
+            direction: item.direction.clone(),
+            envelope_id: item.envelope_id,
+            external_line_id: item.external_line_id.clone(),
+            id: item.id,
+            payee_name: item.payee_name.clone(),
+            reference: item.reference.clone(),
+            row_index: item.row_index,
+            strong_reference: item.strong_reference.clone(),
+            transaction_date: item.transaction_date,
+        });
+        if item_link.target_hash_sha256.as_deref() != Some(item_hash.as_str()) {
+            problems.push(format!(
+                "corrective remediated ingestion-item evidence for source object {object_identity_id} does not match exact current item state"
+            ));
+        }
+        let envelope_hash = envelope_target_hash_evidence(&IngestionEnvelopeTargetEvidence {
+            external_object_id: envelope.external_object_id.clone(),
+            financial_account_id: envelope.financial_account_id,
+            id: envelope.id,
+            ingestion_idempotency_key: envelope.ingestion_idempotency_key.clone(),
+            normalization_version: envelope.normalization_version.clone(),
+            normalized_payload_sha256: envelope.normalized_payload_sha256.clone(),
+            parser_version: envelope.parser_version.clone(),
+            payload_sha256: envelope.payload_sha256.clone(),
+            source_channel: envelope.source_channel.clone(),
+            source_key: envelope.source_key.clone(),
+            target_kind: envelope.target_kind.clone(),
+        });
+        if envelope_link.target_hash_sha256.as_deref() != Some(envelope_hash.as_str()) {
+            problems.push(format!(
+                "corrective remediated ingestion-envelope evidence for source object {object_identity_id} does not match exact current envelope state"
+            ));
+        }
+        for (target_type, target_id) in [("ingestion_item", item_id), ("ingestion_envelope", envelope_id)] {
+            let active_ownership: i64 = db::query!(
+                "SELECT COUNT(*)::bigint
+                 FROM migration_target_links links
+                 JOIN migration_object_identities identities
+                   ON identities.workspace_id = links.workspace_id
+                  AND identities.id = links.object_identity_id
+                 WHERE links.workspace_id = {workspace_id}
+                   AND identities.root_batch_id = {root_batch_id}
+                   AND links.link_kind = 'ownership'
+                   AND links.target_type = {target_type}
+                   AND links.link_role = 'primary'
+                   AND links.assertion_state = 'linked'
+                   AND links.link_version = (
+                       SELECT max(latest.link_version)
+                       FROM migration_target_links latest
+                       WHERE latest.workspace_id = links.workspace_id
+                         AND latest.object_identity_id = links.object_identity_id
+                         AND latest.link_kind = links.link_kind
+                         AND latest.target_type = links.target_type
+                         AND latest.link_role = links.link_role
+                   )
+                   AND (({target_type} = 'ingestion_item' AND links.ingestion_item_id = {target_id})
+                        OR ({target_type} = 'ingestion_envelope' AND links.ingestion_envelope_id = {target_id}))"
+            )
+            .scalar()
+            .await?
+            .unwrap_or(0);
+            if active_ownership != 0 {
+                problems.push(format!(
+                    "corrective remediated {target_type} {target_id} still has active generated ownership lineage"
+                ));
+            }
+        }
+    }
+    for (operation_id, artifact_object_ids) in artifact_objects_by_operation {
+        let retracted_object_ids: Vec<Uuid> = db::query!(
+            "SELECT DISTINCT object_identity_id
+             FROM migration_target_links
+             WHERE workspace_id = {workspace_id}
+               AND operation_id = {operation_id}
+               AND assertion_state = 'retracted_error'
+             ORDER BY object_identity_id ASC"
+        )
+        .select_as()
+        .await?;
+        if artifact_object_ids != retracted_object_ids.into_iter().collect::<BTreeSet<_>>() {
+            problems.push(format!(
+                "corrective bank artifact evidence for operation {operation_id} does not cover exactly the source objects whose generated lineage it retracted"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 async fn load_bank_evidence(
     workspace_id: Uuid,
     root_batch_id: Uuid,
@@ -5974,7 +6846,7 @@ async fn load_bank_evidence(
     Vec<String>,
     BTreeMap<Uuid, Uuid>,
 )> {
-    let mut problems = Vec::new();
+    let mut problems = inspect_remediation_bank_artifacts(workspace_id, root_batch_id).await?;
     let keyed_candidates = oracle
         .financial_candidates
         .iter()
@@ -6055,6 +6927,29 @@ async fn load_bank_evidence(
                        AND latest.link_role = links.link_role
                  )
                  AND links.ingestion_item_id = items.id
+           )
+           AND NOT EXISTS (
+               SELECT 1
+               FROM migration_target_links artifact_links
+               JOIN migration_object_identities artifact_identities
+                 ON artifact_identities.workspace_id = artifact_links.workspace_id
+                AND artifact_identities.id = artifact_links.object_identity_id
+               WHERE artifact_links.workspace_id = items.workspace_id
+                 AND artifact_identities.root_batch_id = {root_batch_id}
+                 AND artifact_links.link_kind = 'evidence'
+                 AND artifact_links.target_type = 'ingestion_item'
+                 AND artifact_links.link_role = 'remediated_ingestion_item'
+                 AND artifact_links.assertion_state = 'linked'
+                 AND artifact_links.link_version = (
+                     SELECT max(artifact_latest.link_version)
+                     FROM migration_target_links artifact_latest
+                     WHERE artifact_latest.workspace_id = artifact_links.workspace_id
+                       AND artifact_latest.object_identity_id = artifact_links.object_identity_id
+                       AND artifact_latest.link_kind = artifact_links.link_kind
+                       AND artifact_latest.target_type = artifact_links.target_type
+                       AND artifact_latest.link_role = artifact_links.link_role
+                 )
+                 AND artifact_links.ingestion_item_id = items.id
            )"
     )
     .scalar()
@@ -6284,7 +7179,30 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
         },
         None => None,
     };
-    let actual = match load_actual_ledger(workspace_id, batch.root_batch_id).await {
+    let (remediation_artifacts, remediation_problems) =
+        match inspect_remediation_journal_artifacts(workspace_id, batch.root_batch_id).await {
+            Ok(result) => result,
+            Err(error) => {
+                exception_specs.push(ExceptionSpec::critical(
+                    "corrective_journal_remediation_load_failed",
+                    format!("corrective journal remediation evidence could not be independently verified: {error}"),
+                    None,
+                    None,
+                    None,
+                ));
+                (RemediationJournalArtifacts::default(), Vec::new())
+            }
+        };
+    for problem in remediation_problems {
+        exception_specs.push(ExceptionSpec::critical(
+            "corrective_journal_remediation_mismatch",
+            problem,
+            None,
+            None,
+            None,
+        ));
+    }
+    let actual = match load_actual_ledger(workspace_id, batch.root_batch_id, &remediation_artifacts).await {
         Ok(actual) => Some(actual),
         Err(error) => {
             exception_specs.push(ExceptionSpec::critical(
@@ -6848,7 +7766,10 @@ fn compare_journal_controls(
         None,
         Some(expected.len() as i64),
         Some(actual.header_count),
-        json!({"comparison": "exact migration journal-header count including voided and reversal lifecycle states"}),
+        json!({
+            "comparison": "exact migration journal-header count including voided and reversal lifecycle states",
+            "corrective_remediation_basis": "validated remediated originals and reversal-only artifacts are excluded; additive replacement effects remain",
+        }),
     );
     push_comparison_control(
         control_specs,
@@ -6872,7 +7793,10 @@ fn compare_journal_controls(
             Some(actual_value),
             None,
             None,
-            json!({"comparison": "exact functional scale-8 journal movement total including voided and reversal lifecycle states"}),
+            json!({
+                "comparison": "exact functional scale-8 journal movement total including voided and reversal lifecycle states",
+                "corrective_remediation_basis": "validated remediated originals and reversal-only artifacts are excluded; additive replacement effects remain",
+            }),
         );
         push_comparison_control(
             control_specs,
