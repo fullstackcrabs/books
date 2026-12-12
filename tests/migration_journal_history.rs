@@ -48,22 +48,43 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
     (workspace_id, user)
 }
 
-async fn external_test_app() -> laravel::Result<Application> {
-    let outside = db::default_connection()?.outside_transaction();
-    let database: String = db::query!(outside, "SELECT current_database()")
-        .scalar()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
+async fn external_admin_execute(sql: String) -> laravel::Result<()> {
+    use laravel::db::sqlx::{AssertSqlSafe, Connection as _, Executor as _};
+
     let base_url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
     let (prefix, _) = base_url
         .rsplit_once('/')
         .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
-    let url = format!("{prefix}/{database}");
-    Ok(app::configure()
+    let admin_url = format!("{prefix}/postgres");
+    let mut connection = db::sqlx::postgres::PgConnection::connect(&admin_url).await?;
+    connection.execute(db::sqlx::raw_sql(AssertSqlSafe(sql))).await?;
+    Ok(())
+}
+
+fn external_database_url(database: &str) -> laravel::Result<String> {
+    let base_url =
+        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
+    let (prefix, _) = base_url
+        .rsplit_once('/')
+        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
+    Ok(format!("{prefix}/{database}"))
+}
+
+async fn external_journal_history_app() -> laravel::Result<(Application, String)> {
+    let database = format!("journal_history_external_{}", str::uuid().simple());
+    external_admin_execute(format!("CREATE DATABASE {database}")).await?;
+    let url = external_database_url(&database)?;
+    let external_app = app::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
-        .create())
+        .create();
+    external_app.command("migrate").await.assert_successful();
+    Ok((external_app, database))
+}
+
+async fn cleanup_external_journal_history_database(database: String) -> laravel::Result<()> {
+    external_admin_execute(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await
 }
 
 fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
@@ -1952,79 +1973,89 @@ async fn wait_for_authority_state_lock_wait(app: &Application) -> laravel::Resul
 async fn journal_mutation_serializes_with_cutover_freeze_authority_transition(
     _app: Application,
 ) -> laravel::Result<()> {
-    let external_app = external_test_app().await?;
-    let fixture_app = external_app.clone();
-    let slug = format!("cutover-freeze-race-{}", str::uuid().simple());
-    let (workspace_id, actor_user_id, migration_journal_id) = external_app
-        .scope(async move || {
-            let (workspace_id, user, batch_id) =
-                prepare_full_history_batch(&fixture_app, &slug, balanced_journal_csv()).await?;
-            let actor_user_id = user.id as i64;
-            let result = commit(workspace_id, batch_id, &user).await?;
-            transition_authority_mode(
-                workspace_id,
-                actor_user_id,
-                "quickbooks_authoritative_shadow",
-                Some("drift_allowed"),
-            )
-            .await?;
-            Ok::<(Uuid, i64, Uuid), laravel::Error>((workspace_id, actor_user_id, result.outcomes[0].journal_header_id))
-        })
-        .await?;
-
-    let (holder, locked_rx, release_tx) =
-        hold_authority_lock_then_freeze(external_app.clone(), workspace_id, actor_user_id).await?;
-    locked_rx
-        .await
-        .map_err(|_| laravel::Error::msg("authority-state lock signal missing"))?;
-
-    let mutation_app = external_app.clone();
-    let mutation = tokio::spawn(async move {
-        mutation_app
+    let (external_app, external_database) = external_journal_history_app().await?;
+    let result = async {
+        let fixture_app = external_app.clone();
+        let slug = format!("cutover-freeze-race-{}", str::uuid().simple());
+        let (workspace_id, actor_user_id, migration_journal_id) = external_app
             .scope(async move || {
-                with_workspace_context(
+                let (workspace_id, user, batch_id) =
+                    prepare_full_history_batch(&fixture_app, &slug, balanced_journal_csv()).await?;
+                let actor_user_id = user.id as i64;
+                let result = commit(workspace_id, batch_id, &user).await?;
+                transition_authority_mode(
                     workspace_id,
-                    Some(actor_user_id),
-                    WorkspaceRole::Owner,
-                    async move |_ctx| {
-                        app::accounting::journal::JournalService::void_journal(
-                            workspace_id,
-                            actor_user_id,
-                            migration_journal_id,
-                        )
-                        .await
-                    },
+                    actor_user_id,
+                    "quickbooks_authoritative_shadow",
+                    Some("drift_allowed"),
                 )
-                .await
+                .await?;
+                Ok::<(Uuid, i64, Uuid), laravel::Error>((
+                    workspace_id,
+                    actor_user_id,
+                    result.outcomes[0].journal_header_id,
+                ))
             })
-            .await
-    });
-    wait_for_authority_state_lock_wait(&external_app).await?;
-    let _ = release_tx.send(());
-    let outcome = mutation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
-    let err = outcome.expect_err("journal mutation must fail closed after the cutover freeze wins the transition");
-    assert!(
-        err.to_string().contains("hard-blocked") && err.to_string().contains("cutover freeze"),
-        "unexpected mutation error: {err}"
-    );
-    holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+            .await?;
 
-    let status = external_app
-        .scope(async move || {
-            let status: String = db::query!(
-                "SELECT status FROM journal_headers WHERE workspace_id = {workspace_id} AND id = {migration_journal_id}"
-            )
-            .scalar()
-            .await?
-            .ok_or_else(|| laravel::Error::msg("migration journal missing"))?;
-            Ok::<String, laravel::Error>(status)
-        })
-        .await?;
-    assert_eq!(
-        status, "posted",
-        "raced cutover freeze did not prevent the operational void"
-    );
-    Ok(())
+        let (holder, locked_rx, release_tx) =
+            hold_authority_lock_then_freeze(external_app.clone(), workspace_id, actor_user_id).await?;
+        locked_rx
+            .await
+            .map_err(|_| laravel::Error::msg("authority-state lock signal missing"))?;
+
+        let mutation_app = external_app.clone();
+        let mutation = tokio::spawn(async move {
+            mutation_app
+                .scope(async move || {
+                    with_workspace_context(
+                        workspace_id,
+                        Some(actor_user_id),
+                        WorkspaceRole::Owner,
+                        async move |_ctx| {
+                            app::accounting::journal::JournalService::void_journal(
+                                workspace_id,
+                                actor_user_id,
+                                migration_journal_id,
+                            )
+                            .await
+                        },
+                    )
+                    .await
+                })
+                .await
+        });
+        wait_for_authority_state_lock_wait(&external_app).await?;
+        let _ = release_tx.send(());
+        let outcome = mutation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
+        let err = outcome.expect_err("journal mutation must fail closed after the cutover freeze wins the transition");
+        assert!(
+            err.to_string().contains("hard-blocked") && err.to_string().contains("cutover freeze"),
+            "unexpected mutation error: {err}"
+        );
+        holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
+
+        let status = external_app
+            .scope(async move || {
+                let status: String = db::query!(
+                    "SELECT status FROM journal_headers WHERE workspace_id = {workspace_id} AND id = {migration_journal_id}"
+                )
+                .scalar()
+                .await?
+                .ok_or_else(|| laravel::Error::msg("migration journal missing"))?;
+                Ok::<String, laravel::Error>(status)
+            })
+            .await?;
+        assert_eq!(
+            status, "posted",
+            "raced cutover freeze did not prevent the operational void"
+        );
+        Ok(())
+    }
+    .await;
+    drop(external_app);
+    cleanup_external_journal_history_database(external_database).await?;
+    result
 }
 
 #[laravel::test]
