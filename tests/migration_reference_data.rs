@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 
+#[path = "support/external_database.rs"]
+mod external_database;
+
 async fn create_user(email: &str) -> User {
     let password = Password::from("ReferenceData!2026");
     create!(User {
@@ -46,22 +49,8 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
     (workspace_id, user)
 }
 
-async fn external_test_app() -> laravel::Result<Application> {
-    let outside = db::default_connection()?.outside_transaction();
-    let database: String = db::query!(outside, "SELECT current_database()")
-        .scalar()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("current test database missing"))?;
-    let base_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
-    let (prefix, _) = base_url
-        .rsplit_once('/')
-        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
-    let url = format!("{prefix}/{database}");
-    Ok(app::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
-        .create())
+async fn external_test_app() -> laravel::Result<(Application, String)> {
+    external_database::migrated_app("reference_data_external").await
 }
 
 fn party_reference_creation_lock_key(workspace_id: Uuid) -> i64 {
@@ -1626,7 +1615,7 @@ async fn reviewer_probe_case_canonical_financial_unique_key_signoff_fails_closed
 
 #[laravel::test]
 async fn ordinary_party_creation_waits_for_reference_creation_lock(_app: Application) -> laravel::Result<()> {
-    let external_app = external_test_app().await?;
+    let (external_app, external_database) = external_test_app().await?;
     let fixture_app = external_app.clone();
     let slug = format!("party-lock-{}", str::uuid().simple());
     let (slug, workspace_id, user) = external_app
@@ -1664,12 +1653,13 @@ async fn ordinary_party_creation_waits_for_reference_creation_lock(_app: Applica
     let response = creation.await.map_err(|error| laravel::Error::msg(error.to_string()))?;
     holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
     response.assert_status(201);
+    external_database::drop_database(external_database).await?;
     Ok(())
 }
 
 #[laravel::test]
 async fn reference_data_party_application_waits_for_reference_creation_lock(_app: Application) -> laravel::Result<()> {
-    let external_app = external_test_app().await?;
+    let (external_app, external_database) = external_test_app().await?;
     let fixture_app = external_app.clone();
     let slug = format!("migration-party-lock-{}", str::uuid().simple());
     let (workspace_id, batch_id, user) = external_app
@@ -1714,6 +1704,7 @@ async fn reference_data_party_application_waits_for_reference_creation_lock(_app
     holder.await.map_err(|error| laravel::Error::msg(error.to_string()))??;
     assert_eq!(result.created_count, 1);
     assert_eq!(result.target_link_count, 1);
+    external_database::drop_database(external_database).await?;
     Ok(())
 }
 

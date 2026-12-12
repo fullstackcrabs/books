@@ -14,6 +14,9 @@ use laravel::db;
 use laravel::str::{self, Uuid};
 use serde_json::json;
 
+#[path = "support/external_database.rs"]
+mod external_database;
+
 fn sha(byte: u8) -> String {
     format!("{:064x}", byte)
 }
@@ -2370,25 +2373,10 @@ async fn object_state_must_advance_to_inserted_chain_head_in_same_transaction(ap
     use laravel::db::sqlx::{Connection as SqlxConnection, postgres::PgConnection, query, query_scalar};
 
     let _ = app;
-    let database: String = db::query!("SELECT current_database() AS name")
-        .scalar()
-        .await?
-        .ok_or_else(|| laravel::Error::msg("current database missing"))?;
-    let base_url = std::env::var("DATABASE_URL")
-        .ok()
-        .filter(|url| !url.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string(".env").ok().and_then(|env| {
-                env.lines()
-                    .find_map(|line| line.strip_prefix("DATABASE_URL=").map(str::to_string))
-            })
-        })
-        .ok_or_else(|| laravel::Error::msg("DATABASE_URL missing"))?;
-    let prefix = base_url
-        .rsplit_once('/')
-        .map(|(prefix, _)| prefix)
-        .ok_or_else(|| laravel::Error::msg("DATABASE_URL must include a database path"))?;
-    let mut connection = PgConnection::connect(&format!("{prefix}/{database}"))
+    let (_external_app, external_database) =
+        external_database::migrated_app("migration_control_plane_external").await?;
+    let database_url = external_database::database_url(&external_database)?;
+    let mut connection = PgConnection::connect(&database_url)
         .await
         .map_err(|error| laravel::Error::msg(format!("connect raw migration test database: {error}")))?;
     let sqlx_failure =
@@ -2506,11 +2494,12 @@ async fn object_state_must_advance_to_inserted_chain_head_in_same_transaction(ap
         .await
         .map_err(|error| sqlx_failure("insert migration object v2", error))?;
     let commit = query("COMMIT").execute(&mut connection).await;
+    let _ = query("ROLLBACK").execute(&mut connection).await;
+    external_database::drop_database(external_database).await?;
     assert!(
         commit.is_err(),
         "inserting a new head without advancing object state must fail by commit"
     );
-    let _ = query("ROLLBACK").execute(&mut connection).await;
     Ok(())
 }
 
