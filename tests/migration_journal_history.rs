@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::io::{Cursor, Write};
+use std::str::FromStr;
 
 use app::accounting::period_close::PeriodCloseService;
 use app::migration::dependency_input_sha256;
@@ -7,12 +8,14 @@ use app::migration::journal_history::{JournalHistoryCommitResult, MigrationJourn
 use app::migration::mapping_review::{MappingSignoffInput, MigrationMappingReviewService};
 use app::migration::reference_data::ReferenceDataApplicationService;
 use app::migration::snapshot_import::{MigrationSnapshotImportInput, MigrationSnapshotImportService};
+use app::migration::verification::MigrationVerificationService;
 use app::models::{User, WorkspaceRole};
 use app::tenancy::with_workspace_context;
 use laravel::db;
 use laravel::foundation::Application;
 use laravel::hash::Password;
 use laravel::model::create;
+use laravel::numeric::Decimal;
 use laravel::str::{self, Uuid};
 use laravel::testing::prelude::*;
 use laravel::time::civil::Date;
@@ -948,7 +951,9 @@ async fn opening_plus_archive_posts_opening_and_marks_journal_detail_lossy_witho
     generate(workspace_id, batch_id, user.id as i64).await?;
     approve_common_mappings(workspace_id, &user).await?;
     approve_opening_policy(workspace_id, &user, "opening_balance_plus_archive").await?;
-    advance_to_committing(workspace_id, batch_id).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
     apply_reference_data(workspace_id, batch_id, &user).await?;
 
     let result = commit(workspace_id, batch_id, &user).await?;
@@ -981,6 +986,21 @@ async fn opening_plus_archive_posts_opening_and_marks_journal_detail_lossy_witho
     assert!(replay.idempotent_replay);
     assert_eq!(replay.outcomes, result.outcomes);
     assert_eq!(replay.operation_id, result.operation_id);
+
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.overall_result, "passed");
+    let summary: Value = db::query!(
+        "SELECT summary_json FROM migration_verification_reports
+         WHERE workspace_id = {workspace_id} AND id = {verification.verification_report_id}"
+    )
+    .scalar()
+    .await?
+    .expect("post-commit verification summary");
+    assert_eq!(
+        summary["unmigrated_objects"],
+        json!([{"source_object_type": "journal_entry", "reason": "lossy_journal_only", "count": 2}])
+    );
     Ok(())
 }
 
@@ -1065,7 +1085,9 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
         })),
     )
     .await?;
-    advance_to_committing(workspace_id, batch_id).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
     apply_reference_data(workspace_id, batch_id, &user).await?;
 
     let result = commit(workspace_id, batch_id, &user).await?;
@@ -1097,6 +1119,63 @@ async fn journal_history_commit_posts_explicit_foreign_currency_rate_exactly(app
                 "2.00000000".to_string(),
             ),
         ]
+    );
+
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.overall_result, "passed");
+    let currency_controls: Vec<(String, String)> = db::query!(
+        "SELECT expected_value::text, result
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind = 'trial_balance'
+           AND currency_code = 'USD'
+         ORDER BY subject_key"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(
+        currency_controls.len(),
+        2,
+        "foreign-currency account controls: {currency_controls:?}"
+    );
+    assert!(
+        currency_controls.iter().all(|(_, result)| result == "matched"),
+        "foreign-currency controls must match exactly: {currency_controls:?}"
+    );
+    let mut expected_values = currency_controls
+        .iter()
+        .map(|(expected, _)| Decimal::from_str(expected).expect("foreign control decimal"))
+        .collect::<Vec<_>>();
+    expected_values.sort();
+    assert_eq!(
+        expected_values,
+        vec![
+            Decimal::from_str("-10.12345678").expect("credit-normal foreign net"),
+            Decimal::from_str("10.12345678").expect("debit-normal foreign net"),
+        ]
+    );
+    let fx_control: Vec<(String, String, String)> = db::query!(
+        "SELECT expected_value::text, actual_value::text, result
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind = 'journal_count'
+           AND measure = 'exchange_rate'
+           AND currency_code = 'USD'"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(fx_control.len(), 1, "journal FX controls: {fx_control:?}");
+    assert_eq!(fx_control[0].2, "matched");
+    assert_eq!(
+        Decimal::from_str(&fx_control[0].0).expect("expected FX decimal"),
+        Decimal::from_str("2.00000000").expect("source FX rate")
+    );
+    assert_eq!(
+        Decimal::from_str(&fx_control[0].1).expect("actual FX decimal"),
+        Decimal::from_str("2.00000000").expect("committed FX rate")
     );
     Ok(())
 }
@@ -2751,5 +2830,953 @@ async fn journal_policy_prerequisites_use_latest_approved_chain_after_evidence_r
     let result = commit(workspace_id, batch_id, &user).await?;
     assert_eq!(result.journal_count, 1);
     assert!(result.outcomes[0].opening_balance);
+    Ok(())
+}
+
+async fn copy_root_archive_artifact(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<()> {
+    let artifact_id = str::uuid();
+    let artifact_correlation_id = str::uuid();
+    let actor_user_id = user.id as i64;
+    db::query!(
+        "INSERT INTO migration_source_artifacts (
+             id, workspace_id, batch_id, artifact_kind, filename, content_type, byte_size,
+             storage_reference, content_sha256, payload_sha256, parser_version, encryption_state,
+             redaction_state, retention_class, metadata, actor_type, actor_user_id, correlation_id, data
+         )
+         SELECT {artifact_id}, workspace_id, {batch_id}, artifact_kind, filename, content_type, byte_size,
+                storage_reference, content_sha256, payload_sha256, parser_version, encryption_state,
+                redaction_state, retention_class, metadata, 'user', {actor_user_id}, {artifact_correlation_id}, data
+         FROM migration_source_artifacts
+         WHERE workspace_id = {workspace_id} AND batch_id = {root_batch_id}
+         ORDER BY created_at ASC, id ASC
+         LIMIT 1"
+    )
+    .insert()
+    .await?;
+    Ok(())
+}
+
+async fn insert_verified_final_archive_batch(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    user: &User,
+    key: &str,
+) -> laravel::Result<Uuid> {
+    let batch_id = str::uuid();
+    let correlation_id = str::uuid();
+    let config = json!({"test_final_archive_batch": key});
+    let config_hash = dependency_input_sha256(&config);
+    let source_snapshot_hash: String = db::query!(
+        "SELECT source_snapshot_sha256 FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {root_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("root source snapshot hash");
+    let actor_user_id = user.id as i64;
+    db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, source_system,
+             import_lane, migration_mode, cutoff_date, operation_scope_type, operation_scope_key,
+             functional_currency, timezone, status, source_snapshot_sha256, batch_config_json,
+             batch_config_sha256, idempotency_key, correlation_id, actor_type, actor_user_id
+         ) VALUES (
+             {batch_id}, {workspace_id}, 'final_archive', {root_batch_id}, {root_batch_id}, 'quickbooks_online',
+             'file_export', 'full_history', '2026-11-30', 'archive_retention', 'final-archive-test',
+             'PHP', 'Asia/Manila', 'verified', {source_snapshot_hash}, {config},
+             {config_hash}, {key}, {correlation_id}, 'user', {actor_user_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    copy_root_archive_artifact(workspace_id, root_batch_id, batch_id, user).await?;
+    Ok(batch_id)
+}
+
+async fn validate_precommit(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<app::migration::verification::VerificationRunResult> {
+    with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::validate_pre_commit(workspace_id, batch_id, user.id as i64).await
+        },
+    )
+    .await
+}
+
+async fn verify_postcommit(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<app::migration::verification::VerificationRunResult> {
+    with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::verify_post_commit(workspace_id, batch_id, user.id as i64).await
+        },
+    )
+    .await
+}
+
+async fn supersede_first_account_object_nonmaterially(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    actor_user_id: i64,
+) -> laravel::Result<(Uuid, Uuid, Uuid)> {
+    #[derive(db::FromRow)]
+    struct AccountObjectRow {
+        object_identity_id: Uuid,
+        migration_object_id: Uuid,
+        object_version_number: i32,
+        canonical_payload_json: Value,
+    }
+    let current: AccountObjectRow = db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.object_version_number,
+                objects.canonical_payload_json
+         FROM migration_object_states states
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.id = states.current_migration_object_id
+         WHERE objects.workspace_id = {workspace_id}
+           AND objects.batch_id = {batch_id}
+           AND objects.source_object_type = 'account'
+         ORDER BY objects.object_identity_id ASC
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?
+    .expect("account object chain");
+    let mut payload = current.canonical_payload_json;
+    payload["fields"]["name"] = json!("  CARRIED   FORWARD ACCOUNT  ");
+    let payload_sha256 = dependency_input_sha256(&payload);
+    let next_version = current.object_version_number + 1;
+    let object_dedupe_sha256 = dependency_input_sha256(&json!({
+        "object_version_number": next_version,
+        "payload_sha256": payload_sha256,
+        "presence_state": "present",
+    }));
+    let new_object_id = str::uuid();
+    let event_id = str::uuid();
+    let correlation_id = str::uuid();
+    let transition_correlation_id = str::uuid();
+    let metadata = json!({"verification_carry_forward_test": true});
+    let object_identity_id = current.object_identity_id;
+    let supersedes_migration_object_id = current.migration_object_id;
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO migration_objects (
+                 id, workspace_id, batch_id, object_identity_id, object_version_number,
+                 supersedes_migration_object_id, presence_state, source_object_type,
+                 source_deleted_state, canonical_payload_json, payload_sha256,
+                 parse_status, normalization_status, object_dedupe_sha256,
+                 actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {new_object_id}, {workspace_id}, {batch_id}, {object_identity_id}, {next_version},
+                 {supersedes_migration_object_id}, 'present', 'account',
+                 'not_deleted', {payload}, {payload_sha256},
+                 'parsed', 'normalized', {object_dedupe_sha256},
+                 'user', {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "INSERT INTO migration_object_events (
+                 id, workspace_id, object_identity_id, migration_object_id, batch_id,
+                 event_type, reason, metadata, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {event_id}, {workspace_id}, {object_identity_id}, {new_object_id}, {batch_id},
+                 'supersession', 'verification carry-forward object version', {metadata}, 'user', {actor_user_id},
+                 {transition_correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "UPDATE migration_object_states
+             SET current_migration_object_id = {new_object_id}, correlation_id = {transition_correlation_id},
+                 version = version + 1, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND object_identity_id = {object_identity_id}"
+        )
+        .statement()
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok((object_identity_id, supersedes_migration_object_id, new_object_id))
+}
+
+async fn verify_final_cutover(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    user: &User,
+) -> laravel::Result<app::migration::verification::VerificationRunResult> {
+    with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::verify_final_cutover(workspace_id, batch_id, user.id as i64).await
+        },
+    )
+    .await
+}
+
+async fn import_generate_and_approve(app: &Application, slug: &str, csv: &str) -> laravel::Result<(Uuid, User, Uuid)> {
+    let (workspace_id, user) = workspace(app, slug).await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        &format!("{slug}-import"),
+        fixture_zip(Some(csv), None),
+        "full_history",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    Ok((workspace_id, user, batch_id))
+}
+
+fn create_new_account_fixture_zip() -> Vec<u8> {
+    let mut files = reference_files();
+    files[0].1 = concat!(
+        "QuickBooks Accounts Export\n",
+        "name,account_number,account_type,subtype,currency,institution_name,account_mask\n",
+        "Cash on Hand,10100,asset,cash,php,Bank of the Philippine Islands,8821\n",
+        "Sales Revenue - Vatable,40100,revenue,sales,php,,\n",
+        "Office Supplies,x900,expense,office,php,,\n"
+    )
+    .as_bytes()
+    .to_vec();
+    files.push((
+        "Journal.csv",
+        concat!(
+            "date,transaction_type,transaction_id,memo,account,debit,credit,vendor,tax_code,class,location,status,reversal_of\n",
+            "2026-11-01,Journal,T-CN,Create-new debit,Office Supplies,10.00000001,,,,,,posted,\n",
+            "2026-11-01,Journal,T-CN,Create-new credit,Cash on Hand,,10.00000001,,,,,posted,\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    ));
+    zip_files(files)
+}
+
+#[laravel::test]
+async fn precommit_validation_materializes_create_new_reference_targets(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "verify-pre-create-new").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "verify-pre-create-new-import",
+        create_new_account_fixture_zip(),
+        "full_history",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+    approve_common_mappings(workspace_id, &user).await?;
+    for mapping in mapping_ids_for_dependency(workspace_id, "account", "account_number", "x900").await? {
+        signoff(workspace_id, &user, mapping, "create_new", None, None, None).await?;
+    }
+
+    let verification = validate_precommit(workspace_id, batch_id, &user).await?;
+    let exception_reasons: Vec<String> = db::query!(
+        "SELECT reason_code || ': ' || owner_explanation FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {verification.verification_report_id}
+         ORDER BY reason_code, id"
+    )
+    .select_as()
+    .await?;
+    let object_states: Vec<(String, String, Option<String>, String)> = db::query!(
+        "SELECT objects.source_object_type, states.disposition, states.exception_reason_code, objects.canonical_payload_json::text
+         FROM migration_object_states states
+         JOIN migration_objects objects ON objects.workspace_id = states.workspace_id AND objects.id = states.current_migration_object_id
+         WHERE objects.workspace_id = {workspace_id} AND objects.batch_id = {batch_id} AND objects.source_object_type = 'journal_entry'
+         ORDER BY objects.object_identity_id"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(
+        verification.overall_result, "passed",
+        "{exception_reasons:?} {object_states:?}"
+    );
+    assert_eq!(verification.batch_status, "ready_for_commit");
+
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    let committed = commit(workspace_id, batch_id, &user).await?;
+    assert_eq!(committed.journal_count, 1);
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    let postcommit = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(postcommit.overall_result, "passed");
+    assert_eq!(postcommit.batch_status, "verified");
+    Ok(())
+}
+
+#[laravel::test]
+async fn precommit_validation_passes_truthfully_replays_and_preserves_immutable_evidence(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-pre-pass", balanced_journal_csv()).await?;
+    let path = format!("/w/verify-pre-pass/migration/batches/{batch_id}/pre-commit-validation");
+
+    let response = app.post(&path).acting_as(&user).json(json!({})).await;
+    response.assert_status(201);
+    let verification = &response.json()["verification"];
+    assert_eq!(verification["overall_result"], "passed");
+    assert_eq!(verification["batch_status"], "ready_for_commit");
+    assert_eq!(verification["verification_type"], "pre_commit_validation");
+    let report_id = verification["verification_report_id"].as_str().expect("report id");
+    let snapshot_id = verification["input_snapshot_id"].as_str().expect("snapshot id");
+    assert!(verification["control_total_count"].as_i64().unwrap_or_default() >= 7);
+
+    let replay = app.post(&path).acting_as(&user).json(json!({})).await;
+    replay.assert_status(200);
+    assert_eq!(replay.json()["verification"]["verification_report_id"], report_id);
+    assert_eq!(replay.json()["verification"]["input_snapshot_id"], snapshot_id);
+    assert_eq!(replay.json()["verification"]["idempotent_replay"], true);
+
+    let counts: (i64, i64, i64, i64) = db::query!(
+        "SELECT
+            (SELECT COUNT(*)::bigint FROM migration_operations WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_type = 'validate_pre_commit'),
+            (SELECT COUNT(*)::bigint FROM migration_verification_reports WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND verification_type = 'pre_commit_validation'),
+            (SELECT COUNT(*)::bigint FROM migration_verification_input_snapshots WHERE workspace_id = {workspace_id} AND batch_id = {batch_id}),
+            (SELECT COUNT(*)::bigint FROM migration_control_totals WHERE workspace_id = {workspace_id} AND batch_id = {batch_id})"
+    )
+    .select_as()
+    .await?
+    .into_iter()
+    .next()
+    .expect("verification evidence counts");
+    assert_eq!(counts.0, 1);
+    assert_eq!(counts.1, 1);
+    assert_eq!(counts.2, 1);
+    assert!(counts.3 >= 7);
+
+    let detail_path = format!("/w/verify-pre-pass/migration/verification-reports/{report_id}");
+    let detail = app.get(&detail_path).acting_as(&user).await;
+    detail.assert_status(200);
+    assert_eq!(detail.json()["report"]["overall_result"], "passed");
+
+    let report_uuid: Uuid = report_id.parse().expect("report uuid");
+    let snapshot_uuid: Uuid = snapshot_id.parse().expect("snapshot uuid");
+    let report_mutation = db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "UPDATE migration_verification_reports SET overall_result = 'failed'
+             WHERE workspace_id = {workspace_id} AND id = {report_uuid}"
+        )
+        .statement()
+        .await
+    })
+    .await;
+    assert!(report_mutation.is_err(), "verification report must be append-only");
+    let snapshot_mutation = db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "UPDATE migration_verification_input_snapshots SET canonical_inputs_json = '{{\"tampered\":true}}'::jsonb
+             WHERE workspace_id = {workspace_id} AND id = {snapshot_uuid}"
+        )
+        .statement()
+        .await
+    })
+    .await;
+    assert!(
+        snapshot_mutation.is_err(),
+        "verification input snapshot must be immutable"
+    );
+
+    let control_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_control_totals (
+             id, workspace_id, batch_id, verification_report_id, report_kind, subject_type, subject_key,
+             measure, expected_value, actual_value, delta_value, canonical_comparison_sha256,
+             tolerance_policy_json, result
+         ) VALUES (
+             {control_id}, {workspace_id}, {batch_id}, {report_uuid}, 'journal_count', 'batch', 'batch',
+             'debit_total', 1.00000000, NULL, NULL,
+             '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+             '{{\"policy\":\"test\"}}'::jsonb, 'unresolved'
+         )"
+    )
+    .insert()
+    .await?;
+    let invalid_matched = db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO migration_control_totals (
+                 id, workspace_id, batch_id, verification_report_id, report_kind, subject_type, subject_key,
+                 measure, expected_value, actual_value, delta_value, canonical_comparison_sha256,
+                 tolerance_policy_json, result
+             ) VALUES (
+                 gen_random_uuid(), {workspace_id}, {batch_id}, {report_uuid}, 'journal_count', 'batch', 'batch',
+                 'credit_total', 1.00000000, NULL, NULL,
+                 '1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+                 '{{\"policy\":\"test\"}}'::jsonb, 'matched'
+             )"
+        )
+        .insert()
+        .await
+    })
+    .await;
+    assert!(
+        invalid_matched.is_err(),
+        "one-sided control evidence must be stored only as unresolved, never as matched"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn precommit_validation_surfaces_critical_mapping_exceptions_and_retries_after_approval(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "verify-pre-fail").await;
+    let batch_id = import_bytes(
+        workspace_id,
+        &user,
+        "verify-pre-fail-import",
+        fixture_zip(Some(balanced_journal_csv()), None),
+        "full_history",
+    )
+    .await?;
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let failed = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(failed.overall_result, "failed");
+    assert_eq!(failed.batch_status, "validating");
+    assert!(failed.critical_count > 0);
+    let operation_status: String = db::query!(
+        "SELECT status FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND id = {failed.operation_id}"
+    )
+    .scalar()
+    .await?
+    .expect("operation status");
+    assert_eq!(operation_status, "failed");
+    let reason_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {failed.verification_report_id}
+           AND reason_code = 'mapping_not_approved'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert!(reason_count > 0);
+    let currency_failures: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {failed.verification_report_id}
+           AND reason_code = 'mapping_not_approved'
+           AND owner_explanation LIKE '%currency PHP%'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        currency_failures, 1,
+        "pre-commit validation must require exact currency-policy approval"
+    );
+
+    approve_common_mappings(workspace_id, &user).await?;
+    let passed = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(passed.operation_id, failed.operation_id);
+    assert_eq!(passed.overall_result, "passed");
+    assert_eq!(passed.batch_status, "ready_for_commit");
+    assert_ne!(passed.verification_report_id, failed.verification_report_id);
+    let resolved_failures: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {failed.verification_report_id}
+           AND reason_code = 'mapping_not_approved'
+           AND status = 'resolved'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(
+        resolved_failures, reason_count,
+        "successful pre-commit retry must resolve superseded validation exceptions without rewriting immutable reports"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_compares_exact_scale8_controls_and_replays_truthfully(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-post-pass", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    let committed = commit(workspace_id, batch_id, &user).await?;
+    assert_eq!(committed.journal_count, 1);
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.verification_type, "post_commit_verification");
+    assert_eq!(verification.overall_result, "passed");
+    assert_eq!(verification.batch_status, "verified");
+    assert_eq!(verification.critical_count, 0);
+
+    let journal_control: Vec<(String, String, String)> = db::query!(
+        "SELECT expected_value::text, actual_value::text, result
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind = 'journal_count' AND measure = 'debit_total'"
+    )
+    .select_as()
+    .await?;
+    let (expected, actual, result) = journal_control.into_iter().next().expect("journal control");
+    let scale8 = Decimal::from_str("100.12345678").expect("scale-8 decimal");
+    assert_eq!(Decimal::from_str(&expected).expect("expected decimal"), scale8);
+    assert_eq!(Decimal::from_str(&actual).expect("actual decimal"), scale8);
+    assert_eq!(result, "matched");
+    let journal_count_control: Vec<(i64, i64, String)> = db::query!(
+        "SELECT expected_count, actual_count, result
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind = 'journal_count' AND measure = 'count'"
+    )
+    .select_as()
+    .await?;
+    let (expected_count, actual_count, count_result) =
+        journal_count_control.into_iter().next().expect("journal count control");
+    assert_eq!(expected_count, 1);
+    assert_eq!(actual_count, 1);
+    assert_eq!(count_result, "matched");
+    let coverage: Vec<(String, i64)> = db::query!(
+        "SELECT report_kind, COUNT(*)::bigint
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+         GROUP BY report_kind
+         ORDER BY report_kind"
+    )
+    .select_as()
+    .await?;
+    let coverage = coverage.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(coverage.get("trial_balance"), Some(&2));
+    assert_eq!(coverage.get("balance_sheet"), Some(&4));
+    assert_eq!(coverage.get("profit_and_loss"), Some(&5));
+    assert_eq!(coverage.get("cash_bank_balance"), Some(&1));
+    assert_eq!(coverage.get("tax_summary"), Some(&1));
+    let tax_control: Vec<(String, String)> = db::query!(
+        "SELECT expected_value::text, result
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind = 'tax_summary'"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(tax_control.len(), 1);
+    assert_eq!(
+        Decimal::from_str(&tax_control[0].0).expect("tax control decimal"),
+        scale8
+    );
+    assert_eq!(tax_control[0].1, "matched");
+
+    let mismatches: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND result IN ('documented_difference', 'unresolved')"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(mismatches, 0);
+
+    let replay = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.verification_report_id, verification.verification_report_id);
+    assert_eq!(replay.input_snapshot_id, verification.input_snapshot_id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_serializes_concurrent_runs_to_exactly_one_report(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-post-race", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let path = format!("/w/verify-post-race/migration/batches/{batch_id}/post-commit-verification");
+    let first_path = path.clone();
+    let second_path = path.clone();
+    let first = async { app.post(&first_path).acting_as(&user).json(json!({})).await };
+    let second = async { app.post(&second_path).acting_as(&user).json(json!({})).await };
+    let (first_response, second_response) = tokio::join!(first, second);
+    let mut statuses = [first_response.status(), second_response.status()];
+    statuses.sort();
+    assert_eq!(statuses, [200, 201], "concurrent verification statuses: {statuses:?}");
+    let report_counts: (i64, i64) = db::query!(
+        "SELECT
+            (SELECT COUNT(*)::bigint FROM migration_operations
+             WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_type = 'verify_post_commit'),
+            (SELECT COUNT(*)::bigint FROM migration_verification_reports
+             WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND verification_type = 'post_commit_verification')"
+    )
+    .select_as()
+    .await?
+    .into_iter()
+    .next()
+    .expect("verification concurrency counts");
+    assert_eq!(report_counts, (1, 1));
+    Ok(())
+}
+
+#[laravel::test]
+async fn verification_reports_enforce_state_and_operation_prerequisites(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-truth", balanced_journal_csv()).await?;
+    let err = verify_postcommit(workspace_id, batch_id, &user)
+        .await
+        .expect_err("post-commit verification before commit must be rejected");
+    assert!(
+        err.to_string().contains("committed or verifying"),
+        "unexpected error: {err}"
+    );
+
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    let replay = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert!(
+        replay.idempotent_replay,
+        "exact pre-commit validation replay must be idempotent"
+    );
+
+    let (synthetic_workspace_id, synthetic_user, synthetic_batch_id) =
+        import_generate_and_approve(&app, "verify-missing-preop", balanced_journal_csv()).await?;
+    advance_to_committing(synthetic_workspace_id, synthetic_batch_id).await?;
+    apply_reference_data(synthetic_workspace_id, synthetic_batch_id, &synthetic_user).await?;
+    commit(synthetic_workspace_id, synthetic_batch_id, &synthetic_user).await?;
+    transition_batch(synthetic_workspace_id, synthetic_batch_id, "committed").await?;
+    let err = verify_postcommit(synthetic_workspace_id, synthetic_batch_id, &synthetic_user)
+        .await
+        .expect_err("post-commit verification without a real pre-commit operation must be rejected");
+    assert!(
+        err.to_string()
+            .contains("successful same-batch pre-commit validation operation"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_fails_closed_when_reference_target_mutates_after_commit(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-target-drift", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let account_id: Uuid = db::query!(
+        "SELECT account_id FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND target_type = 'account'
+           AND link_kind = 'ownership'
+           AND assertion_state = 'linked'
+           AND account_id IS NOT NULL
+         ORDER BY link_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("migration account target link");
+    db::query!(
+        "UPDATE accounts SET name = name || ' mutated'
+         WHERE workspace_id = {workspace_id} AND id = {account_id}"
+    )
+    .statement()
+    .await?;
+
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.overall_result, "failed");
+    assert_eq!(verification.batch_status, "remediation_required");
+    assert!(verification.critical_count > 0);
+    let integrity_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND reason_code = 'reference_target_integrity_mismatch'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert!(integrity_exceptions > 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_matches_reversal_and_voided_lifecycle_evidence(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-reversal", reversal_and_voided_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    let committed = commit(workspace_id, batch_id, &user).await?;
+    assert_eq!(committed.journal_count, 3);
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.overall_result, "passed");
+    assert_eq!(verification.batch_status, "verified");
+    let mismatch_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND result IN ('documented_difference', 'unresolved')"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(mismatch_count, 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn postcommit_verification_snapshot_carries_forward_links_across_nonmaterial_object_versions(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-carry-forward", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+    let (object_identity_id, asserting_object_id, current_object_id) =
+        supersede_first_account_object_nonmaterially(workspace_id, batch_id, user.id as i64).await?;
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(verification.overall_result, "passed");
+    let object_identity = object_identity_id.to_string();
+    let head_version: i32 = db::query!(
+        "SELECT (head.value ->> 'object_version_number')::integer
+         FROM migration_verification_input_snapshots snapshots,
+              LATERAL jsonb_array_elements(snapshots.object_chain_heads_json) head(value)
+         WHERE snapshots.workspace_id = {workspace_id}
+           AND snapshots.id = {verification.input_snapshot_id}
+           AND head.value ->> 'object_identity_id' = {object_identity}"
+    )
+    .scalar()
+    .await?
+    .expect("carried object head in verification snapshot");
+    assert_eq!(head_version, 2);
+    let link_rows: Vec<(String, i32)> = db::query!(
+        "SELECT link.value ->> 'migration_object_id', (link.value ->> 'link_version')::integer
+         FROM migration_verification_input_snapshots snapshots,
+              LATERAL jsonb_array_elements(snapshots.effective_target_links_json) link(value)
+         WHERE snapshots.workspace_id = {workspace_id}
+           AND snapshots.id = {verification.input_snapshot_id}
+           AND link.value ->> 'object_identity_id' = {object_identity}
+           AND link.value ->> 'target_type' = 'account'"
+    )
+    .select_as()
+    .await?;
+    assert_eq!(link_rows.len(), 1, "effective carried account links: {link_rows:?}");
+    assert_eq!(link_rows[0].0, asserting_object_id.to_string());
+    assert_eq!(link_rows[0].1, 1);
+    assert_ne!(asserting_object_id, current_object_id);
+    Ok(())
+}
+
+#[laravel::test]
+async fn final_cutover_verification_is_distinct_and_checks_archive_readiness(app: Application) -> laravel::Result<()> {
+    let (workspace_id, user, root_batch_id) =
+        import_generate_and_approve(&app, "verify-final", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, root_batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, root_batch_id, "committing").await?;
+    apply_reference_data(workspace_id, root_batch_id, &user).await?;
+    commit(workspace_id, root_batch_id, &user).await?;
+    transition_batch(workspace_id, root_batch_id, "committed").await?;
+    let postcommit = verify_postcommit(workspace_id, root_batch_id, &user).await?;
+    assert_eq!(postcommit.overall_result, "passed");
+
+    let final_batch_id =
+        insert_verified_final_archive_batch(workspace_id, root_batch_id, &user, "verify-final-archive").await?;
+    let final_verification = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::verify_final_cutover(workspace_id, final_batch_id, user.id as i64).await
+        },
+    )
+    .await?;
+    assert_eq!(final_verification.verification_type, "final_cutover_verification");
+    assert_eq!(final_verification.overall_result, "passed");
+    assert_eq!(final_verification.batch_status, "verified");
+    assert_ne!(final_verification.input_snapshot_id, postcommit.input_snapshot_id);
+
+    let final_batch_status: String = db::query!(
+        "SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {final_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("final batch status");
+    assert_eq!(final_batch_status, "verified");
+    let input_evidence: (i64, i64) = db::query!(
+        "SELECT jsonb_array_length(object_chain_heads_json)::bigint,
+                jsonb_array_length(artifact_references_json)::bigint
+         FROM migration_verification_input_snapshots
+         WHERE workspace_id = {workspace_id} AND id = {final_verification.input_snapshot_id}"
+    )
+    .select_as()
+    .await?
+    .into_iter()
+    .next()
+    .expect("final input snapshot evidence");
+    assert!(
+        input_evidence.0 > 0,
+        "final verification must bind root-chain object evidence"
+    );
+    assert!(
+        input_evidence.1 > 0,
+        "final verification must bind final archive artifact evidence"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn final_cutover_verification_fails_closed_without_final_archive_inventory(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, root_batch_id) =
+        import_generate_and_approve(&app, "verify-final-missing-archive", balanced_journal_csv()).await?;
+    let precommit = validate_precommit(workspace_id, root_batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, root_batch_id, "committing").await?;
+    apply_reference_data(workspace_id, root_batch_id, &user).await?;
+    commit(workspace_id, root_batch_id, &user).await?;
+    transition_batch(workspace_id, root_batch_id, "committed").await?;
+    let postcommit = verify_postcommit(workspace_id, root_batch_id, &user).await?;
+    assert_eq!(postcommit.overall_result, "passed");
+
+    let final_batch_id = str::uuid();
+    let correlation_id = str::uuid();
+    let config = json!({"test_final_archive_batch": "missing-artifact"});
+    let config_hash = dependency_input_sha256(&config);
+    let source_snapshot_hash: String = db::query!(
+        "SELECT source_snapshot_sha256 FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {root_batch_id}"
+    )
+    .scalar()
+    .await?
+    .expect("root source snapshot hash");
+    let actor_user_id = user.id as i64;
+    db::query!(
+        "INSERT INTO migration_batches (
+             id, workspace_id, batch_kind, parent_batch_id, root_batch_id, source_system,
+             import_lane, migration_mode, cutoff_date, operation_scope_type, operation_scope_key,
+             functional_currency, timezone, status, source_snapshot_sha256, batch_config_json,
+             batch_config_sha256, idempotency_key, correlation_id, actor_type, actor_user_id
+         ) VALUES (
+             {final_batch_id}, {workspace_id}, 'final_archive', {root_batch_id}, {root_batch_id}, 'quickbooks_online',
+             'file_export', 'full_history', '2026-11-30', 'archive_retention', 'missing-final-archive-test',
+             'PHP', 'Asia/Manila', 'verified', {source_snapshot_hash}, {config},
+             {config_hash}, 'verify-final-missing-archive-batch', {correlation_id}, 'user', {actor_user_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    let final_verification = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::verify_final_cutover(workspace_id, final_batch_id, user.id as i64).await
+        },
+    )
+    .await?;
+    assert_eq!(final_verification.overall_result, "failed");
+    assert_eq!(final_verification.batch_status, "verified");
+    assert!(final_verification.critical_count > 0);
+    let inventory_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {final_verification.verification_report_id}
+           AND reason_code = 'final_archive_inventory_incomplete'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(inventory_exceptions, 1);
+    let operation_state: (String, i32) = db::query!(
+        "SELECT status, attempt_count FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND id = {final_verification.operation_id}"
+    )
+    .select_as()
+    .await?
+    .into_iter()
+    .next()
+    .expect("final verification operation state");
+    assert_eq!(operation_state, ("failed".to_string(), 1));
+
+    copy_root_archive_artifact(workspace_id, root_batch_id, final_batch_id, &user).await?;
+    let retry = verify_final_cutover(workspace_id, final_batch_id, &user).await?;
+    assert_eq!(retry.operation_id, final_verification.operation_id);
+    assert_ne!(retry.verification_report_id, final_verification.verification_report_id);
+    assert_eq!(retry.overall_result, "passed");
+    let retry_operation_state: (String, i32) = db::query!(
+        "SELECT status, attempt_count FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND id = {final_verification.operation_id}"
+    )
+    .select_as()
+    .await?
+    .into_iter()
+    .next()
+    .expect("retried final verification operation state");
+    assert_eq!(retry_operation_state, ("succeeded".to_string(), 2));
+    let resolved_inventory_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {final_verification.verification_report_id}
+           AND reason_code = 'final_archive_inventory_incomplete'
+           AND status = 'resolved'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(resolved_inventory_exceptions, 1);
     Ok(())
 }

@@ -1,0 +1,5097 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use laravel::db;
+use laravel::http::StatusCode;
+use laravel::numeric::Decimal;
+use laravel::str::{self, Uuid};
+use laravel::time::civil::Date;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::accounting::money::MONEY_SCALE;
+use crate::accounting::period_close::PeriodCloseService;
+use crate::migration::dependency_input_sha256;
+use crate::migration::journal_history::{
+    self, BatchRow as JournalBatchRow, PlannedState, ReferenceResolver, ReferenceResolverSeed, SourceLine,
+    exact_scale8_decimal, grouping_key, payload_text, source_order,
+};
+use crate::migration::mapping_review::load_reference_target_snapshot_for_read;
+
+const VERIFIER_VERSION: &str = "migration-verification-v1";
+const RULE_VERSION: &str = "quickbooks-control-totals-v1";
+const SCHEMA_VERSION: &str = "migration-verification-schema-v1";
+const PRE_OPERATION_KEY: &str = "validate-pre-commit";
+const POST_OPERATION_KEY: &str = "verify-post-commit";
+const FINAL_OPERATION_KEY: &str = "verify-final-cutover";
+const PRE_ORDERING_INDEX: i32 = 5;
+const POST_ORDERING_INDEX: i32 = 40;
+const FINAL_ORDERING_INDEX: i32 = 50;
+const ZERO_TOLERANCE_POLICY: &str = "zero_exact_scale8";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct VerificationRunResult {
+    pub batch_id: Uuid,
+    pub operation_id: Uuid,
+    pub verification_report_id: Uuid,
+    pub input_snapshot_id: Uuid,
+    pub verification_type: String,
+    pub overall_result: String,
+    pub batch_status: String,
+    pub critical_count: i32,
+    pub blocking_count: i32,
+    pub control_total_count: i64,
+    pub exception_count: i64,
+    pub report_sha256: String,
+    pub input_snapshot_sha256: String,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct VerificationAcceptanceInput {
+    pub workspace_id: Uuid,
+    pub verification_report_id: Uuid,
+    pub actor_user_id: i64,
+    pub reason: String,
+    pub corrective_fallback_expectation: Option<String>,
+    pub acceptance_scope: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct VerificationAcceptanceResult {
+    pub acceptance_id: Uuid,
+    pub verification_report_id: Uuid,
+    pub batch_id: Uuid,
+    pub batch_status: String,
+    pub idempotent_replay: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerificationKind {
+    PreCommit,
+    PostCommit,
+    FinalCutover,
+}
+
+impl VerificationKind {
+    fn report_type(self) -> &'static str {
+        match self {
+            Self::PreCommit => "pre_commit_validation",
+            Self::PostCommit => "post_commit_verification",
+            Self::FinalCutover => "final_cutover_verification",
+        }
+    }
+
+    fn operation_type(self) -> &'static str {
+        match self {
+            Self::PreCommit => "validate_pre_commit",
+            Self::PostCommit => "verify_post_commit",
+            Self::FinalCutover => "verify_final_cutover",
+        }
+    }
+
+    fn operation_key(self) -> &'static str {
+        match self {
+            Self::PreCommit => PRE_OPERATION_KEY,
+            Self::PostCommit => POST_OPERATION_KEY,
+            Self::FinalCutover => FINAL_OPERATION_KEY,
+        }
+    }
+
+    fn ordering_index(self) -> i32 {
+        match self {
+            Self::PreCommit => PRE_ORDERING_INDEX,
+            Self::PostCommit => POST_ORDERING_INDEX,
+            Self::FinalCutover => FINAL_ORDERING_INDEX,
+        }
+    }
+}
+
+pub struct MigrationVerificationService;
+
+impl MigrationVerificationService {
+    /// Must run inside `with_workspace_context`: verification evidence, reports, and lifecycle
+    /// transitions are one serialized tenant transaction.
+    pub async fn validate_pre_commit(
+        workspace_id: Uuid,
+        batch_id: Uuid,
+        actor_user_id: i64,
+    ) -> laravel::Result<VerificationRunResult> {
+        run(workspace_id, batch_id, actor_user_id, VerificationKind::PreCommit).await
+    }
+
+    /// Must run inside `with_workspace_context`.
+    pub async fn verify_post_commit(
+        workspace_id: Uuid,
+        batch_id: Uuid,
+        actor_user_id: i64,
+    ) -> laravel::Result<VerificationRunResult> {
+        run(workspace_id, batch_id, actor_user_id, VerificationKind::PostCommit).await
+    }
+
+    /// Must run inside `with_workspace_context`.
+    pub async fn verify_final_cutover(
+        workspace_id: Uuid,
+        batch_id: Uuid,
+        actor_user_id: i64,
+    ) -> laravel::Result<VerificationRunResult> {
+        run(workspace_id, batch_id, actor_user_id, VerificationKind::FinalCutover).await
+    }
+
+    /// Must run inside `with_workspace_context`. Acceptance is immutable signer evidence and,
+    /// when it completes the exact documented-difference report, finishes the lifecycle transition
+    /// in the same serialized tenant transaction.
+    pub async fn accept_documented_difference(
+        input: VerificationAcceptanceInput,
+    ) -> laravel::Result<VerificationAcceptanceResult> {
+        let workspace_id = input.workspace_id;
+        let report_id = input.verification_report_id;
+        let actor_user_id = input.actor_user_id;
+        let role: Option<String> = db::query!(
+            "SELECT role FROM workspace_members WHERE workspace_id = {workspace_id} AND user_id = {actor_user_id}"
+        )
+        .scalar()
+        .await?;
+        let Some(role) = role else {
+            return Err(laravel::abort_with(
+                StatusCode::FORBIDDEN,
+                "only workspace members may accept migration verification differences",
+            ));
+        };
+        if !matches!(role.as_str(), "owner" | "accountant") {
+            return Err(laravel::abort_with(
+                StatusCode::FORBIDDEN,
+                "documented migration differences require owner or accountant acceptance",
+            ));
+        }
+        if input.reason.trim().is_empty() {
+            return Err(unprocessable(
+                "documented-difference acceptance requires a human-readable reason",
+            ));
+        }
+        let acceptance_scope = input
+            .acceptance_scope
+            .unwrap_or_else(|| json!({"scope": "entire_exact_report"}));
+        if !acceptance_scope.is_object() {
+            return Err(unprocessable(
+                "documented-difference acceptance scope must be a JSON object",
+            ));
+        }
+        let Some(scope_object) = acceptance_scope.as_object() else {
+            return Err(unprocessable(
+                "documented-difference acceptance scope must be a JSON object",
+            ));
+        };
+        if let Some(unknown_key) = scope_object
+            .keys()
+            .find(|key| !matches!(key.as_str(), "scope" | "exception_ids" | "control_total_ids"))
+        {
+            return Err(unprocessable(format!(
+                "documented-difference acceptance scope contains unsupported key {unknown_key}"
+            )));
+        }
+        let entire_report = acceptance_scope.get("scope").and_then(Value::as_str) == Some("entire_exact_report");
+        let mut scoped_exception_ids = Vec::new();
+        let mut scoped_control_ids = Vec::new();
+        if scope_object.contains_key("scope") && !entire_report {
+            return Err(unprocessable(
+                "documented-difference acceptance scope must name the entire exact report or use explicit exception/control-total rows",
+            ));
+        }
+        if !entire_report {
+            for (key, target) in [
+                ("exception_ids", &mut scoped_exception_ids),
+                ("control_total_ids", &mut scoped_control_ids),
+            ] {
+                if let Some(values) = acceptance_scope.get(key) {
+                    let Some(values) = values.as_array() else {
+                        return Err(unprocessable(format!(
+                            "documented-difference acceptance scope field {key} must be an array of UUIDs"
+                        )));
+                    };
+                    for value in values {
+                        let Some(text) = value.as_str() else {
+                            return Err(unprocessable(format!(
+                                "documented-difference acceptance scope field {key} must contain only UUID strings"
+                            )));
+                        };
+                        let Ok(id) = Uuid::parse_str(text) else {
+                            return Err(unprocessable(format!(
+                                "documented-difference acceptance scope field {key} contains a malformed UUID"
+                            )));
+                        };
+                        target.push(id);
+                    }
+                }
+            }
+            if scoped_exception_ids.is_empty() && scoped_control_ids.is_empty() {
+                return Err(unprocessable(
+                    "documented-difference acceptance scope must be the entire exact report or explicitly identify exception/control-total rows",
+                ));
+            }
+        } else if scope_object.contains_key("exception_ids") || scope_object.contains_key("control_total_ids") {
+            return Err(unprocessable(
+                "entire-report documented-difference acceptance cannot also contain narrower exception or control scopes",
+            ));
+        }
+        let lock_key = format!("migration-verification-acceptance:{workspace_id}");
+        db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+            .statement()
+            .await?;
+
+        #[derive(db::FromRow)]
+        struct AcceptanceReportRow {
+            batch_id: Uuid,
+            verification_type: String,
+            overall_result: String,
+            report_sha256: String,
+        }
+        let report: AcceptanceReportRow = db::query!(
+            "SELECT batch_id, verification_type, overall_result, report_sha256
+             FROM migration_verification_reports
+             WHERE workspace_id = {workspace_id} AND id = {report_id}"
+        )
+        .select_one_as()
+        .await?
+        .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration verification report not found"))?;
+        if report.overall_result != "documented_difference" {
+            return Err(conflict(
+                "verification acceptance is valid only for an exact documented-difference report",
+            ));
+        }
+        let batch_status: String = db::query!(
+            "SELECT status FROM migration_batches
+             WHERE workspace_id = {workspace_id} AND id = {report.batch_id}
+             FOR UPDATE"
+        )
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration batch not found"))?;
+
+        let existing: Option<Uuid> = db::query!(
+            "SELECT id FROM migration_verification_acceptances
+             WHERE workspace_id = {workspace_id}
+               AND verification_report_id = {report_id}
+               AND report_sha256 = {report.report_sha256}
+               AND acceptance_scope_json = {acceptance_scope}::jsonb
+               AND reason = {input.reason}
+               AND signer_user_id = {actor_user_id}
+               AND signer_capability = {role}
+             LIMIT 1"
+        )
+        .scalar()
+        .await?;
+        let (acceptance_id, idempotent_replay) = if let Some(existing) = existing {
+            (existing, true)
+        } else {
+            let acceptance_id = str::uuid();
+            let correlation_id = str::uuid();
+            db::query!(
+                "INSERT INTO migration_verification_acceptances (
+                     id, workspace_id, verification_report_id, report_sha256, acceptance_scope_json,
+                     reason, corrective_fallback_expectation, signer_user_id, signer_capability, correlation_id
+                 ) VALUES (
+                     {acceptance_id}, {workspace_id}, {report_id}, {report.report_sha256}, {acceptance_scope}::jsonb,
+                     {input.reason}, {input.corrective_fallback_expectation}, {actor_user_id}, {role}, {correlation_id}
+                 )"
+            )
+            .insert()
+            .await?;
+            (acceptance_id, false)
+        };
+
+        let resolution_evidence = json!({
+            "acceptance_id": acceptance_id,
+            "verification_report_id": report_id,
+            "report_sha256": report.report_sha256,
+            "acceptance_scope": acceptance_scope,
+            "reason": input.reason,
+        });
+        let acceptance_correlation_id = str::uuid();
+        if !idempotent_replay && entire_report {
+            db::query!(
+                "UPDATE migration_exceptions
+                 SET status = 'accepted', resolution_evidence_json = {resolution_evidence},
+                     version = version + 1, actor_type = 'user', actor_user_id = {actor_user_id},
+                     correlation_id = {acceptance_correlation_id}, updated_at = now()
+                 WHERE workspace_id = {workspace_id}
+                   AND verification_report_id = {report_id}
+                   AND status IN ('open', 'acknowledged')"
+            )
+            .statement()
+            .await?;
+        } else if !idempotent_replay {
+            for exception_id in scoped_exception_ids {
+                let updated: Option<Uuid> = db::query!(
+                    "UPDATE migration_exceptions
+                     SET status = 'accepted', resolution_evidence_json = {resolution_evidence},
+                         version = version + 1, actor_type = 'user', actor_user_id = {actor_user_id},
+                         correlation_id = {acceptance_correlation_id}, updated_at = now()
+                     WHERE workspace_id = {workspace_id}
+                       AND verification_report_id = {report_id}
+                       AND id = {exception_id}
+                       AND status IN ('open', 'acknowledged')
+                     RETURNING id"
+                )
+                .scalar()
+                .await?;
+                if updated.is_none() {
+                    return Err(unprocessable(
+                        "documented-difference acceptance scope references no open exception in the exact report",
+                    ));
+                }
+            }
+            for control_total_id in scoped_control_ids {
+                let control_result: Option<String> = db::query!(
+                    "SELECT result FROM migration_control_totals
+                     WHERE workspace_id = {workspace_id}
+                       AND verification_report_id = {report_id}
+                       AND id = {control_total_id}"
+                )
+                .scalar()
+                .await?;
+                if control_result.as_deref() != Some("documented_difference") {
+                    return Err(unprocessable(
+                        "documented-difference acceptance scope must reference a documented-difference control total in the exact report",
+                    ));
+                }
+                let updated: Vec<Uuid> = db::query!(
+                    "UPDATE migration_exceptions
+                     SET status = 'accepted', resolution_evidence_json = {resolution_evidence},
+                         version = version + 1, actor_type = 'user', actor_user_id = {actor_user_id},
+                         correlation_id = {acceptance_correlation_id}, updated_at = now()
+                     WHERE workspace_id = {workspace_id}
+                       AND verification_report_id = {report_id}
+                       AND control_total_id = {control_total_id}
+                       AND status IN ('open', 'acknowledged')
+                     RETURNING id"
+                )
+                .select_as()
+                .await?;
+                if updated.is_empty() {
+                    return Err(unprocessable(
+                        "documented-difference acceptance scope references no open exception for the exact control total",
+                    ));
+                }
+            }
+        }
+        let unresolved_difference_count: i64 = db::query!(
+            "SELECT COUNT(*)::bigint FROM migration_exceptions
+             WHERE workspace_id = {workspace_id}
+               AND verification_report_id = {report_id}
+               AND status IN ('open', 'acknowledged')"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+
+        let batch_status = if unresolved_difference_count != 0 {
+            batch_status
+        } else {
+            match (report.verification_type.as_str(), batch_status.as_str()) {
+                ("post_commit_verification", "verifying") => {
+                    transition_batch(
+                        workspace_id,
+                        report.batch_id,
+                        "verifying",
+                        "verified",
+                        actor_user_id,
+                        Some(report_id),
+                    )
+                    .await?;
+                    "verified".to_string()
+                }
+                ("final_cutover_verification", "verified") => {
+                    let batch_kind: Option<String> = db::query!(
+                        "SELECT batch_kind FROM migration_batches
+                         WHERE workspace_id = {workspace_id} AND id = {report.batch_id}"
+                    )
+                    .scalar()
+                    .await?;
+                    if batch_kind.as_deref() == Some("cutover") {
+                        transition_batch(
+                            workspace_id,
+                            report.batch_id,
+                            "verified",
+                            "cutover_ready",
+                            actor_user_id,
+                            Some(report_id),
+                        )
+                        .await?;
+                        "cutover_ready".to_string()
+                    } else {
+                        "verified".to_string()
+                    }
+                }
+                _ => batch_status,
+            }
+        };
+
+        Ok(VerificationAcceptanceResult {
+            acceptance_id,
+            verification_report_id: report_id,
+            batch_id: report.batch_id,
+            batch_status,
+            idempotent_replay,
+        })
+    }
+}
+
+async fn run(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    actor_user_id: i64,
+    kind: VerificationKind,
+) -> laravel::Result<VerificationRunResult> {
+    validate_actor(workspace_id, actor_user_id, kind).await?;
+    let lock_key = format!("migration-verification:{}:{workspace_id}", kind.operation_type());
+    db::query!("SELECT pg_advisory_xact_lock(hashtextextended({lock_key}, 0))")
+        .statement()
+        .await?;
+    let batch = load_batch_for_update(workspace_id, batch_id).await?;
+    let request_sha256 = dependency_input_sha256(&json!({
+        "batch_id": batch_id,
+        "operation_type": kind.operation_type(),
+        "verifier_version": VERIFIER_VERSION,
+        "rule_version": RULE_VERSION,
+        "schema_version": SCHEMA_VERSION,
+    }));
+
+    if let Some(operation) = load_operation(workspace_id, batch_id, kind).await? {
+        if operation.request_sha256 != request_sha256 {
+            return Err(conflict(
+                "migration verification operation request hash does not match the stored immutable operation",
+            ));
+        }
+        if operation.status == "succeeded" {
+            return load_replay_result(workspace_id, batch_id, operation.id).await;
+        }
+        if operation.status != "failed" {
+            return Err(conflict(
+                "migration verification operation exists in a non-terminal state and cannot be replayed exactly",
+            ));
+        }
+        validate_batch_status_for_retry(kind, &batch)?;
+        validate_operation_prerequisites(workspace_id, &batch, kind).await?;
+        transition_operation(
+            workspace_id,
+            batch_id,
+            operation.id,
+            "failed",
+            "running",
+            operation.attempt_count,
+            operation.attempt_count + 1,
+            None,
+            None,
+            actor_user_id,
+        )
+        .await?;
+        execute_verification(
+            workspace_id,
+            batch_id,
+            actor_user_id,
+            kind,
+            batch,
+            operation.id,
+            operation.attempt_count + 1,
+        )
+        .await
+    } else {
+        prepare_batch_for_first_run(workspace_id, batch_id, actor_user_id, kind, &batch).await?;
+        validate_operation_prerequisites(workspace_id, &batch, kind).await?;
+        let operation_id = str::uuid();
+        let operation_correlation_id = str::uuid();
+        let operation_key = kind.operation_key();
+        let operation_type = kind.operation_type();
+        let ordering_index = kind.ordering_index();
+        db::query!(
+            "INSERT INTO migration_operations (
+                 id, workspace_id, batch_id, operation_key, operation_type, ordering_index,
+                 request_sha256, correlation_id, actor_type, actor_user_id
+             ) VALUES (
+                 {operation_id}, {workspace_id}, {batch_id}, {operation_key}, {operation_type}, {ordering_index},
+                 {request_sha256}, {operation_correlation_id}, 'user', {actor_user_id}
+             )"
+        )
+        .insert()
+        .await?;
+        insert_operation_dependencies(workspace_id, batch_id, operation_id, kind).await?;
+        transition_operation(
+            workspace_id,
+            batch_id,
+            operation_id,
+            "pending",
+            "running",
+            0,
+            1,
+            None,
+            None,
+            actor_user_id,
+        )
+        .await?;
+        execute_verification(workspace_id, batch_id, actor_user_id, kind, batch, operation_id, 1).await
+    }
+}
+
+async fn resolve_superseded_verification_exceptions(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    report_id: Uuid,
+    kind: VerificationKind,
+    exception_specs: &[ExceptionSpec],
+    actor_user_id: i64,
+) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct PriorExceptionRow {
+        id: Uuid,
+        reason_code: String,
+        object_identity_id: Option<Uuid>,
+        migration_object_id: Option<Uuid>,
+    }
+    let report_type = kind.report_type();
+    let prior_rows: Vec<PriorExceptionRow> = db::query!(
+        "SELECT exceptions.id, exceptions.reason_code, exceptions.object_identity_id, exceptions.migration_object_id
+         FROM migration_exceptions exceptions
+         JOIN migration_verification_reports reports
+           ON reports.workspace_id = exceptions.workspace_id
+          AND reports.id = exceptions.verification_report_id
+         WHERE exceptions.workspace_id = {workspace_id}
+           AND exceptions.batch_id = {batch_id}
+           AND reports.verification_type = {report_type}
+           AND reports.id <> {report_id}
+           AND exceptions.status IN ('open', 'acknowledged')
+         ORDER BY exceptions.id ASC"
+    )
+    .select_as()
+    .await?;
+    for row in prior_rows {
+        let still_present = exception_specs.iter().any(|exception| {
+            exception.reason_code == row.reason_code
+                && exception.object_identity_id == row.object_identity_id
+                && exception.migration_object_id == row.migration_object_id
+        });
+        if still_present {
+            continue;
+        }
+        let resolution_evidence = json!({
+            "resolution": "superseded_verification_passed_or_no_longer_raises_this_exception",
+            "resolution_verification_report_id": report_id,
+        });
+        let correlation_id = str::uuid();
+        db::query!(
+            "UPDATE migration_exceptions
+             SET status = 'resolved', resolution_evidence_json = {resolution_evidence},
+                 version = version + 1, actor_type = 'system', actor_user_id = {actor_user_id},
+                 correlation_id = {correlation_id}, updated_at = now()
+             WHERE workspace_id = {workspace_id} AND id = {row.id}"
+        )
+        .statement()
+        .await?;
+    }
+    Ok(())
+}
+
+async fn execute_verification(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    actor_user_id: i64,
+    kind: VerificationKind,
+    batch: BatchRow,
+    operation_id: Uuid,
+    attempt_count: i32,
+) -> laravel::Result<VerificationRunResult> {
+    let correlation_id = str::uuid();
+    let input = build_input_snapshot(workspace_id, batch_id, &batch, kind).await?;
+    let input_snapshot_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_verification_input_snapshots (
+             id, workspace_id, batch_id, canonical_inputs_json, object_chain_heads_json,
+             mapping_decisions_json, effective_target_links_json, target_references_json,
+             artifact_references_json, period_start, period_end, currency_code,
+             verifier_version, rule_version, schema_version, canonical_snapshot_sha256,
+             actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {input_snapshot_id}, {workspace_id}, {batch_id}, {input.canonical_inputs}, {input.object_chain_heads},
+             {input.mapping_decisions}, {input.effective_target_links}, {input.target_references},
+             {input.artifact_references}, {input.period_start}, {input.period_end}, {input.currency_code},
+             {VERIFIER_VERSION}, {RULE_VERSION}, {SCHEMA_VERSION}, {input.canonical_hash},
+             'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+
+    let mut computation = match kind {
+        VerificationKind::PreCommit => compute_pre_commit(workspace_id, batch_id, &batch).await,
+        VerificationKind::PostCommit | VerificationKind::FinalCutover => {
+            compute_post_commit(workspace_id, &batch, kind).await
+        }
+    };
+    if computation.control_specs.is_empty() && computation.exception_specs.is_empty() {
+        computation.exception_specs.push(ExceptionSpec::critical(
+            "verification_no_controls",
+            "verification produced no control totals or validation checks; the report cannot evidence migration correctness",
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let critical_count = computation
+        .exception_specs
+        .iter()
+        .filter(|exception| exception.severity == "critical")
+        .count() as i32;
+    let blocking_count = computation
+        .exception_specs
+        .iter()
+        .filter(|exception| exception.status == "open" && exception.severity != "info")
+        .count() as i32;
+    let overall_result = computation.overall_result();
+    let summary_json = json!({
+        "operation_id": operation_id,
+        "attempt_count": attempt_count,
+        "comparison_convention": "functional_currency_exact_scale8_debit_credit",
+        "control_totals": computation.summary_counts(),
+        "unmigrated_objects": computation.unmigrated_objects,
+        "verifier_version": VERIFIER_VERSION,
+        "rule_version": RULE_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "zero_tolerance_policy": ZERO_TOLERANCE_POLICY,
+    });
+    let report_hash_input = json!({
+        "batch_id": batch_id,
+        "verification_type": kind.report_type(),
+        "input_snapshot_sha256": input.canonical_hash,
+        "overall_result": overall_result,
+        "summary": summary_json,
+        "controls": computation.control_specs.iter().map(ControlSpec::canonical_json).collect::<Vec<_>>(),
+        "exceptions": computation.exception_specs.iter().map(ExceptionSpec::canonical_json).collect::<Vec<_>>(),
+    });
+    let report_sha256 = dependency_input_sha256(&report_hash_input);
+    let report_id = str::uuid();
+    let verification_type = kind.report_type();
+    db::query!(
+        "INSERT INTO migration_verification_reports (
+             id, workspace_id, batch_id, operation_id, verification_type, verifier_version, rules_version,
+             started_at, finished_at, overall_result, critical_count, blocking_count,
+             summary_json, report_sha256, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {report_id}, {workspace_id}, {batch_id}, {operation_id}, {verification_type}, {VERIFIER_VERSION}, {RULE_VERSION},
+             now(), now(), {overall_result}, {critical_count}, {blocking_count},
+             {summary_json}, {report_sha256}, 'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let report_input_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_verification_report_inputs (
+             id, workspace_id, verification_report_id, input_snapshot_id, position
+         ) VALUES ({report_input_id}, {workspace_id}, {report_id}, {input_snapshot_id}, 1)"
+    )
+    .insert()
+    .await?;
+
+    let mut control_ids = Vec::with_capacity(computation.control_specs.len());
+    for control in &computation.control_specs {
+        let control_id = str::uuid();
+        let expected_value = control.expected_value.clone();
+        let actual_value = control.actual_value.clone();
+        let delta_value = match (&control.expected_value, &control.actual_value) {
+            (Some(expected), Some(actual)) => Some((actual.clone() - expected.clone()).round(MONEY_SCALE)),
+            _ => None,
+        };
+        let count_delta = match (control.expected_count, control.actual_count) {
+            (Some(expected), Some(actual)) => Some(actual - expected),
+            _ => None,
+        };
+        let tolerance_policy = json!({
+            "policy": ZERO_TOLERANCE_POLICY,
+            "scale": MONEY_SCALE,
+            "comparison": control.canonical_json(),
+        });
+        db::query!(
+            "INSERT INTO migration_control_totals (
+                 id, workspace_id, batch_id, verification_report_id, report_kind,
+                 subject_type, subject_key, measure, period_start, period_end, currency_code, accounting_basis,
+                 expected_value, actual_value, delta_value, expected_count, actual_count, count_delta,
+                 canonical_comparison_sha256, tolerance_policy_json, result
+             ) VALUES (
+                 {control_id}, {workspace_id}, {batch_id}, {report_id}, {control.report_kind},
+                 {control.subject_type}, {control.subject_key}, {control.measure}, {control.period_start}, {control.period_end},
+                 {control.currency_code}, {control.accounting_basis}, {expected_value}, {actual_value}, {delta_value},
+                 {control.expected_count}, {control.actual_count}, {count_delta},
+                 {control.canonical_hash}, {tolerance_policy}, {control.result}
+             )"
+        )
+        .insert()
+        .await?;
+        control_ids.push(control_id);
+    }
+
+    for exception in &computation.exception_specs {
+        let exception_id = str::uuid();
+        let control_total_id = exception
+            .control_index
+            .and_then(|index| control_ids.get(index))
+            .copied();
+        db::query!(
+            "INSERT INTO migration_exceptions (
+                 id, workspace_id, batch_id, verification_report_id, control_total_id,
+                 object_identity_id, migration_object_id, severity, reason_code, status,
+                 owner_explanation, actor_type, actor_user_id, correlation_id
+             ) VALUES (
+                 {exception_id}, {workspace_id}, {batch_id}, {report_id}, {control_total_id},
+                 {exception.object_identity_id}, {exception.migration_object_id}, {exception.severity}, {exception.reason_code},
+                 {exception.status}, {exception.owner_explanation}, 'system', {actor_user_id}, {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+    }
+
+    if matches!(kind, VerificationKind::PreCommit | VerificationKind::FinalCutover) {
+        resolve_superseded_verification_exceptions(
+            workspace_id,
+            batch_id,
+            report_id,
+            kind,
+            &computation.exception_specs,
+            actor_user_id,
+        )
+        .await?;
+    }
+
+    let result_json = json!({
+        "batch_id": batch_id,
+        "operation_id": operation_id,
+        "verification_report_id": report_id,
+        "input_snapshot_id": input_snapshot_id,
+        "verification_type": kind.report_type(),
+        "overall_result": overall_result,
+        "critical_count": critical_count,
+        "blocking_count": blocking_count,
+        "control_total_count": computation.control_specs.len(),
+        "exception_count": computation.exception_specs.len(),
+        "report_sha256": report_sha256,
+        "input_snapshot_sha256": input.canonical_hash,
+    });
+    let result_sha256 = dependency_input_sha256(&result_json);
+    let retryable_failure = (kind == VerificationKind::PreCommit && overall_result != "passed")
+        || (kind == VerificationKind::FinalCutover && matches!(overall_result.as_str(), "failed" | "unresolved"));
+    if retryable_failure {
+        let failure_reason = format!(
+            "{} report completed with retryable overall result {overall_result}",
+            kind.report_type()
+        );
+        transition_operation(
+            workspace_id,
+            batch_id,
+            operation_id,
+            "running",
+            "failed",
+            attempt_count,
+            attempt_count,
+            Some(result_sha256.as_str()),
+            Some(failure_reason.as_str()),
+            actor_user_id,
+        )
+        .await?;
+    } else {
+        transition_operation(
+            workspace_id,
+            batch_id,
+            operation_id,
+            "running",
+            "succeeded",
+            attempt_count,
+            attempt_count,
+            Some(result_sha256.as_str()),
+            None,
+            actor_user_id,
+        )
+        .await?;
+    }
+
+    let batch_status = apply_batch_truth_transition(
+        workspace_id,
+        batch_id,
+        actor_user_id,
+        kind,
+        batch.batch_kind.as_str(),
+        overall_result.as_str(),
+        report_id,
+    )
+    .await?;
+
+    Ok(VerificationRunResult {
+        batch_id,
+        operation_id,
+        verification_report_id: report_id,
+        input_snapshot_id,
+        verification_type: kind.report_type().to_string(),
+        overall_result,
+        batch_status,
+        critical_count,
+        blocking_count,
+        control_total_count: computation.control_specs.len() as i64,
+        exception_count: computation.exception_specs.len() as i64,
+        report_sha256,
+        input_snapshot_sha256: input.canonical_hash,
+        idempotent_replay: false,
+    })
+}
+
+#[derive(db::FromRow)]
+struct BatchRow {
+    id: Uuid,
+    status: String,
+    root_batch_id: Uuid,
+    batch_kind: String,
+    migration_mode: String,
+    cutoff_date: Date,
+    functional_currency: String,
+    operation_window_start: Option<Date>,
+    operation_window_end: Option<Date>,
+}
+
+impl BatchRow {
+    fn journal_batch_row(&self) -> JournalBatchRow {
+        JournalBatchRow {
+            status: self.status.clone(),
+            root_batch_id: self.root_batch_id,
+            batch_kind: self.batch_kind.clone(),
+            migration_mode: self.migration_mode.clone(),
+            cutoff_date: self.cutoff_date,
+            functional_currency: self.functional_currency.clone(),
+        }
+    }
+}
+
+async fn load_batch_for_update(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<BatchRow> {
+    db::query!(
+        "SELECT id, status, root_batch_id, batch_kind, migration_mode, cutoff_date, functional_currency,
+                operation_window_start, operation_window_end
+         FROM migration_batches
+         WHERE workspace_id = {workspace_id} AND id = {batch_id}
+         FOR UPDATE"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::abort_with(StatusCode::NOT_FOUND, "migration batch not found"))
+}
+
+async fn validate_actor(workspace_id: Uuid, actor_user_id: i64, kind: VerificationKind) -> laravel::Result<()> {
+    let role: Option<String> = db::query!(
+        "SELECT role FROM workspace_members WHERE workspace_id = {workspace_id} AND user_id = {actor_user_id}"
+    )
+    .scalar()
+    .await?;
+    let Some(role) = role else {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "only workspace members may run migration verification",
+        ));
+    };
+    let allowed = if kind == VerificationKind::PreCommit {
+        matches!(role.as_str(), "owner" | "admin" | "accountant")
+    } else {
+        matches!(role.as_str(), "owner" | "accountant")
+    };
+    if !allowed {
+        return Err(laravel::abort_with(
+            StatusCode::FORBIDDEN,
+            "migration verification requires an owner, admin, or accountant workspace member",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct OperationRow {
+    id: Uuid,
+    status: String,
+    request_sha256: String,
+    attempt_count: i32,
+}
+
+async fn load_operation(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    kind: VerificationKind,
+) -> laravel::Result<Option<OperationRow>> {
+    let operation_key = kind.operation_key();
+    db::query!(
+        "SELECT id, status, request_sha256, attempt_count
+         FROM migration_operations
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_key = {operation_key}"
+    )
+    .select_one_as()
+    .await
+}
+
+fn validate_batch_status_for_retry(kind: VerificationKind, batch: &BatchRow) -> laravel::Result<()> {
+    let valid = match kind {
+        VerificationKind::PreCommit => batch.status == "validating",
+        VerificationKind::PostCommit => matches!(batch.status.as_str(), "committed" | "verifying"),
+        VerificationKind::FinalCutover => batch.status == "verified",
+    };
+    if !valid {
+        return Err(conflict(format!(
+            "{} operation cannot retry while batch status is {}",
+            kind.operation_type(),
+            batch.status
+        )));
+    }
+    Ok(())
+}
+
+async fn prepare_batch_for_first_run(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    actor_user_id: i64,
+    kind: VerificationKind,
+    batch: &BatchRow,
+) -> laravel::Result<()> {
+    match kind {
+        VerificationKind::PreCommit => {
+            if batch.status == "mapping_review" {
+                transition_batch(
+                    workspace_id,
+                    batch_id,
+                    "mapping_review",
+                    "validating",
+                    actor_user_id,
+                    None,
+                )
+                .await?;
+            } else if batch.status != "validating" {
+                return Err(unprocessable(
+                    "pre-commit validation requires the batch to be in mapping_review or validating status",
+                ));
+            }
+        }
+        VerificationKind::PostCommit => {
+            if batch.batch_kind != "initial_migration" && batch.batch_kind != "corrective_remediation" {
+                return Err(conflict(
+                    "post-commit verification is limited to migration and corrective-remediation batches before cutover lanes",
+                ));
+            }
+            if batch.status == "committed" {
+                transition_batch(workspace_id, batch_id, "committed", "verifying", actor_user_id, None).await?;
+            } else if batch.status != "verifying" {
+                return Err(unprocessable(
+                    "post-commit verification requires the batch to be in committed or verifying status",
+                ));
+            }
+        }
+        VerificationKind::FinalCutover => {
+            if !matches!(batch.batch_kind.as_str(), "final_archive" | "cutover") {
+                return Err(conflict(
+                    "final-cutover verification requires a final archive or cutover batch",
+                ));
+            }
+            if batch.status != "verified" {
+                return Err(unprocessable(
+                    "final-cutover verification requires the dedicated archive/cutover batch to be post-commit verified first",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn validate_operation_prerequisites(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    kind: VerificationKind,
+) -> laravel::Result<()> {
+    if kind == VerificationKind::PreCommit {
+        return Ok(());
+    }
+    let root_batch_id = batch.root_batch_id;
+    for (operation_type, object_type_a, object_type_b, label) in [
+        (
+            "commit_journal_history",
+            "journal_entry",
+            "opening_balance",
+            "journal-history commit",
+        ),
+        (
+            "stage_bank_transactions",
+            "bank_transaction",
+            "bank_transaction",
+            "bank-transaction staging",
+        ),
+    ] {
+        let missing_batch_count: i64 = db::query!(
+            "SELECT COUNT(DISTINCT objects.batch_id)::bigint
+             FROM migration_objects objects
+             JOIN migration_object_identities identities
+               ON identities.workspace_id = objects.workspace_id
+              AND identities.id = objects.object_identity_id
+             JOIN migration_object_states states
+               ON states.workspace_id = objects.workspace_id
+              AND states.object_identity_id = objects.object_identity_id
+              AND states.current_migration_object_id = objects.id
+             WHERE objects.workspace_id = {workspace_id}
+               AND identities.root_batch_id = {root_batch_id}
+               AND objects.source_object_type IN ({object_type_a}, {object_type_b})
+               AND NOT EXISTS (
+                   SELECT 1 FROM migration_operations operations
+                   WHERE operations.workspace_id = objects.workspace_id
+                     AND operations.batch_id = objects.batch_id
+                     AND operations.operation_type = {operation_type}
+                     AND operations.status = 'succeeded'
+               )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(0);
+        if missing_batch_count != 0 {
+            return Err(conflict(format!(
+                "migration verification requires successful {label} for every current evidence batch in the root chain"
+            )));
+        }
+    }
+
+    if kind == VerificationKind::PostCommit {
+        let precommit_operation_missing: bool = db::query!(
+            "SELECT NOT EXISTS(
+                SELECT 1 FROM migration_operations
+                WHERE workspace_id = {workspace_id}
+                  AND batch_id = {batch.id}
+                  AND operation_type = 'validate_pre_commit'
+                  AND status = 'succeeded'
+            )"
+        )
+        .scalar()
+        .await?
+        .unwrap_or(true);
+        if precommit_operation_missing {
+            return Err(conflict(
+                "post-commit verification requires a successful same-batch pre-commit validation operation",
+            ));
+        }
+    }
+
+    let missing_reference_batch_count: i64 = db::query!(
+        "SELECT COUNT(DISTINCT objects.batch_id)::bigint
+         FROM migration_objects objects
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = objects.workspace_id
+          AND identities.id = objects.object_identity_id
+         JOIN migration_object_states states
+           ON states.workspace_id = objects.workspace_id
+          AND states.object_identity_id = objects.object_identity_id
+          AND states.current_migration_object_id = objects.id
+         WHERE objects.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND objects.source_object_type <> 'unsupported'
+           AND NOT EXISTS (
+               SELECT 1 FROM migration_operations operations
+               WHERE operations.workspace_id = objects.workspace_id
+                 AND operations.batch_id = objects.batch_id
+                 AND operations.operation_type = 'apply_reference_data'
+                 AND operations.status = 'succeeded'
+           )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if missing_reference_batch_count != 0 {
+        return Err(conflict(
+            "migration verification requires successful reference-data application for every current evidence batch in the root chain",
+        ));
+    }
+    Ok(())
+}
+
+async fn insert_operation_dependencies(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    operation_id: Uuid,
+    kind: VerificationKind,
+) -> laravel::Result<()> {
+    let operation_types: Vec<&str> = match kind {
+        VerificationKind::PreCommit => vec!["normalize"],
+        VerificationKind::PostCommit => vec![
+            "normalize",
+            "validate_pre_commit",
+            "apply_reference_data",
+            "commit_journal_history",
+            "stage_bank_transactions",
+        ],
+        VerificationKind::FinalCutover => vec!["normalize", "verify_post_commit"],
+    };
+    for operation_type in operation_types {
+        let dependencies: Vec<Uuid> = db::query!(
+            "SELECT id FROM migration_operations
+             WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_type = {operation_type}
+             ORDER BY ordering_index ASC, id ASC"
+        )
+        .select_as()
+        .await?;
+        for depends_on_operation_id in dependencies {
+            let id = str::uuid();
+            db::query!(
+                "INSERT INTO migration_operation_dependencies (
+                     id, workspace_id, batch_id, operation_id, depends_on_operation_id
+                 ) VALUES ({id}, {workspace_id}, {batch_id}, {operation_id}, {depends_on_operation_id})"
+            )
+            .insert()
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transition_operation(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    operation_id: Uuid,
+    previous_status: &str,
+    next_status: &str,
+    previous_attempt_count: i32,
+    next_attempt_count: i32,
+    result_sha256: Option<&str>,
+    failure_reason: Option<&str>,
+    actor_user_id: i64,
+) -> laravel::Result<()> {
+    let event_id = str::uuid();
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_operation_events (
+             id, workspace_id, batch_id, operation_id, event_type, previous_status, next_status,
+             previous_attempt_count, next_attempt_count, result_sha256, failure_reason,
+             operation_version, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {event_id}, {workspace_id}, {batch_id}, {operation_id}, 'status_transition', {previous_status}, {next_status},
+             {previous_attempt_count}, {next_attempt_count}, {result_sha256}, {failure_reason},
+             (SELECT version + 1 FROM migration_operations WHERE workspace_id = {workspace_id} AND id = {operation_id}),
+             'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let transitioned: Option<Uuid> = db::query!(
+        "UPDATE migration_operations
+         SET status = {next_status}, attempt_count = {next_attempt_count}, result_sha256 = {result_sha256},
+             failure_reason = {failure_reason}, version = version + 1, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {operation_id} AND status = {previous_status}
+         RETURNING id"
+    )
+    .scalar()
+    .await?;
+    if transitioned.is_none() {
+        return Err(laravel::Error::msg(format!(
+            "migration operation {operation_id} was not in expected status {previous_status}"
+        )));
+    }
+    Ok(())
+}
+
+async fn transition_batch(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    previous_status: &str,
+    next_status: &str,
+    actor_user_id: i64,
+    verification_report_id: Option<Uuid>,
+) -> laravel::Result<()> {
+    let event_id = str::uuid();
+    let correlation_id = str::uuid();
+    db::query!(
+        "INSERT INTO migration_batch_events (
+             id, workspace_id, batch_id, event_type, previous_status, next_status,
+             batch_version, verification_report_id, actor_type, actor_user_id, correlation_id
+         ) VALUES (
+             {event_id}, {workspace_id}, {batch_id}, 'status_transition', {previous_status}, {next_status},
+             (SELECT version + 1 FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}),
+             {verification_report_id}, 'user', {actor_user_id}, {correlation_id}
+         )"
+    )
+    .insert()
+    .await?;
+    let transitioned: Option<Uuid> = db::query!(
+        "UPDATE migration_batches
+         SET status = {next_status}, version = version + 1, updated_at = now()
+         WHERE workspace_id = {workspace_id} AND id = {batch_id} AND status = {previous_status}
+         RETURNING id"
+    )
+    .scalar()
+    .await?;
+    if transitioned.is_none() {
+        return Err(laravel::Error::msg(format!(
+            "migration batch {batch_id} was not in expected status {previous_status}"
+        )));
+    }
+    Ok(())
+}
+
+async fn apply_batch_truth_transition(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    actor_user_id: i64,
+    kind: VerificationKind,
+    batch_kind: &str,
+    overall_result: &str,
+    report_id: Uuid,
+) -> laravel::Result<String> {
+    let current_status: String =
+        db::query!("SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("migration batch disappeared during verification"))?;
+    match (kind, current_status.as_str(), overall_result) {
+        (VerificationKind::PreCommit, "validating", "passed") => {
+            transition_batch(
+                workspace_id,
+                batch_id,
+                "validating",
+                "ready_for_commit",
+                actor_user_id,
+                Some(report_id),
+            )
+            .await?;
+            Ok("ready_for_commit".to_string())
+        }
+        (VerificationKind::PostCommit, "verifying", "passed") => {
+            transition_batch(
+                workspace_id,
+                batch_id,
+                "verifying",
+                "verified",
+                actor_user_id,
+                Some(report_id),
+            )
+            .await?;
+            Ok("verified".to_string())
+        }
+        (VerificationKind::PostCommit, "verifying", "failed" | "unresolved") => {
+            transition_batch(
+                workspace_id,
+                batch_id,
+                "verifying",
+                "remediation_required",
+                actor_user_id,
+                Some(report_id),
+            )
+            .await?;
+            Ok("remediation_required".to_string())
+        }
+        (VerificationKind::FinalCutover, "verified", "passed") => {
+            if batch_kind == "cutover" {
+                transition_batch(
+                    workspace_id,
+                    batch_id,
+                    "verified",
+                    "cutover_ready",
+                    actor_user_id,
+                    Some(report_id),
+                )
+                .await?;
+                Ok("cutover_ready".to_string())
+            } else {
+                Ok("verified".to_string())
+            }
+        }
+        _ => Ok(current_status),
+    }
+}
+
+#[derive(db::FromRow)]
+struct ReplayReportRow {
+    id: Uuid,
+    input_snapshot_id: Option<Uuid>,
+    verification_type: String,
+    overall_result: String,
+    critical_count: i32,
+    blocking_count: i32,
+    report_sha256: String,
+}
+
+async fn load_replay_result(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    operation_id: Uuid,
+) -> laravel::Result<VerificationRunResult> {
+    let report: ReplayReportRow = db::query!(
+        "SELECT id, verification_type, overall_result, critical_count, blocking_count, report_sha256,
+                (SELECT input_snapshot_id FROM migration_verification_report_inputs inputs
+                  WHERE inputs.workspace_id = migration_verification_reports.workspace_id
+                    AND inputs.verification_report_id = migration_verification_reports.id
+                  ORDER BY position ASC LIMIT 1) AS input_snapshot_id
+         FROM migration_verification_reports
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id} AND operation_id = {operation_id}
+         ORDER BY created_at DESC, id DESC LIMIT 1"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| conflict("succeeded migration verification operation is missing its immutable report"))?;
+    let input_snapshot_id = report.input_snapshot_id.ok_or_else(|| {
+        conflict("succeeded migration verification operation is missing its immutable input snapshot linkage")
+    })?;
+    let input_hash: Option<String> = db::query!(
+        "SELECT canonical_snapshot_sha256 FROM migration_verification_input_snapshots
+         WHERE workspace_id = {workspace_id} AND id = {input_snapshot_id}"
+    )
+    .scalar()
+    .await?;
+    let batch_status: String =
+        db::query!("SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}")
+            .scalar()
+            .await?
+            .ok_or_else(|| conflict("migration batch disappeared during verification replay"))?;
+    let control_total_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_control_totals
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {report.id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    let exception_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id} AND verification_report_id = {report.id}"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(VerificationRunResult {
+        batch_id,
+        operation_id,
+        verification_report_id: report.id,
+        input_snapshot_id,
+        verification_type: report.verification_type.clone(),
+        overall_result: report.overall_result,
+        batch_status,
+        critical_count: report.critical_count,
+        blocking_count: report.blocking_count,
+        control_total_count,
+        exception_count,
+        report_sha256: report.report_sha256,
+        input_snapshot_sha256: input_hash.unwrap_or_default(),
+        idempotent_replay: true,
+    })
+}
+
+struct InputSnapshot {
+    canonical_inputs: Value,
+    object_chain_heads: Value,
+    mapping_decisions: Value,
+    effective_target_links: Value,
+    target_references: Value,
+    artifact_references: Value,
+    period_start: Option<Date>,
+    period_end: Option<Date>,
+    currency_code: Option<String>,
+    canonical_hash: String,
+}
+
+#[derive(db::FromRow)]
+struct ObjectHeadRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    object_version_number: i32,
+    source_object_type: String,
+    payload_sha256: String,
+    object_dedupe_sha256: String,
+    presence_state: String,
+    parse_status: String,
+    normalization_status: String,
+    disposition: String,
+    source_date: Option<Date>,
+}
+
+#[derive(db::FromRow)]
+struct MappingDecisionRow {
+    mapping_id: Uuid,
+    mapping_version: i32,
+    subject_type: String,
+    subject_key: String,
+    dependency_input_sha256: String,
+    decision_id: Uuid,
+    decision_sha256: String,
+    decision_type: String,
+    decision_target_type: Option<String>,
+    decision_target_id: Option<Uuid>,
+}
+
+#[derive(db::FromRow)]
+struct TargetLinkRow {
+    id: Uuid,
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    link_kind: String,
+    target_type: String,
+    link_role: String,
+    link_version: i32,
+    target_id: Uuid,
+    target_hash_sha256: Option<String>,
+    target_version: Option<i64>,
+    action: String,
+    assertion_state: String,
+}
+
+#[derive(db::FromRow)]
+struct ArtifactRow {
+    id: Uuid,
+    batch_id: Uuid,
+    artifact_kind: String,
+    filename: Option<String>,
+    byte_size: Option<i64>,
+    payload_sha256: String,
+    parser_version: String,
+}
+
+async fn load_object_heads_for_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Vec<ObjectHeadRow>> {
+    db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.object_version_number,
+                objects.source_object_type,
+                objects.payload_sha256,
+                objects.object_dedupe_sha256,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition,
+                CASE
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'transaction_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'transaction_date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'txn_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'txn_date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'as_of_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'as_of_date')::date
+                    ELSE NULL
+                END AS source_date
+         FROM migration_objects objects
+         JOIN migration_object_states states
+           ON states.workspace_id = objects.workspace_id
+          AND states.object_identity_id = objects.object_identity_id
+          AND states.current_migration_object_id = objects.id
+         WHERE objects.workspace_id = {workspace_id} AND objects.batch_id = {batch_id}
+         ORDER BY objects.object_identity_id ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn load_object_heads_for_root_chain(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+) -> laravel::Result<Vec<ObjectHeadRow>> {
+    db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.object_version_number,
+                objects.source_object_type,
+                objects.payload_sha256,
+                objects.object_dedupe_sha256,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition,
+                CASE
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'transaction_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'transaction_date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'txn_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'txn_date')::date
+                    WHEN COALESCE(objects.canonical_payload_json ->> 'as_of_date', '') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                        THEN (objects.canonical_payload_json ->> 'as_of_date')::date
+                    ELSE NULL
+                END AS source_date
+         FROM migration_object_states states
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.id = states.current_migration_object_id
+         JOIN migration_batches object_batch
+           ON object_batch.workspace_id = objects.workspace_id
+          AND object_batch.id = objects.batch_id
+         WHERE objects.workspace_id = {workspace_id}
+           AND object_batch.root_batch_id = {root_batch_id}
+         ORDER BY objects.object_identity_id ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn load_artifact_rows_for_batch(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Vec<ArtifactRow>> {
+    db::query!(
+        "SELECT id, batch_id, artifact_kind, filename, byte_size, payload_sha256, parser_version
+         FROM migration_source_artifacts
+         WHERE workspace_id = {workspace_id} AND batch_id = {batch_id}
+         ORDER BY id ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn load_artifact_rows_for_root_chain(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+) -> laravel::Result<Vec<ArtifactRow>> {
+    db::query!(
+        "SELECT artifacts.id, artifacts.batch_id, artifacts.artifact_kind, artifacts.filename, artifacts.byte_size,
+                artifacts.payload_sha256, artifacts.parser_version
+         FROM migration_source_artifacts artifacts
+         JOIN migration_batches batches
+           ON batches.workspace_id = artifacts.workspace_id
+          AND batches.id = artifacts.batch_id
+         WHERE artifacts.workspace_id = {workspace_id}
+           AND batches.root_batch_id = {root_batch_id}
+         ORDER BY artifacts.id ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn build_input_snapshot(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    batch: &BatchRow,
+    kind: VerificationKind,
+) -> laravel::Result<InputSnapshot> {
+    let objects: Vec<ObjectHeadRow> = if kind == VerificationKind::PreCommit {
+        load_object_heads_for_batch(workspace_id, batch_id).await?
+    } else {
+        load_object_heads_for_root_chain(workspace_id, batch.root_batch_id).await?
+    };
+    let object_heads = objects
+        .iter()
+        .map(|row| {
+            json!({
+                "object_identity_id": row.object_identity_id,
+                "migration_object_id": row.migration_object_id,
+                "object_version_number": row.object_version_number,
+                "source_object_type": row.source_object_type,
+                "payload_sha256": row.payload_sha256,
+                "object_dedupe_sha256": row.object_dedupe_sha256,
+                "presence_state": row.presence_state,
+                "parse_status": row.parse_status,
+                "normalization_status": row.normalization_status,
+                "disposition": row.disposition,
+                "source_date": row.source_date.map(|date| date.to_string()),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mappings: Vec<MappingDecisionRow> = db::query!(
+        "SELECT mapping.id AS mapping_id,
+                mapping.mapping_version,
+                mapping.subject_type,
+                mapping.subject_key,
+                mapping.dependency_input_sha256,
+                decision.id AS decision_id,
+                decision.decision_sha256,
+                decision.decision_type,
+                decision.decision_target_type,
+                decision.decision_target_id
+         FROM migration_mappings mapping
+         JOIN migration_mapping_decisions decision
+           ON decision.workspace_id = mapping.workspace_id
+          AND decision.mapping_id = mapping.id
+          AND decision.mapping_version = mapping.mapping_version
+          AND decision.dependency_input_sha256 = mapping.dependency_input_sha256
+         WHERE mapping.workspace_id = {workspace_id}
+           AND mapping.root_batch_id = {batch.root_batch_id}
+           AND mapping.status = 'approved'
+           AND decision.decision_type IN ('create_new', 'reuse_existing', 'quarantine')
+         ORDER BY mapping.subject_type ASC, mapping.subject_key ASC, mapping.mapping_version ASC"
+    )
+    .select_as()
+    .await?;
+    let mapping_json = mappings
+        .iter()
+        .map(|row| {
+            json!({
+                "mapping_id": row.mapping_id,
+                "mapping_version": row.mapping_version,
+                "subject_type": row.subject_type,
+                "subject_key": row.subject_key,
+                "dependency_input_sha256": row.dependency_input_sha256,
+                "decision_id": row.decision_id,
+                "decision_sha256": row.decision_sha256,
+                "decision_type": row.decision_type,
+                "decision_target_type": row.decision_target_type,
+                "decision_target_id": row.decision_target_id,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let link_rows: Vec<TargetLinkRow> = db::query!(
+        "SELECT links.id,
+                links.object_identity_id,
+                links.migration_object_id,
+                links.link_kind,
+                links.target_type,
+                links.link_role,
+                links.link_version,
+                COALESCE(
+                    links.account_id, links.party_id, links.tax_code_id, links.dimension_id,
+                    links.financial_account_id, links.journal_header_id, links.journal_line_id,
+                    links.ingestion_envelope_id, links.ingestion_item_id, links.reconciliation_id,
+                    links.statement_line_id, links.migration_exception_id
+                ) AS target_id,
+                links.target_hash_sha256,
+                links.target_version,
+                links.action,
+                links.assertion_state
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {batch.root_batch_id}
+         ORDER BY links.object_identity_id ASC, links.link_kind ASC, links.target_type ASC,
+                  links.link_role ASC, links.link_version ASC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest_links: BTreeMap<(Uuid, String, String, String), TargetLinkRow> = BTreeMap::new();
+    for row in link_rows {
+        latest_links.insert(
+            (
+                row.object_identity_id,
+                row.link_kind.clone(),
+                row.target_type.clone(),
+                row.link_role.clone(),
+            ),
+            row,
+        );
+    }
+    let effective_links = latest_links
+        .into_values()
+        .filter(|row| row.assertion_state == "linked")
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "object_identity_id": row.object_identity_id,
+                "migration_object_id": row.migration_object_id,
+                "link_kind": row.link_kind,
+                "target_type": row.target_type,
+                "link_role": row.link_role,
+                "link_version": row.link_version,
+                "target_id": row.target_id,
+                "target_hash_sha256": row.target_hash_sha256,
+                "target_version": row.target_version,
+                "action": row.action,
+            })
+        })
+        .collect::<Vec<_>>();
+    let target_references = effective_links
+        .iter()
+        .map(|row| {
+            json!({
+                "target_type": row["target_type"],
+                "target_id": row["target_id"],
+                "target_hash_sha256": row["target_hash_sha256"],
+                "target_version": row["target_version"],
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let artifacts: Vec<ArtifactRow> = if kind == VerificationKind::PreCommit {
+        load_artifact_rows_for_batch(workspace_id, batch_id).await?
+    } else {
+        load_artifact_rows_for_root_chain(workspace_id, batch.root_batch_id).await?
+    };
+    let artifact_json = artifacts
+        .iter()
+        .map(|row| {
+            json!({
+                "id": row.id,
+                "batch_id": row.batch_id,
+                "artifact_kind": row.artifact_kind,
+                "filename": row.filename,
+                "byte_size": row.byte_size,
+                "payload_sha256": row.payload_sha256,
+                "parser_version": row.parser_version,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let (period_start, period_end) = period_bounds(batch, &objects);
+    let canonical_inputs = json!({
+        "batch": {
+            "id": batch_id,
+            "root_batch_id": batch.root_batch_id,
+            "batch_kind": batch.batch_kind,
+            "migration_mode": batch.migration_mode,
+            "cutoff_date": batch.cutoff_date.to_string(),
+            "functional_currency": batch.functional_currency,
+        },
+        "verification_type": kind.report_type(),
+        "source_object_references": object_heads,
+        "control_policy": {
+            "tolerance": ZERO_TOLERANCE_POLICY,
+            "scale": MONEY_SCALE,
+            "comparison_basis": "functional_currency_exact_scale8",
+        },
+    });
+    let object_chain_heads = json!(object_heads);
+    let mapping_decisions = json!(mapping_json);
+    let effective_target_links = json!(effective_links);
+    let target_references = json!(target_references);
+    let artifact_references = json!(artifact_json);
+    let canonical_hash = dependency_input_sha256(&json!({
+        "canonical_inputs": canonical_inputs,
+        "object_chain_heads": object_chain_heads,
+        "mapping_decisions": mapping_decisions,
+        "effective_target_links": effective_target_links,
+        "target_references": target_references,
+        "artifact_references": artifact_references,
+        "period_start": period_start.map(|date| date.to_string()),
+        "period_end": period_end.map(|date| date.to_string()),
+        "currency_code": batch.functional_currency,
+        "verifier_version": VERIFIER_VERSION,
+        "rule_version": RULE_VERSION,
+        "schema_version": SCHEMA_VERSION,
+    }));
+    Ok(InputSnapshot {
+        canonical_inputs,
+        object_chain_heads,
+        mapping_decisions,
+        effective_target_links,
+        target_references,
+        artifact_references,
+        period_start,
+        period_end,
+        currency_code: Some(batch.functional_currency.clone()),
+        canonical_hash,
+    })
+}
+
+fn period_bounds(batch: &BatchRow, objects: &[ObjectHeadRow]) -> (Option<Date>, Option<Date>) {
+    if let (Some(start), Some(end)) = (batch.operation_window_start, batch.operation_window_end) {
+        return (Some(start), Some(end));
+    }
+    let mut dates = objects.iter().filter_map(|row| row.source_date).collect::<Vec<_>>();
+    if dates.is_empty() {
+        return (Some(batch.cutoff_date), Some(batch.cutoff_date));
+    }
+    dates.sort();
+    (
+        dates.first().copied(),
+        dates.last().copied().or(Some(batch.cutoff_date)),
+    )
+}
+
+struct Computation {
+    control_specs: Vec<ControlSpec>,
+    exception_specs: Vec<ExceptionSpec>,
+    unmigrated_objects: Value,
+}
+
+impl Computation {
+    fn overall_result(&self) -> String {
+        if self
+            .exception_specs
+            .iter()
+            .any(|exception| exception.severity == "critical" && exception.control_index.is_none())
+        {
+            return "failed".to_string();
+        }
+        if self.control_specs.iter().any(|control| control.result == "unresolved") {
+            return "unresolved".to_string();
+        }
+        if self
+            .control_specs
+            .iter()
+            .any(|control| control.result == "documented_difference")
+        {
+            return "documented_difference".to_string();
+        }
+        if self
+            .exception_specs
+            .iter()
+            .any(|exception| exception.severity == "critical")
+        {
+            return "failed".to_string();
+        }
+        "passed".to_string()
+    }
+
+    fn summary_counts(&self) -> Value {
+        let mut by_kind = BTreeMap::<String, BTreeMap<String, i64>>::new();
+        for control in &self.control_specs {
+            *by_kind
+                .entry(control.report_kind.clone())
+                .or_default()
+                .entry(control.result.clone())
+                .or_default() += 1;
+        }
+        json!(by_kind)
+    }
+}
+
+struct ControlSpec {
+    report_kind: String,
+    subject_type: String,
+    subject_key: String,
+    measure: String,
+    period_start: Option<Date>,
+    period_end: Option<Date>,
+    currency_code: Option<String>,
+    accounting_basis: Option<String>,
+    expected_value: Option<Decimal>,
+    actual_value: Option<Decimal>,
+    expected_count: Option<i64>,
+    actual_count: Option<i64>,
+    canonical_hash: String,
+    result: String,
+    comparison: Value,
+}
+
+impl ControlSpec {
+    #[allow(clippy::too_many_arguments)]
+    fn compared(
+        report_kind: &str,
+        subject_type: &str,
+        subject_key: String,
+        measure: &str,
+        period: (Option<Date>, Option<Date>),
+        currency_code: Option<String>,
+        expected_value: Option<Decimal>,
+        actual_value: Option<Decimal>,
+        expected_count: Option<i64>,
+        actual_count: Option<i64>,
+        detail: Value,
+    ) -> Self {
+        let value_delta = match (&expected_value, &actual_value) {
+            (Some(expected), Some(actual)) => Some((actual.clone() - expected.clone()).round(MONEY_SCALE)),
+            _ => None,
+        };
+        let count_delta = match (expected_count, actual_count) {
+            (Some(expected), Some(actual)) => Some(actual - expected),
+            _ => None,
+        };
+        let complete_values = matches!((&expected_value, &actual_value), (Some(_), Some(_)) | (None, None));
+        let complete_counts = matches!((expected_count, actual_count), (Some(_), Some(_)) | (None, None));
+        let result = if !complete_values || !complete_counts {
+            "unresolved"
+        } else if value_delta.as_ref().is_some_and(|delta| *delta != Decimal::from(0_i64))
+            || count_delta.is_some_and(|delta| delta != 0)
+        {
+            "documented_difference"
+        } else {
+            "matched"
+        };
+        let comparison = json!({
+            "report_kind": report_kind,
+            "subject_type": subject_type,
+            "subject_key": subject_key,
+            "measure": measure,
+            "period_start": period.0.map(|date| date.to_string()),
+            "period_end": period.1.map(|date| date.to_string()),
+            "currency_code": currency_code,
+            "accounting_basis": "accrual",
+            "tolerance_policy": {"policy": ZERO_TOLERANCE_POLICY, "scale": MONEY_SCALE},
+            "result": result,
+            "expected_value": expected_value.as_ref().map(decimal_string),
+            "actual_value": actual_value.as_ref().map(decimal_string),
+            "value_delta": value_delta.as_ref().map(decimal_string),
+            "expected_count": expected_count,
+            "actual_count": actual_count,
+            "count_delta": count_delta,
+            "detail": detail,
+        });
+        let canonical_hash = dependency_input_sha256(&comparison);
+        Self {
+            report_kind: report_kind.to_string(),
+            subject_type: subject_type.to_string(),
+            subject_key,
+            measure: measure.to_string(),
+            period_start: period.0,
+            period_end: period.1,
+            currency_code,
+            accounting_basis: Some("accrual".to_string()),
+            expected_value,
+            actual_value,
+            expected_count,
+            actual_count,
+            canonical_hash,
+            result: result.to_string(),
+            comparison,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unresolved(
+        report_kind: &str,
+        subject_type: &str,
+        subject_key: String,
+        measure: &str,
+        period: (Option<Date>, Option<Date>),
+        currency_code: Option<String>,
+        expected_value: Option<Decimal>,
+        actual_value: Option<Decimal>,
+        expected_count: Option<i64>,
+        actual_count: Option<i64>,
+        detail: Value,
+    ) -> Self {
+        let value_delta = match (&expected_value, &actual_value) {
+            (Some(expected), Some(actual)) => Some((actual.clone() - expected.clone()).round(MONEY_SCALE)),
+            _ => None,
+        };
+        let count_delta = match (expected_count, actual_count) {
+            (Some(expected), Some(actual)) => Some(actual - expected),
+            _ => None,
+        };
+        let comparison = json!({
+            "report_kind": report_kind,
+            "subject_type": subject_type,
+            "subject_key": subject_key,
+            "measure": measure,
+            "period_start": period.0.map(|date| date.to_string()),
+            "period_end": period.1.map(|date| date.to_string()),
+            "currency_code": currency_code,
+            "accounting_basis": "accrual",
+            "tolerance_policy": {"policy": ZERO_TOLERANCE_POLICY, "scale": MONEY_SCALE},
+            "result": "unresolved",
+            "expected_value": expected_value.as_ref().map(decimal_string),
+            "actual_value": actual_value.as_ref().map(decimal_string),
+            "value_delta": value_delta.as_ref().map(decimal_string),
+            "expected_count": expected_count,
+            "actual_count": actual_count,
+            "count_delta": count_delta,
+            "detail": detail,
+        });
+        let canonical_hash = dependency_input_sha256(&comparison);
+        Self {
+            report_kind: report_kind.to_string(),
+            subject_type: subject_type.to_string(),
+            subject_key,
+            measure: measure.to_string(),
+            period_start: period.0,
+            period_end: period.1,
+            currency_code,
+            accounting_basis: Some("accrual".to_string()),
+            expected_value,
+            actual_value,
+            expected_count,
+            actual_count,
+            canonical_hash,
+            result: "unresolved".to_string(),
+            comparison,
+        }
+    }
+
+    fn not_applicable(
+        report_kind: &str,
+        subject_type: &str,
+        subject_key: String,
+        measure: &str,
+        period: (Option<Date>, Option<Date>),
+        currency_code: Option<String>,
+        detail: Value,
+    ) -> Self {
+        let comparison = json!({
+            "report_kind": report_kind,
+            "subject_type": subject_type,
+            "subject_key": subject_key,
+            "measure": measure,
+            "period_start": period.0.map(|date| date.to_string()),
+            "period_end": period.1.map(|date| date.to_string()),
+            "currency_code": currency_code,
+            "accounting_basis": "accrual",
+            "tolerance_policy": {"policy": ZERO_TOLERANCE_POLICY, "scale": MONEY_SCALE},
+            "result": "not_applicable",
+            "detail": detail,
+        });
+        let canonical_hash = dependency_input_sha256(&comparison);
+        Self {
+            report_kind: report_kind.to_string(),
+            subject_type: subject_type.to_string(),
+            subject_key,
+            measure: measure.to_string(),
+            period_start: period.0,
+            period_end: period.1,
+            currency_code,
+            accounting_basis: Some("accrual".to_string()),
+            expected_value: None,
+            actual_value: None,
+            expected_count: None,
+            actual_count: None,
+            canonical_hash,
+            result: "not_applicable".to_string(),
+            comparison,
+        }
+    }
+
+    fn canonical_json(&self) -> Value {
+        self.comparison.clone()
+    }
+}
+
+struct ExceptionSpec {
+    severity: String,
+    reason_code: String,
+    status: String,
+    owner_explanation: String,
+    control_index: Option<usize>,
+    object_identity_id: Option<Uuid>,
+    migration_object_id: Option<Uuid>,
+}
+
+impl ExceptionSpec {
+    fn critical(
+        reason_code: &str,
+        owner_explanation: impl Into<String>,
+        control_index: Option<usize>,
+        object_identity_id: Option<Uuid>,
+        migration_object_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            severity: "critical".to_string(),
+            reason_code: reason_code.to_string(),
+            status: "open".to_string(),
+            owner_explanation: owner_explanation.into(),
+            control_index,
+            object_identity_id,
+            migration_object_id,
+        }
+    }
+
+    fn canonical_json(&self) -> Value {
+        json!({
+            "severity": self.severity,
+            "reason_code": self.reason_code,
+            "status": self.status,
+            "owner_explanation": self.owner_explanation,
+            "control_index": self.control_index,
+            "object_identity_id": self.object_identity_id,
+            "migration_object_id": self.migration_object_id,
+        })
+    }
+}
+
+fn decimal_string(value: &Decimal) -> String {
+    value.round(MONEY_SCALE).normalized().to_string()
+}
+
+fn conflict(message: impl Into<String>) -> laravel::Error {
+    laravel::abort_with(StatusCode::CONFLICT, message.into())
+}
+
+fn unprocessable(message: impl Into<String>) -> laravel::Error {
+    laravel::abort_with(StatusCode::UNPROCESSABLE_ENTITY, message.into())
+}
+
+#[derive(db::FromRow, Clone)]
+struct SourceObjectRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    source_object_type: String,
+    presence_state: String,
+    parse_status: String,
+    normalization_status: String,
+    disposition: String,
+    exception_reason_code: Option<String>,
+    canonical_payload_json: Value,
+    object_dedupe_sha256: String,
+}
+
+impl SourceObjectRow {
+    fn usable(&self) -> bool {
+        self.presence_state == "present"
+            && self.parse_status == "parsed"
+            && self.normalization_status == "normalized"
+            && !matches!(
+                self.disposition.as_str(),
+                "quarantined" | "unresolved" | "skipped_non_goal"
+            )
+    }
+
+    fn source_line(&self) -> SourceLine {
+        SourceLine {
+            object_identity_id: self.object_identity_id,
+            migration_object_id: self.migration_object_id,
+            payload: self.canonical_payload_json.clone(),
+            object_dedupe_sha256: self.object_dedupe_sha256.clone(),
+            order: source_order(&self.canonical_payload_json),
+        }
+    }
+}
+
+async fn load_source_objects(workspace_id: Uuid, batch_id: Uuid) -> laravel::Result<Vec<SourceObjectRow>> {
+    db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.source_object_type,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition,
+                states.exception_reason_code,
+                objects.canonical_payload_json,
+                objects.object_dedupe_sha256
+         FROM migration_objects objects
+         JOIN migration_object_states states
+           ON states.workspace_id = objects.workspace_id
+          AND states.object_identity_id = objects.object_identity_id
+          AND states.current_migration_object_id = objects.id
+         WHERE objects.workspace_id = {workspace_id} AND objects.batch_id = {batch_id}
+         ORDER BY objects.object_identity_id ASC"
+    )
+    .select_as()
+    .await
+}
+
+async fn load_root_chain_source_objects(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+) -> laravel::Result<Vec<SourceObjectRow>> {
+    db::query!(
+        "SELECT objects.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.source_object_type,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition,
+                states.exception_reason_code,
+                objects.canonical_payload_json,
+                objects.object_dedupe_sha256
+         FROM migration_object_states states
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.id = states.current_migration_object_id
+         JOIN migration_batches object_batch
+           ON object_batch.workspace_id = objects.workspace_id
+          AND object_batch.id = objects.batch_id
+         WHERE objects.workspace_id = {workspace_id}
+           AND object_batch.root_batch_id = {root_batch_id}
+         ORDER BY objects.object_identity_id ASC"
+    )
+    .select_as()
+    .await
+}
+
+struct SourceGroup {
+    group_key: String,
+    opening_balance: bool,
+    entry_date: Date,
+    currency_code: String,
+    exchange_rate: Option<Decimal>,
+    state: PlannedState,
+    reversed_evidence: Option<bool>,
+    lines: Vec<SourceLine>,
+}
+
+fn journal_source_groups(batch: &BatchRow, rows: &[SourceObjectRow]) -> laravel::Result<Vec<SourceGroup>> {
+    let journal_batch = batch.journal_batch_row();
+    let mut journal_lines = Vec::new();
+    let mut opening_lines = Vec::new();
+    let mut malformed = Vec::new();
+    let mut archived_journal_count = 0usize;
+    for row in rows {
+        let usable = row.usable();
+        match row.source_object_type.as_str() {
+            "journal_entry" if batch.migration_mode == "full_history" && usable => {
+                journal_lines.push(row.source_line());
+            }
+            "opening_balance" if usable => opening_lines.push(row.source_line()),
+            "journal_entry" if batch.migration_mode == "full_history" => {
+                malformed.push(format!("journal_entry:{}", row.object_identity_id));
+            }
+            "journal_entry" => archived_journal_count += 1,
+            "opening_balance" => malformed.push(format!("opening_balance:{}", row.object_identity_id)),
+            _ => {}
+        }
+    }
+    if batch.migration_mode == "full_history" && !malformed.is_empty() {
+        return Err(unprocessable(format!(
+            "full-history verification cannot be internally consistent while journal source objects are malformed or quarantined: {}",
+            malformed.join(",")
+        )));
+    }
+    if batch.migration_mode != "full_history" && malformed.iter().any(|value| value.starts_with("opening_balance:")) {
+        return Err(unprocessable(
+            "opening-balance verification cannot proceed while opening-balance source objects are malformed or quarantined",
+        ));
+    }
+    if batch.migration_mode == "opening_balance_only" && archived_journal_count > 0 {
+        return Err(unprocessable(
+            "opening_balance_only mode cannot silently ignore journal-entry detail; use opening_balance_plus_archive for archived detail",
+        ));
+    }
+    if batch.migration_mode == "full_history" && !opening_lines.is_empty() {
+        return Err(unprocessable(
+            "full-history verification cannot silently ignore separate opening-balance source objects",
+        ));
+    }
+
+    match batch.migration_mode.as_str() {
+        "full_history" => {
+            if journal_lines.is_empty() {
+                return Ok(Vec::new());
+            }
+            journal_lines.sort_by(|left, right| left.order.cmp(&right.order));
+            let mut grouped: BTreeMap<String, Vec<SourceLine>> = BTreeMap::new();
+            for line in journal_lines {
+                let Some(group_key) = grouping_key(&line.payload)? else {
+                    return Err(unprocessable(format!(
+                        "normalized journal source object {} is missing its deterministic grouping key",
+                        line.object_identity_id
+                    )));
+                };
+                grouped.entry(group_key).or_default().push(line);
+            }
+            grouped
+                .into_iter()
+                .map(|(group_key, lines)| {
+                    let entry_date = journal_history::group_date(&lines, &group_key)?;
+                    let currency_code = journal_history::group_currency(&lines, &journal_batch, &group_key)?;
+                    let exchange_rate = journal_history::group_exchange_rate(
+                        &lines,
+                        &currency_code,
+                        &batch.functional_currency,
+                        &group_key,
+                    )?;
+                    journal_history::validate_transaction_kind(&lines, &group_key)?;
+                    let lifecycle = journal_history::group_state(&lines, &group_key)?;
+                    validate_source_group_balance(&lines, &group_key)?;
+                    Ok(SourceGroup {
+                        group_key,
+                        opening_balance: false,
+                        entry_date,
+                        currency_code,
+                        exchange_rate,
+                        state: lifecycle.state,
+                        reversed_evidence: lifecycle.reversed_evidence,
+                        lines,
+                    })
+                })
+                .collect()
+        }
+        "opening_balance_plus_archive" | "opening_balance_only" => {
+            if opening_lines.is_empty() {
+                return Err(unprocessable(
+                    "opening-balance verification requires at least one normalized opening-balance source row",
+                ));
+            }
+            opening_lines.sort_by(|left, right| left.order.cmp(&right.order));
+            for line in &opening_lines {
+                if let Some(date_text) =
+                    payload_text(&line.payload, &["date", "transaction_date", "txn_date", "as_of_date"])
+                {
+                    let date = crate::migration::file_import::parse_migration_date(&date_text)
+                        .map_err(|_| unprocessable("opening-balance source row has an invalid as-of date"))?;
+                    if date != batch.cutoff_date {
+                        return Err(unprocessable(format!(
+                            "opening-balance source row date {date} does not match the adjudicated cutoff {}",
+                            batch.cutoff_date
+                        )));
+                    }
+                }
+            }
+            let group_key = "opening-balances".to_string();
+            let currency_code = journal_history::group_currency(&opening_lines, &journal_batch, &group_key)?;
+            let exchange_rate = journal_history::group_exchange_rate(
+                &opening_lines,
+                &currency_code,
+                &batch.functional_currency,
+                &group_key,
+            )?;
+            validate_source_group_balance(&opening_lines, &group_key)?;
+            Ok(vec![SourceGroup {
+                group_key,
+                opening_balance: true,
+                entry_date: batch.cutoff_date,
+                currency_code,
+                exchange_rate,
+                state: PlannedState::Normal,
+                reversed_evidence: None,
+                lines: opening_lines,
+            }])
+        }
+        mode => Err(unprocessable(format!("unsupported migration mode {mode}"))),
+    }
+}
+
+fn validate_source_group_balance(lines: &[SourceLine], group_key: &str) -> laravel::Result<()> {
+    let zero = Decimal::from(0_i64);
+    let mut debit_total = zero.clone();
+    let mut credit_total = zero.clone();
+    for line in lines {
+        let debit = payload_text(&line.payload, &["debit"])
+            .as_deref()
+            .map(|value| exact_scale8_decimal(value, "debit"))
+            .transpose()?
+            .unwrap_or_else(|| zero.clone());
+        let credit = payload_text(&line.payload, &["credit"])
+            .as_deref()
+            .map(|value| exact_scale8_decimal(value, "credit"))
+            .transpose()?
+            .unwrap_or_else(|| zero.clone());
+        if debit < zero || credit < zero {
+            return Err(unprocessable("migration journal line amounts cannot be negative"));
+        }
+        if (debit == zero && credit == zero) || (debit > zero && credit > zero) {
+            return Err(unprocessable(
+                "migration journal line must have exactly one positive debit or credit side",
+            ));
+        }
+        debit_total = (&debit_total + &debit).round(MONEY_SCALE);
+        credit_total = (&credit_total + &credit).round(MONEY_SCALE);
+    }
+    if debit_total <= zero || debit_total != credit_total {
+        return Err(unprocessable(format!(
+            "journal group {group_key} is not exactly balanced at scale 8"
+        )));
+    }
+    Ok(())
+}
+
+fn unmigrated_census_included(row: &SourceObjectRow) -> bool {
+    !row.usable() || row.source_object_type == "unsupported" || row.disposition == "lossy_journal_only"
+}
+
+async fn compute_pre_commit(workspace_id: Uuid, batch_id: Uuid, batch: &BatchRow) -> Computation {
+    let mut control_specs = Vec::new();
+    let mut exception_specs = Vec::new();
+    let period = (Some(batch.cutoff_date), Some(batch.cutoff_date));
+    let rows = match load_source_objects(workspace_id, batch_id).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "verification_source_load_failed",
+                format!("immutable source evidence could not be loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+            Vec::new()
+        }
+    };
+
+    let mut simulated_journal_controls = None;
+    let preview_materialization = match load_preview_reference_resolver(workspace_id, batch).await {
+        Ok(resolver) => build_expected_journals_with_resolver(workspace_id, batch, &rows, &resolver).await,
+        Err(error) => Err(error),
+    };
+    match preview_materialization {
+        Ok(expected) => {
+            for journal in &expected {
+                if let Err(error) = PeriodCloseService::assert_date_open(workspace_id, journal.entry_date).await {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "journal_period_closed",
+                        format!(
+                            "journal group {} is dated {} inside a closed or unpostable period: {error}",
+                            journal.group_key, journal.entry_date
+                        ),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let mut debit_total = Decimal::from(0_i64);
+            let mut credit_total = Decimal::from(0_i64);
+            let mut line_count = 0_i64;
+            for journal in &expected {
+                for line in &journal.lines {
+                    debit_total = (&debit_total + &line.debit).round(MONEY_SCALE);
+                    credit_total = (&credit_total + &line.credit).round(MONEY_SCALE);
+                    line_count += 1;
+                }
+            }
+            simulated_journal_controls = Some(json!({
+                "journal_count": expected.len(),
+                "line_count": line_count,
+                "functional_debit_total": decimal_string(&debit_total),
+                "functional_credit_total": decimal_string(&credit_total),
+                "basis": "approved-mapping surrogate targets; exact target ownership is verified after reference-data application",
+            }));
+        }
+        Err(error) => exception_specs.push(ExceptionSpec::critical(
+            "journal_materialization_failed",
+            format!("journal source evidence failed deterministic target-resolved pre-commit materialization: {error}"),
+            None,
+            None,
+            None,
+        )),
+    }
+
+    validate_precommit_mappings(workspace_id, batch, &rows, &mut exception_specs).await;
+    validate_bank_source_shape(&rows, &mut exception_specs);
+
+    for (report_kind, measure, label) in [
+        ("trial_balance", "net_debit", "trial-balance comparison"),
+        ("balance_sheet", "value", "balance-sheet comparison"),
+        ("profit_and_loss", "value", "profit-and-loss comparison"),
+        ("journal_count", "count", "journal count/sum comparison"),
+        (
+            "bank_transaction_count",
+            "count",
+            "bank transaction count/sum comparison",
+        ),
+        ("tax_summary", "tax_amount", "tax summary comparison"),
+        (
+            "reconciliation_summary",
+            "ending_balance",
+            "reconciliation summary comparison",
+        ),
+    ] {
+        control_specs.push(ControlSpec::not_applicable(
+            report_kind,
+            "batch",
+            "batch".to_string(),
+            measure,
+            period,
+            Some(batch.functional_currency.clone()),
+            json!({
+                "reason": format!("{label} requires committed target evidence and is therefore not claimed by pre-commit validation"),
+                "pre_commit_scope": "source completeness, approved exact mappings, deterministic target-resolved journal materialization, and period/currency policy",
+                "simulated_journal_controls": if report_kind == "journal_count" {
+                    simulated_journal_controls.clone().unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                },
+            }),
+        ));
+    }
+
+    let mut counts = BTreeMap::<(String, String), i64>::new();
+    for row in rows.iter().filter(|row| unmigrated_census_included(row)) {
+        let reason = row
+            .exception_reason_code
+            .clone()
+            .unwrap_or_else(|| row.disposition.clone());
+        *counts.entry((row.source_object_type.clone(), reason)).or_default() += 1;
+    }
+    let mut unmigrated = Vec::new();
+    for ((object_type, reason), count) in counts {
+        unmigrated.push(json!({
+            "source_object_type": object_type,
+            "reason": reason,
+            "count": count,
+        }));
+        control_specs.push(ControlSpec::not_applicable(
+            "custom_control",
+            "object_type",
+            object_type,
+            "object_count",
+            period,
+            Some(batch.functional_currency.clone()),
+            json!({"reason": reason, "source_count": count, "pre_commit_census": true}),
+        ));
+    }
+
+    Computation {
+        control_specs,
+        exception_specs,
+        unmigrated_objects: json!(unmigrated),
+    }
+}
+
+async fn validate_precommit_mappings(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    rows: &[SourceObjectRow],
+    exception_specs: &mut Vec<ExceptionSpec>,
+) {
+    for row in rows {
+        let subject_types: Vec<&str> = match row.source_object_type.as_str() {
+            "account" => {
+                let mut subject_types = vec!["account"];
+                if crate::migration::mapping_review::inferred_financial_account_kind(&row.canonical_payload_json)
+                    .is_some()
+                {
+                    subject_types.push("financial_account");
+                }
+                subject_types
+            }
+            "customer" | "vendor" | "employee" => vec!["party"],
+            "tax_code" => vec!["tax_code"],
+            "class" | "location" => vec!["dimension"],
+            _ => Vec::new(),
+        };
+        for subject_type in subject_types {
+            if subject_type == "financial_account" && !row_usable_reference(row) {
+                continue;
+            }
+            if !row_usable_reference(row) {
+                continue;
+            }
+            let subject_key = row.object_identity_id.to_string();
+            let approved = approved_mapping_exists(workspace_id, batch.root_batch_id, subject_type, &subject_key).await;
+            match approved {
+                Ok(true) => {}
+                Ok(false) => exception_specs.push(ExceptionSpec::critical(
+                    "mapping_not_approved",
+                    format!(
+                        "{} source object {} does not have an approved exact dependency-chain {} mapping",
+                        row.source_object_type, row.object_identity_id, subject_type
+                    ),
+                    None,
+                    Some(row.object_identity_id),
+                    Some(row.migration_object_id),
+                )),
+                Err(error) => exception_specs.push(ExceptionSpec::critical(
+                    "mapping_validation_failed",
+                    format!("approved mapping evidence could not be validated: {error}"),
+                    None,
+                    Some(row.object_identity_id),
+                    Some(row.migration_object_id),
+                )),
+            }
+        }
+        if matches!(row.disposition.as_str(), "quarantined" | "unresolved")
+            && !matches!(row.source_object_type.as_str(), "unsupported")
+        {
+            exception_specs.push(ExceptionSpec::critical(
+                "source_object_unresolved",
+                format!(
+                    "{} source object remains {} and cannot be silently omitted from migration completeness evidence",
+                    row.source_object_type, row.disposition
+                ),
+                None,
+                Some(row.object_identity_id),
+                Some(row.migration_object_id),
+            ));
+        }
+    }
+
+    let mut currencies = BTreeSet::new();
+    currencies.insert(batch.functional_currency.trim().to_ascii_uppercase());
+    for row in rows {
+        for currency in crate::migration::mapping_review::currency_fields(&row.canonical_payload_json) {
+            currencies.insert(currency);
+        }
+    }
+    for currency in currencies {
+        let subject_key = format!("currency:{currency}");
+        match approved_mapping_exists(workspace_id, batch.root_batch_id, "currency", &subject_key).await {
+            Ok(true) => {}
+            Ok(false) => exception_specs.push(ExceptionSpec::critical(
+                "mapping_not_approved",
+                format!("currency {currency} does not have an approved exact dependency-chain currency mapping"),
+                None,
+                None,
+                None,
+            )),
+            Err(error) => exception_specs.push(ExceptionSpec::critical(
+                "mapping_validation_failed",
+                format!("currency mapping evidence could not be validated: {error}"),
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+
+    if batch.migration_mode != "full_history" {
+        let subject_key = format!("opening_balance_policy:{}:{}", batch.migration_mode, batch.cutoff_date);
+        match approved_mapping_exists(
+            workspace_id,
+            batch.root_batch_id,
+            "opening_balance_policy",
+            &subject_key,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => exception_specs.push(ExceptionSpec::critical(
+                "opening_balance_policy_not_approved",
+                "opening-balance migration mode lacks an approved exact opening-balance policy mapping",
+                None,
+                None,
+                None,
+            )),
+            Err(error) => exception_specs.push(ExceptionSpec::critical(
+                "mapping_validation_failed",
+                format!("opening-balance policy evidence could not be validated: {error}"),
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+}
+
+fn row_usable_reference(row: &SourceObjectRow) -> bool {
+    row.presence_state == "present" && row.parse_status == "parsed" && row.normalization_status == "normalized"
+}
+
+async fn approved_mapping_exists(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    subject_type: &str,
+    subject_key: &str,
+) -> laravel::Result<bool> {
+    let approved: bool = db::query!(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM migration_mapping_states state
+            JOIN migration_mappings mapping
+              ON mapping.workspace_id = state.workspace_id
+             AND mapping.root_batch_id = state.root_batch_id
+             AND mapping.subject_type = state.subject_type
+             AND mapping.subject_key = state.subject_key
+            JOIN migration_mapping_decisions decision
+              ON decision.workspace_id = mapping.workspace_id
+             AND decision.mapping_id = mapping.id
+             AND decision.mapping_version = mapping.mapping_version
+             AND decision.dependency_input_sha256 = mapping.dependency_input_sha256
+            WHERE state.workspace_id = {workspace_id}
+              AND state.root_batch_id = {root_batch_id}
+              AND state.subject_type = {subject_type}
+              AND state.subject_key = {subject_key}
+              AND state.status = 'approved'
+              AND mapping.status = 'approved'
+              AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
+              AND decision.decision_type IN ('create_new', 'reuse_existing')
+              AND mapping.mapping_version = (
+                  SELECT max(head.mapping_version)
+                  FROM migration_mappings head
+                  WHERE head.workspace_id = mapping.workspace_id
+                    AND head.root_batch_id = mapping.root_batch_id
+                    AND head.subject_type = mapping.subject_type
+                    AND head.subject_key = mapping.subject_key
+                    AND head.status = 'approved'
+                    AND head.dependency_input_sha256 = mapping.dependency_input_sha256
+              )
+        )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(false);
+    Ok(approved)
+}
+
+fn validate_bank_source_shape(rows: &[SourceObjectRow], exception_specs: &mut Vec<ExceptionSpec>) {
+    for row in rows
+        .iter()
+        .filter(|row| row.source_object_type == "bank_transaction" && row.usable())
+    {
+        let missing = [
+            [
+                "date",
+                "transaction_date",
+                "txn_date",
+                "posted_date",
+                "posting_date",
+                "value_date",
+            ]
+            .as_slice(),
+            ["description", "memo", "details", "narration", "transaction_description"].as_slice(),
+            ["amount"].as_slice(),
+            ["direction"].as_slice(),
+        ]
+        .iter()
+        .filter(|aliases| payload_text(&row.canonical_payload_json, aliases).is_none())
+        .map(|aliases| aliases[0])
+        .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            exception_specs.push(ExceptionSpec::critical(
+                "bank_source_missing_required_field",
+                format!(
+                    "bank transaction source object is missing required canonical fields: {}",
+                    missing.join(",")
+                ),
+                None,
+                Some(row.object_identity_id),
+                Some(row.migration_object_id),
+            ));
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ExpectedLine {
+    object_identity_id: Uuid,
+    account_id: Uuid,
+    party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+    location_dimension_id: Option<Uuid>,
+    canonical_location_key: Option<String>,
+    description: Option<String>,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    debit: Decimal,
+    credit: Decimal,
+    source_order: (String, String, i64, i64),
+    object_dedupe_sha256: String,
+}
+
+struct ExpectedJournal {
+    group_key: String,
+    opening_balance: bool,
+    entry_date: Date,
+    currency_code: String,
+    exchange_rate: Option<Decimal>,
+    state: PlannedState,
+    reversed_evidence: Option<bool>,
+    lines: Vec<ExpectedLine>,
+}
+
+#[derive(db::FromRow, Clone)]
+struct AccountInfoRow {
+    id: Uuid,
+    account_number: String,
+    account_type: String,
+    normal_balance: String,
+}
+
+#[derive(db::FromRow)]
+struct PreviewMappingRow {
+    subject_type: String,
+    object_identity_id: Uuid,
+    decision_type: String,
+    decision_target_id: Option<Uuid>,
+    source_object_type: String,
+    canonical_payload_json: Value,
+}
+
+async fn load_preview_reference_resolver(workspace_id: Uuid, batch: &BatchRow) -> laravel::Result<ReferenceResolver> {
+    let rows: Vec<PreviewMappingRow> = db::query!(
+        "SELECT mapping.subject_type,
+                mapping.subject_object_identity_id AS object_identity_id,
+                decision.decision_type,
+                decision.decision_target_id,
+                objects.source_object_type,
+                objects.canonical_payload_json
+         FROM migration_mapping_states state
+         JOIN migration_mappings mapping
+           ON mapping.workspace_id = state.workspace_id
+          AND mapping.root_batch_id = state.root_batch_id
+          AND mapping.subject_type = state.subject_type
+          AND mapping.subject_key = state.subject_key
+         JOIN migration_mapping_decisions decision
+           ON decision.workspace_id = mapping.workspace_id
+          AND decision.mapping_id = mapping.id
+          AND decision.mapping_version = mapping.mapping_version
+          AND decision.dependency_input_sha256 = mapping.dependency_input_sha256
+         JOIN migration_object_states object_state
+           ON object_state.workspace_id = mapping.workspace_id
+          AND object_state.object_identity_id = mapping.subject_object_identity_id
+         JOIN migration_objects objects
+           ON objects.workspace_id = object_state.workspace_id
+          AND objects.id = object_state.current_migration_object_id
+         WHERE state.workspace_id = {workspace_id}
+           AND state.root_batch_id = {batch.root_batch_id}
+           AND state.status = 'approved'
+           AND mapping.status = 'approved'
+           AND state.current_dependency_input_sha256 = mapping.dependency_input_sha256
+           AND mapping.subject_type IN ('account', 'party', 'tax_code', 'dimension')
+           AND decision.decision_type IN ('create_new', 'reuse_existing')
+           AND mapping.mapping_version = (
+               SELECT max(head.mapping_version)
+               FROM migration_mappings head
+               WHERE head.workspace_id = mapping.workspace_id
+                 AND head.root_batch_id = mapping.root_batch_id
+                 AND head.subject_type = mapping.subject_type
+                 AND head.subject_key = mapping.subject_key
+                 AND head.status = 'approved'
+                 AND head.dependency_input_sha256 = mapping.dependency_input_sha256
+           )
+         ORDER BY mapping.subject_type ASC, mapping.subject_key ASC"
+    )
+    .select_as()
+    .await?;
+    let mut seeds = Vec::with_capacity(rows.len());
+    for row in rows {
+        let target_type = match row.subject_type.as_str() {
+            "account" => "account",
+            "party" => "party",
+            "tax_code" => "tax_code",
+            "dimension" => "dimension",
+            _ => continue,
+        };
+        let target_id = match row.decision_type.as_str() {
+            "reuse_existing" => row.decision_target_id.ok_or_else(|| {
+                unprocessable(format!(
+                    "approved reuse-existing {} mapping for source object {} is missing its exact target id",
+                    row.subject_type, row.object_identity_id
+                ))
+            })?,
+            "create_new" => row.object_identity_id,
+            decision => {
+                return Err(unprocessable(format!(
+                    "approved {} mapping has unsupported decision type {decision}",
+                    row.subject_type
+                )));
+            }
+        };
+        seeds.push(ReferenceResolverSeed {
+            target_type,
+            target_id,
+            target_hash_sha256: format!("preview-target:{target_type}:{target_id}"),
+            source_object_type: row.source_object_type,
+            canonical_payload_json: row.canonical_payload_json,
+        });
+    }
+    ReferenceResolver::from_seeds(seeds)
+}
+
+async fn build_expected_journals(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    rows: &[SourceObjectRow],
+) -> laravel::Result<Vec<ExpectedJournal>> {
+    let resolver = ReferenceResolver::load(workspace_id, batch.root_batch_id).await?;
+    build_expected_journals_with_resolver(workspace_id, batch, rows, &resolver).await
+}
+
+async fn build_expected_journals_with_resolver(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    rows: &[SourceObjectRow],
+    resolver: &ReferenceResolver,
+) -> laravel::Result<Vec<ExpectedJournal>> {
+    let groups = journal_source_groups(batch, rows)?;
+    let mut expected = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut lines = Vec::with_capacity(group.lines.len());
+        for source in &group.lines {
+            lines.push(expected_line(source, resolver)?);
+        }
+        canonicalize_expected_lines(&mut lines);
+        convert_expected_group(
+            &mut lines,
+            &group.currency_code,
+            group.exchange_rate.as_ref(),
+            &batch.functional_currency,
+            workspace_id,
+            resolver,
+        )
+        .await?;
+        validate_functional_group_balance(&lines, &group.group_key)?;
+        expected.push(ExpectedJournal {
+            group_key: group.group_key,
+            opening_balance: group.opening_balance,
+            entry_date: group.entry_date,
+            currency_code: group.currency_code,
+            exchange_rate: group.exchange_rate,
+            state: group.state,
+            reversed_evidence: group.reversed_evidence,
+            lines,
+        });
+    }
+    validate_expected_reversal_relationships(&expected)?;
+    apply_reversal_inverse_semantics(&mut expected)?;
+    Ok(expected)
+}
+
+fn expected_line(source: &SourceLine, resolver: &ReferenceResolver) -> laravel::Result<ExpectedLine> {
+    let zero = Decimal::from(0_i64);
+    let debit = payload_text(&source.payload, &["debit"])
+        .as_deref()
+        .map(|value| exact_scale8_decimal(value, "debit"))
+        .transpose()?
+        .unwrap_or_else(|| zero.clone());
+    let credit = payload_text(&source.payload, &["credit"])
+        .as_deref()
+        .map(|value| exact_scale8_decimal(value, "credit"))
+        .transpose()?
+        .unwrap_or_else(|| zero.clone());
+    let account = resolver.resolve_account(&source.payload)?.ok_or_else(|| {
+        unprocessable(format!(
+            "journal source object {} has no uniquely mapped account target",
+            source.object_identity_id
+        ))
+    })?;
+    let party = resolver.resolve_party(&source.payload)?;
+    let tax_code = resolver.resolve_tax_code(&source.payload)?;
+    let (dimension, location_dimension) = resolver.resolve_dimensions(&source.payload)?;
+    let canonical_location_key = location_dimension
+        .as_ref()
+        .map(|reference| {
+            resolver
+                .canonical_dimension_identity_key(reference.target_id)
+                .ok_or_else(|| {
+                    laravel::Error::msg(
+                        "mapped journal location dimension is missing canonical immutable identity evidence",
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(ExpectedLine {
+        object_identity_id: source.object_identity_id,
+        account_id: account.target_id,
+        party_id: party.as_ref().map(|reference| reference.target_id),
+        tax_code_id: tax_code.as_ref().map(|reference| reference.target_id),
+        dimension_id: dimension.as_ref().map(|reference| reference.target_id),
+        location_dimension_id: location_dimension.as_ref().map(|reference| reference.target_id),
+        canonical_location_key,
+        description: payload_text(
+            &source.payload,
+            &["line_memo", "line_description", "memo", "description"],
+        ),
+        foreign_debit: debit.round(MONEY_SCALE),
+        foreign_credit: credit.round(MONEY_SCALE),
+        debit: zero.clone(),
+        credit: zero,
+        source_order: source.order.clone(),
+        object_dedupe_sha256: source.object_dedupe_sha256.clone(),
+    })
+}
+
+fn canonicalize_expected_lines(lines: &mut [ExpectedLine]) {
+    lines.sort_by(|left, right| {
+        left.canonical_location_key
+            .cmp(&right.canonical_location_key)
+            .then_with(|| left.source_order.0.cmp(&right.source_order.0))
+            .then_with(|| left.source_order.1.cmp(&right.source_order.1))
+            .then_with(|| left.object_dedupe_sha256.cmp(&right.object_dedupe_sha256))
+    });
+}
+
+async fn convert_expected_group(
+    lines: &mut [ExpectedLine],
+    currency_code: &str,
+    explicit_rate: Option<&Decimal>,
+    functional_currency: &str,
+    workspace_id: Uuid,
+    resolver: &ReferenceResolver,
+) -> laravel::Result<()> {
+    let zero = Decimal::from(0_i64);
+    let one = Decimal::from(1_i64);
+    let rate = if currency_code == functional_currency {
+        one
+    } else {
+        explicit_rate.cloned().ok_or_else(|| {
+            unprocessable("foreign-currency journal group requires explicit scale-8 exchange-rate evidence")
+        })?
+    };
+    let account_ids = lines.iter().map(|line| line.account_id).collect::<BTreeSet<_>>();
+    let mut account_numbers = std::collections::HashMap::new();
+    for account_id in account_ids {
+        let account_number: Option<String> =
+            db::query!("SELECT account_number FROM accounts WHERE workspace_id = {workspace_id} AND id = {account_id}")
+                .scalar()
+                .await?;
+        let account_number = match account_number {
+            Some(account_number) => account_number,
+            None => resolver
+                .immutable_account_number(account_id)?
+                .ok_or_else(|| unprocessable("expected journal account target is missing during verification"))?,
+        };
+        account_numbers.insert(account_id, account_number);
+    }
+
+    let mut foreign_debits_total = zero.clone();
+    let mut foreign_credits_total = zero.clone();
+    for line in lines.iter_mut() {
+        foreign_debits_total = (&foreign_debits_total + &line.foreign_debit).round(MONEY_SCALE);
+        foreign_credits_total = (&foreign_credits_total + &line.foreign_credit).round(MONEY_SCALE);
+        if currency_code == functional_currency {
+            line.debit = line.foreign_debit.clone();
+            line.credit = line.foreign_credit.clone();
+        } else {
+            line.debit = (&line.foreign_debit * &rate).round(MONEY_SCALE);
+            line.credit = (&line.foreign_credit * &rate).round(MONEY_SCALE);
+        }
+    }
+    if currency_code != functional_currency && foreign_debits_total == foreign_credits_total {
+        allocate_expected_fx_residual(lines, &account_numbers);
+    }
+    Ok(())
+}
+
+fn compare_expected_residual_identity(
+    left: &ExpectedLine,
+    right: &ExpectedLine,
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) -> std::cmp::Ordering {
+    account_numbers
+        .get(&left.account_id)
+        .map(String::as_str)
+        .unwrap_or("")
+        .cmp(account_numbers.get(&right.account_id).map(String::as_str).unwrap_or(""))
+        .then_with(|| left.account_id.cmp(&right.account_id))
+        .then_with(|| left.foreign_debit.cmp(&right.foreign_debit))
+        .then_with(|| left.foreign_credit.cmp(&right.foreign_credit))
+        .then_with(|| left.party_id.cmp(&right.party_id))
+        .then_with(|| left.tax_code_id.cmp(&right.tax_code_id))
+        .then_with(|| left.dimension_id.cmp(&right.dimension_id))
+        .then_with(|| left.description.cmp(&right.description))
+}
+
+fn allocate_expected_fx_residual(
+    lines: &mut [ExpectedLine],
+    account_numbers: &std::collections::HashMap<Uuid, String>,
+) {
+    let zero = Decimal::from(0_i64);
+    let mut sum_d = zero.clone();
+    let mut sum_c = zero.clone();
+    for line in lines.iter() {
+        sum_d = (&sum_d + &line.debit).round(MONEY_SCALE);
+        sum_c = (&sum_c + &line.credit).round(MONEY_SCALE);
+    }
+    if sum_d == sum_c {
+        return;
+    }
+    if sum_d > sum_c {
+        let diff = (&sum_d - &sum_c).round(MONEY_SCALE);
+        if let Some(target) = lines.iter_mut().filter(|line| line.credit > zero).max_by(|a, b| {
+            a.credit
+                .cmp(&b.credit)
+                .then_with(|| compare_expected_residual_identity(a, b, account_numbers).reverse())
+        }) {
+            target.credit = (&target.credit + &diff).round(MONEY_SCALE);
+        }
+    } else {
+        let diff = (&sum_c - &sum_d).round(MONEY_SCALE);
+        if let Some(target) = lines.iter_mut().filter(|line| line.debit > zero).max_by(|a, b| {
+            a.debit
+                .cmp(&b.debit)
+                .then_with(|| compare_expected_residual_identity(a, b, account_numbers).reverse())
+        }) {
+            target.debit = (&target.debit + &diff).round(MONEY_SCALE);
+        }
+    }
+}
+
+fn validate_functional_group_balance(lines: &[ExpectedLine], group_key: &str) -> laravel::Result<()> {
+    let zero = Decimal::from(0_i64);
+    let mut debit = zero.clone();
+    let mut credit = zero.clone();
+    for line in lines {
+        debit = (&debit + &line.debit).round(MONEY_SCALE);
+        credit = (&credit + &line.credit).round(MONEY_SCALE);
+    }
+    if debit <= zero || debit != credit {
+        return Err(unprocessable(format!(
+            "journal group {group_key} does not balance in functional currency at exact scale 8"
+        )));
+    }
+    Ok(())
+}
+
+fn reversal_match_key(line: &ExpectedLine) -> String {
+    dependency_input_sha256(&json!({
+        "account_id": line.account_id,
+        "foreign_debit": decimal_string(&line.foreign_debit),
+        "foreign_credit": decimal_string(&line.foreign_credit),
+        "party_id": line.party_id,
+        "tax_code_id": line.tax_code_id,
+        "dimension_id": line.dimension_id,
+        "location_dimension_id": line.location_dimension_id,
+        "description": line.description,
+    }))
+}
+
+fn validate_expected_reversal_relationships(expected: &[ExpectedJournal]) -> laravel::Result<()> {
+    let indexes = expected
+        .iter()
+        .enumerate()
+        .map(|(index, journal)| (journal.group_key.clone(), index))
+        .collect::<BTreeMap<_, _>>();
+    let mut original_has_reversal = BTreeSet::new();
+    for journal in expected {
+        let PlannedState::Reversal(target) = &journal.state else {
+            continue;
+        };
+        let Some(target_index) = indexes.get(target).copied() else {
+            return Err(unprocessable(format!(
+                "reversal journal group {} references missing source journal group {target}",
+                journal.group_key
+            )));
+        };
+        let original = &expected[target_index];
+        if original.state != PlannedState::Normal {
+            return Err(unprocessable(format!(
+                "reversal journal group {} targets a source journal that is voided or itself a reversal",
+                journal.group_key
+            )));
+        }
+        if original.currency_code != journal.currency_code {
+            return Err(unprocessable(format!(
+                "reversal journal group {} currency does not match its explicit source journal",
+                journal.group_key
+            )));
+        }
+        if original.exchange_rate != journal.exchange_rate {
+            return Err(unprocessable(format!(
+                "reversal journal group {} exchange rate does not match its explicit source journal",
+                journal.group_key
+            )));
+        }
+        if journal.entry_date < original.entry_date {
+            return Err(unprocessable(format!(
+                "reversal journal group {} is dated before its explicit source journal",
+                journal.group_key
+            )));
+        }
+        let mut original_signatures = original.lines.iter().map(reversal_match_key).collect::<Vec<_>>();
+        let mut reversal_signatures = journal
+            .lines
+            .iter()
+            .map(reversal_inverse_lookup_key)
+            .collect::<Vec<_>>();
+        original_signatures.sort();
+        reversal_signatures.sort();
+        if original_signatures != reversal_signatures {
+            return Err(unprocessable(format!(
+                "reversal journal group {} is not the exact scale-8 inverse of its explicit source journal",
+                journal.group_key
+            )));
+        }
+        original_has_reversal.insert(target.clone());
+    }
+    for journal in expected {
+        if journal.state != PlannedState::Normal {
+            continue;
+        }
+        let has_reversal = original_has_reversal.contains(&journal.group_key);
+        if journal.reversed_evidence == Some(true) && !has_reversal {
+            return Err(unprocessable(format!(
+                "journal group {} claims reversed state without an explicit reversing journal group",
+                journal.group_key
+            )));
+        }
+        if journal.reversed_evidence == Some(false) && has_reversal {
+            return Err(unprocessable(format!(
+                "journal group {} explicitly denies reversed state but has an explicit reversing journal group",
+                journal.group_key
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reversal_inverse_lookup_key(line: &ExpectedLine) -> String {
+    dependency_input_sha256(&json!({
+        "account_id": line.account_id,
+        "foreign_debit": decimal_string(&line.foreign_credit),
+        "foreign_credit": decimal_string(&line.foreign_debit),
+        "party_id": line.party_id,
+        "tax_code_id": line.tax_code_id,
+        "dimension_id": line.dimension_id,
+        "location_dimension_id": line.location_dimension_id,
+        "description": line.description,
+    }))
+}
+
+fn apply_reversal_inverse_semantics(expected: &mut [ExpectedJournal]) -> laravel::Result<()> {
+    let mut originals = BTreeMap::<String, Vec<(String, Decimal, Decimal)>>::new();
+    for journal in expected.iter() {
+        if !matches!(journal.state, PlannedState::Reversal(_)) {
+            originals.insert(
+                journal.group_key.clone(),
+                journal
+                    .lines
+                    .iter()
+                    .map(|line| (reversal_match_key(line), line.debit.clone(), line.credit.clone()))
+                    .collect(),
+            );
+        }
+    }
+    for journal in expected.iter_mut() {
+        let PlannedState::Reversal(target_key) = journal.state.clone() else {
+            continue;
+        };
+        let Some(original_lines) = originals.get(&target_key).cloned() else {
+            return Err(unprocessable(format!(
+                "reversal journal group {} references missing source journal group {target_key}",
+                journal.group_key
+            )));
+        };
+        let mut available = original_lines
+            .into_iter()
+            .map(|(key, debit, credit)| (key, debit, credit, false))
+            .collect::<Vec<_>>();
+        let reversal_lines = journal.lines.clone();
+        for reversal_line in &reversal_lines {
+            let lookup_key = reversal_inverse_lookup_key(reversal_line);
+            let Some((original_debit, original_credit)) = available
+                .iter_mut()
+                .find(|(key, _, _, used)| !*used && *key == lookup_key)
+                .map(|(_, debit, credit, used)| {
+                    *used = true;
+                    (debit.clone(), credit.clone())
+                })
+            else {
+                return Err(unprocessable(format!(
+                    "reversal journal group {} is not the exact inverse of its explicit source journal",
+                    journal.group_key
+                )));
+            };
+            let target_line = journal
+                .lines
+                .iter_mut()
+                .find(|line| line.object_identity_id == reversal_line.object_identity_id)
+                .ok_or_else(|| laravel::Error::msg("reversal line disappeared during verification"))?;
+            target_line.debit = original_credit;
+            target_line.credit = original_debit;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Amounts {
+    debit: Decimal,
+    credit: Decimal,
+}
+
+impl Amounts {
+    fn zero() -> Self {
+        Self {
+            debit: Decimal::from(0_i64),
+            credit: Decimal::from(0_i64),
+        }
+    }
+
+    fn add(&mut self, debit: &Decimal, credit: &Decimal) {
+        self.debit = (&self.debit + debit).round(MONEY_SCALE);
+        self.credit = (&self.credit + credit).round(MONEY_SCALE);
+    }
+
+    fn net_debit(&self) -> Decimal {
+        (self.debit.clone() - self.credit.clone()).round(MONEY_SCALE)
+    }
+
+    fn normal_signed(&self, normal_balance: &str) -> Decimal {
+        if normal_balance == "credit" {
+            (self.credit.clone() - self.debit.clone()).round(MONEY_SCALE)
+        } else {
+            self.net_debit()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ActualJournalFx {
+    journal_header_id: Uuid,
+    currency_code: String,
+    exchange_rate: Decimal,
+}
+
+#[derive(db::FromRow)]
+struct ActualJournalFxRow {
+    canonical_payload_json: Value,
+    source_object_type: String,
+    journal_header_id: Uuid,
+    header_currency_code: String,
+    currency_code: String,
+    exchange_rate: Decimal,
+}
+
+async fn load_actual_journal_fx(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+) -> laravel::Result<(BTreeMap<String, ActualJournalFx>, Vec<String>)> {
+    let rows: Vec<ActualJournalFxRow> = db::query!(
+        "SELECT objects.canonical_payload_json,
+                objects.source_object_type,
+                jh.id AS journal_header_id,
+                jh.currency_code AS header_currency_code,
+                jl.currency_code,
+                jl.exchange_rate
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         JOIN migration_objects objects
+           ON objects.workspace_id = links.workspace_id
+          AND objects.id = links.migration_object_id
+         JOIN journal_headers jh
+           ON jh.workspace_id = links.workspace_id
+          AND jh.id = links.journal_header_id
+         JOIN journal_lines jl
+           ON jl.workspace_id = jh.workspace_id
+          AND jl.journal_header_id = jh.id
+          AND jl.line_number = 1
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.target_type = 'journal_header'
+           AND links.link_role = 'primary'
+           AND links.assertion_state = 'linked'
+         ORDER BY links.object_identity_id ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut fx_by_group = BTreeMap::<String, ActualJournalFx>::new();
+    let mut conflicted_groups = BTreeSet::new();
+    let mut problems = Vec::new();
+    for row in rows {
+        let group_key = match grouping_key(&row.canonical_payload_json) {
+            Ok(Some(group_key)) => group_key,
+            Ok(None) if row.source_object_type == "opening_balance" => "opening-balances".to_string(),
+            Ok(None) => {
+                problems.push(format!(
+                    "migration journal header {} ownership lineage payload is missing its deterministic grouping key",
+                    row.journal_header_id
+                ));
+                continue;
+            }
+            Err(error) => {
+                problems.push(format!(
+                    "migration journal header {} ownership lineage grouping evidence cannot be decoded: {error}",
+                    row.journal_header_id
+                ));
+                continue;
+            }
+        };
+        if row.header_currency_code != row.currency_code {
+            problems.push(format!(
+                "migration journal header {} currency {} does not match first-line currency {}",
+                row.journal_header_id, row.header_currency_code, row.currency_code
+            ));
+        }
+        let fx = ActualJournalFx {
+            journal_header_id: row.journal_header_id,
+            currency_code: row.currency_code,
+            exchange_rate: row.exchange_rate,
+        };
+        if let Some(existing) = fx_by_group.get(&group_key)
+            && (existing.journal_header_id != fx.journal_header_id
+                || existing.currency_code != fx.currency_code
+                || existing.exchange_rate != fx.exchange_rate)
+        {
+            conflicted_groups.insert(group_key.clone());
+            problems.push(format!(
+                "journal group {group_key} has conflicting committed journal-header FX lineage"
+            ));
+            continue;
+        }
+        fx_by_group.entry(group_key).or_insert(fx);
+    }
+    for group_key in conflicted_groups {
+        fx_by_group.remove(&group_key);
+    }
+    Ok((fx_by_group, problems))
+}
+
+#[derive(db::FromRow)]
+struct ActualJournalLineRow {
+    journal_header_id: Uuid,
+    status: String,
+    account_id: Uuid,
+    debit: Decimal,
+    credit: Decimal,
+    currency_code: String,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    tax_code_id: Option<Uuid>,
+}
+
+struct ActualLedger {
+    lines: Vec<ActualJournalLineRow>,
+    header_count: i64,
+    debit_total: Decimal,
+    credit_total: Decimal,
+    posted_by_account: BTreeMap<Uuid, Amounts>,
+    tax_amounts: BTreeMap<(Uuid, Uuid), Amounts>,
+    nonmigration_header_count: i64,
+    draft_header_count: i64,
+}
+
+async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<ActualLedger> {
+    let lines: Vec<ActualJournalLineRow> = db::query!(
+        "SELECT jh.id AS journal_header_id,
+                jh.status,
+                jl.account_id,
+                jl.debit,
+                jl.credit,
+                jl.currency_code,
+                jl.foreign_debit,
+                jl.foreign_credit,
+                jl.tax_code_id
+         FROM journal_headers jh
+         JOIN journal_lines jl
+           ON jl.workspace_id = jh.workspace_id
+          AND jl.journal_header_id = jh.id
+         WHERE jh.workspace_id = {workspace_id}
+         ORDER BY jh.id ASC, jl.line_number ASC"
+    )
+    .select_as()
+    .await?;
+    let migration_headers: Vec<Uuid> = db::query!(
+        "SELECT DISTINCT links.journal_header_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.target_type = 'journal_header'
+           AND links.assertion_state = 'linked'
+           AND links.journal_header_id IS NOT NULL"
+    )
+    .select_as()
+    .await?;
+    let migration_header_set = migration_headers.into_iter().collect::<BTreeSet<_>>();
+    let all_headers = lines
+        .iter()
+        .map(|line| (line.journal_header_id, line.status.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let mut posted_by_account = BTreeMap::<Uuid, Amounts>::new();
+    let mut tax_amounts = BTreeMap::<(Uuid, Uuid), Amounts>::new();
+    let zero = Decimal::from(0_i64);
+    let mut debit_total = zero.clone();
+    let mut credit_total = zero.clone();
+    for line in &lines {
+        debit_total = (&debit_total + &line.debit).round(MONEY_SCALE);
+        credit_total = (&credit_total + &line.credit).round(MONEY_SCALE);
+        if line.status == "posted" {
+            posted_by_account
+                .entry(line.account_id)
+                .or_insert_with(Amounts::zero)
+                .add(&line.debit, &line.credit);
+            if let Some(tax_code_id) = line.tax_code_id {
+                tax_amounts
+                    .entry((tax_code_id, line.account_id))
+                    .or_insert_with(Amounts::zero)
+                    .add(&line.debit, &line.credit);
+            }
+        }
+    }
+    let nonmigration_header_count = all_headers
+        .keys()
+        .filter(|header_id| !migration_header_set.contains(*header_id))
+        .count() as i64;
+    let draft_header_count = all_headers.values().filter(|status| status.as_str() == "draft").count() as i64;
+    Ok(ActualLedger {
+        header_count: all_headers.len() as i64,
+        debit_total,
+        credit_total,
+        posted_by_account,
+        tax_amounts,
+        nonmigration_header_count,
+        draft_header_count,
+        lines,
+    })
+}
+
+#[derive(Clone, Default)]
+struct BankAmounts {
+    count: i64,
+    inflow: Decimal,
+    outflow: Decimal,
+}
+
+impl BankAmounts {
+    fn zero() -> Self {
+        Self {
+            count: 0,
+            inflow: Decimal::from(0_i64),
+            outflow: Decimal::from(0_i64),
+        }
+    }
+
+    fn add(&mut self, amount: &Decimal, direction: &str) {
+        self.count += 1;
+        if direction == "inflow" {
+            self.inflow = (&self.inflow + amount).round(MONEY_SCALE);
+        } else {
+            self.outflow = (&self.outflow + &(-amount.clone())).round(MONEY_SCALE);
+        }
+    }
+}
+
+#[derive(db::FromRow)]
+struct BankUsageRow {
+    object_identity_id: Uuid,
+    financial_account_id: Uuid,
+}
+
+#[derive(db::FromRow)]
+struct ActualBankRow {
+    object_identity_id: Uuid,
+    financial_account_id: Uuid,
+    amount: Decimal,
+    direction: String,
+}
+
+#[derive(db::FromRow)]
+struct ReferenceTargetLinkHashRow {
+    object_identity_id: Uuid,
+    target_type: String,
+    link_role: String,
+    target_id: Uuid,
+    target_hash_sha256: String,
+}
+
+async fn validate_reference_target_integrity(workspace_id: Uuid, root_batch_id: Uuid) -> laravel::Result<Vec<String>> {
+    let rows: Vec<ReferenceTargetLinkHashRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.target_type,
+                links.link_role,
+                COALESCE(links.account_id, links.party_id, links.tax_code_id, links.dimension_id, links.financial_account_id) AS target_id,
+                links.target_hash_sha256
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.target_type IN ('account', 'party', 'tax_code', 'dimension', 'financial_account')
+           AND links.assertion_state = 'linked'
+           AND links.target_hash_sha256 IS NOT NULL
+         ORDER BY links.object_identity_id ASC, links.target_type ASC, links.link_role ASC, links.link_version ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest_links = BTreeMap::<(Uuid, String, String), ReferenceTargetLinkHashRow>::new();
+    for row in rows {
+        latest_links.insert(
+            (row.object_identity_id, row.target_type.clone(), row.link_role.clone()),
+            row,
+        );
+    }
+    let mut hashes_by_target = BTreeMap::<(String, Uuid), BTreeSet<String>>::new();
+    for row in latest_links.into_values() {
+        hashes_by_target
+            .entry((row.target_type, row.target_id))
+            .or_default()
+            .insert(row.target_hash_sha256);
+    }
+    let mut problems = Vec::new();
+    for ((target_type, target_id), hashes) in hashes_by_target {
+        if hashes.len() > 1 {
+            problems.push(format!(
+                "reference target {target_type}:{target_id} has conflicting immutable target-hash evidence across migration lineage"
+            ));
+        }
+        let Some(expected_hash) = hashes.iter().next().cloned() else {
+            continue;
+        };
+        let Some((snapshot, active)) =
+            load_reference_target_snapshot_for_read(workspace_id, &target_type, target_id).await?
+        else {
+            problems.push(format!(
+                "reference target {target_type}:{target_id} is missing while migration lineage still links it"
+            ));
+            continue;
+        };
+        if !active {
+            problems.push(format!(
+                "reference target {target_type}:{target_id} is inactive while migration lineage still links it"
+            ));
+        }
+        let actual_hash = dependency_input_sha256(&snapshot);
+        if actual_hash != expected_hash {
+            problems.push(format!(
+                "reference target {target_type}:{target_id} mutable attributes no longer match immutable migration target-hash evidence"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
+async fn load_bank_evidence(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    rows: &[SourceObjectRow],
+) -> laravel::Result<(BTreeMap<Uuid, BankAmounts>, BTreeMap<Uuid, BankAmounts>, Vec<String>)> {
+    let mut problems = Vec::new();
+    let usage_rows: Vec<BankUsageRow> = db::query!(
+        "SELECT DISTINCT ON (links.object_identity_id)
+                links.object_identity_id,
+                links.financial_account_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'usage'
+           AND links.target_type = 'financial_account'
+           AND links.link_role = 'financial-account-scope'
+           AND links.assertion_state = 'linked'
+         ORDER BY links.object_identity_id ASC, links.link_version DESC"
+    )
+    .select_as()
+    .await?;
+    let usage = usage_rows
+        .into_iter()
+        .map(|row| (row.object_identity_id, row.financial_account_id))
+        .collect::<BTreeMap<_, _>>();
+    let mut expected = BTreeMap::<Uuid, BankAmounts>::new();
+    for row in rows
+        .iter()
+        .filter(|row| row.source_object_type == "bank_transaction" && row.usable())
+    {
+        let Some(financial_account_id) = usage.get(&row.object_identity_id).copied() else {
+            problems.push(format!(
+                "bank source object {} is missing immutable financial-account usage lineage",
+                row.object_identity_id
+            ));
+            continue;
+        };
+        let Some(raw_amount) = payload_text(&row.canonical_payload_json, &["amount"]) else {
+            problems.push(format!(
+                "bank source object {} is missing exact amount evidence",
+                row.object_identity_id
+            ));
+            continue;
+        };
+        let amount = crate::accounting::parse_import_decimal(&raw_amount).map_err(|_| {
+            unprocessable(format!(
+                "bank source object {} amount is not exact decimal evidence",
+                row.object_identity_id
+            ))
+        })?;
+        let Some(direction) = payload_text(&row.canonical_payload_json, &["direction"]) else {
+            problems.push(format!(
+                "bank source object {} is missing direction evidence",
+                row.object_identity_id
+            ));
+            continue;
+        };
+        expected
+            .entry(financial_account_id)
+            .or_insert_with(BankAmounts::zero)
+            .add(&amount, &direction);
+    }
+
+    let unlinked_bank_item_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM ingestion_items items
+         JOIN ingestion_envelopes envelopes
+           ON envelopes.workspace_id = items.workspace_id
+          AND envelopes.id = items.envelope_id
+         WHERE items.workspace_id = {workspace_id}
+           AND NOT EXISTS (
+               SELECT 1
+               FROM migration_target_links links
+               JOIN migration_object_identities identities
+                 ON identities.workspace_id = links.workspace_id
+                AND identities.id = links.object_identity_id
+               WHERE links.workspace_id = items.workspace_id
+                 AND identities.root_batch_id = {root_batch_id}
+                 AND links.link_kind = 'ownership'
+                 AND links.target_type = 'ingestion_item'
+                 AND links.assertion_state = 'linked'
+                 AND links.ingestion_item_id = items.id
+           )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if unlinked_bank_item_count != 0 {
+        problems.push(format!(
+            "workspace contains {unlinked_bank_item_count} ingestion items outside migration ownership lineage; bank staging controls cannot treat the workspace as migration-only"
+        ));
+    }
+
+    let actual_rows: Vec<ActualBankRow> = db::query!(
+        "SELECT links.object_identity_id,
+                envelopes.financial_account_id,
+                items.amount,
+                items.direction
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         JOIN ingestion_items items
+           ON items.workspace_id = links.workspace_id
+          AND items.id = links.ingestion_item_id
+         JOIN ingestion_envelopes envelopes
+           ON envelopes.workspace_id = items.workspace_id
+          AND envelopes.id = items.envelope_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.target_type = 'ingestion_item'
+           AND links.assertion_state = 'linked'
+         ORDER BY links.object_identity_id ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut seen_objects = BTreeSet::new();
+    let mut actual = BTreeMap::<Uuid, BankAmounts>::new();
+    for row in actual_rows {
+        if !seen_objects.insert(row.object_identity_id) {
+            problems.push(format!(
+                "bank source object {} has duplicate ingestion-item ownership lineage",
+                row.object_identity_id
+            ));
+        }
+        actual
+            .entry(row.financial_account_id)
+            .or_insert_with(BankAmounts::zero)
+            .add(&row.amount, &row.direction);
+    }
+    Ok((expected, actual, problems))
+}
+
+#[derive(db::FromRow)]
+struct FinancialAccountRow {
+    id: Uuid,
+    account_id: Uuid,
+    currency_code: String,
+}
+
+async fn validate_final_cutover_readiness(
+    workspace_id: Uuid,
+    batch: &BatchRow,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) -> laravel::Result<()> {
+    let unresolved_critical_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM migration_exceptions exceptions
+         JOIN migration_batches batches
+           ON batches.workspace_id = exceptions.workspace_id
+          AND batches.id = exceptions.batch_id
+         JOIN migration_verification_reports reports
+           ON reports.workspace_id = exceptions.workspace_id
+          AND reports.id = exceptions.verification_report_id
+         WHERE exceptions.workspace_id = {workspace_id}
+           AND batches.root_batch_id = {batch.root_batch_id}
+           AND exceptions.severity = 'critical'
+           AND exceptions.status IN ('open', 'acknowledged')
+           AND NOT (
+               exceptions.batch_id = {batch.id}
+               AND reports.verification_type = 'final_cutover_verification'
+           )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if unresolved_critical_count != 0 {
+        exception_specs.push(ExceptionSpec::critical(
+            "cutover_unresolved_critical_exceptions",
+            format!(
+                "final cutover verification found {unresolved_critical_count} unresolved critical exceptions in the migration root chain"
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let unverified_batch_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM migration_batches batches
+         WHERE batches.workspace_id = {workspace_id}
+           AND batches.root_batch_id = {batch.root_batch_id}
+           AND batches.batch_kind IN ('initial_migration', 'delta_refresh', 'corrective_remediation')
+           AND COALESCE(batches.terminal_chain_effect, '') NOT IN ('non_authoritative', 'superseded')
+           AND (
+               batches.status NOT IN ('verified', 'parallel_running')
+               OR NOT EXISTS (
+                   SELECT 1 FROM migration_operations operations
+                   WHERE operations.workspace_id = batches.workspace_id
+                     AND operations.batch_id = batches.id
+                     AND operations.operation_type = 'verify_post_commit'
+                     AND operations.status = 'succeeded'
+               )
+           )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if unverified_batch_count != 0 {
+        exception_specs.push(ExceptionSpec::critical(
+            "cutover_unverified_migration_batch",
+            format!(
+                "final cutover verification found {unverified_batch_count} migration or remediation batches without a successful verified post-commit lifecycle"
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let blocking_batch_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM migration_batches
+         WHERE workspace_id = {workspace_id}
+           AND root_batch_id = {batch.root_batch_id}
+           AND status IN ('remediation_required', 'remediating', 'failed', 'quarantined')"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if blocking_batch_count != 0 {
+        exception_specs.push(ExceptionSpec::critical(
+            "cutover_blocking_terminal_chain_effect",
+            format!(
+                "final cutover verification found {blocking_batch_count} failed, quarantined, or unremediated batches in the migration root chain"
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let active_operation_count: i64 = db::query!(
+        "SELECT COUNT(*)::bigint
+         FROM migration_operations operations
+         JOIN migration_batches batches
+           ON batches.workspace_id = operations.workspace_id
+          AND batches.id = operations.batch_id
+         WHERE operations.workspace_id = {workspace_id}
+           AND batches.root_batch_id = {batch.root_batch_id}
+           AND operations.status IN ('pending', 'running')
+           AND NOT (
+               operations.batch_id = {batch.id}
+               AND operations.operation_type = 'verify_final_cutover'
+           )"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    if active_operation_count != 0 {
+        exception_specs.push(ExceptionSpec::critical(
+            "cutover_background_operation_active",
+            format!(
+                "final cutover verification found {active_operation_count} pending or running migration operations in the migration root chain"
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[derive(db::FromRow)]
+    struct ArchiveInventoryRow {
+        artifact_count: i64,
+        unhashed_count: i64,
+    }
+    let inventory: ArchiveInventoryRow = db::query!(
+        "SELECT COUNT(*)::bigint AS artifact_count,
+                COUNT(*) FILTER (WHERE artifacts.payload_sha256 IS NULL OR artifacts.parser_version IS NULL)::bigint AS unhashed_count
+         FROM migration_source_artifacts artifacts
+         JOIN migration_batches batches
+           ON batches.workspace_id = artifacts.workspace_id
+          AND batches.id = artifacts.batch_id
+         WHERE artifacts.workspace_id = {workspace_id}
+           AND batches.id = {batch.id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("final archive inventory aggregate did not return a row"))?;
+    if inventory.artifact_count == 0 || inventory.unhashed_count != 0 {
+        exception_specs.push(ExceptionSpec::critical(
+            "final_archive_inventory_incomplete",
+            format!(
+                "final archive inventory has {} artifacts and {} unhash-verified artifact rows; cutover requires complete hash-verified final export evidence",
+                inventory.artifact_count, inventory.unhashed_count
+            ),
+            None,
+            None,
+            None,
+        ));
+    }
+    Ok(())
+}
+
+async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: VerificationKind) -> Computation {
+    let mut control_specs = Vec::new();
+    let mut exception_specs = Vec::new();
+    let rows = match load_root_chain_source_objects(workspace_id, batch.root_batch_id).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "verification_source_load_failed",
+                format!("immutable source evidence could not be loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+            Vec::new()
+        }
+    };
+    match validate_reference_target_integrity(workspace_id, batch.root_batch_id).await {
+        Ok(problems) => {
+            for problem in problems {
+                exception_specs.push(ExceptionSpec::critical(
+                    "reference_target_integrity_mismatch",
+                    problem,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+        Err(error) => exception_specs.push(ExceptionSpec::critical(
+            "reference_target_integrity_load_failed",
+            format!("immutable reference-target integrity could not be verified: {error}"),
+            None,
+            None,
+            None,
+        )),
+    }
+
+    let expected_journals = match build_expected_journals(workspace_id, batch, &rows).await {
+        Ok(journals) => Some(journals),
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "expected_control_recompute_failed",
+                format!(
+                    "expected ledger controls could not be recomputed independently from immutable source evidence: {error}"
+                ),
+                None,
+                None,
+                None,
+            ));
+            None
+        }
+    };
+    let actual = match load_actual_ledger(workspace_id, batch.root_batch_id).await {
+        Ok(actual) => Some(actual),
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "actual_control_load_failed",
+                format!("committed ledger controls could not be loaded for verification: {error}"),
+                None,
+                None,
+                None,
+            ));
+            None
+        }
+    };
+    let account_rows: Vec<AccountInfoRow> = match db::query!(
+        "SELECT id, account_number, account_type, normal_balance
+         FROM accounts WHERE workspace_id = {workspace_id} ORDER BY account_number ASC"
+    )
+    .select_as()
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "account_control_load_failed",
+                format!("account metadata for verification controls could not be loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+            Vec::new()
+        }
+    };
+    let accounts = account_rows
+        .iter()
+        .map(|row| (row.id, row.clone()))
+        .collect::<BTreeMap<_, _>>();
+
+    if let Some(actual) = &actual {
+        if actual.nonmigration_header_count != 0 {
+            exception_specs.push(ExceptionSpec::critical(
+                "non_migration_journal_effect",
+                format!(
+                    "workspace contains {} journal headers outside migration target lineage; migration verification cannot treat the ledger as an empty-workspace migration result",
+                    actual.nonmigration_header_count
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+        if actual.draft_header_count != 0 {
+            exception_specs.push(ExceptionSpec::critical(
+                "draft_journal_effect",
+                format!(
+                    "workspace contains {} draft journal headers after migration commit; migration journals must be terminally posted or voided",
+                    actual.draft_header_count
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+    }
+
+    let mut period = (Some(batch.cutoff_date), Some(batch.cutoff_date));
+    if let Some(expected) = &expected_journals
+        && let (Some(min_date), Some(max_date)) = (
+            expected.iter().map(|journal| journal.entry_date).min(),
+            expected.iter().map(|journal| journal.entry_date).max(),
+        )
+    {
+        period = (Some(min_date), Some(max_date));
+    }
+
+    if let (Some(expected), Some(actual)) = (&expected_journals, &actual) {
+        let actual_fx = match load_actual_journal_fx(workspace_id, batch.root_batch_id).await {
+            Ok((actual_fx, problems)) => {
+                for problem in problems {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "journal_fx_lineage_unresolved",
+                        problem,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                actual_fx
+            }
+            Err(error) => {
+                exception_specs.push(ExceptionSpec::critical(
+                    "journal_fx_control_load_failed",
+                    format!("committed journal FX controls could not be loaded for verification: {error}"),
+                    None,
+                    None,
+                    None,
+                ));
+                BTreeMap::new()
+            }
+        };
+        compare_journal_controls(
+            expected,
+            actual,
+            &actual_fx,
+            &accounts,
+            batch,
+            period,
+            &mut control_specs,
+            &mut exception_specs,
+        );
+    } else {
+        let (expected_debit, expected_credit, expected_count) = expected_journals
+            .as_ref()
+            .map(|journals| {
+                let mut debit = Decimal::from(0_i64);
+                let mut credit = Decimal::from(0_i64);
+                for journal in journals {
+                    for line in &journal.lines {
+                        debit = (&debit + &line.debit).round(MONEY_SCALE);
+                        credit = (&credit + &line.credit).round(MONEY_SCALE);
+                    }
+                }
+                (Some(debit), Some(credit), Some(journals.len() as i64))
+            })
+            .unwrap_or((None, None, None));
+        let unresolved_reason =
+            json!({"reason": "journal controls unresolved because expected or actual evidence could not be computed"});
+        control_specs.push(ControlSpec::unresolved(
+            "journal_count",
+            "batch",
+            "batch".to_string(),
+            "count",
+            period,
+            Some(batch.functional_currency.clone()),
+            None,
+            None,
+            expected_count,
+            actual.as_ref().map(|ledger| ledger.header_count),
+            unresolved_reason.clone(),
+        ));
+        for (measure, expected_value, actual_value) in [
+            (
+                "debit_total",
+                expected_debit,
+                actual.as_ref().map(|ledger| ledger.debit_total.clone()),
+            ),
+            (
+                "credit_total",
+                expected_credit,
+                actual.as_ref().map(|ledger| ledger.credit_total.clone()),
+            ),
+        ] {
+            control_specs.push(ControlSpec::unresolved(
+                "journal_count",
+                "batch",
+                "batch".to_string(),
+                measure,
+                period,
+                Some(batch.functional_currency.clone()),
+                expected_value,
+                actual_value,
+                None,
+                None,
+                unresolved_reason.clone(),
+            ));
+        }
+        for (report_kind, subject_type, measure) in [
+            ("trial_balance", "batch", "net_debit"),
+            ("balance_sheet", "report_total", "value"),
+            ("profit_and_loss", "report_total", "value"),
+            ("cash_bank_balance", "batch", "closing_balance"),
+            ("tax_summary", "batch", "tax_amount"),
+        ] {
+            control_specs.push(ControlSpec::unresolved(
+                report_kind,
+                subject_type,
+                "batch".to_string(),
+                measure,
+                period,
+                Some(batch.functional_currency.clone()),
+                None,
+                None,
+                None,
+                None,
+                unresolved_reason.clone(),
+            ));
+        }
+    }
+
+    match load_bank_evidence(workspace_id, batch.root_batch_id, &rows).await {
+        Ok((expected_bank, actual_bank, problems)) => {
+            for problem in problems {
+                exception_specs.push(ExceptionSpec::critical(
+                    "bank_lineage_unresolved",
+                    problem,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            if let Err(error) = compare_bank_controls(
+                workspace_id,
+                &expected_bank,
+                &actual_bank,
+                period,
+                batch,
+                &mut control_specs,
+                &mut exception_specs,
+            )
+            .await
+            {
+                exception_specs.push(ExceptionSpec::critical(
+                    "bank_control_load_failed",
+                    format!("bank financial-account control metadata could not be loaded: {error}"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        }
+        Err(error) => {
+            exception_specs.push(ExceptionSpec::critical(
+                "bank_control_load_failed",
+                format!("bank staging controls could not be recomputed or loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+            for measure in ["count", "inflow_total", "outflow_total"] {
+                control_specs.push(ControlSpec::unresolved(
+                    "bank_transaction_count",
+                    "batch",
+                    "batch".to_string(),
+                    measure,
+                    period,
+                    Some(batch.functional_currency.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    json!({"reason": "bank controls unresolved because source or staging evidence could not be loaded"}),
+                ));
+            }
+        }
+    }
+
+    if let (Some(expected), Some(actual)) = (&expected_journals, &actual) {
+        if let Err(error) = compare_financial_account_balance_controls(
+            workspace_id,
+            expected,
+            actual,
+            period,
+            batch,
+            &mut control_specs,
+            &mut exception_specs,
+        )
+        .await
+        {
+            exception_specs.push(ExceptionSpec::critical(
+                "cash_bank_control_load_failed",
+                format!("cash/bank balance controls could not be loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+        }
+        if let Err(error) = compare_tax_controls(
+            workspace_id,
+            expected,
+            actual,
+            &accounts,
+            period,
+            batch,
+            &mut control_specs,
+            &mut exception_specs,
+        )
+        .await
+        {
+            exception_specs.push(ExceptionSpec::critical(
+                "tax_control_load_failed",
+                format!("tax controls could not be loaded: {error}"),
+                None,
+                None,
+                None,
+            ));
+        }
+    }
+
+    control_specs.push(ControlSpec::not_applicable(
+        "reconciliation_summary",
+        "batch",
+        "batch".to_string(),
+        "ending_balance",
+        period,
+        Some(batch.functional_currency.clone()),
+        json!({"reason": "QuickBooks file intake does not yet provide explicit reconciliation statement control evidence"}),
+    ));
+
+    if kind == VerificationKind::FinalCutover
+        && let Err(error) = validate_final_cutover_readiness(workspace_id, batch, &mut exception_specs).await
+    {
+        exception_specs.push(ExceptionSpec::critical(
+            "cutover_readiness_load_failed",
+            format!("final cutover readiness evidence could not be loaded: {error}"),
+            None,
+            None,
+            None,
+        ));
+    }
+
+    let mut unmigrated = Vec::new();
+    let mut counts = BTreeMap::<(String, String), i64>::new();
+    for row in &rows {
+        let reason = row
+            .exception_reason_code
+            .clone()
+            .unwrap_or_else(|| row.disposition.clone());
+        if unmigrated_census_included(row) {
+            *counts.entry((row.source_object_type.clone(), reason)).or_default() += 1;
+        }
+        if matches!(row.disposition.as_str(), "quarantined" | "unresolved")
+            && !matches!(row.source_object_type.as_str(), "unsupported")
+        {
+            exception_specs.push(ExceptionSpec::critical(
+                "source_object_unresolved",
+                format!(
+                    "{} source object remains {} and cannot be silently omitted from migration completeness evidence",
+                    row.source_object_type, row.disposition
+                ),
+                None,
+                Some(row.object_identity_id),
+                Some(row.migration_object_id),
+            ));
+        }
+    }
+    for ((object_type, reason), count) in counts {
+        unmigrated.push(json!({
+            "source_object_type": object_type,
+            "reason": reason,
+            "count": count,
+        }));
+        control_specs.push(ControlSpec::not_applicable(
+            "custom_control",
+            "object_type",
+            object_type,
+            "object_count",
+            period,
+            Some(batch.functional_currency.clone()),
+            json!({"reason": reason, "source_count": count, "completeness_census": true}),
+        ));
+    }
+
+    Computation {
+        control_specs,
+        exception_specs,
+        unmigrated_objects: json!(unmigrated),
+    }
+}
+
+fn push_comparison_control(
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+    control: ControlSpec,
+    reason_code: &str,
+    explanation: String,
+) {
+    let index = control_specs.len();
+    let result = control.result.clone();
+    control_specs.push(control);
+    if result != "matched" && result != "not_applicable" {
+        exception_specs.push(ExceptionSpec::critical(
+            reason_code,
+            explanation,
+            Some(index),
+            None,
+            None,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_journal_controls(
+    expected: &[ExpectedJournal],
+    actual: &ActualLedger,
+    actual_fx: &BTreeMap<String, ActualJournalFx>,
+    accounts: &BTreeMap<Uuid, AccountInfoRow>,
+    batch: &BatchRow,
+    period: (Option<Date>, Option<Date>),
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) {
+    let mut expected_by_account = BTreeMap::<Uuid, Amounts>::new();
+    let mut expected_tax = BTreeMap::<(Uuid, Uuid), Amounts>::new();
+    let mut expected_debit_total = Decimal::from(0_i64);
+    let mut expected_credit_total = Decimal::from(0_i64);
+    for journal in expected {
+        for line in &journal.lines {
+            expected_debit_total = (&expected_debit_total + &line.debit).round(MONEY_SCALE);
+            expected_credit_total = (&expected_credit_total + &line.credit).round(MONEY_SCALE);
+            if journal.state != PlannedState::Voided {
+                expected_by_account
+                    .entry(line.account_id)
+                    .or_insert_with(Amounts::zero)
+                    .add(&line.debit, &line.credit);
+                if let Some(tax_code_id) = line.tax_code_id {
+                    expected_tax
+                        .entry((tax_code_id, line.account_id))
+                        .or_insert_with(Amounts::zero)
+                        .add(&line.debit, &line.credit);
+                }
+            }
+        }
+    }
+    let count_control = ControlSpec::compared(
+        "journal_count",
+        "batch",
+        "batch".to_string(),
+        "count",
+        period,
+        Some(batch.functional_currency.clone()),
+        None,
+        None,
+        Some(expected.len() as i64),
+        Some(actual.header_count),
+        json!({"comparison": "exact migration journal-header count including voided and reversal lifecycle states"}),
+    );
+    push_comparison_control(
+        control_specs,
+        exception_specs,
+        count_control,
+        "journal_count_mismatch",
+        "migration journal count differs from independently recomputed source evidence".to_string(),
+    );
+    for (measure, expected_value, actual_value) in [
+        ("debit_total", expected_debit_total, actual.debit_total.clone()),
+        ("credit_total", expected_credit_total, actual.credit_total.clone()),
+    ] {
+        let control = ControlSpec::compared(
+            "journal_count",
+            "batch",
+            "batch".to_string(),
+            measure,
+            period,
+            Some(batch.functional_currency.clone()),
+            Some(expected_value),
+            Some(actual_value),
+            None,
+            None,
+            json!({"comparison": "exact functional scale-8 journal movement total including voided and reversal lifecycle states"}),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "journal_sum_mismatch",
+            format!(
+                "migration journal exact functional {measure} differs from independently recomputed source evidence"
+            ),
+        );
+    }
+
+    for journal in expected {
+        let expected_rate = journal.exchange_rate.clone().unwrap_or_else(|| Decimal::from(1_i64));
+        let actual_journal_fx = actual_fx.get(&journal.group_key);
+        if let Some(actual_journal_fx) = actual_journal_fx
+            && actual_journal_fx.currency_code != journal.currency_code
+        {
+            exception_specs.push(ExceptionSpec::critical(
+                "journal_currency_mismatch",
+                format!(
+                    "journal group {} committed currency {} differs from source evidence currency {}",
+                    journal.group_key, actual_journal_fx.currency_code, journal.currency_code
+                ),
+                None,
+                None,
+                None,
+            ));
+        }
+        let control = if let Some(actual_journal_fx) = actual_journal_fx {
+            ControlSpec::compared(
+                "journal_count",
+                "journal_group",
+                journal.group_key.clone(),
+                "exchange_rate",
+                period,
+                Some(journal.currency_code.clone()),
+                Some(expected_rate),
+                Some(actual_journal_fx.exchange_rate.clone()),
+                None,
+                None,
+                json!({
+                    "journal_header_id": actual_journal_fx.journal_header_id,
+                    "basis": "exact scale-8 transaction-to-functional exchange rate",
+                }),
+            )
+        } else {
+            ControlSpec::unresolved(
+                "journal_count",
+                "journal_group",
+                journal.group_key.clone(),
+                "exchange_rate",
+                period,
+                Some(journal.currency_code.clone()),
+                Some(expected_rate),
+                None,
+                None,
+                None,
+                json!({"reason": "committed journal-header ownership lineage for this source group is missing or conflicted"}),
+            )
+        };
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "journal_exchange_rate_mismatch",
+            format!(
+                "exchange rate for journal group {} differs from independently recomputed source evidence",
+                journal.group_key
+            ),
+        );
+    }
+
+    let account_ids = expected_by_account
+        .keys()
+        .chain(actual.posted_by_account.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    for account_id in account_ids {
+        let expected_amounts = expected_by_account
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let actual_amounts = actual
+            .posted_by_account
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let account_number = accounts
+            .get(&account_id)
+            .map(|account| account.account_number.clone())
+            .unwrap_or_else(|| account_id.to_string());
+        let control = ControlSpec::compared(
+            "trial_balance",
+            "account",
+            account_id.to_string(),
+            "net_debit",
+            period,
+            Some(batch.functional_currency.clone()),
+            Some(expected_amounts.net_debit()),
+            Some(actual_amounts.net_debit()),
+            None,
+            None,
+            json!({
+                "account_number": account_number,
+                "expected_debit": decimal_string(&expected_amounts.debit),
+                "expected_credit": decimal_string(&expected_amounts.credit),
+                "actual_debit": decimal_string(&actual_amounts.debit),
+                "actual_credit": decimal_string(&actual_amounts.credit),
+            }),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "trial_balance_account_mismatch",
+            format!("trial balance for account {account_number} differs from independently recomputed source evidence"),
+        );
+    }
+
+    let mut expected_foreign_by_account_currency = BTreeMap::<(Uuid, String), Amounts>::new();
+    for journal in expected {
+        if journal.state == PlannedState::Voided {
+            continue;
+        }
+        for line in &journal.lines {
+            expected_foreign_by_account_currency
+                .entry((line.account_id, journal.currency_code.clone()))
+                .or_insert_with(Amounts::zero)
+                .add(&line.foreign_debit, &line.foreign_credit);
+        }
+    }
+    let mut actual_foreign_by_account_currency = BTreeMap::<(Uuid, String), Amounts>::new();
+    for line in &actual.lines {
+        if line.status != "posted" {
+            continue;
+        }
+        actual_foreign_by_account_currency
+            .entry((line.account_id, line.currency_code.clone()))
+            .or_insert_with(Amounts::zero)
+            .add(&line.foreign_debit, &line.foreign_credit);
+    }
+    let foreign_keys = expected_foreign_by_account_currency
+        .keys()
+        .chain(actual_foreign_by_account_currency.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for (account_id, currency_code) in foreign_keys {
+        if currency_code == batch.functional_currency {
+            continue;
+        }
+        let expected_amounts = expected_foreign_by_account_currency
+            .get(&(account_id, currency_code.clone()))
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let actual_amounts = actual_foreign_by_account_currency
+            .get(&(account_id, currency_code.clone()))
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let account_number = accounts
+            .get(&account_id)
+            .map(|account| account.account_number.clone())
+            .unwrap_or_else(|| account_id.to_string());
+        let subject_key = format!("{account_id}:{currency_code}");
+        let control = ControlSpec::compared(
+            "trial_balance",
+            "account",
+            subject_key,
+            "net_debit",
+            period,
+            Some(currency_code.clone()),
+            Some(expected_amounts.net_debit()),
+            Some(actual_amounts.net_debit()),
+            None,
+            None,
+            json!({
+                "account_number": account_number,
+                "basis": "transaction_currency_exact_scale8_net_debit",
+                "expected_debit": decimal_string(&expected_amounts.debit),
+                "expected_credit": decimal_string(&expected_amounts.credit),
+                "actual_debit": decimal_string(&actual_amounts.debit),
+                "actual_credit": decimal_string(&actual_amounts.credit),
+            }),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "trial_balance_account_currency_mismatch",
+            format!(
+                "trial balance for account {account_number} in currency {currency_code} differs from independently recomputed source evidence"
+            ),
+        );
+    }
+
+    compare_statement_totals(
+        &expected_by_account,
+        &actual.posted_by_account,
+        accounts,
+        batch,
+        period,
+        control_specs,
+        exception_specs,
+    );
+
+    // Preserve tax expectations on the journal computation for the tax-control comparison by
+    // encoding them in a batch-level comparison detail row. Detailed tax rows are compared separately
+    // from the actual ledger in compare_tax_controls.
+    let _ = expected_tax;
+}
+
+fn compare_statement_totals(
+    expected_by_account: &BTreeMap<Uuid, Amounts>,
+    actual_by_account: &BTreeMap<Uuid, Amounts>,
+    accounts: &BTreeMap<Uuid, AccountInfoRow>,
+    batch: &BatchRow,
+    period: (Option<Date>, Option<Date>),
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) {
+    let account_ids = expected_by_account
+        .keys()
+        .chain(actual_by_account.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let buckets = [
+        "balance_sheet:assets",
+        "balance_sheet:liabilities",
+        "balance_sheet:equity_accounts",
+        "balance_sheet:current_earnings",
+        "profit_and_loss:revenue",
+        "profit_and_loss:cost_of_revenue",
+        "profit_and_loss:expenses",
+        "profit_and_loss:other_income",
+        "profit_and_loss:other_expenses",
+    ];
+    let mut expected_totals = buckets
+        .iter()
+        .map(|bucket| (bucket.to_string(), Decimal::from(0_i64)))
+        .collect::<BTreeMap<_, _>>();
+    let mut actual_totals = expected_totals.clone();
+    for account_id in account_ids {
+        let Some(account) = accounts.get(&account_id) else {
+            continue;
+        };
+        let expected = expected_by_account
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let actual = actual_by_account
+            .get(&account_id)
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let add = |totals: &mut BTreeMap<String, Decimal>, bucket: &str, amount: Decimal| {
+            let entry = totals.get_mut(bucket).expect("statement bucket initialized");
+            *entry = (entry.clone() + amount).round(MONEY_SCALE);
+        };
+        match account.account_type.as_str() {
+            "asset" => {
+                add(&mut expected_totals, "balance_sheet:assets", expected.net_debit());
+                add(&mut actual_totals, "balance_sheet:assets", actual.net_debit());
+            }
+            "liability" => {
+                add(
+                    &mut expected_totals,
+                    "balance_sheet:liabilities",
+                    expected.normal_signed("credit"),
+                );
+                add(
+                    &mut actual_totals,
+                    "balance_sheet:liabilities",
+                    actual.normal_signed("credit"),
+                );
+            }
+            "equity" => {
+                add(
+                    &mut expected_totals,
+                    "balance_sheet:equity_accounts",
+                    expected.normal_signed("credit"),
+                );
+                add(
+                    &mut actual_totals,
+                    "balance_sheet:equity_accounts",
+                    actual.normal_signed("credit"),
+                );
+            }
+            "revenue" | "cost_of_revenue" | "expense" | "other_income" | "other_expense" => {
+                let bucket = match account.account_type.as_str() {
+                    "revenue" => "profit_and_loss:revenue",
+                    "cost_of_revenue" => "profit_and_loss:cost_of_revenue",
+                    "expense" => "profit_and_loss:expenses",
+                    "other_income" => "profit_and_loss:other_income",
+                    _ => "profit_and_loss:other_expenses",
+                };
+                let expected_signed = expected.normal_signed(&account.normal_balance);
+                let actual_signed = actual.normal_signed(&account.normal_balance);
+                add(&mut expected_totals, bucket, expected_signed);
+                add(&mut actual_totals, bucket, actual_signed);
+                // Balance Sheet current earnings is credit-minus-debit for every income/expense
+                // account, independent of the account's displayed normal balance.
+                add(
+                    &mut expected_totals,
+                    "balance_sheet:current_earnings",
+                    (expected.credit - expected.debit).round(MONEY_SCALE),
+                );
+                add(
+                    &mut actual_totals,
+                    "balance_sheet:current_earnings",
+                    (actual.credit - actual.debit).round(MONEY_SCALE),
+                );
+            }
+            _ => {}
+        }
+    }
+    for (bucket, expected_value) in expected_totals {
+        let actual_value = actual_totals
+            .get(&bucket)
+            .cloned()
+            .unwrap_or_else(|| Decimal::from(0_i64));
+        let report_kind = if bucket.starts_with("balance_sheet") {
+            "balance_sheet"
+        } else {
+            "profit_and_loss"
+        };
+        let control = ControlSpec::compared(
+            report_kind,
+            "report_total",
+            bucket.clone(),
+            "value",
+            period,
+            Some(batch.functional_currency.clone()),
+            Some(expected_value),
+            Some(actual_value),
+            None,
+            None,
+            json!({"statement_bucket": bucket}),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "statement_total_mismatch",
+            format!("statement control total {bucket} differs from independently recomputed source evidence"),
+        );
+    }
+}
+
+async fn compare_bank_controls(
+    workspace_id: Uuid,
+    expected_bank: &BTreeMap<Uuid, BankAmounts>,
+    actual_bank: &BTreeMap<Uuid, BankAmounts>,
+    period: (Option<Date>, Option<Date>),
+    batch: &BatchRow,
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) -> laravel::Result<()> {
+    let currency_rows: Vec<FinancialAccountRow> =
+        db::query!("SELECT id, account_id, currency_code FROM financial_accounts WHERE workspace_id = {workspace_id}")
+            .select_as()
+            .await?;
+    let currencies = currency_rows
+        .into_iter()
+        .map(|row| (row.id, row.currency_code))
+        .collect::<BTreeMap<_, _>>();
+    let financial_account_ids = expected_bank
+        .keys()
+        .chain(actual_bank.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if financial_account_ids.is_empty() {
+        control_specs.push(ControlSpec::not_applicable(
+            "bank_transaction_count",
+            "batch",
+            "batch".to_string(),
+            "count",
+            period,
+            Some(batch.functional_currency.clone()),
+            json!({"reason": "no bank transaction source or committed staging evidence exists in this batch"}),
+        ));
+        return Ok(());
+    }
+    for financial_account_id in financial_account_ids {
+        let currency_code = currencies
+            .get(&financial_account_id)
+            .cloned()
+            .unwrap_or_else(|| batch.functional_currency.clone());
+        let expected = expected_bank
+            .get(&financial_account_id)
+            .cloned()
+            .unwrap_or_else(BankAmounts::zero);
+        let actual = actual_bank
+            .get(&financial_account_id)
+            .cloned()
+            .unwrap_or_else(BankAmounts::zero);
+        let count_control = ControlSpec::compared(
+            "bank_transaction_count",
+            "financial_account",
+            financial_account_id.to_string(),
+            "count",
+            period,
+            Some(currency_code.clone()),
+            None,
+            None,
+            Some(expected.count),
+            Some(actual.count),
+            json!({"financial_account_id": financial_account_id}),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            count_control,
+            "bank_transaction_count_mismatch",
+            format!(
+                "bank transaction count for financial account {financial_account_id} differs from immutable source evidence"
+            ),
+        );
+        for (measure, expected_value, actual_value) in [
+            ("inflow_total", expected.inflow, actual.inflow),
+            ("outflow_total", expected.outflow, actual.outflow),
+        ] {
+            let control = ControlSpec::compared(
+                "bank_transaction_count",
+                "financial_account",
+                financial_account_id.to_string(),
+                measure,
+                period,
+                Some(currency_code.clone()),
+                Some(expected_value),
+                Some(actual_value),
+                None,
+                None,
+                json!({"financial_account_id": financial_account_id}),
+            );
+            push_comparison_control(
+                control_specs,
+                exception_specs,
+                control,
+                "bank_transaction_amount_mismatch",
+                format!(
+                    "bank transaction {measure} for financial account {financial_account_id} differs from immutable source evidence"
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn compare_financial_account_balance_controls(
+    workspace_id: Uuid,
+    expected_journals: &[ExpectedJournal],
+    actual: &ActualLedger,
+    period: (Option<Date>, Option<Date>),
+    batch: &BatchRow,
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) -> laravel::Result<()> {
+    let financial_accounts: Vec<FinancialAccountRow> = db::query!(
+        "SELECT id, account_id, currency_code FROM financial_accounts
+         WHERE workspace_id = {workspace_id} ORDER BY id ASC"
+    )
+    .select_as()
+    .await?;
+    #[derive(db::FromRow)]
+    struct OpeningActualRow {
+        account_id: Uuid,
+        debit: Decimal,
+        credit: Decimal,
+    }
+    let opening_actual_rows: Vec<OpeningActualRow> = db::query!(
+        "SELECT jl.account_id,
+                COALESCE(SUM(jl.debit), 0) AS debit,
+                COALESCE(SUM(jl.credit), 0) AS credit
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         JOIN migration_objects objects
+           ON objects.workspace_id = links.workspace_id
+          AND objects.id = links.migration_object_id
+         JOIN journal_lines jl
+           ON jl.workspace_id = links.workspace_id
+          AND jl.id = links.journal_line_id
+         JOIN journal_headers jh
+           ON jh.workspace_id = jl.workspace_id
+          AND jh.id = jl.journal_header_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {batch.root_batch_id}
+           AND objects.source_object_type = 'opening_balance'
+           AND links.link_kind = 'ownership'
+           AND links.target_type = 'journal_line'
+           AND links.assertion_state = 'linked'
+           AND jh.status = 'posted'
+         GROUP BY jl.account_id"
+    )
+    .select_as()
+    .await?;
+    let mut actual_opening_by_account = BTreeMap::<Uuid, Amounts>::new();
+    for row in opening_actual_rows {
+        actual_opening_by_account
+            .entry(row.account_id)
+            .or_insert_with(Amounts::zero)
+            .add(&row.debit, &row.credit);
+    }
+    for financial in financial_accounts {
+        let mut expected_closing = Amounts::zero();
+        let mut expected_opening = Amounts::zero();
+        for journal in expected_journals {
+            if journal.state == PlannedState::Voided {
+                continue;
+            }
+            for line in &journal.lines {
+                if line.account_id == financial.account_id {
+                    expected_closing.add(&line.debit, &line.credit);
+                    if journal.opening_balance {
+                        expected_opening.add(&line.debit, &line.credit);
+                    }
+                }
+            }
+        }
+        let mut actual_closing = Amounts::zero();
+        for line in &actual.lines {
+            if line.status == "posted" && line.account_id == financial.account_id {
+                actual_closing.add(&line.debit, &line.credit);
+            }
+        }
+        let control = ControlSpec::compared(
+            "cash_bank_balance",
+            "financial_account",
+            financial.id.to_string(),
+            "closing_balance",
+            period,
+            Some(batch.functional_currency.clone()),
+            Some(expected_closing.net_debit()),
+            Some(actual_closing.net_debit()),
+            None,
+            None,
+            json!({"ledger_account_id": financial.account_id, "basis": "functional_exact_scale8_net_debit"}),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "cash_bank_closing_balance_mismatch",
+            format!(
+                "closing cash/bank balance for financial account {} differs from source evidence",
+                financial.id
+            ),
+        );
+        if batch.migration_mode != "full_history" {
+            let opening_control = ControlSpec::compared(
+                "cash_bank_balance",
+                "financial_account",
+                financial.id.to_string(),
+                "opening_balance",
+                period,
+                Some(batch.functional_currency.clone()),
+                Some(expected_opening.net_debit()),
+                Some(
+                    actual_opening_by_account
+                        .get(&financial.account_id)
+                        .cloned()
+                        .unwrap_or_else(Amounts::zero)
+                        .net_debit(),
+                ),
+                None,
+                None,
+                json!({
+                    "ledger_account_id": financial.account_id,
+                    "basis": "posted opening-balance lineage in functional currency",
+                }),
+            );
+            push_comparison_control(
+                control_specs,
+                exception_specs,
+                opening_control,
+                "cash_bank_opening_balance_mismatch",
+                format!(
+                    "opening cash/bank balance for financial account {} differs from source evidence",
+                    financial.id
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compare_tax_controls(
+    workspace_id: Uuid,
+    expected_journals: &[ExpectedJournal],
+    actual: &ActualLedger,
+    accounts: &BTreeMap<Uuid, AccountInfoRow>,
+    period: (Option<Date>, Option<Date>),
+    batch: &BatchRow,
+    control_specs: &mut Vec<ControlSpec>,
+    exception_specs: &mut Vec<ExceptionSpec>,
+) -> laravel::Result<()> {
+    let mut expected_tax = BTreeMap::<(Uuid, Uuid), Amounts>::new();
+    for journal in expected_journals {
+        if journal.state == PlannedState::Voided {
+            continue;
+        }
+        for line in &journal.lines {
+            if let Some(tax_code_id) = line.tax_code_id {
+                expected_tax
+                    .entry((tax_code_id, line.account_id))
+                    .or_insert_with(Amounts::zero)
+                    .add(&line.debit, &line.credit);
+            }
+        }
+    }
+    let keys = expected_tax
+        .keys()
+        .chain(actual.tax_amounts.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    if keys.is_empty() {
+        control_specs.push(ControlSpec::not_applicable(
+            "tax_summary",
+            "batch",
+            "batch".to_string(),
+            "tax_amount",
+            period,
+            Some(batch.functional_currency.clone()),
+            json!({"reason": "no tax-code-tagged journal lines exist in source or committed evidence"}),
+        ));
+        return Ok(());
+    }
+    let tax_code_ids = keys
+        .iter()
+        .map(|(tax_code_id, _)| *tax_code_id)
+        .collect::<BTreeSet<_>>();
+    let mut tax_types = BTreeMap::<Uuid, String>::new();
+    for tax_code_id in tax_code_ids {
+        let tax_type: Option<String> =
+            db::query!("SELECT tax_type FROM tax_codes WHERE workspace_id = {workspace_id} AND id = {tax_code_id}")
+                .scalar()
+                .await?;
+        if let Some(tax_type) = tax_type {
+            tax_types.insert(tax_code_id, tax_type);
+        }
+    }
+    for (tax_code_id, account_id) in keys {
+        let Some(account) = accounts.get(&account_id) else {
+            continue;
+        };
+        let Some(tax_type) = tax_types.get(&tax_code_id) else {
+            exception_specs.push(ExceptionSpec::critical(
+                "tax_code_missing",
+                format!("tax-code target {tax_code_id} is missing during verification"),
+                None,
+                None,
+                None,
+            ));
+            continue;
+        };
+        // Match TaxExportService semantics: non-balance-sheet VAT tags carry taxable base rather
+        // than tax amount, Input VAT and CWT are debit-normal, and other tax rows are credit-normal.
+        if tax_type == "vat" && account.account_type != "asset" && account.account_type != "liability" {
+            continue;
+        }
+        let expected_amounts = expected_tax
+            .get(&(tax_code_id, account_id))
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let actual_amounts = actual
+            .tax_amounts
+            .get(&(tax_code_id, account_id))
+            .cloned()
+            .unwrap_or_else(Amounts::zero);
+        let debit_normal = (tax_type == "vat" && account.account_type == "asset") || tax_type == "cwt";
+        let expected_value = if debit_normal {
+            expected_amounts.net_debit()
+        } else {
+            expected_amounts.normal_signed("credit")
+        };
+        let actual_value = if debit_normal {
+            actual_amounts.net_debit()
+        } else {
+            actual_amounts.normal_signed("credit")
+        };
+        let subject_key = format!("{tax_code_id}:{account_id}");
+        let control = ControlSpec::compared(
+            "tax_summary",
+            "tax_code",
+            subject_key.clone(),
+            "tax_amount",
+            period,
+            Some(batch.functional_currency.clone()),
+            Some(expected_value),
+            Some(actual_value),
+            None,
+            None,
+            json!({
+                "tax_code_id": tax_code_id,
+                "account_id": account_id,
+                "tax_type": tax_type,
+                "account_type": account.account_type,
+                "basis": "TaxExportService net_tax_amount semantics",
+            }),
+        );
+        push_comparison_control(
+            control_specs,
+            exception_specs,
+            control,
+            "tax_summary_mismatch",
+            format!("tax-code total {subject_key} differs from independently recomputed source evidence"),
+        );
+    }
+    Ok(())
+}
