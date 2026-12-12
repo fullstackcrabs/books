@@ -14,8 +14,8 @@ use crate::accounting::money::normalize_currency;
 use crate::accounting::parse_import_decimal;
 use crate::ingestion::manual_csv::normalize_manual_csv_text;
 use crate::ingestion::{
-    EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDedupeHashInput, ItemDirection,
-    NewEnvelope, NewItem, ReviewState, SourceChannel, item_dedupe_hash,
+    CommitState, EnvelopeIngestionState, IngestionActor, IngestionService, IngestionTargetKind, ItemDedupeHashInput,
+    ItemDirection, NewEnvelope, NewItem, ReviewState, SourceChannel, item_dedupe_hash,
 };
 use crate::lock_order::lock_financial_account_scopes;
 use crate::migration::dependency_input_sha256;
@@ -184,6 +184,7 @@ impl BankTransactionStagingService {
                 DuplicateEvidence {
                     dedupe_object_ids: duplicate_object_ids,
                     strong_reference_object_ids,
+                    excluded_staging_item_id: None,
                 },
                 operation_correlation_id,
             )
@@ -228,6 +229,475 @@ impl BankTransactionStagingService {
             outcomes,
         })
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) struct BankRemediationOutcome {
+    pub(crate) object_identity_id: Uuid,
+    pub(crate) migration_object_id: Uuid,
+    pub(crate) original_ingestion_item_id: Uuid,
+    pub(crate) original_ingestion_envelope_id: Uuid,
+    pub(crate) replacement_ingestion_item_id: Uuid,
+    pub(crate) replacement_ingestion_envelope_id: Uuid,
+    pub(crate) retracted_link_count: i64,
+}
+
+#[derive(db::FromRow)]
+struct BankOriginalLinkRow {
+    target_type: String,
+    assertion_state: String,
+    operation_id: Option<Uuid>,
+    ingestion_envelope_id: Option<Uuid>,
+    ingestion_item_id: Option<Uuid>,
+}
+
+#[derive(db::FromRow)]
+struct BankOriginalEffectRow {
+    id: Uuid,
+    envelope_id: Uuid,
+    commit_state: String,
+    ingestion_state: String,
+    amount: Decimal,
+    currency_code: String,
+    dedupe_hash: String,
+    description: String,
+    description_normalized: String,
+    direction: String,
+    external_line_id: Option<String>,
+    payee_name: Option<String>,
+    reference: Option<String>,
+    row_index: i32,
+    strong_reference: Option<String>,
+    transaction_date: laravel::time::civil::Date,
+}
+
+#[derive(db::FromRow)]
+struct BankOriginalEnvelopeRow {
+    id: Uuid,
+    external_object_id: Option<String>,
+    financial_account_id: Option<Uuid>,
+    ingestion_idempotency_key: String,
+    normalization_version: Option<String>,
+    normalized_payload_sha256: Option<String>,
+    parser_version: Option<String>,
+    payload_sha256: String,
+    source_channel: String,
+    source_key: String,
+    target_kind: String,
+}
+
+/// Rejects an erroneous uncommitted migration staging row and restages the same immutable
+/// oracle object as a new additive staging effect. Rejection uses the ordinary ingestion
+/// lifecycle; generated-lineage correction is append-only retraction plus replacement links.
+pub(crate) async fn remediate_objects(
+    workspace_id: Uuid,
+    batch_id: Uuid,
+    operation_id: Uuid,
+    object_identity_ids: &[Uuid],
+    actor_user_id: i64,
+    operation_correlation_id: Uuid,
+) -> laravel::Result<Vec<BankRemediationOutcome>> {
+    if object_identity_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let batch = load_batch_for_update(workspace_id, batch_id).await?;
+    if batch.batch_kind != "corrective_remediation" || batch.status != "committing" {
+        return Err(conflict(
+            "bank staging remediation requires a corrective-remediation batch in committing status",
+        ));
+    }
+    let source_rows = load_bank_objects(workspace_id, batch_id).await?;
+    let rows_by_object = source_rows
+        .into_iter()
+        .map(|row| (row.object_identity_id, row))
+        .collect::<BTreeMap<_, _>>();
+    let candidates = load_financial_account_candidates(workspace_id, batch.root_batch_id).await?;
+    let actor = IngestionActor::user(actor_user_id, operation_correlation_id);
+    let mut outcomes = Vec::new();
+    for object_identity_id in object_identity_ids {
+        let source = rows_by_object.get(object_identity_id).ok_or_else(|| {
+            unprocessable(format!(
+                "corrective remediation batch does not contain copied source evidence for bank object {object_identity_id}"
+            ))
+        })?;
+        let (original_item_id, original_envelope_id) =
+            find_original_bank_effect(workspace_id, batch.root_batch_id, *object_identity_id).await?;
+        let original_item = load_original_bank_item(workspace_id, original_item_id).await?;
+        if original_item.envelope_id != original_envelope_id {
+            return Err(conflict(
+                "corrective bank remediation original item is not owned by its original generated envelope",
+            ));
+        }
+        if !matches!(original_item.commit_state.as_str(), "not_ready" | "ready_to_commit") {
+            return Err(conflict(format!(
+                "bank ingestion item {original_item_id} is already committed or otherwise outside the supported uncommitted remediation path"
+            )));
+        }
+        if original_item.ingestion_state != "normalized" {
+            return Err(conflict(format!(
+                "bank ingestion item {original_item_id} is not a normalized staging row and requires manual remediation review"
+            )));
+        }
+
+        let mut plan = materialize_row(workspace_id, batch_id, source, &candidates)?;
+        plan.remediation_supersession = true;
+        lock_financial_account_scopes(workspace_id, [plan.financial_account_id]).await?;
+
+        IngestionService::transition_review_state(
+            workspace_id,
+            original_item_id,
+            ReviewState::Rejected,
+            actor,
+            Some("corrective migration remediation rejects the erroneous staged effect".to_string()),
+        )
+        .await?;
+        IngestionService::transition_commit_state(
+            workspace_id,
+            original_item_id,
+            CommitState::CommitNotApplicable,
+            actor,
+            Some("corrective migration remediation makes the rejected staging effect non-committable".to_string()),
+        )
+        .await?;
+
+        let retracted_link_count = retract_bank_operation_links(
+            workspace_id,
+            operation_id,
+            *object_identity_id,
+            source.migration_object_id,
+            actor_user_id,
+            operation_correlation_id,
+        )
+        .await?;
+        let replacement = stage_row(
+            workspace_id,
+            batch_id,
+            operation_id,
+            actor,
+            plan,
+            DuplicateEvidence {
+                dedupe_object_ids: None,
+                strong_reference_object_ids: None,
+                excluded_staging_item_id: Some(original_item_id),
+            },
+            operation_correlation_id,
+        )
+        .await?;
+
+        let original_envelope = load_original_bank_envelope(workspace_id, original_envelope_id).await?;
+        let item_hash = item_target_hash_evidence(&IngestionItemTargetEvidence {
+            amount: original_item.amount.clone(),
+            currency_code: original_item.currency_code.clone(),
+            dedupe_hash: original_item.dedupe_hash.clone(),
+            description: original_item.description.clone(),
+            description_normalized: original_item.description_normalized.clone(),
+            direction: original_item.direction.clone(),
+            envelope_id: original_item.envelope_id,
+            external_line_id: original_item.external_line_id.clone(),
+            id: original_item.id,
+            payee_name: original_item.payee_name.clone(),
+            reference: original_item.reference.clone(),
+            row_index: original_item.row_index,
+            strong_reference: original_item.strong_reference.clone(),
+            transaction_date: original_item.transaction_date,
+        });
+        let envelope_hash = envelope_target_hash_evidence(&IngestionEnvelopeTargetEvidence {
+            external_object_id: original_envelope.external_object_id.clone(),
+            financial_account_id: original_envelope.financial_account_id,
+            id: original_envelope.id,
+            ingestion_idempotency_key: original_envelope.ingestion_idempotency_key.clone(),
+            normalization_version: original_envelope.normalization_version.clone(),
+            normalized_payload_sha256: original_envelope.normalized_payload_sha256.clone(),
+            parser_version: original_envelope.parser_version.clone(),
+            payload_sha256: original_envelope.payload_sha256.clone(),
+            source_channel: original_envelope.source_channel.clone(),
+            source_key: original_envelope.source_key.clone(),
+            target_kind: original_envelope.target_kind.clone(),
+        });
+        insert_bank_evidence_link(
+            workspace_id,
+            *object_identity_id,
+            source.migration_object_id,
+            "ingestion_item",
+            "remediated_ingestion_item",
+            original_item_id,
+            &item_hash,
+            operation_id,
+            actor_user_id,
+            operation_correlation_id,
+        )
+        .await?;
+        insert_bank_evidence_link(
+            workspace_id,
+            *object_identity_id,
+            source.migration_object_id,
+            "ingestion_envelope",
+            "remediated_ingestion_envelope",
+            original_envelope_id,
+            &envelope_hash,
+            operation_id,
+            actor_user_id,
+            operation_correlation_id,
+        )
+        .await?;
+
+        outcomes.push(BankRemediationOutcome {
+            object_identity_id: *object_identity_id,
+            migration_object_id: source.migration_object_id,
+            original_ingestion_item_id: original_item_id,
+            original_ingestion_envelope_id: original_envelope_id,
+            replacement_ingestion_item_id: replacement.item_id,
+            replacement_ingestion_envelope_id: replacement.envelope_id,
+            retracted_link_count,
+        });
+    }
+    Ok(outcomes)
+}
+
+async fn find_original_bank_effect(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    object_identity_id: Uuid,
+) -> laravel::Result<(Uuid, Uuid)> {
+    let rows: Vec<BankOriginalLinkRow> = db::query!(
+        "SELECT links.target_type, links.assertion_state, links.operation_id,
+                links.ingestion_envelope_id, links.ingestion_item_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.object_identity_id = {object_identity_id}
+           AND links.link_kind = 'ownership'
+           AND links.link_role = 'primary'
+           AND links.target_type IN ('ingestion_envelope', 'ingestion_item')
+         ORDER BY links.target_type ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<String, BankOriginalLinkRow>::new();
+    for row in rows {
+        latest.entry(row.target_type.clone()).or_insert(row);
+    }
+    let Some(item) = latest.get("ingestion_item") else {
+        return Err(conflict(
+            "corrective bank remediation requires original ingestion-item ownership lineage",
+        ));
+    };
+    let Some(envelope) = latest.get("ingestion_envelope") else {
+        return Err(conflict(
+            "corrective bank remediation requires original ingestion-envelope ownership lineage",
+        ));
+    };
+    if item.assertion_state != "linked" || envelope.assertion_state != "linked" {
+        return Err(conflict(
+            "corrective bank remediation requires active original staging ownership lineage; already-retracted lineage requires manual review",
+        ));
+    }
+    if item.operation_id != envelope.operation_id || item.operation_id.is_none() {
+        return Err(conflict(
+            "corrective bank remediation requires original item and envelope effects from one atomic staging operation",
+        ));
+    }
+    let item_id = item
+        .ingestion_item_id
+        .ok_or_else(|| conflict("original bank item lineage is missing its typed target"))?;
+    let envelope_id = envelope
+        .ingestion_envelope_id
+        .ok_or_else(|| conflict("original bank envelope lineage is missing its typed target"))?;
+    Ok((item_id, envelope_id))
+}
+
+async fn load_original_bank_item(workspace_id: Uuid, item_id: Uuid) -> laravel::Result<BankOriginalEffectRow> {
+    db::query!(
+        "SELECT id, envelope_id, commit_state, ingestion_state, amount, currency_code,
+                dedupe_hash, description, description_normalized, direction, external_line_id,
+                payee_name, reference, row_index, strong_reference, transaction_date
+         FROM ingestion_items
+         WHERE workspace_id = {workspace_id} AND id = {item_id}
+         FOR UPDATE"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| conflict("corrective remediation original ingestion item is missing"))
+}
+
+async fn load_original_bank_envelope(
+    workspace_id: Uuid,
+    envelope_id: Uuid,
+) -> laravel::Result<BankOriginalEnvelopeRow> {
+    db::query!(
+        "SELECT id, external_object_id, financial_account_id, ingestion_idempotency_key, normalization_version,
+                normalized_payload_sha256, parser_version, payload_sha256, source_channel, source_key, target_kind
+         FROM ingestion_envelopes
+         WHERE workspace_id = {workspace_id} AND id = {envelope_id}"
+    )
+    .select_one_as()
+    .await?
+    .ok_or_else(|| conflict("corrective remediation original ingestion envelope is missing"))
+}
+
+async fn retract_bank_operation_links(
+    workspace_id: Uuid,
+    corrective_operation_id: Uuid,
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    actor_user_id: i64,
+    correlation_id: Uuid,
+) -> laravel::Result<i64> {
+    #[derive(db::FromRow)]
+    struct HeadRow {
+        id: Uuid,
+        link_kind: String,
+        target_type: String,
+        link_role: String,
+        assertion_state: String,
+    }
+    let rows: Vec<HeadRow> = db::query!(
+        "SELECT id, link_kind, target_type, link_role, assertion_state
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {object_identity_id}
+         ORDER BY link_kind ASC, target_type ASC, link_role ASC, link_version DESC, id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut heads = BTreeMap::<(String, String, String), HeadRow>::new();
+    for row in rows {
+        heads
+            .entry((row.link_kind.clone(), row.target_type.clone(), row.link_role.clone()))
+            .or_insert(row);
+    }
+    let mut retracted = 0_i64;
+    for ((_kind, target_type, _role), head) in heads {
+        if head.assertion_state != "linked" {
+            return Err(conflict(
+                "corrective bank remediation cannot extend already-retracted staging lineage",
+            ));
+        }
+        let is_remediation_artifact_evidence = head.link_kind == "evidence"
+            && matches!(
+                head.link_role.as_str(),
+                "remediated_ingestion_item" | "remediated_ingestion_envelope"
+            );
+        if !is_remediation_artifact_evidence
+            && matches!(
+                target_type.as_str(),
+                "ingestion_envelope" | "ingestion_item" | "financial_account"
+            )
+        {
+            let new_id = str::uuid();
+            let old_id = head.id;
+            let reason = "corrective remediation retracts erroneous generated bank staging lineage";
+            db::query!(
+                "INSERT INTO migration_target_links (
+                     id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                     link_version, supersedes_link_id, account_id, party_id, tax_code_id, dimension_id,
+                     financial_account_id, journal_header_id, journal_line_id, ingestion_envelope_id,
+                     ingestion_item_id, reconciliation_id, statement_line_id, migration_exception_id,
+                     target_hash_sha256, target_version, action, assertion_state, reason,
+                     approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+                     approved_mapping_dependency_sha256, operation_id, actor_type, actor_user_id, correlation_id
+                 )
+                 SELECT {new_id}, workspace_id, object_identity_id, {migration_object_id}, link_kind, target_type, link_role,
+                     link_version + 1, id, account_id, party_id, tax_code_id, dimension_id,
+                     financial_account_id, journal_header_id, journal_line_id, ingestion_envelope_id,
+                     ingestion_item_id, reconciliation_id, statement_line_id, migration_exception_id,
+                     target_hash_sha256, target_version, action, 'retracted_error', {reason},
+                     approved_mapping_decision_id, approved_mapping_version, approved_mapping_sha256,
+                     approved_mapping_dependency_sha256, {corrective_operation_id}, 'user', {actor_user_id}, {correlation_id}
+                 FROM migration_target_links
+                 WHERE workspace_id = {workspace_id} AND id = {old_id}"
+            )
+            .insert()
+            .await?;
+            retracted += 1;
+        }
+    }
+    Ok(retracted)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_bank_evidence_link(
+    workspace_id: Uuid,
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    target_type: &str,
+    link_role: &str,
+    target_id: Uuid,
+    target_hash: &str,
+    operation_id: Uuid,
+    actor_user_id: i64,
+    correlation_id: Uuid,
+) -> laravel::Result<Uuid> {
+    #[derive(db::FromRow)]
+    struct EvidenceHeadRow {
+        id: Uuid,
+        link_version: i32,
+        assertion_state: String,
+    }
+    let head: Option<EvidenceHeadRow> = db::query!(
+        "SELECT id, link_version, assertion_state
+         FROM migration_target_links
+         WHERE workspace_id = {workspace_id}
+           AND object_identity_id = {object_identity_id}
+           AND link_kind = 'evidence'
+           AND target_type = {target_type}
+           AND link_role = {link_role}
+         ORDER BY link_version DESC
+         LIMIT 1"
+    )
+    .select_one_as()
+    .await?;
+    if head.as_ref().is_some_and(|row| row.assertion_state != "linked") {
+        return Err(conflict(
+            "corrective bank remediation cannot extend retracted rejected-effect evidence lineage",
+        ));
+    }
+    let link_version = head.as_ref().map_or(1, |row| row.link_version + 1);
+    let supersedes_link_id = head.as_ref().map(|row| row.id);
+    let id = str::uuid();
+    let reason = "corrective remediation immutable rejected-effect evidence";
+    match target_type {
+        "ingestion_item" => {
+            db::query!(
+                "INSERT INTO migration_target_links (
+                     id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                     link_version, supersedes_link_id, ingestion_item_id, target_hash_sha256, action, assertion_state, reason,
+                     operation_id, actor_type, actor_user_id, correlation_id
+                 ) VALUES (
+                     {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'evidence', 'ingestion_item', {link_role},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
+                     {operation_id}, 'user', {actor_user_id}, {correlation_id}
+                 )"
+            )
+            .insert()
+            .await?;
+        }
+        "ingestion_envelope" => {
+            db::query!(
+                "INSERT INTO migration_target_links (
+                     id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
+                     link_version, supersedes_link_id, ingestion_envelope_id, target_hash_sha256, action, assertion_state, reason,
+                     operation_id, actor_type, actor_user_id, correlation_id
+                 ) VALUES (
+                     {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'evidence', 'ingestion_envelope', {link_role},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'evidenced', 'linked', {reason},
+                     {operation_id}, 'user', {actor_user_id}, {correlation_id}
+                 )"
+            )
+            .insert()
+            .await?;
+        }
+        _ => {
+            return Err(laravel::Error::msg(
+                "unsupported corrective ingestion evidence target type",
+            ));
+        }
+    }
+    Ok(id)
 }
 
 #[derive(db::FromRow)]
@@ -467,6 +937,65 @@ pub(crate) struct FinancialAccountCandidate {
     pub(crate) keys: BTreeSet<String>,
 }
 
+pub(crate) async fn bank_object_versions_for_identities(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    object_identity_ids: &[Uuid],
+) -> laravel::Result<Vec<(Uuid, Uuid)>> {
+    let wanted = object_identity_ids.iter().copied().collect::<BTreeSet<_>>();
+    let rows: Vec<BankObjectRow> = db::query!(
+        "SELECT states.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.object_version_number,
+                identities.source_object_identity_key,
+                identities.identity_basis,
+                objects.payload_sha256,
+                objects.object_dedupe_sha256,
+                objects.canonical_payload_json,
+                objects.raw_artifact_id,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition
+         FROM migration_object_states states
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = states.workspace_id
+          AND identities.id = states.object_identity_id
+         JOIN migration_objects objects
+           ON objects.workspace_id = states.workspace_id
+          AND objects.id = states.current_migration_object_id
+         JOIN migration_batches object_batches
+           ON object_batches.workspace_id = objects.workspace_id
+          AND object_batches.id = objects.batch_id
+         WHERE states.workspace_id = {workspace_id}
+           AND object_batches.root_batch_id = {root_batch_id}
+           AND objects.source_object_type = 'bank_transaction'
+         ORDER BY states.object_identity_id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut selected = Vec::new();
+    for row in rows {
+        if !wanted.contains(&row.object_identity_id) {
+            continue;
+        }
+        if row.presence_state != "present"
+            || row.parse_status != "parsed"
+            || row.normalization_status != "normalized"
+            || matches!(
+                row.disposition.as_str(),
+                "quarantined" | "skipped_non_goal" | "unresolved"
+            )
+        {
+            return Err(unprocessable(
+                "bank object requested for corrective remediation is malformed, quarantined, absent, or unresolved",
+            ));
+        }
+        selected.push((row.object_identity_id, row.migration_object_id));
+    }
+    Ok(selected)
+}
+
 async fn load_financial_account_candidates(
     workspace_id: Uuid,
     root_batch_id: Uuid,
@@ -607,6 +1136,7 @@ pub(crate) struct StagedRowPlan {
     pub(crate) dedupe_hash: String,
     pub(crate) source_filename: Option<String>,
     pub(crate) ownership_target_hash_sha256: String,
+    pub(crate) remediation_supersession: bool,
 }
 
 pub(crate) fn materialize_row(
@@ -774,6 +1304,7 @@ pub(crate) fn materialize_row(
         dedupe_hash,
         source_filename,
         ownership_target_hash_sha256: candidate.ownership_target_hash_sha256.clone(),
+        remediation_supersession: false,
     })
 }
 
@@ -922,6 +1453,7 @@ async fn revalidate_financial_accounts(workspace_id: Uuid, plans: &[StagedRowPla
 struct DuplicateEvidence<'a> {
     dedupe_object_ids: Option<&'a Vec<Uuid>>,
     strong_reference_object_ids: Option<&'a Vec<Uuid>>,
+    excluded_staging_item_id: Option<Uuid>,
 }
 
 async fn stage_row(
@@ -984,12 +1516,20 @@ async fn stage_row(
         "schema": BANK_STAGING_VERSION,
         "source": plan.canonical_payload_json["source"].clone(),
     });
+    let root_batch_id: Uuid = db::query!(
+        "SELECT root_batch_id FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}"
+    )
+    .scalar()
+    .await?
+    .ok_or_else(|| conflict("migration batch is missing during bank staging"))?;
     let duplicate_metadata = duplicate_metadata(
         workspace_id,
+        root_batch_id,
         envelope.id,
         &plan,
         duplicate_evidence.dedupe_object_ids,
         duplicate_evidence.strong_reference_object_ids,
+        duplicate_evidence.excluded_staging_item_id,
     )
     .await?;
     let needs_review = duplicate_metadata["duplicate_detected"].as_bool().unwrap_or(false);
@@ -1106,10 +1646,12 @@ async fn stage_row(
 
 async fn duplicate_metadata(
     workspace_id: Uuid,
+    root_batch_id: Uuid,
     envelope_id: Uuid,
     plan: &StagedRowPlan,
     duplicate_object_ids: Option<&Vec<Uuid>>,
     strong_reference_object_ids: Option<&Vec<Uuid>>,
+    excluded_staging_item_id: Option<Uuid>,
 ) -> laravel::Result<Value> {
     #[derive(db::FromRow)]
     struct ExistingStagingMatch {
@@ -1122,6 +1664,21 @@ async fn duplicate_metadata(
          WHERE workspace_id = {workspace_id}
            AND envelope_id <> {envelope_id}
            AND dedupe_hash = {dedupe_hash}
+           AND ({excluded_staging_item_id}::uuid IS NULL OR id <> {excluded_staging_item_id})
+           AND NOT EXISTS (
+               SELECT 1
+               FROM migration_target_links artifact_links
+               JOIN migration_object_identities artifact_identities
+                 ON artifact_identities.workspace_id = artifact_links.workspace_id
+                AND artifact_identities.id = artifact_links.object_identity_id
+               WHERE artifact_links.workspace_id = ingestion_items.workspace_id
+                 AND artifact_identities.root_batch_id = {root_batch_id}
+                 AND artifact_links.link_kind = 'evidence'
+                 AND artifact_links.target_type = 'ingestion_item'
+                 AND artifact_links.link_role = 'remediated_ingestion_item'
+                 AND artifact_links.assertion_state = 'linked'
+                 AND artifact_links.ingestion_item_id = ingestion_items.id
+           )
          ORDER BY created_at ASC, id ASC
          LIMIT 10"
     )
@@ -1309,36 +1866,49 @@ async fn insert_generated_ownership_link(
     actor_user_id: i64,
     correlation_id: Uuid,
 ) -> laravel::Result<Uuid> {
-    let existing: i64 = db::query!(
-        "SELECT COUNT(*)::bigint FROM migration_target_links
+    #[derive(db::FromRow)]
+    struct LinkHead {
+        id: Uuid,
+        link_version: i32,
+    }
+    let head: Option<LinkHead> = db::query!(
+        "SELECT id, link_version
+         FROM migration_target_links
          WHERE workspace_id = {workspace_id}
            AND object_identity_id = {plan.object_identity_id}
            AND link_kind = 'ownership'
            AND target_type = {target_type}
-           AND link_role = {LINK_ROLE_PRIMARY}"
+           AND link_role = {LINK_ROLE_PRIMARY}
+         ORDER BY link_version DESC
+         LIMIT 1"
     )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if existing != 0 {
+    .select_one_as()
+    .await?;
+    if head.is_some() && !plan.remediation_supersession {
         return Err(conflict(format!(
             "migration bank source object already has {target_type} ownership lineage"
         )));
     }
+    let link_version = head.as_ref().map(|row| row.link_version + 1).unwrap_or(1);
+    let supersedes_link_id = head.as_ref().map(|row| row.id);
     let id = str::uuid();
     let object_identity_id = plan.object_identity_id;
     let migration_object_id = plan.migration_object_id;
-    let reason = "bank-transaction staging";
+    let reason = if plan.remediation_supersession {
+        "corrective bank-transaction restaging"
+    } else {
+        "bank-transaction staging"
+    };
     match target_type {
         "ingestion_envelope" => {
             db::query!(
                 "INSERT INTO migration_target_links (
                      id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-                     link_version, ingestion_envelope_id, target_hash_sha256, action, assertion_state, reason,
+                     link_version, supersedes_link_id, ingestion_envelope_id, target_hash_sha256, action, assertion_state, reason,
                      operation_id, actor_type, actor_user_id, correlation_id
                  ) VALUES (
                      {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'ownership', 'ingestion_envelope', {LINK_ROLE_PRIMARY},
-                     1, {target_id}, {target_hash}, 'created', 'linked', {reason},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'created', 'linked', {reason},
                      {operation_id}, 'user', {actor_user_id}, {correlation_id}
                  )"
             )
@@ -1349,11 +1919,11 @@ async fn insert_generated_ownership_link(
             db::query!(
                 "INSERT INTO migration_target_links (
                      id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-                     link_version, ingestion_item_id, target_hash_sha256, action, assertion_state, reason,
+                     link_version, supersedes_link_id, ingestion_item_id, target_hash_sha256, action, assertion_state, reason,
                      operation_id, actor_type, actor_user_id, correlation_id
                  ) VALUES (
                      {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'ownership', 'ingestion_item', {LINK_ROLE_PRIMARY},
-                     1, {target_id}, {target_hash}, 'created', 'linked', {reason},
+                     {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'created', 'linked', {reason},
                      {operation_id}, 'user', {actor_user_id}, {correlation_id}
                  )"
             )
@@ -1377,35 +1947,48 @@ async fn insert_financial_usage_link(
     actor_user_id: i64,
     correlation_id: Uuid,
 ) -> laravel::Result<Uuid> {
-    let existing: i64 = db::query!(
-        "SELECT COUNT(*)::bigint FROM migration_target_links
+    #[derive(db::FromRow)]
+    struct LinkHead {
+        id: Uuid,
+        link_version: i32,
+    }
+    let head: Option<LinkHead> = db::query!(
+        "SELECT id, link_version
+         FROM migration_target_links
          WHERE workspace_id = {workspace_id}
            AND object_identity_id = {plan.object_identity_id}
            AND link_kind = 'usage'
            AND target_type = 'financial_account'
-           AND link_role = {LINK_ROLE_FINANCIAL_SCOPE}"
+           AND link_role = {LINK_ROLE_FINANCIAL_SCOPE}
+         ORDER BY link_version DESC
+         LIMIT 1"
     )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    if existing != 0 {
+    .select_one_as()
+    .await?;
+    if head.is_some() && !plan.remediation_supersession {
         return Err(conflict(
             "migration bank source object already has financial-account usage lineage",
         ));
     }
+    let link_version = head.as_ref().map(|row| row.link_version + 1).unwrap_or(1);
+    let supersedes_link_id = head.as_ref().map(|row| row.id);
     let id = str::uuid();
     let object_identity_id = plan.object_identity_id;
     let migration_object_id = plan.migration_object_id;
     let target_id = plan.financial_account_id;
-    let reason = "bank-transaction staging financial-account scope";
+    let reason = if plan.remediation_supersession {
+        "corrective bank-transaction financial-account scope"
+    } else {
+        "bank-transaction staging financial-account scope"
+    };
     db::query!(
         "INSERT INTO migration_target_links (
              id, workspace_id, object_identity_id, migration_object_id, link_kind, target_type, link_role,
-             link_version, financial_account_id, target_hash_sha256, action, assertion_state, reason,
+             link_version, supersedes_link_id, financial_account_id, target_hash_sha256, action, assertion_state, reason,
              operation_id, actor_type, actor_user_id, correlation_id
          ) VALUES (
              {id}, {workspace_id}, {object_identity_id}, {migration_object_id}, 'usage', 'financial_account', {LINK_ROLE_FINANCIAL_SCOPE},
-             1, {target_id}, {target_hash}, 'referenced', 'linked', {reason},
+             {link_version}, {supersedes_link_id}, {target_id}, {target_hash}, 'referenced', 'linked', {reason},
              {operation_id}, 'user', {actor_user_id}, {correlation_id}
          )"
     )

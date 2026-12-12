@@ -2218,14 +2218,11 @@ async fn corrective_remediation_requires_child_operations_and_exact_remediated_r
     set_batch_status(ws, corrective, "verified").await?;
     set_batch_status(ws, root, "verifying").await?;
 
-    insert_verification_report(ws, root, "post_commit_verification", "passed").await?;
-    db::query!("SET CONSTRAINTS ALL IMMEDIATE").statement().await?;
-    let plain_passed = set_batch_status(ws, root, "verified").await;
+    let plain_passed_report = insert_verification_report(ws, root, "post_commit_verification", "passed").await;
     assert!(
-        plain_passed.is_err(),
-        "plain passed post-commit verification is insufficient once corrective remediation exists"
+        plain_passed_report.is_err(),
+        "plain passed post-commit verification is unavailable once corrective remediation exists"
     );
-    db::query!("SET CONSTRAINTS ALL DEFERRED").statement().await?;
 
     let correlation_id = str::uuid();
     let snapshot_hash = sha(39);

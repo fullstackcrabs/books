@@ -6,8 +6,8 @@ use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
     ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_bank_staging,
     migration_batches, migration_imports, migration_journal_history, migration_mappings, migration_reference_data,
-    migration_verification, periods, proposals, reconciliations, reference, reports, rule_feedback,
-    statement_extractions, transactions, webhooks, welcome, workspaces,
+    migration_remediation, migration_verification, periods, proposals, reconciliations, reference, reports,
+    rule_feedback, statement_extractions, transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -173,6 +173,30 @@ pub fn routes(route: &mut Router) {
                 .post(
                     "/migration/batches/{batch_id}/post-commit-verification",
                     migration_verification::store_post_commit,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/corrective-remediation",
+                    migration_remediation::store,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/corrective-remediation-commit",
+                    migration_remediation::store_commit,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/terminal-remediation-rejection",
+                    migration_remediation::store_terminal_rejection,
+                )
+                .middleware(laravel::http::middleware::LimitBody::megabytes(1));
+            route
+                .post(
+                    "/migration/batches/{batch_id}/remediated-post-commit-verification",
+                    migration_remediation::store_remediated_verification,
                 )
                 .middleware(laravel::http::middleware::LimitBody::megabytes(1));
             route
