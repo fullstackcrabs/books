@@ -10,11 +10,15 @@ use serde_json::{Value, json};
 
 use crate::accounting::money::MONEY_SCALE;
 use crate::accounting::period_close::PeriodCloseService;
-use crate::migration::bank_staging::resolve_financial_account_id_from_keys;
+use crate::migration::bank_staging::{
+    BankObjectRow, FinancialAccountCandidate, IngestionEnvelopeTargetEvidence, IngestionItemTargetEvidence,
+    envelope_target_hash_evidence, item_target_hash_evidence, materialize_row, resolve_financial_account_id_from_keys,
+};
 use crate::migration::dependency_input_sha256;
 use crate::migration::journal_history::{
-    self, BatchRow as JournalBatchRow, PlannedState, ReferenceResolver, ReferenceResolverSeed, SourceLine,
-    exact_scale8_decimal, grouping_key, payload_text, payload_text_values, source_order,
+    self, BatchRow as JournalBatchRow, JournalHeaderSnapshot, JournalLineTargetEvidence, PlannedState,
+    ReferenceResolver, ReferenceResolverSeed, SourceLine, decimal_key, exact_scale8_decimal, grouping_key,
+    journal_header_target_hash, journal_line_target_hash_evidence, payload_text, payload_text_values, source_order,
 };
 use crate::migration::mapping_review::{canonical_mapping_text, load_reference_target_snapshot_for_read};
 
@@ -2738,6 +2742,8 @@ struct ExpectedJournal {
     group_key: String,
     opening_balance: bool,
     entry_date: Date,
+    description: String,
+    reference: Option<String>,
     currency_code: String,
     exchange_rate: Option<Decimal>,
     state: PlannedState,
@@ -2872,6 +2878,8 @@ struct OracleTarget {
 
 struct OracleFinancialCandidate {
     financial_account_id: Uuid,
+    ledger_account_id: Option<Uuid>,
+    currency_code: Option<String>,
     keys: BTreeSet<String>,
 }
 
@@ -3103,14 +3111,46 @@ async fn load_verification_oracle(workspace_id: Uuid, batch: &BatchRow) -> larav
         }
         record_oracle_target(&mut targets, &mut problems, row, target_id);
         let keys = oracle_financial_candidate_keys(row, &attrs, &canonical_payload_json);
+        let snapshot_details = match load_reference_target_snapshot_for_read(
+            workspace_id,
+            "financial_account",
+            target_id,
+        )
+        .await
+        {
+            Ok(Some((snapshot, _))) => {
+                let ledger_account_id = snapshot["account_id"].as_str().and_then(|raw| raw.parse::<Uuid>().ok());
+                let currency_code = snapshot["currency_code"].as_str().map(str::to_string);
+                (ledger_account_id, currency_code)
+            }
+            Ok(None) => {
+                problems.push(format!(
+                    "approved financial-account target {target_id} cannot be loaded for exact bank-effect verification"
+                ));
+                (None, None)
+            }
+            Err(error) => {
+                problems.push(format!(
+                    "approved financial-account target {target_id} snapshot could not be loaded for exact bank-effect verification: {error}"
+                ));
+                (None, None)
+            }
+        };
         if let Some(existing) = financial_candidates
             .iter_mut()
             .find(|candidate| candidate.financial_account_id == target_id)
         {
             existing.keys.extend(keys);
+            if existing.ledger_account_id != snapshot_details.0 || existing.currency_code != snapshot_details.1 {
+                problems.push(format!(
+                    "approved financial-account target {target_id} has conflicting live ledger/currency evidence across oracle candidates"
+                ));
+            }
         } else {
             financial_candidates.push(OracleFinancialCandidate {
                 financial_account_id: target_id,
+                ledger_account_id: snapshot_details.0,
+                currency_code: snapshot_details.1,
                 keys,
             });
         }
@@ -3489,6 +3529,42 @@ fn oracle_financial_candidate_keys(
     keys
 }
 
+fn expected_group_description(group: &SourceGroup) -> String {
+    if group.opening_balance {
+        return format!("QuickBooks migration opening balances as of {}", group.entry_date);
+    }
+    group
+        .lines
+        .iter()
+        .find_map(|line| payload_text(&line.payload, &["memo", "description", "narration"]))
+        .unwrap_or_else(|| format!("QuickBooks migration journal {}", group.group_key))
+}
+
+fn expected_group_reference(group: &SourceGroup) -> laravel::Result<Option<String>> {
+    if group.opening_balance {
+        return Ok(Some(format!("QB-OPENING-{}", group.entry_date)));
+    }
+    let mut reference_evidence = BTreeSet::new();
+    for line in &group.lines {
+        if let Some(reference) = payload_text(&line.payload, &["reference"]) {
+            reference_evidence.insert(reference);
+        }
+    }
+    if reference_evidence.len() > 1 {
+        return Err(unprocessable(format!(
+            "journal group {} contains conflicting reference evidence",
+            group.group_key
+        )));
+    }
+    Ok(reference_evidence.into_iter().next().or_else(|| {
+        group
+            .lines
+            .iter()
+            .find_map(|line| payload_text(&line.payload, &["num", "journal_number", "journal_entry_number"]))
+            .or_else(|| Some(group.group_key.clone()))
+    }))
+}
+
 async fn build_expected_journals(
     workspace_id: Uuid,
     batch: &BatchRow,
@@ -3522,10 +3598,14 @@ async fn build_expected_journals_with_resolver(
         )
         .await?;
         validate_functional_group_balance(&lines, &group.group_key)?;
+        let description = expected_group_description(&group);
+        let reference = expected_group_reference(&group)?;
         expected.push(ExpectedJournal {
             group_key: group.group_key,
             opening_balance: group.opening_balance,
             entry_date: group.entry_date,
+            description,
+            reference,
             currency_code: group.currency_code,
             exchange_rate: group.exchange_rate,
             state: group.state,
@@ -4025,6 +4105,7 @@ async fn load_actual_journal_fx(
 struct ActualJournalLineRow {
     journal_header_id: Uuid,
     status: String,
+    entry_date: Date,
     account_id: Uuid,
     debit: Decimal,
     credit: Decimal,
@@ -4039,7 +4120,6 @@ struct ActualLedger {
     header_count: i64,
     debit_total: Decimal,
     credit_total: Decimal,
-    posted_by_account: BTreeMap<Uuid, Amounts>,
     tax_amounts: BTreeMap<(Uuid, Uuid), Amounts>,
     nonmigration_header_count: i64,
     draft_header_count: i64,
@@ -4049,6 +4129,7 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
     let lines: Vec<ActualJournalLineRow> = db::query!(
         "SELECT jh.id AS journal_header_id,
                 jh.status,
+                jh.entry_date,
                 jl.account_id,
                 jl.debit,
                 jl.credit,
@@ -4071,6 +4152,9 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
          JOIN migration_object_identities identities
            ON identities.workspace_id = links.workspace_id
           AND identities.id = links.object_identity_id
+         JOIN migration_objects link_objects
+           ON link_objects.workspace_id = links.workspace_id
+          AND link_objects.id = links.migration_object_id
          WHERE links.workspace_id = {workspace_id}
            AND identities.root_batch_id = {root_batch_id}
            AND links.target_type = 'journal_header'
@@ -4084,7 +4168,6 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
         .iter()
         .map(|line| (line.journal_header_id, line.status.clone()))
         .collect::<BTreeMap<_, _>>();
-    let mut posted_by_account = BTreeMap::<Uuid, Amounts>::new();
     let mut tax_amounts = BTreeMap::<(Uuid, Uuid), Amounts>::new();
     let zero = Decimal::from(0_i64);
     let mut debit_total = zero.clone();
@@ -4092,17 +4175,13 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
     for line in &lines {
         debit_total = (&debit_total + &line.debit).round(MONEY_SCALE);
         credit_total = (&credit_total + &line.credit).round(MONEY_SCALE);
-        if line.status == "posted" {
-            posted_by_account
-                .entry(line.account_id)
+        if line.status == "posted"
+            && let Some(tax_code_id) = line.tax_code_id
+        {
+            tax_amounts
+                .entry((tax_code_id, line.account_id))
                 .or_insert_with(Amounts::zero)
                 .add(&line.debit, &line.credit);
-            if let Some(tax_code_id) = line.tax_code_id {
-                tax_amounts
-                    .entry((tax_code_id, line.account_id))
-                    .or_insert_with(Amounts::zero)
-                    .add(&line.debit, &line.credit);
-            }
         }
     }
     let nonmigration_header_count = all_headers
@@ -4114,7 +4193,6 @@ async fn load_actual_ledger(workspace_id: Uuid, root_batch_id: Uuid) -> laravel:
         header_count: all_headers.len() as i64,
         debit_total,
         credit_total,
-        posted_by_account,
         tax_amounts,
         nonmigration_header_count,
         draft_header_count,
@@ -4310,6 +4388,680 @@ fn committed_journal_reference_target_id(row: &CommittedJournalReferenceRow) -> 
         "dimension" => row.dimension_id,
         _ => None,
     }
+}
+
+#[derive(db::FromRow, Clone)]
+struct CommittedJournalLineEffectRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    link_object_identity_id: Uuid,
+    assertion_state: String,
+    action: String,
+    target_hash_sha256: Option<String>,
+    operation_id: Option<Uuid>,
+    operation_type: Option<String>,
+    journal_line_id: Option<Uuid>,
+    line_number: i32,
+    journal_header_id: Uuid,
+    account_id: Uuid,
+    line_description: Option<String>,
+    debit: Decimal,
+    credit: Decimal,
+    line_currency_code: String,
+    exchange_rate: Decimal,
+    foreign_debit: Decimal,
+    foreign_credit: Decimal,
+    line_party_id: Option<Uuid>,
+    tax_code_id: Option<Uuid>,
+    dimension_id: Option<Uuid>,
+    location_dimension_id: Option<Uuid>,
+    entry_number: String,
+    entry_date: Date,
+    transaction_type: String,
+    header_status: String,
+    header_description: String,
+    header_reference: Option<String>,
+    header_currency_code: String,
+    header_party_id: Option<Uuid>,
+    reverses_journal_id: Option<Uuid>,
+    reversed_by_journal_id: Option<Uuid>,
+    amendment_reason: Option<String>,
+    header_source: String,
+}
+
+impl CommittedJournalLineEffectRow {
+    fn line_evidence(&self) -> JournalLineTargetEvidence {
+        JournalLineTargetEvidence {
+            account_id: self.account_id,
+            credit: self.credit.clone(),
+            currency_code: self.line_currency_code.clone(),
+            debit: self.debit.clone(),
+            description: self.line_description.clone(),
+            dimension_id: self.dimension_id,
+            exchange_rate: self.exchange_rate.clone(),
+            foreign_credit: self.foreign_credit.clone(),
+            foreign_debit: self.foreign_debit.clone(),
+            journal_header_id: self.journal_header_id,
+            line_number: self.line_number,
+            location_dimension_id: self.location_dimension_id,
+            party_id: self.line_party_id,
+            tax_code_id: self.tax_code_id,
+        }
+    }
+
+    fn header_snapshot(&self) -> JournalHeaderSnapshot {
+        JournalHeaderSnapshot {
+            entry_number: self.entry_number.clone(),
+            entry_date: self.entry_date,
+            transaction_type: self.transaction_type.clone(),
+            status: self.header_status.clone(),
+            description: self.header_description.clone(),
+            reference: self.header_reference.clone(),
+            currency_code: self.header_currency_code.clone(),
+            party_id: self.header_party_id,
+            reverses_journal_id: self.reverses_journal_id,
+            reversed_by_journal_id: self.reversed_by_journal_id,
+            amendment_reason: self.amendment_reason.clone(),
+            source: self.header_source.clone(),
+        }
+    }
+}
+
+#[derive(db::FromRow)]
+struct CommittedJournalHeaderLinkRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    link_object_identity_id: Uuid,
+    link_kind: String,
+    link_role: String,
+    assertion_state: String,
+    action: String,
+    target_hash_sha256: Option<String>,
+    operation_id: Option<Uuid>,
+    operation_type: Option<String>,
+    journal_header_id: Option<Uuid>,
+}
+
+fn decimal_effect_equal(left: &Decimal, right: &Decimal) -> bool {
+    decimal_key(left) == decimal_key(right)
+}
+
+fn compare_committed_journal_line(
+    expected: &ExpectedLine,
+    expected_line_number: i32,
+    expected_journal: &ExpectedJournal,
+    actual: &CommittedJournalLineEffectRow,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if actual.line_number != expected_line_number {
+        mismatches.push(format!(
+            "line_number expected {expected_line_number} but committed line has {}",
+            actual.line_number
+        ));
+    }
+    if actual.account_id != expected.account_id {
+        mismatches.push("account_id does not match the independently approved immutable account oracle".to_string());
+    }
+    for (label, actual_value, expected_value) in [
+        ("debit", &actual.debit, &expected.debit),
+        ("credit", &actual.credit, &expected.credit),
+        ("foreign_debit", &actual.foreign_debit, &expected.foreign_debit),
+        ("foreign_credit", &actual.foreign_credit, &expected.foreign_credit),
+    ] {
+        if !decimal_effect_equal(actual_value, expected_value) {
+            mismatches.push(format!(
+                "{label} expected exact scale-8 {} but committed line has {}",
+                decimal_key(expected_value),
+                decimal_key(actual_value)
+            ));
+        }
+    }
+    let expected_rate = expected_journal
+        .exchange_rate
+        .clone()
+        .unwrap_or_else(|| Decimal::from(1_i64));
+    if !decimal_effect_equal(&actual.exchange_rate, &expected_rate) {
+        mismatches.push(format!(
+            "exchange_rate expected exact scale-8 {} but committed line has {}",
+            decimal_key(&expected_rate),
+            decimal_key(&actual.exchange_rate)
+        ));
+    }
+    if actual.line_currency_code != expected_journal.currency_code {
+        mismatches.push("line currency_code does not match immutable journal-group currency evidence".to_string());
+    }
+    for (label, actual_value, expected_value) in [
+        ("party_id", actual.line_party_id, expected.party_id),
+        ("tax_code_id", actual.tax_code_id, expected.tax_code_id),
+        ("dimension_id", actual.dimension_id, expected.dimension_id),
+        (
+            "location_dimension_id",
+            actual.location_dimension_id,
+            expected.location_dimension_id,
+        ),
+    ] {
+        if actual_value != expected_value {
+            mismatches.push(format!(
+                "{label} does not match the independently approved immutable reference oracle"
+            ));
+        }
+    }
+    if actual.line_description != expected.description {
+        mismatches.push("line description does not match immutable source memo evidence".to_string());
+    }
+    mismatches
+}
+
+fn expected_committed_journal_status(state: &PlannedState) -> &'static str {
+    match state {
+        PlannedState::Voided => "void",
+        PlannedState::Normal | PlannedState::Reversal(_) => "posted",
+    }
+}
+
+fn compare_committed_journal_header(expected: &ExpectedJournal, actual: &JournalHeaderSnapshot) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if actual.entry_date != expected.entry_date {
+        mismatches.push(format!(
+            "entry_date expected {} from immutable source evidence but committed header has {}",
+            expected.entry_date, actual.entry_date
+        ));
+    }
+    if actual.status != expected_committed_journal_status(&expected.state) {
+        mismatches.push(format!(
+            "lifecycle status expected {} but committed header has {}",
+            expected_committed_journal_status(&expected.state),
+            actual.status
+        ));
+    }
+    if actual.currency_code != expected.currency_code {
+        mismatches.push("header currency_code does not match immutable journal-group currency evidence".to_string());
+    }
+    if actual.description != expected.description {
+        mismatches.push("header description does not match immutable journal-group memo evidence".to_string());
+    }
+    if actual.reference != expected.reference {
+        mismatches.push("header reference does not match immutable journal-group reference evidence".to_string());
+    }
+    if actual.transaction_type != "journal" {
+        mismatches.push(format!(
+            "transaction_type expected journal but committed header has {}",
+            actual.transaction_type
+        ));
+    }
+    if actual.source != "import" {
+        mismatches.push(format!(
+            "source expected import but committed header has {}",
+            actual.source
+        ));
+    }
+    if actual.party_id.is_some() {
+        mismatches.push("migration journal header unexpectedly carries a header-level party".to_string());
+    }
+    let expected_amendment_reason = match &expected.state {
+        PlannedState::Reversal(target) => Some(format!(
+            "QuickBooks migration reversal for source journal group {target}"
+        )),
+        PlannedState::Normal | PlannedState::Voided => None,
+    };
+    if actual.amendment_reason != expected_amendment_reason {
+        mismatches.push("amendment_reason does not match deterministic migration reversal evidence".to_string());
+    }
+    mismatches
+}
+
+async fn validate_committed_journal_effects(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    expected: &[ExpectedJournal],
+) -> laravel::Result<Vec<String>> {
+    let mut problems = Vec::new();
+    let line_rows: Vec<CommittedJournalLineEffectRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.migration_object_id,
+                link_objects.object_identity_id AS link_object_identity_id,
+                links.assertion_state,
+                links.action,
+                links.target_hash_sha256,
+                links.operation_id,
+                operations.operation_type,
+                links.journal_line_id,
+                lines.line_number,
+                lines.journal_header_id,
+                lines.account_id,
+                lines.description AS line_description,
+                lines.debit,
+                lines.credit,
+                lines.currency_code AS line_currency_code,
+                lines.exchange_rate,
+                lines.foreign_debit,
+                lines.foreign_credit,
+                lines.party_id AS line_party_id,
+                lines.tax_code_id,
+                lines.dimension_id,
+                lines.location_dimension_id,
+                headers.entry_number,
+                headers.entry_date,
+                headers.transaction_type,
+                headers.status AS header_status,
+                headers.description AS header_description,
+                headers.reference AS header_reference,
+                headers.currency_code AS header_currency_code,
+                headers.party_id AS header_party_id,
+                headers.reverses_journal_id,
+                headers.reversed_by_journal_id,
+                headers.amendment_reason,
+                headers.source AS header_source
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         JOIN migration_objects link_objects
+           ON link_objects.workspace_id = links.workspace_id
+          AND link_objects.id = links.migration_object_id
+         LEFT JOIN migration_operations operations
+           ON operations.workspace_id = links.workspace_id
+          AND operations.id = links.operation_id
+         JOIN journal_lines lines
+           ON lines.workspace_id = links.workspace_id
+          AND lines.id = links.journal_line_id
+         JOIN journal_headers headers
+           ON headers.workspace_id = lines.workspace_id
+          AND headers.id = lines.journal_header_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.target_type = 'journal_line'
+           AND links.link_role = 'primary'
+         ORDER BY links.object_identity_id ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest_lines = BTreeMap::<Uuid, CommittedJournalLineEffectRow>::new();
+    for row in line_rows {
+        latest_lines.entry(row.object_identity_id).or_insert(row);
+    }
+
+    let header_link_rows: Vec<CommittedJournalHeaderLinkRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.migration_object_id,
+                link_objects.object_identity_id AS link_object_identity_id,
+                links.link_kind,
+                links.link_role,
+                links.assertion_state,
+                links.action,
+                links.target_hash_sha256,
+                links.operation_id,
+                operations.operation_type,
+                links.journal_header_id
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         JOIN migration_objects link_objects
+           ON link_objects.workspace_id = links.workspace_id
+          AND link_objects.id = links.migration_object_id
+         LEFT JOIN migration_operations operations
+           ON operations.workspace_id = links.workspace_id
+          AND operations.id = links.operation_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.target_type = 'journal_header'
+           AND links.link_role IN ('primary', 'journal_header', 'reversed_journal')
+         ORDER BY links.object_identity_id ASC, links.link_kind ASC, links.link_role ASC,
+                  links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest_header_links = BTreeMap::<(Uuid, String, String), CommittedJournalHeaderLinkRow>::new();
+    for row in header_link_rows {
+        latest_header_links
+            .entry((row.object_identity_id, row.link_kind.clone(), row.link_role.clone()))
+            .or_insert(row);
+    }
+
+    let mut expected_objects = BTreeMap::<Uuid, (usize, usize)>::new();
+    for (journal_index, journal) in expected.iter().enumerate() {
+        for (line_index, line) in journal.lines.iter().enumerate() {
+            if expected_objects
+                .insert(line.object_identity_id, (journal_index, line_index))
+                .is_some()
+            {
+                problems.push(format!(
+                    "independently recomputed journal oracle contains duplicate source object {}",
+                    line.object_identity_id
+                ));
+            }
+        }
+    }
+
+    for (object_identity_id, row) in &latest_lines {
+        if row.assertion_state == "linked" && !expected_objects.contains_key(object_identity_id) {
+            problems.push(format!(
+                "committed journal-line ownership lineage exists for source object {object_identity_id}, which has no independently recomputed journal-line expectation"
+            ));
+        }
+    }
+
+    let mut rows_by_group = BTreeMap::<usize, Vec<(usize, CommittedJournalLineEffectRow)>>::new();
+    for (journal_index, journal) in expected.iter().enumerate() {
+        for (line_index, line) in journal.lines.iter().enumerate() {
+            let object_identity_id = line.object_identity_id;
+            let Some(actual) = latest_lines.get(&object_identity_id) else {
+                problems.push(format!(
+                    "journal source object {object_identity_id} is missing generated journal-line ownership lineage"
+                ));
+                continue;
+            };
+            if actual.assertion_state != "linked" {
+                problems.push(format!(
+                    "journal source object {object_identity_id} generated journal-line ownership lineage is retracted"
+                ));
+                continue;
+            }
+            if actual.action != "created" {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership action {} is not migration-generated creation lineage",
+                    actual.action
+                ));
+            }
+            if actual.link_object_identity_id != object_identity_id {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership lineage references immutable object version {} belonging to object identity {}",
+                    actual.migration_object_id, actual.link_object_identity_id
+                ));
+            }
+            if actual.operation_id.is_none() {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership lineage is missing its generating operation"
+                ));
+            } else if actual.operation_type.as_deref() != Some("commit_journal_history") {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership lineage does not bind a journal-history commit operation"
+                ));
+            }
+            if actual.journal_line_id.is_none() {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership lineage is missing its typed target id"
+                ));
+                continue;
+            }
+            let actual_hash = journal_line_target_hash_evidence(&actual.line_evidence());
+            if actual.target_hash_sha256.as_deref() != Some(actual_hash.as_str()) {
+                problems.push(format!(
+                    "journal source object {object_identity_id} journal-line ownership target hash does not match the committed line's exact generated state"
+                ));
+            }
+            for mismatch in compare_committed_journal_line(line, (line_index + 1) as i32, journal, actual) {
+                problems.push(format!(
+                    "journal source object {object_identity_id} committed line mismatch: {mismatch}"
+                ));
+            }
+            rows_by_group
+                .entry(journal_index)
+                .or_default()
+                .push((line_index, actual.clone()));
+        }
+    }
+
+    let mut actual_header_by_group = BTreeMap::<String, Uuid>::new();
+    let mut snapshot_by_header = BTreeMap::<Uuid, JournalHeaderSnapshot>::new();
+    for (journal_index, journal) in expected.iter().enumerate() {
+        let Some(rows) = rows_by_group.get(&journal_index) else {
+            continue;
+        };
+        if rows.len() != journal.lines.len() {
+            continue;
+        }
+        let operation_ids = rows.iter().map(|(_, row)| row.operation_id).collect::<BTreeSet<_>>();
+        if operation_ids.len() != 1 {
+            problems.push(format!(
+                "journal group {} generated lines were not produced by one atomic journal-history commit operation",
+                journal.group_key
+            ));
+        }
+        let header_ids = rows
+            .iter()
+            .map(|(_, row)| row.journal_header_id)
+            .collect::<BTreeSet<_>>();
+        if header_ids.len() != 1 {
+            problems.push(format!(
+                "journal group {} generated lines are split across multiple committed journal headers",
+                journal.group_key
+            ));
+            continue;
+        }
+        let header_id = *header_ids.iter().next().expect("one header id");
+        let first = &rows[0].1;
+        let snapshot = first.header_snapshot();
+        for mismatch in compare_committed_journal_header(journal, &snapshot) {
+            problems.push(format!(
+                "journal group {} committed header {header_id} mismatch: {mismatch}",
+                journal.group_key
+            ));
+        }
+        actual_header_by_group.insert(journal.group_key.clone(), header_id);
+        snapshot_by_header.insert(header_id, snapshot);
+    }
+
+    for journal in expected {
+        let Some(actual_header_id) = actual_header_by_group.get(&journal.group_key).copied() else {
+            continue;
+        };
+        let Some(snapshot) = snapshot_by_header.get(&actual_header_id) else {
+            continue;
+        };
+        match &journal.state {
+            PlannedState::Reversal(target_key) => {
+                let expected_original = actual_header_by_group.get(target_key).copied();
+                if Some(snapshot.reverses_journal_id) != expected_original.map(Some) {
+                    problems.push(format!(
+                        "journal group {} reversal linkage {:?} does not bind the committed source journal group {target_key}",
+                        journal.group_key, snapshot.reverses_journal_id
+                    ));
+                }
+                if let Some(original_header_id) = expected_original
+                    && let Some(original_snapshot) = snapshot_by_header.get(&original_header_id)
+                    && original_snapshot.reversed_by_journal_id != Some(actual_header_id)
+                {
+                    problems.push(format!(
+                        "journal group {target_key} reversed_by linkage does not point back to committed reversal group {}",
+                        journal.group_key
+                    ));
+                }
+            }
+            PlannedState::Normal | PlannedState::Voided => {
+                if snapshot.reverses_journal_id.is_some() {
+                    problems.push(format!(
+                        "journal group {} is not reversal evidence but committed header has a reverses_journal_id",
+                        journal.group_key
+                    ));
+                }
+                let has_reversal = expected.iter().any(
+                    |candidate| matches!(&candidate.state, PlannedState::Reversal(target) if target == &journal.group_key),
+                );
+                if !has_reversal && snapshot.reversed_by_journal_id.is_some() {
+                    problems.push(format!(
+                        "journal group {} has no immutable reversal evidence but committed header is marked reversed",
+                        journal.group_key
+                    ));
+                }
+            }
+        }
+    }
+
+    for (journal_index, journal) in expected.iter().enumerate() {
+        let Some(actual_header_id) = actual_header_by_group.get(&journal.group_key).copied() else {
+            continue;
+        };
+        let Some(actual_header_snapshot) = snapshot_by_header.get(&actual_header_id) else {
+            continue;
+        };
+        let actual_header_hash = journal_header_target_hash(actual_header_snapshot);
+        for (line_index, line) in journal.lines.iter().enumerate() {
+            let object_identity_id = line.object_identity_id;
+            let evidence_key = (object_identity_id, "evidence".to_string(), "journal_header".to_string());
+            match latest_header_links.get(&evidence_key) {
+                Some(link) if link.assertion_state == "linked" => {
+                    if link.action != "evidenced" {
+                        problems.push(format!(
+                            "journal source object {object_identity_id} journal-header evidence action {} is not evidenced",
+                            link.action
+                        ));
+                    }
+                    if link.journal_header_id != Some(actual_header_id) {
+                        problems.push(format!(
+                            "journal source object {object_identity_id} journal-header evidence does not bind its generated committed header"
+                        ));
+                    }
+                    if link.target_hash_sha256.as_deref() != Some(actual_header_hash.as_str()) {
+                        problems.push(format!(
+                            "journal source object {object_identity_id} journal-header evidence target hash does not match the committed header's exact generated state"
+                        ));
+                    }
+                }
+                Some(_) => problems.push(format!(
+                    "journal source object {object_identity_id} journal-header evidence lineage is retracted"
+                )),
+                None => problems.push(format!(
+                    "journal source object {object_identity_id} is missing generated journal-header evidence lineage"
+                )),
+            }
+
+            let ownership_key = (object_identity_id, "ownership".to_string(), "primary".to_string());
+            let ownership = latest_header_links.get(&ownership_key);
+            if line_index == 0 {
+                match ownership {
+                    Some(link) if link.assertion_state == "linked" => {
+                        if link.action != "created" {
+                            problems.push(format!(
+                                "journal source object {object_identity_id} journal-header ownership action {} is not migration-generated creation lineage",
+                                link.action
+                            ));
+                        }
+                        if link.journal_header_id != Some(actual_header_id) {
+                            problems.push(format!(
+                                "journal source object {object_identity_id} journal-header ownership does not bind its generated committed header"
+                            ));
+                        }
+                        if link.target_hash_sha256.as_deref() != Some(actual_header_hash.as_str()) {
+                            problems.push(format!(
+                                "journal source object {object_identity_id} journal-header ownership target hash does not match the committed header's exact generated state"
+                            ));
+                        }
+                    }
+                    Some(_) => problems.push(format!(
+                        "journal source object {object_identity_id} primary journal-header ownership lineage is retracted"
+                    )),
+                    None => problems.push(format!(
+                        "first canonical journal source object {object_identity_id} is missing generated journal-header ownership lineage"
+                    )),
+                }
+            } else if ownership.is_some_and(|link| link.assertion_state == "linked") {
+                problems.push(format!(
+                    "non-first canonical journal source object {object_identity_id} unexpectedly owns the generated journal header"
+                ));
+            }
+
+            let reversal_key = (
+                object_identity_id,
+                "evidence".to_string(),
+                "reversed_journal".to_string(),
+            );
+            let reversal_link = latest_header_links.get(&reversal_key);
+            match &journal.state {
+                PlannedState::Reversal(target_key) => {
+                    let expected_original_id = actual_header_by_group.get(target_key).copied();
+                    match (reversal_link, expected_original_id) {
+                        (Some(link), Some(original_id)) if link.assertion_state == "linked" => {
+                            if link.action != "evidenced" {
+                                problems.push(format!(
+                                    "journal source object {object_identity_id} reversed-journal evidence action {} is not evidenced",
+                                    link.action
+                                ));
+                            }
+                            if link.journal_header_id != Some(original_id) {
+                                problems.push(format!(
+                                    "journal source object {object_identity_id} reversed-journal evidence does not bind the committed original journal header"
+                                ));
+                            }
+                            if let Some(original_snapshot) = snapshot_by_header.get(&original_id) {
+                                let original_hash = journal_header_target_hash(original_snapshot);
+                                if link.target_hash_sha256.as_deref() != Some(original_hash.as_str()) {
+                                    problems.push(format!(
+                                        "journal source object {object_identity_id} reversed-journal evidence target hash does not match the committed original header's exact generated state"
+                                    ));
+                                }
+                            }
+                        }
+                        (Some(_), _) => problems.push(format!(
+                            "journal source object {object_identity_id} reversed-journal evidence lineage is retracted or its committed original is unavailable"
+                        )),
+                        (None, _) => problems.push(format!(
+                            "reversal journal source object {object_identity_id} is missing reversed-journal evidence lineage"
+                        )),
+                    }
+                }
+                PlannedState::Normal | PlannedState::Voided => {
+                    if reversal_link.is_some_and(|link| link.assertion_state == "linked") {
+                        problems.push(format!(
+                            "non-reversal journal source object {object_identity_id} unexpectedly has reversed-journal evidence lineage"
+                        ));
+                    }
+                }
+            }
+        }
+        let _ = journal_index;
+    }
+
+    for ((object_identity_id, link_kind, link_role), link) in &latest_header_links {
+        if link.assertion_state != "linked" {
+            continue;
+        }
+        let Some((journal_index, line_index)) = expected_objects.get(object_identity_id).copied() else {
+            problems.push(format!(
+                "committed journal-header {link_kind}/{link_role} lineage exists for source object {object_identity_id}, which has no independently recomputed journal expectation"
+            ));
+            continue;
+        };
+        if link.operation_id.is_some() && link.operation_type.as_deref() != Some("commit_journal_history") {
+            problems.push(format!(
+                "journal source object {object_identity_id} generated journal-header {link_kind}/{link_role} lineage does not bind a journal-history commit operation"
+            ));
+        }
+        if link.link_object_identity_id != *object_identity_id {
+            problems.push(format!(
+                "journal source object {object_identity_id} journal-header {link_kind}/{link_role} lineage references immutable object version {} belonging to object identity {}",
+                link.migration_object_id, link.link_object_identity_id
+            ));
+        }
+        if let Some(line_link) = latest_lines.get(object_identity_id) {
+            if link.migration_object_id != line_link.migration_object_id {
+                problems.push(format!(
+                    "journal source object {object_identity_id} generated journal-header {link_kind}/{link_role} lineage binds a different immutable object version than its journal-line ownership"
+                ));
+            }
+            if link.operation_id != line_link.operation_id {
+                problems.push(format!(
+                    "journal source object {object_identity_id} generated journal-header {link_kind}/{link_role} lineage was not produced by the same operation as its journal-line ownership"
+                ));
+            }
+        }
+        let legitimate = match (link_kind.as_str(), link_role.as_str()) {
+            ("evidence", "journal_header") => true,
+            ("ownership", "primary") => line_index == 0,
+            ("evidence", "reversed_journal") => {
+                matches!(&expected[journal_index].state, PlannedState::Reversal(_))
+            }
+            _ => false,
+        };
+        if !legitimate {
+            problems.push(format!(
+                "journal source object {object_identity_id} has unexpected generated journal-header {link_kind}/{link_role} lineage"
+            ));
+        }
+    }
+    Ok(problems)
 }
 
 async fn validate_committed_journal_reference_links(
@@ -4600,6 +5352,617 @@ async fn validate_reference_target_integrity(workspace_id: Uuid, root_batch_id: 
     Ok(problems)
 }
 
+#[derive(db::FromRow)]
+struct BankOwnershipLinkRow {
+    object_identity_id: Uuid,
+    migration_object_id: Uuid,
+    target_type: String,
+    ingestion_envelope_id: Option<Uuid>,
+    ingestion_item_id: Option<Uuid>,
+    target_hash_sha256: Option<String>,
+    action: String,
+    assertion_state: String,
+    operation_id: Option<Uuid>,
+    operation_batch_id: Option<Uuid>,
+    operation_type: Option<String>,
+}
+
+#[derive(db::FromRow)]
+struct BankItemEvidenceRow {
+    id: Uuid,
+    amount: Decimal,
+    currency_code: String,
+    dedupe_hash: String,
+    description: String,
+    description_normalized: String,
+    direction: String,
+    envelope_id: Uuid,
+    external_line_id: Option<String>,
+    payee_name: Option<String>,
+    payee_normalized: Option<String>,
+    reference: Option<String>,
+    reference_normalized: Option<String>,
+    row_index: i32,
+    strong_reference: Option<String>,
+    transaction_date: Date,
+    raw_payload: Option<Value>,
+    ingestion_state: String,
+    commit_state: String,
+}
+
+#[derive(db::FromRow)]
+struct BankEnvelopeEvidenceRow {
+    id: Uuid,
+    external_object_id: Option<String>,
+    financial_account_id: Option<Uuid>,
+    ingestion_idempotency_key: String,
+    normalization_version: Option<String>,
+    normalized_payload_sha256: Option<String>,
+    parser_version: Option<String>,
+    payload_sha256: String,
+    source_channel: String,
+    source_key: String,
+    target_kind: String,
+    filename: Option<String>,
+    ingestion_state: String,
+}
+
+fn bank_item_target_evidence(row: &BankItemEvidenceRow) -> IngestionItemTargetEvidence {
+    IngestionItemTargetEvidence {
+        amount: row.amount.clone(),
+        currency_code: row.currency_code.clone(),
+        dedupe_hash: row.dedupe_hash.clone(),
+        description: row.description.clone(),
+        description_normalized: row.description_normalized.clone(),
+        direction: row.direction.clone(),
+        envelope_id: row.envelope_id,
+        external_line_id: row.external_line_id.clone(),
+        id: row.id,
+        payee_name: row.payee_name.clone(),
+        reference: row.reference.clone(),
+        row_index: row.row_index,
+        strong_reference: row.strong_reference.clone(),
+        transaction_date: row.transaction_date,
+    }
+}
+
+fn bank_envelope_target_evidence(row: &BankEnvelopeEvidenceRow) -> IngestionEnvelopeTargetEvidence {
+    IngestionEnvelopeTargetEvidence {
+        external_object_id: row.external_object_id.clone(),
+        financial_account_id: row.financial_account_id,
+        id: row.id,
+        ingestion_idempotency_key: row.ingestion_idempotency_key.clone(),
+        normalization_version: row.normalization_version.clone(),
+        normalized_payload_sha256: row.normalized_payload_sha256.clone(),
+        parser_version: row.parser_version.clone(),
+        payload_sha256: row.payload_sha256.clone(),
+        source_channel: row.source_channel.clone(),
+        source_key: row.source_key.clone(),
+        target_kind: row.target_kind.clone(),
+    }
+}
+
+async fn load_bank_object_version(
+    workspace_id: Uuid,
+    migration_object_id: Uuid,
+) -> laravel::Result<Option<BankObjectRow>> {
+    db::query!(
+        "SELECT states.object_identity_id,
+                objects.id AS migration_object_id,
+                objects.object_version_number,
+                identities.source_object_identity_key,
+                identities.identity_basis,
+                objects.payload_sha256,
+                objects.object_dedupe_sha256,
+                objects.canonical_payload_json,
+                objects.raw_artifact_id,
+                objects.presence_state,
+                objects.parse_status,
+                objects.normalization_status,
+                states.disposition
+         FROM migration_objects objects
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = objects.workspace_id
+          AND identities.id = objects.object_identity_id
+         JOIN migration_object_states states
+           ON states.workspace_id = objects.workspace_id
+          AND states.object_identity_id = objects.object_identity_id
+         WHERE objects.workspace_id = {workspace_id}
+           AND objects.id = {migration_object_id}
+           AND objects.source_object_type = 'bank_transaction'"
+    )
+    .select_one_as()
+    .await
+}
+
+fn json_text(value: &Value) -> Option<String> {
+    value.as_str().map(str::to_string)
+}
+
+fn compare_bank_generated_item(
+    row: &BankItemEvidenceRow,
+    plan: &crate::migration::bank_staging::StagedRowPlan,
+    object_identity_id: Uuid,
+    batch_id: Uuid,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if row.row_index != 0 {
+        mismatches.push(format!("row_index expected 0 but committed item has {}", row.row_index));
+    }
+    if row.external_line_id.as_deref() != Some(plan.external_line_id.as_str()) {
+        mismatches.push("external_line_id does not match immutable source line identity".to_string());
+    }
+    if row.transaction_date != plan.transaction_date {
+        mismatches.push(format!(
+            "transaction_date expected {} but committed item has {}",
+            plan.transaction_date, row.transaction_date
+        ));
+    }
+    for (label, actual, expected) in [
+        ("description", row.description.as_str(), plan.description.as_str()),
+        (
+            "description_normalized",
+            row.description_normalized.as_str(),
+            plan.description_normalized.as_str(),
+        ),
+        ("currency_code", row.currency_code.as_str(), plan.currency_code.as_str()),
+        ("direction", row.direction.as_str(), plan.direction.as_str()),
+        ("dedupe_hash", row.dedupe_hash.as_str(), plan.dedupe_hash.as_str()),
+    ] {
+        if actual != expected {
+            mismatches.push(format!("{label} does not match exact immutable source evidence"));
+        }
+    }
+    for (label, actual, expected) in [
+        ("reference", row.reference.as_deref(), plan.reference.as_deref()),
+        (
+            "reference_normalized",
+            row.reference_normalized.as_deref(),
+            plan.reference_normalized.as_deref(),
+        ),
+        (
+            "strong_reference",
+            row.strong_reference.as_deref(),
+            plan.strong_reference.as_deref(),
+        ),
+        ("payee_name", row.payee_name.as_deref(), plan.payee_name.as_deref()),
+        (
+            "payee_normalized",
+            row.payee_normalized.as_deref(),
+            plan.payee_normalized.as_deref(),
+        ),
+    ] {
+        if actual != expected {
+            mismatches.push(format!("{label} does not match exact immutable source evidence"));
+        }
+    }
+    if row.amount.round(MONEY_SCALE) != plan.amount.round(MONEY_SCALE) {
+        mismatches.push(format!(
+            "amount expected exact scale-8 {} but committed item has {}",
+            decimal_string(&plan.amount),
+            decimal_string(&row.amount)
+        ));
+    }
+    if row.ingestion_state != "normalized" {
+        mismatches.push(format!(
+            "ingestion_state expected normalized but committed item is {}",
+            row.ingestion_state
+        ));
+    }
+    if row.commit_state != "not_ready" {
+        mismatches.push(format!(
+            "commit_state expected not_ready but committed item is {}",
+            row.commit_state
+        ));
+    }
+    let raw_payload = row.raw_payload.clone().unwrap_or_else(|| json!({}));
+    let migration = &raw_payload["migration"];
+    if json_text(&migration["batch_id"]) != Some(batch_id.to_string()) {
+        mismatches
+            .push("raw payload batch_id does not bind the committed item to the immutable staging batch".to_string());
+    }
+    for (label, key, expected) in [
+        (
+            "migration_object_id",
+            "migration_object_id",
+            plan.migration_object_id.to_string(),
+        ),
+        (
+            "object_identity_id",
+            "object_identity_id",
+            object_identity_id.to_string(),
+        ),
+        (
+            "object_dedupe_sha256",
+            "object_dedupe_sha256",
+            plan.object_dedupe_sha256.clone(),
+        ),
+        ("payload_sha256", "payload_sha256", plan.payload_sha256.clone()),
+        (
+            "source_object_identity_key",
+            "source_object_identity_key",
+            plan.source_object_identity_key.clone(),
+        ),
+        ("identity_basis", "identity_basis", String::new()),
+    ] {
+        if label == "identity_basis" {
+            if json_text(&raw_payload["identity_basis"]) != Some(plan.identity_basis.clone()) {
+                mismatches.push(
+                    "raw payload identity_basis does not match immutable source object identity evidence".to_string(),
+                );
+            }
+            continue;
+        }
+        if json_text(&migration[key]) != Some(expected) {
+            mismatches.push(format!(
+                "raw payload {label} does not bind the committed item to the immutable source object version"
+            ));
+        }
+    }
+    if migration["object_version_number"].as_i64() != Some(i64::from(plan.object_version_number)) {
+        mismatches.push(
+            "raw payload object_version_number does not bind the committed item to the immutable source object version"
+                .to_string(),
+        );
+    }
+    let expected_raw_artifact = plan.raw_artifact_id.map(|id| id.to_string());
+    if json_text(&migration["raw_artifact_id"]) != expected_raw_artifact {
+        mismatches.push("raw payload raw_artifact_id does not match immutable source artifact lineage".to_string());
+    }
+    if raw_payload["source"] != plan.canonical_payload_json["source"] {
+        mismatches.push(
+            "raw payload source location evidence does not match the immutable canonical source object".to_string(),
+        );
+    }
+    mismatches
+}
+
+fn compare_bank_generated_envelope(
+    row: &BankEnvelopeEvidenceRow,
+    plan: &crate::migration::bank_staging::StagedRowPlan,
+    batch_id: Uuid,
+) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    if row.financial_account_id != Some(plan.financial_account_id) {
+        mismatches.push(
+            "financial_account_id does not match the independently resolved approved financial-account oracle"
+                .to_string(),
+        );
+    }
+    if row.external_object_id.as_deref() != Some(plan.external_line_id.as_str()) {
+        mismatches.push("external_object_id does not match immutable source line identity".to_string());
+    }
+    if row.payload_sha256 != plan.payload_sha256 {
+        mismatches.push("payload_sha256 does not match immutable source object bytes".to_string());
+    }
+    if row.normalized_payload_sha256.as_deref() != Some(plan.normalized_payload_sha256.as_str()) {
+        mismatches.push(
+            "normalized_payload_sha256 does not match independently recomputed staging normalization".to_string(),
+        );
+    }
+    if row.filename != plan.source_filename {
+        mismatches.push("filename does not match immutable source member evidence".to_string());
+    }
+    let expected_parser = plan.canonical_payload_json["parser_version"]
+        .as_str()
+        .map(str::to_string);
+    if row.parser_version != expected_parser {
+        mismatches.push("parser_version does not match immutable source parser evidence".to_string());
+    }
+    if row.normalization_version.as_deref() != Some(crate::migration::bank_staging::BANK_STAGING_VERSION) {
+        mismatches.push("normalization_version does not match the exact migration staging rule version".to_string());
+    }
+    if row.source_channel != "connector" || row.target_kind != "ledger_transaction_candidate" {
+        mismatches
+            .push("source_channel/target_kind do not match generated migration bank staging semantics".to_string());
+    }
+    if row.ingestion_state != "normalized" {
+        mismatches.push(format!(
+            "ingestion_state expected normalized but committed envelope is {}",
+            row.ingestion_state
+        ));
+    }
+    let expected_ingestion_key = format!(
+        "migration-bank-staging:{batch_id}:{}:{}:{}",
+        plan.source_object_identity_key, plan.object_version_number, plan.payload_sha256
+    );
+    let expected_source_key = format!(
+        "quickbooks-migration-bank:{batch_id}:{}:{}:{}",
+        plan.source_object_identity_key, plan.object_version_number, plan.payload_sha256
+    );
+    if row.ingestion_idempotency_key != expected_ingestion_key {
+        mismatches.push("ingestion_idempotency_key does not bind the exact immutable object version".to_string());
+    }
+    if row.source_key != expected_source_key {
+        mismatches.push("source_key does not bind the exact immutable object version".to_string());
+    }
+    mismatches
+}
+
+async fn validate_bank_object_item_lineage(
+    workspace_id: Uuid,
+    root_batch_id: Uuid,
+    rows: &[SourceObjectRow],
+    oracle: &VerificationOracle,
+) -> laravel::Result<Vec<String>> {
+    let mut problems = Vec::new();
+    let expected_object_ids = rows
+        .iter()
+        .filter(|row| row.source_object_type == "bank_transaction" && row.usable())
+        .map(|row| row.object_identity_id)
+        .collect::<BTreeSet<_>>();
+    if expected_object_ids.is_empty() {
+        return Ok(problems);
+    }
+    let staging_candidates = oracle
+        .financial_candidates
+        .iter()
+        .filter_map(|candidate| {
+            Some(FinancialAccountCandidate {
+                financial_account_id: candidate.financial_account_id,
+                ledger_account_id: candidate.ledger_account_id?,
+                currency_code: candidate.currency_code.clone()?,
+                // This hash authorizes staging-time revalidation only; it is not an input to any
+                // generated item/envelope hash compared here.
+                ownership_target_hash_sha256: String::new(),
+                keys: candidate.keys.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    if staging_candidates.len() != oracle.financial_candidates.len() {
+        problems.push(
+            "approved financial-account oracle is missing live ledger/currency evidence needed to recompute exact bank staging effects"
+                .to_string(),
+        );
+    }
+
+    let link_rows: Vec<BankOwnershipLinkRow> = db::query!(
+        "SELECT links.object_identity_id,
+                links.migration_object_id,
+                links.target_type,
+                links.ingestion_envelope_id,
+                links.ingestion_item_id,
+                links.target_hash_sha256,
+                links.action,
+                links.assertion_state,
+                links.operation_id,
+                operations.batch_id AS operation_batch_id,
+                operations.operation_type
+         FROM migration_target_links links
+         JOIN migration_object_identities identities
+           ON identities.workspace_id = links.workspace_id
+          AND identities.id = links.object_identity_id
+         LEFT JOIN migration_operations operations
+           ON operations.workspace_id = links.workspace_id
+          AND operations.id = links.operation_id
+         WHERE links.workspace_id = {workspace_id}
+           AND identities.root_batch_id = {root_batch_id}
+           AND links.link_kind = 'ownership'
+           AND links.link_role = 'primary'
+           AND links.target_type IN ('ingestion_envelope', 'ingestion_item')
+         ORDER BY links.object_identity_id ASC, links.target_type ASC, links.link_version DESC, links.id ASC"
+    )
+    .select_as()
+    .await?;
+    let mut latest = BTreeMap::<(Uuid, String), BankOwnershipLinkRow>::new();
+    for row in link_rows {
+        latest
+            .entry((row.object_identity_id, row.target_type.clone()))
+            .or_insert(row);
+    }
+
+    let item_rows: Vec<BankItemEvidenceRow> = db::query!(
+        "SELECT id, amount, currency_code, dedupe_hash, description, description_normalized, direction,
+                envelope_id, external_line_id, payee_name, payee_normalized, reference, reference_normalized,
+                row_index, strong_reference, transaction_date, raw_payload, ingestion_state, commit_state
+         FROM ingestion_items
+         WHERE workspace_id = {workspace_id}
+           AND id IN (
+               SELECT links.ingestion_item_id
+               FROM migration_target_links links
+               JOIN migration_object_identities identities
+                 ON identities.workspace_id = links.workspace_id
+                AND identities.id = links.object_identity_id
+               WHERE links.workspace_id = {workspace_id}
+                 AND identities.root_batch_id = {root_batch_id}
+                 AND links.link_kind = 'ownership'
+                 AND links.target_type = 'ingestion_item'
+                 AND links.ingestion_item_id IS NOT NULL
+           )"
+    )
+    .select_as()
+    .await?;
+    let items = item_rows
+        .into_iter()
+        .map(|row| (row.id, row))
+        .collect::<BTreeMap<_, _>>();
+    let envelope_rows: Vec<BankEnvelopeEvidenceRow> = db::query!(
+        "SELECT id, external_object_id, financial_account_id, ingestion_idempotency_key, normalization_version,
+                normalized_payload_sha256, parser_version, payload_sha256, source_channel, source_key, target_kind,
+                filename, ingestion_state
+         FROM ingestion_envelopes
+         WHERE workspace_id = {workspace_id}
+           AND id IN (
+               SELECT links.ingestion_envelope_id
+               FROM migration_target_links links
+               JOIN migration_object_identities identities
+                 ON identities.workspace_id = links.workspace_id
+                AND identities.id = links.object_identity_id
+               WHERE links.workspace_id = {workspace_id}
+                 AND identities.root_batch_id = {root_batch_id}
+                 AND links.link_kind = 'ownership'
+                 AND links.target_type = 'ingestion_envelope'
+                 AND links.ingestion_envelope_id IS NOT NULL
+           )"
+    )
+    .select_as()
+    .await?;
+    let envelopes = envelope_rows
+        .into_iter()
+        .map(|row| (row.id, row))
+        .collect::<BTreeMap<_, _>>();
+
+    for ((object_identity_id, target_type), link) in &latest {
+        if link.assertion_state == "linked" && !expected_object_ids.contains(object_identity_id) {
+            problems.push(format!(
+                "generated {target_type} ownership lineage exists for source object {object_identity_id}, which is not a usable immutable bank transaction in the verification oracle"
+            ));
+        }
+    }
+
+    for object_identity_id in expected_object_ids {
+        for target_type in ["ingestion_envelope", "ingestion_item"] {
+            let key = (object_identity_id, target_type.to_string());
+            let Some(link) = latest.get(&key) else {
+                problems.push(format!(
+                    "bank source object {object_identity_id} is missing generated {target_type} ownership lineage"
+                ));
+                continue;
+            };
+            if link.assertion_state != "linked" {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} ownership lineage is retracted"
+                ));
+                continue;
+            }
+            if link.action != "created" {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} ownership action {} is not the migration-generated creation lineage",
+                    link.action
+                ));
+            }
+            let Some(source_version) = load_bank_object_version(workspace_id, link.migration_object_id).await? else {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} lineage references missing immutable object version {}",
+                    link.migration_object_id
+                ));
+                continue;
+            };
+            if source_version.object_identity_id != object_identity_id {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} lineage binds object version {} belonging to a different object identity",
+                    link.migration_object_id
+                ));
+                continue;
+            }
+            let Some(staging_batch_id) = link.operation_batch_id else {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} lineage does not resolve its staging operation batch"
+                ));
+                continue;
+            };
+            if link.operation_type.as_deref() != Some("stage_bank_transactions") {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated {target_type} lineage does not bind a bank-transaction staging operation"
+                ));
+            }
+            let plan = match materialize_row(workspace_id, staging_batch_id, &source_version, &staging_candidates) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} immutable object version {} cannot be recomputed into exact staging evidence: {error}",
+                        link.migration_object_id
+                    ));
+                    continue;
+                }
+            };
+            if target_type == "ingestion_item" {
+                let Some(item_id) = link.ingestion_item_id else {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion-item lineage is missing its typed target id"
+                    ));
+                    continue;
+                };
+                let Some(item) = items.get(&item_id) else {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion item {item_id} is missing"
+                    ));
+                    continue;
+                };
+                let actual_hash = item_target_hash_evidence(&bank_item_target_evidence(item));
+                if link.target_hash_sha256.as_deref() != Some(actual_hash.as_str()) {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} ingestion-item ownership target hash does not match the committed item's exact generated state"
+                    ));
+                }
+                for mismatch in compare_bank_generated_item(item, &plan, object_identity_id, staging_batch_id) {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion item {item_id} mismatch: {mismatch}"
+                    ));
+                }
+            } else {
+                let Some(envelope_id) = link.ingestion_envelope_id else {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion-envelope lineage is missing its typed target id"
+                    ));
+                    continue;
+                };
+                let Some(envelope) = envelopes.get(&envelope_id) else {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion envelope {envelope_id} is missing"
+                    ));
+                    continue;
+                };
+                let actual_hash = envelope_target_hash_evidence(&bank_envelope_target_evidence(envelope));
+                if link.target_hash_sha256.as_deref() != Some(actual_hash.as_str()) {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} ingestion-envelope ownership target hash does not match the committed envelope's exact generated state"
+                    ));
+                }
+                for mismatch in compare_bank_generated_envelope(envelope, &plan, staging_batch_id) {
+                    problems.push(format!(
+                        "bank source object {object_identity_id} generated ingestion envelope {envelope_id} mismatch: {mismatch}"
+                    ));
+                }
+            }
+        }
+        if let (Some(item_link), Some(envelope_link)) = (
+            latest.get(&(object_identity_id, "ingestion_item".to_string())),
+            latest.get(&(object_identity_id, "ingestion_envelope".to_string())),
+        ) {
+            if item_link.assertion_state == "linked"
+                && envelope_link.assertion_state == "linked"
+                && item_link.migration_object_id != envelope_link.migration_object_id
+            {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated ingestion item and envelope bind different immutable object versions"
+                ));
+            }
+            if item_link.assertion_state == "linked"
+                && envelope_link.assertion_state == "linked"
+                && item_link.operation_id != envelope_link.operation_id
+            {
+                problems.push(format!(
+                    "bank source object {object_identity_id} generated ingestion item and envelope were not produced by the same staging operation"
+                ));
+            }
+        }
+        let item_envelope_consistent = match (
+            latest.get(&(object_identity_id, "ingestion_item".to_string())),
+            latest.get(&(object_identity_id, "ingestion_envelope".to_string())),
+        ) {
+            (Some(item_link), Some(envelope_link))
+                if item_link.assertion_state == "linked" && envelope_link.assertion_state == "linked" =>
+            {
+                match (item_link.ingestion_item_id, envelope_link.ingestion_envelope_id) {
+                    (Some(item_id), Some(envelope_id)) => items
+                        .get(&item_id)
+                        .map(|item| item.envelope_id == envelope_id)
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            }
+            _ => true,
+        };
+        if !item_envelope_consistent {
+            problems.push(format!(
+                "bank source object {object_identity_id} generated ingestion item is not owned by its generated ingestion envelope"
+            ));
+        }
+    }
+    Ok(problems)
+}
+
 async fn load_bank_evidence(
     workspace_id: Uuid,
     root_batch_id: Uuid,
@@ -4680,7 +6043,17 @@ async fn load_bank_evidence(
                  AND identities.root_batch_id = {root_batch_id}
                  AND links.link_kind = 'ownership'
                  AND links.target_type = 'ingestion_item'
+                 AND links.link_role = 'primary'
                  AND links.assertion_state = 'linked'
+                 AND links.link_version = (
+                     SELECT max(latest.link_version)
+                     FROM migration_target_links latest
+                     WHERE latest.workspace_id = links.workspace_id
+                       AND latest.object_identity_id = links.object_identity_id
+                       AND latest.link_kind = links.link_kind
+                       AND latest.target_type = links.target_type
+                       AND latest.link_role = links.link_role
+                 )
                  AND links.ingestion_item_id = items.id
            )"
     )
@@ -4712,7 +6085,17 @@ async fn load_bank_evidence(
            AND identities.root_batch_id = {root_batch_id}
            AND links.link_kind = 'ownership'
            AND links.target_type = 'ingestion_item'
+           AND links.link_role = 'primary'
            AND links.assertion_state = 'linked'
+           AND links.link_version = (
+               SELECT max(latest.link_version)
+               FROM migration_target_links latest
+               WHERE latest.workspace_id = links.workspace_id
+                 AND latest.object_identity_id = links.object_identity_id
+                 AND latest.link_kind = links.link_kind
+                 AND latest.target_type = links.target_type
+                 AND latest.link_role = links.link_role
+           )
          ORDER BY links.object_identity_id ASC, links.link_version DESC, links.id ASC"
     )
     .select_as()
@@ -4731,6 +6114,7 @@ async fn load_bank_evidence(
             .or_insert_with(BankAmounts::zero)
             .add(&row.amount, &row.direction);
     }
+    problems.extend(validate_bank_object_item_lineage(workspace_id, root_batch_id, rows, oracle).await?);
     Ok((expected, actual, problems, expected_usage))
 }
 
@@ -5113,6 +6497,29 @@ async fn compute_post_commit(workspace_id: Uuid, batch: &BatchRow, kind: Verific
         }
     }
 
+    if let Some(expected) = expected_journals.as_ref() {
+        match validate_committed_journal_effects(workspace_id, batch.root_batch_id, expected).await {
+            Ok(problems) => {
+                for problem in problems {
+                    exception_specs.push(ExceptionSpec::critical(
+                        "journal_effect_oracle_mismatch",
+                        problem,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            Err(error) => exception_specs.push(ExceptionSpec::critical(
+                "journal_effect_oracle_load_failed",
+                format!("committed journal effects could not be compared against the immutable oracle: {error}"),
+                None,
+                None,
+                None,
+            )),
+        }
+    }
+
     if let Some(oracle) = oracle.as_ref() {
         match load_bank_evidence(workspace_id, batch.root_batch_id, &rows, oracle).await {
             Ok((expected_bank, actual_bank, problems, expected_usage)) => {
@@ -5343,6 +6750,60 @@ fn push_comparison_control(
     }
 }
 
+fn month_period_containing(date: Date) -> (Date, Date) {
+    let start = Date::new(date.year(), date.month(), 1).unwrap_or(date);
+    let end = Date::new(date.year(), date.month(), start.days_in_month()).unwrap_or(date);
+    (start, end)
+}
+
+const MAX_CONTINUOUS_CONTROL_MONTHS: i64 = 1200;
+
+fn continuous_month_starts(first: Date, last: Date) -> Option<Vec<Date>> {
+    let first_index = i64::from(first.year()) * 12 + i64::from(first.month()) - 1;
+    let last_index = i64::from(last.year()) * 12 + i64::from(last.month()) - 1;
+    if last_index < first_index {
+        return Some(Vec::new());
+    }
+    let month_count = last_index - first_index + 1;
+    if month_count > MAX_CONTINUOUS_CONTROL_MONTHS {
+        return None;
+    }
+    let mut periods = Vec::with_capacity(month_count as usize);
+    for month_index in first_index..=last_index {
+        let year = month_index.div_euclid(12);
+        let month = month_index.rem_euclid(12) + 1;
+        periods.push(Date::new(i16::try_from(year).ok()?, month as i8, 1).ok()?);
+    }
+    Some(periods)
+}
+
+fn cumulative_amounts_by_account(
+    movements: &BTreeMap<(Date, Uuid), Amounts>,
+    through_period_start: Date,
+) -> BTreeMap<Uuid, Amounts> {
+    let mut cumulative = BTreeMap::<Uuid, Amounts>::new();
+    for ((period_start, account_id), amounts) in movements {
+        if *period_start <= through_period_start {
+            cumulative
+                .entry(*account_id)
+                .or_insert_with(Amounts::zero)
+                .add(&amounts.debit, &amounts.credit);
+        }
+    }
+    cumulative
+}
+
+fn movement_amounts_by_account(
+    movements: &BTreeMap<(Date, Uuid), Amounts>,
+    period_start: Date,
+) -> BTreeMap<Uuid, Amounts> {
+    movements
+        .iter()
+        .filter(|((movement_period, _), _)| *movement_period == period_start)
+        .map(|((_, account_id), amounts)| (*account_id, amounts.clone()))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compare_journal_controls(
     expected: &[ExpectedJournal],
@@ -5485,137 +6946,214 @@ fn compare_journal_controls(
         );
     }
 
-    let account_ids = expected_by_account
-        .keys()
-        .chain(actual.posted_by_account.keys())
-        .copied()
-        .collect::<BTreeSet<_>>();
-    for account_id in account_ids {
-        let expected_amounts = expected_by_account
-            .get(&account_id)
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
-        let actual_amounts = actual
-            .posted_by_account
-            .get(&account_id)
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
-        let account_number = accounts
-            .get(&account_id)
-            .map(|account| account.account_number.clone())
-            .unwrap_or_else(|| account_id.to_string());
-        let control = ControlSpec::compared(
-            "trial_balance",
-            "account",
-            account_id.to_string(),
-            "net_debit",
-            period,
-            Some(batch.functional_currency.clone()),
-            Some(expected_amounts.net_debit()),
-            Some(actual_amounts.net_debit()),
-            None,
-            None,
-            json!({
-                "account_number": account_number,
-                "expected_debit": decimal_string(&expected_amounts.debit),
-                "expected_credit": decimal_string(&expected_amounts.credit),
-                "actual_debit": decimal_string(&actual_amounts.debit),
-                "actual_credit": decimal_string(&actual_amounts.credit),
-            }),
-        );
-        push_comparison_control(
-            control_specs,
-            exception_specs,
-            control,
-            "trial_balance_account_mismatch",
-            format!("trial balance for account {account_number} differs from independently recomputed source evidence"),
-        );
-    }
-
-    let mut expected_foreign_by_account_currency = BTreeMap::<(Uuid, String), Amounts>::new();
+    let mut expected_movements = BTreeMap::<(Date, Uuid), Amounts>::new();
+    let mut expected_foreign_movements = BTreeMap::<(Date, Uuid, String), Amounts>::new();
     for journal in expected {
         if journal.state == PlannedState::Voided {
             continue;
         }
+        let (period_start, _) = month_period_containing(journal.entry_date);
         for line in &journal.lines {
-            expected_foreign_by_account_currency
-                .entry((line.account_id, journal.currency_code.clone()))
+            expected_movements
+                .entry((period_start, line.account_id))
+                .or_insert_with(Amounts::zero)
+                .add(&line.debit, &line.credit);
+            expected_foreign_movements
+                .entry((period_start, line.account_id, journal.currency_code.clone()))
                 .or_insert_with(Amounts::zero)
                 .add(&line.foreign_debit, &line.foreign_credit);
         }
     }
-    let mut actual_foreign_by_account_currency = BTreeMap::<(Uuid, String), Amounts>::new();
+    let mut actual_movements = BTreeMap::<(Date, Uuid), Amounts>::new();
+    let mut actual_foreign_movements = BTreeMap::<(Date, Uuid, String), Amounts>::new();
     for line in &actual.lines {
         if line.status != "posted" {
             continue;
         }
-        actual_foreign_by_account_currency
-            .entry((line.account_id, line.currency_code.clone()))
+        let (period_start, _) = month_period_containing(line.entry_date);
+        actual_movements
+            .entry((period_start, line.account_id))
+            .or_insert_with(Amounts::zero)
+            .add(&line.debit, &line.credit);
+        actual_foreign_movements
+            .entry((period_start, line.account_id, line.currency_code.clone()))
             .or_insert_with(Amounts::zero)
             .add(&line.foreign_debit, &line.foreign_credit);
     }
-    let foreign_keys = expected_foreign_by_account_currency
-        .keys()
-        .chain(actual_foreign_by_account_currency.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    for (account_id, currency_code) in foreign_keys {
-        if currency_code == batch.functional_currency {
-            continue;
-        }
-        let expected_amounts = expected_foreign_by_account_currency
-            .get(&(account_id, currency_code.clone()))
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
-        let actual_amounts = actual_foreign_by_account_currency
-            .get(&(account_id, currency_code.clone()))
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
-        let account_number = accounts
-            .get(&account_id)
-            .map(|account| account.account_number.clone())
-            .unwrap_or_else(|| account_id.to_string());
-        let subject_key = format!("{account_id}:{currency_code}");
-        let control = ControlSpec::compared(
-            "trial_balance",
-            "account",
-            subject_key,
-            "net_debit",
-            period,
-            Some(currency_code.clone()),
-            Some(expected_amounts.net_debit()),
-            Some(actual_amounts.net_debit()),
-            None,
-            None,
-            json!({
-                "account_number": account_number,
-                "basis": "transaction_currency_exact_scale8_net_debit",
-                "expected_debit": decimal_string(&expected_amounts.debit),
-                "expected_credit": decimal_string(&expected_amounts.credit),
-                "actual_debit": decimal_string(&actual_amounts.debit),
-                "actual_credit": decimal_string(&actual_amounts.credit),
-            }),
-        );
-        push_comparison_control(
-            control_specs,
-            exception_specs,
-            control,
-            "trial_balance_account_currency_mismatch",
-            format!(
-                "trial balance for account {account_number} in currency {currency_code} differs from independently recomputed source evidence"
-            ),
-        );
-    }
 
-    compare_statement_totals(
-        &expected_by_account,
-        &actual.posted_by_account,
-        accounts,
-        batch,
-        period,
-        control_specs,
-        exception_specs,
+    let mut month_starts = expected_movements
+        .keys()
+        .map(|(period_start, _)| *period_start)
+        .chain(actual_movements.keys().map(|(period_start, _)| *period_start))
+        .collect::<BTreeSet<_>>();
+    month_starts.extend(
+        expected_foreign_movements
+            .keys()
+            .map(|(period_start, _, _)| *period_start)
+            .chain(
+                actual_foreign_movements
+                    .keys()
+                    .map(|(period_start, _, _)| *period_start),
+            ),
     );
+    if month_starts.is_empty() {
+        let (cutoff_period_start, _) = month_period_containing(batch.cutoff_date);
+        month_starts.insert(cutoff_period_start);
+    }
+    if let (Some(first_period), Some(last_period)) = (month_starts.first().copied(), month_starts.last().copied()) {
+        let report_period_starts = match continuous_month_starts(first_period, last_period) {
+            Some(periods) => periods,
+            None => {
+                exception_specs.push(ExceptionSpec::critical(
+                    "report_period_partition_unresolved",
+                    format!(
+                        "calendar-period report controls span more than {MAX_CONTINUOUS_CONTROL_MONTHS} months and cannot be materialized truthfully"
+                    ),
+                    None,
+                    None,
+                    None,
+                ));
+                month_starts.iter().copied().collect()
+            }
+        };
+        for period_start in report_period_starts {
+            let month_period = month_period_containing(period_start);
+            let control_period = (Some(month_period.0), Some(month_period.1));
+            let expected_cumulative = cumulative_amounts_by_account(&expected_movements, period_start);
+            let actual_cumulative = cumulative_amounts_by_account(&actual_movements, period_start);
+            let account_ids = expected_cumulative
+                .keys()
+                .chain(actual_cumulative.keys())
+                .copied()
+                .collect::<BTreeSet<_>>();
+            for account_id in account_ids {
+                let expected_amounts = expected_cumulative
+                    .get(&account_id)
+                    .cloned()
+                    .unwrap_or_else(Amounts::zero);
+                let actual_amounts = actual_cumulative
+                    .get(&account_id)
+                    .cloned()
+                    .unwrap_or_else(Amounts::zero);
+                let account_number = accounts
+                    .get(&account_id)
+                    .map(|account| account.account_number.clone())
+                    .unwrap_or_else(|| account_id.to_string());
+                let control = ControlSpec::compared(
+                    "trial_balance",
+                    "account",
+                    account_id.to_string(),
+                    "net_debit",
+                    control_period,
+                    Some(batch.functional_currency.clone()),
+                    Some(expected_amounts.net_debit()),
+                    Some(actual_amounts.net_debit()),
+                    None,
+                    None,
+                    json!({
+                        "account_number": account_number,
+                        "basis": "cumulative_trial_balance_as_of_calendar_month_end_exact_scale8",
+                        "expected_debit": decimal_string(&expected_amounts.debit),
+                        "expected_credit": decimal_string(&expected_amounts.credit),
+                        "actual_debit": decimal_string(&actual_amounts.debit),
+                        "actual_credit": decimal_string(&actual_amounts.credit),
+                    }),
+                );
+                push_comparison_control(
+                    control_specs,
+                    exception_specs,
+                    control,
+                    "trial_balance_account_mismatch",
+                    format!(
+                        "trial balance for account {account_number} in calendar period {}..{} differs from independently recomputed source evidence",
+                        month_period.0, month_period.1
+                    ),
+                );
+            }
+
+            let cumulative_foreign = |movements: &BTreeMap<(Date, Uuid, String), Amounts>| {
+                let mut cumulative = BTreeMap::<(Uuid, String), Amounts>::new();
+                for ((movement_period, account_id, currency_code), amounts) in movements {
+                    if *movement_period <= period_start {
+                        cumulative
+                            .entry((*account_id, currency_code.clone()))
+                            .or_insert_with(Amounts::zero)
+                            .add(&amounts.debit, &amounts.credit);
+                    }
+                }
+                cumulative
+            };
+            let expected_foreign_cumulative = cumulative_foreign(&expected_foreign_movements);
+            let actual_foreign_cumulative = cumulative_foreign(&actual_foreign_movements);
+            let foreign_keys = expected_foreign_cumulative
+                .keys()
+                .chain(actual_foreign_cumulative.keys())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            for (account_id, currency_code) in foreign_keys {
+                if currency_code == batch.functional_currency {
+                    continue;
+                }
+                let expected_amounts = expected_foreign_cumulative
+                    .get(&(account_id, currency_code.clone()))
+                    .cloned()
+                    .unwrap_or_else(Amounts::zero);
+                let actual_amounts = actual_foreign_cumulative
+                    .get(&(account_id, currency_code.clone()))
+                    .cloned()
+                    .unwrap_or_else(Amounts::zero);
+                let account_number = accounts
+                    .get(&account_id)
+                    .map(|account| account.account_number.clone())
+                    .unwrap_or_else(|| account_id.to_string());
+                let subject_key = format!("{account_id}:{currency_code}");
+                let control = ControlSpec::compared(
+                    "trial_balance",
+                    "account",
+                    subject_key,
+                    "net_debit",
+                    control_period,
+                    Some(currency_code.clone()),
+                    Some(expected_amounts.net_debit()),
+                    Some(actual_amounts.net_debit()),
+                    None,
+                    None,
+                    json!({
+                        "account_number": account_number,
+                        "basis": "cumulative_transaction_currency_trial_balance_as_of_calendar_month_end_exact_scale8",
+                        "expected_debit": decimal_string(&expected_amounts.debit),
+                        "expected_credit": decimal_string(&expected_amounts.credit),
+                        "actual_debit": decimal_string(&actual_amounts.debit),
+                        "actual_credit": decimal_string(&actual_amounts.credit),
+                    }),
+                );
+                push_comparison_control(
+                    control_specs,
+                    exception_specs,
+                    control,
+                    "trial_balance_account_currency_mismatch",
+                    format!(
+                        "trial balance for account {account_number} in currency {currency_code} and calendar period {}..{} differs from independently recomputed source evidence",
+                        month_period.0, month_period.1
+                    ),
+                );
+            }
+
+            compare_statement_totals(
+                &expected_cumulative,
+                &actual_cumulative,
+                &movement_amounts_by_account(&expected_movements, period_start),
+                &movement_amounts_by_account(&actual_movements, period_start),
+                &expected_cumulative,
+                &actual_cumulative,
+                accounts,
+                batch,
+                control_period,
+                control_specs,
+                exception_specs,
+            );
+        }
+    }
 
     // Preserve tax expectations on the journal computation for the tax-control comparison by
     // encoding them in a batch-level comparison detail row. Detailed tax rows are compared separately
@@ -5623,18 +7161,27 @@ fn compare_journal_controls(
     let _ = expected_tax;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_statement_totals(
-    expected_by_account: &BTreeMap<Uuid, Amounts>,
-    actual_by_account: &BTreeMap<Uuid, Amounts>,
+    expected_balance_by_account: &BTreeMap<Uuid, Amounts>,
+    actual_balance_by_account: &BTreeMap<Uuid, Amounts>,
+    expected_pnl_by_account: &BTreeMap<Uuid, Amounts>,
+    actual_pnl_by_account: &BTreeMap<Uuid, Amounts>,
+    expected_cumulative_pnl_by_account: &BTreeMap<Uuid, Amounts>,
+    actual_cumulative_pnl_by_account: &BTreeMap<Uuid, Amounts>,
     accounts: &BTreeMap<Uuid, AccountInfoRow>,
     batch: &BatchRow,
     period: (Option<Date>, Option<Date>),
     control_specs: &mut Vec<ControlSpec>,
     exception_specs: &mut Vec<ExceptionSpec>,
 ) {
-    let account_ids = expected_by_account
+    let account_ids = expected_balance_by_account
         .keys()
-        .chain(actual_by_account.keys())
+        .chain(actual_balance_by_account.keys())
+        .chain(expected_pnl_by_account.keys())
+        .chain(actual_pnl_by_account.keys())
+        .chain(expected_cumulative_pnl_by_account.keys())
+        .chain(actual_cumulative_pnl_by_account.keys())
         .copied()
         .collect::<BTreeSet<_>>();
     let buckets = [
@@ -5653,49 +7200,54 @@ fn compare_statement_totals(
         .map(|bucket| (bucket.to_string(), Decimal::from(0_i64)))
         .collect::<BTreeMap<_, _>>();
     let mut actual_totals = expected_totals.clone();
+    let get = |values: &BTreeMap<Uuid, Amounts>, account_id: Uuid| {
+        values.get(&account_id).cloned().unwrap_or_else(Amounts::zero)
+    };
     for account_id in account_ids {
         let Some(account) = accounts.get(&account_id) else {
             continue;
         };
-        let expected = expected_by_account
-            .get(&account_id)
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
-        let actual = actual_by_account
-            .get(&account_id)
-            .cloned()
-            .unwrap_or_else(Amounts::zero);
+        let expected_balance = get(expected_balance_by_account, account_id);
+        let actual_balance = get(actual_balance_by_account, account_id);
+        let expected_pnl = get(expected_pnl_by_account, account_id);
+        let actual_pnl = get(actual_pnl_by_account, account_id);
+        let expected_cumulative_pnl = get(expected_cumulative_pnl_by_account, account_id);
+        let actual_cumulative_pnl = get(actual_cumulative_pnl_by_account, account_id);
         let add = |totals: &mut BTreeMap<String, Decimal>, bucket: &str, amount: Decimal| {
             let entry = totals.get_mut(bucket).expect("statement bucket initialized");
             *entry = (entry.clone() + amount).round(MONEY_SCALE);
         };
         match account.account_type.as_str() {
             "asset" => {
-                add(&mut expected_totals, "balance_sheet:assets", expected.net_debit());
-                add(&mut actual_totals, "balance_sheet:assets", actual.net_debit());
+                add(
+                    &mut expected_totals,
+                    "balance_sheet:assets",
+                    expected_balance.net_debit(),
+                );
+                add(&mut actual_totals, "balance_sheet:assets", actual_balance.net_debit());
             }
             "liability" => {
                 add(
                     &mut expected_totals,
                     "balance_sheet:liabilities",
-                    expected.normal_signed("credit"),
+                    expected_balance.normal_signed("credit"),
                 );
                 add(
                     &mut actual_totals,
                     "balance_sheet:liabilities",
-                    actual.normal_signed("credit"),
+                    actual_balance.normal_signed("credit"),
                 );
             }
             "equity" => {
                 add(
                     &mut expected_totals,
                     "balance_sheet:equity_accounts",
-                    expected.normal_signed("credit"),
+                    expected_balance.normal_signed("credit"),
                 );
                 add(
                     &mut actual_totals,
                     "balance_sheet:equity_accounts",
-                    actual.normal_signed("credit"),
+                    actual_balance.normal_signed("credit"),
                 );
             }
             "revenue" | "cost_of_revenue" | "expense" | "other_income" | "other_expense" => {
@@ -5706,21 +7258,25 @@ fn compare_statement_totals(
                     "other_income" => "profit_and_loss:other_income",
                     _ => "profit_and_loss:other_expenses",
                 };
-                let expected_signed = expected.normal_signed(&account.normal_balance);
-                let actual_signed = actual.normal_signed(&account.normal_balance);
-                add(&mut expected_totals, bucket, expected_signed);
-                add(&mut actual_totals, bucket, actual_signed);
-                // Balance Sheet current earnings is credit-minus-debit for every income/expense
-                // account, independent of the account's displayed normal balance.
+                add(
+                    &mut expected_totals,
+                    bucket,
+                    expected_pnl.normal_signed(&account.normal_balance),
+                );
+                add(
+                    &mut actual_totals,
+                    bucket,
+                    actual_pnl.normal_signed(&account.normal_balance),
+                );
                 add(
                     &mut expected_totals,
                     "balance_sheet:current_earnings",
-                    (expected.credit - expected.debit).round(MONEY_SCALE),
+                    (expected_cumulative_pnl.credit - expected_cumulative_pnl.debit).round(MONEY_SCALE),
                 );
                 add(
                     &mut actual_totals,
                     "balance_sheet:current_earnings",
-                    (actual.credit - actual.debit).round(MONEY_SCALE),
+                    (actual_cumulative_pnl.credit - actual_cumulative_pnl.debit).round(MONEY_SCALE),
                 );
             }
             _ => {}
@@ -5747,7 +7303,14 @@ fn compare_statement_totals(
             Some(actual_value),
             None,
             None,
-            json!({"statement_bucket": bucket}),
+            json!({
+                "statement_bucket": bucket,
+                "basis": if report_kind == "balance_sheet" {
+                    "cumulative_as_of_calendar_month_end_exact_scale8"
+                } else {
+                    "calendar_month_movement_exact_scale8"
+                },
+            }),
         );
         push_comparison_control(
             control_specs,

@@ -3319,6 +3319,85 @@ async fn precommit_validation_surfaces_critical_mapping_exceptions_and_retries_a
 }
 
 #[laravel::test]
+async fn postcommit_verification_partitions_report_controls_by_calendar_period(
+    app: Application,
+) -> laravel::Result<()> {
+    let journal_csv = concat!(
+        "date,transaction_type,transaction_id,memo,account,debit,credit,vendor,tax_code,class,location,status,reversal_of\n",
+        "2026-11-01,Journal,T-PERIOD,November sale,Cash on Hand,12.34000000,,Supplier Co,VAT12,Operations,Manila,posted,\n",
+        "2026-11-01,Journal,T-PERIOD,November sale,Sales Revenue - Vatable,,12.34000000,,,,,posted,\n"
+    );
+    let (workspace_id, user, batch_id) =
+        import_generate_and_approve(&app, "verify-period-partition", journal_csv).await?;
+    let precommit = validate_precommit(workspace_id, batch_id, &user).await?;
+    assert_eq!(precommit.overall_result, "passed");
+    transition_batch(workspace_id, batch_id, "committing").await?;
+    apply_reference_data(workspace_id, batch_id, &user).await?;
+    commit(workspace_id, batch_id, &user).await?;
+
+    let header_id: Uuid =
+        db::query!("SELECT id FROM journal_headers WHERE workspace_id = {workspace_id} ORDER BY entry_number LIMIT 1")
+            .scalar()
+            .await?
+            .expect("migration journal header");
+    db::query!("SET session_replication_role = replica").statement().await?;
+    db::query!(
+        "UPDATE journal_headers SET entry_date = '2026-12-01'
+         WHERE workspace_id = {workspace_id} AND id = {header_id}"
+    )
+    .statement()
+    .await?;
+    db::query!("SET session_replication_role = origin").statement().await?;
+    transition_batch(workspace_id, batch_id, "committed").await?;
+
+    let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
+    assert_ne!(verification.overall_result, "passed");
+    assert_ne!(verification.batch_status, "verified");
+    let exact_date_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND reason_code = 'journal_effect_oracle_mismatch'
+           AND owner_explanation LIKE '%entry_date expected%'"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert!(
+        exact_date_exceptions > 0,
+        "entry-date drift must fail exact journal object-to-header lineage binding"
+    );
+    let periods: Vec<(String, String, i64)> = db::query!(
+        "SELECT period_start::text, result, COUNT(*)::bigint
+         FROM migration_control_totals
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {verification.verification_report_id}
+           AND report_kind IN ('trial_balance', 'balance_sheet', 'profit_and_loss')
+         GROUP BY period_start::text, result
+         ORDER BY period_start::text, result"
+    )
+    .select_as()
+    .await?;
+    let november_diffs = periods
+        .iter()
+        .filter(|(period, result, _)| period.starts_with("2026-11-01") && result == "documented_difference")
+        .count();
+    let december_rows = periods
+        .iter()
+        .filter(|(period, _, _)| period.starts_with("2026-12-01"))
+        .count();
+    assert!(
+        november_diffs > 0,
+        "cross-period entry-date drift must surface in November partitioned controls: {periods:?}"
+    );
+    assert!(
+        december_rows > 0,
+        "actual December effects must create a distinct December control partition: {periods:?}"
+    );
+    Ok(())
+}
+
+#[laravel::test]
 async fn postcommit_verification_compares_exact_scale8_controls_and_replays_truthfully(
     app: Application,
 ) -> laravel::Result<()> {

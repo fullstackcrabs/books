@@ -2463,19 +2463,19 @@ struct LineageOutcome {
 }
 
 #[derive(db::FromRow)]
-struct JournalHeaderSnapshot {
-    entry_number: String,
-    entry_date: Date,
-    transaction_type: String,
-    status: String,
-    description: String,
-    reference: Option<String>,
-    currency_code: String,
-    party_id: Option<Uuid>,
-    reverses_journal_id: Option<Uuid>,
-    reversed_by_journal_id: Option<Uuid>,
-    amendment_reason: Option<String>,
-    source: String,
+pub(crate) struct JournalHeaderSnapshot {
+    pub(crate) entry_number: String,
+    pub(crate) entry_date: Date,
+    pub(crate) transaction_type: String,
+    pub(crate) status: String,
+    pub(crate) description: String,
+    pub(crate) reference: Option<String>,
+    pub(crate) currency_code: String,
+    pub(crate) party_id: Option<Uuid>,
+    pub(crate) reverses_journal_id: Option<Uuid>,
+    pub(crate) reversed_by_journal_id: Option<Uuid>,
+    pub(crate) amendment_reason: Option<String>,
+    pub(crate) source: String,
 }
 
 async fn load_header_snapshot(workspace_id: Uuid, journal_header_id: Uuid) -> laravel::Result<JournalHeaderSnapshot> {
@@ -2490,7 +2490,7 @@ async fn load_header_snapshot(workspace_id: Uuid, journal_header_id: Uuid) -> la
     .ok_or_else(|| laravel::Error::msg("migration journal header disappeared inside its transaction"))
 }
 
-fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
+pub(crate) fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
     dependency_input_sha256(&json!({
         "amendment_reason": header.amendment_reason,
         "currency_code": header.currency_code,
@@ -2507,24 +2507,60 @@ fn journal_header_target_hash(header: &JournalHeaderSnapshot) -> String {
     }))
 }
 
+pub(crate) struct JournalLineTargetEvidence {
+    pub(crate) account_id: Uuid,
+    pub(crate) credit: Decimal,
+    pub(crate) currency_code: String,
+    pub(crate) debit: Decimal,
+    pub(crate) description: Option<String>,
+    pub(crate) dimension_id: Option<Uuid>,
+    pub(crate) exchange_rate: Decimal,
+    pub(crate) foreign_credit: Decimal,
+    pub(crate) foreign_debit: Decimal,
+    pub(crate) journal_header_id: Uuid,
+    pub(crate) line_number: i32,
+    pub(crate) location_dimension_id: Option<Uuid>,
+    pub(crate) party_id: Option<Uuid>,
+    pub(crate) tax_code_id: Option<Uuid>,
+}
+
+pub(crate) fn journal_line_target_hash_evidence(evidence: &JournalLineTargetEvidence) -> String {
+    dependency_input_sha256(&json!({
+        "account_id": evidence.account_id,
+        "credit": decimal_key(&evidence.credit),
+        "currency_code": evidence.currency_code,
+        "debit": decimal_key(&evidence.debit),
+        "description": evidence.description,
+        "dimension_id": evidence.dimension_id,
+        "exchange_rate": decimal_key(&evidence.exchange_rate),
+        "foreign_credit": decimal_key(&evidence.foreign_credit),
+        "foreign_debit": decimal_key(&evidence.foreign_debit),
+        "journal_header_id": evidence.journal_header_id,
+        "line_number": evidence.line_number,
+        "location_dimension_id": evidence.location_dimension_id,
+        "party_id": evidence.party_id,
+        "tax_code_id": evidence.tax_code_id,
+    }))
+}
+
 fn journal_line_target_hash(line: &CommittedLine) -> String {
     let model = &line.journal_line;
-    dependency_input_sha256(&json!({
-        "account_id": model.account_id,
-        "credit": decimal_key(&model.credit),
-        "currency_code": model.currency_code,
-        "debit": decimal_key(&model.debit),
-        "description": model.description,
-        "dimension_id": model.dimension_id,
-        "exchange_rate": decimal_key(&model.exchange_rate),
-        "foreign_credit": decimal_key(&model.foreign_credit),
-        "foreign_debit": decimal_key(&model.foreign_debit),
-        "journal_header_id": model.journal_header_id,
-        "line_number": model.line_number,
-        "location_dimension_id": line.location_dimension_id,
-        "party_id": model.party_id,
-        "tax_code_id": model.tax_code_id,
-    }))
+    journal_line_target_hash_evidence(&JournalLineTargetEvidence {
+        account_id: model.account_id,
+        credit: model.credit.clone(),
+        currency_code: model.currency_code.clone(),
+        debit: model.debit.clone(),
+        description: model.description.clone(),
+        dimension_id: model.dimension_id,
+        exchange_rate: model.exchange_rate.clone(),
+        foreign_credit: model.foreign_credit.clone(),
+        foreign_debit: model.foreign_debit.clone(),
+        journal_header_id: model.journal_header_id,
+        line_number: model.line_number,
+        location_dimension_id: line.location_dimension_id,
+        party_id: model.party_id,
+        tax_code_id: model.tax_code_id,
+    })
 }
 
 async fn write_target_lineage(

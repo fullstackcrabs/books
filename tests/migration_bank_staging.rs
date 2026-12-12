@@ -20,7 +20,6 @@ use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 
 type VerificationControlRow = (String, String, Option<String>, Option<i64>, Option<i64>);
-type BankVerificationControlRow = (String, String, String, Option<String>, Option<String>);
 
 type StagedItemRow = (
     String,
@@ -1348,12 +1347,12 @@ async fn postcommit_verification_matches_exact_bank_counts_and_scale8_flow_total
 }
 
 #[laravel::test]
-async fn documented_bank_difference_requires_exact_acceptance_before_verified(app: Application) -> laravel::Result<()> {
+async fn bank_effect_drift_fails_closed_instead_of_becoming_acceptable_difference(
+    app: Application,
+) -> laravel::Result<()> {
     let (workspace_id, user, batch_id) =
         prepare_verification_batch(&app, "verify-bank-diff", accounts_csv(), bank_csv(), &["10100"]).await?;
 
-    // The batch is already committing through the shared fixture. Reference data is applied there;
-    // stage bank rows before deliberately perturbing the mutable review-row amount.
     let staged = stage(workspace_id, batch_id, &user).await?;
     assert_eq!(staged.item_count, 2);
     let item_id = staged.outcomes[0].item_id;
@@ -1367,8 +1366,8 @@ async fn documented_bank_difference_requires_exact_acceptance_before_verified(ap
     transition_batch(workspace_id, batch_id, "committed").await?;
 
     let verification = verify_postcommit(workspace_id, batch_id, &user).await?;
-    assert_eq!(verification.overall_result, "documented_difference");
-    assert_eq!(verification.batch_status, "verifying");
+    assert_eq!(verification.overall_result, "failed");
+    assert_eq!(verification.batch_status, "remediation_required");
     assert!(verification.critical_count > 0);
     let diff_controls: i64 = db::query!(
         "SELECT COUNT(*)::bigint FROM migration_control_totals
@@ -1380,60 +1379,24 @@ async fn documented_bank_difference_requires_exact_acceptance_before_verified(ap
     .scalar()
     .await?
     .unwrap_or(0);
-    let bank_rows: Vec<BankVerificationControlRow> = db::query!(
-        "SELECT report_kind, measure, result, expected_value::text, actual_value::text
-         FROM migration_control_totals
-         WHERE workspace_id = {workspace_id}
-           AND verification_report_id = {verification.verification_report_id}
-           AND report_kind IN ('bank_transaction_count', 'cash_bank_balance')
-         ORDER BY report_kind, subject_key, measure"
-    )
-    .select_as()
-    .await?;
     assert!(
         diff_controls >= 2,
-        "inflow and outflow amount drift must surface explicitly in bank controls: {bank_rows:?}"
+        "inflow and outflow amount drift must still surface explicitly in aggregate bank controls"
     );
-    let diff_control_ids: Vec<Uuid> = db::query!(
-        "SELECT id FROM migration_control_totals
+    let exact_lineage_exceptions: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
          WHERE workspace_id = {workspace_id}
            AND verification_report_id = {verification.verification_report_id}
-           AND result = 'documented_difference'
-         ORDER BY report_kind, subject_key, measure, id"
+           AND reason_code = 'bank_lineage_unresolved'
+           AND owner_explanation LIKE '%amount expected exact scale-8%'"
     )
-    .select_as()
-    .await?;
-    assert!(diff_control_ids.len() >= 2);
-
-    let replay = verify_postcommit(workspace_id, batch_id, &user).await?;
-    assert!(replay.idempotent_replay);
-    assert_eq!(replay.batch_status, "verifying");
-
-    let first_control_id = diff_control_ids[0];
-    let partial_acceptance = with_workspace_context(
-        workspace_id,
-        Some(user.id as i64),
-        WorkspaceRole::Owner,
-        async move |_ctx| {
-            MigrationVerificationService::accept_documented_difference(VerificationAcceptanceInput {
-                workspace_id,
-                verification_report_id: verification.verification_report_id,
-                actor_user_id: user.id as i64,
-                reason: "Reviewer-test inflow drift is documented first; the remaining outflow drift still requires explicit acceptance.".to_string(),
-                corrective_fallback_expectation: Some("Correct the mutable staging rows or create a corrective remediation batch before commit.".to_string()),
-                acceptance_scope: Some(json!({
-                    "control_total_ids": [first_control_id],
-                })),
-            })
-            .await
-        },
-    )
-    .await?;
-    assert_eq!(
-        partial_acceptance.batch_status, "verifying",
-        "partial acceptance must not verify a report while other documented differences remain open"
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert!(
+        exact_lineage_exceptions >= 2,
+        "each mutated ingestion item must fail exact object-to-item lineage binding"
     );
-    assert!(!partial_acceptance.idempotent_replay);
 
     let acceptance = with_workspace_context(
         workspace_id,
@@ -1444,11 +1407,174 @@ async fn documented_bank_difference_requires_exact_acceptance_before_verified(ap
                 workspace_id,
                 verification_report_id: verification.verification_report_id,
                 actor_user_id: user.id as i64,
-                reason: "Reviewer-test bank staging amount was deliberately perturbed after migration; source-of-truth discrepancy is documented for corrective review.".to_string(),
-                corrective_fallback_expectation: Some("Correct the mutable staging row or create a corrective remediation batch before commit.".to_string()),
-                acceptance_scope: Some(json!({
-                    "scope": "entire_exact_report",
-                })),
+                reason: "Exact object-to-item lineage corruption must not be acceptable as a documented difference."
+                    .to_string(),
+                corrective_fallback_expectation: Some(
+                    "Correct through an explicit corrective remediation batch.".to_string(),
+                ),
+                acceptance_scope: Some(json!({"scope": "entire_exact_report"})),
+            })
+            .await
+        },
+    )
+    .await;
+    assert!(
+        acceptance.is_err(),
+        "exact lineage corruption produces a failed report, not an acceptable documented-difference report"
+    );
+    let final_status: String =
+        db::query!("SELECT status FROM migration_batches WHERE workspace_id = {workspace_id} AND id = {batch_id}")
+            .scalar()
+            .await?
+            .expect("batch status");
+    assert_eq!(final_status, "remediation_required");
+    Ok(())
+}
+
+#[laravel::test]
+async fn documented_difference_acceptance_remains_exact_scoped_replayable_and_status_truthful(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user, batch_id) =
+        prepare_verification_batch(&app, "verify-bank-acceptance", accounts_csv(), bank_csv(), &["10100"]).await?;
+    let staged = stage(workspace_id, batch_id, &user).await?;
+    assert_eq!(staged.item_count, 2);
+    transition_batch(workspace_id, batch_id, "committed").await?;
+    transition_batch(workspace_id, batch_id, "verifying").await?;
+
+    let input_snapshot = str::uuid();
+    let report_id = str::uuid();
+    let inflow_control_id = str::uuid();
+    let outflow_control_id = str::uuid();
+    let correlation_id = str::uuid();
+    let snapshot_hash = dependency_input_sha256(&json!({"acceptance_fixture": "input", "batch_id": batch_id}));
+    let report_hash = dependency_input_sha256(&json!({"acceptance_fixture": "report", "batch_id": batch_id}));
+    let inflow_control_hash = dependency_input_sha256(&json!({"acceptance_fixture": "inflow-control"}));
+    let outflow_control_hash = dependency_input_sha256(&json!({"acceptance_fixture": "outflow-control"}));
+    db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO migration_verification_input_snapshots (
+                 id, workspace_id, batch_id, canonical_inputs_json, object_chain_heads_json,
+                 mapping_decisions_json, effective_target_links_json, target_references_json,
+                 verifier_version, rule_version, schema_version, canonical_snapshot_sha256,
+                 actor_type, correlation_id
+             ) VALUES (
+                 {input_snapshot}, {workspace_id}, {batch_id}, '{{}}'::jsonb, '[]'::jsonb,
+                 '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                 'test', 'test', 'test', {snapshot_hash}, 'system', {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "INSERT INTO migration_verification_reports (
+                 id, workspace_id, batch_id, verification_type, verifier_version, rules_version,
+                 started_at, finished_at, overall_result, critical_count, blocking_count,
+                 summary_json, report_sha256, actor_type, correlation_id
+             ) VALUES (
+                 {report_id}, {workspace_id}, {batch_id}, 'post_commit_verification', 'test', 'test',
+                 now(), now(), 'documented_difference', 2, 0,
+                 '{{\"fixture\":\"documented bank differences\"}}'::jsonb, {report_hash}, 'system', {correlation_id}
+             )"
+        )
+        .insert()
+        .await?;
+        db::query!(
+            tx,
+            "INSERT INTO migration_verification_report_inputs (
+                 id, workspace_id, verification_report_id, input_snapshot_id, position
+             ) VALUES (gen_random_uuid(), {workspace_id}, {report_id}, {input_snapshot}, 1)"
+        )
+        .insert()
+        .await?;
+        for (control_id, measure, control_hash) in [
+            (inflow_control_id, "inflow_total", inflow_control_hash),
+            (outflow_control_id, "outflow_total", outflow_control_hash),
+        ] {
+            db::query!(
+                tx,
+                "INSERT INTO migration_control_totals (
+                     id, workspace_id, batch_id, verification_report_id, report_kind,
+                     currency_code, accounting_basis, expected_value, actual_value, delta_value,
+                     canonical_comparison_sha256, tolerance_policy_json, result,
+                     subject_type, subject_key, measure
+                 ) VALUES (
+                     {control_id}, {workspace_id}, {batch_id}, {report_id}, 'bank_transaction_count',
+                     'PHP', 'accrual', 100.00000000, 100.00000001, 0.00000001,
+                     {control_hash}, '{{\"policy\":\"zero_tolerance_exact_decimal\",\"scale\":8}}'::jsonb,
+                     'documented_difference', 'batch', 'batch', {measure}
+                 )"
+            )
+            .insert()
+            .await?;
+            db::query!(
+                tx,
+                "INSERT INTO migration_exceptions (
+                     id, workspace_id, batch_id, verification_report_id, control_total_id,
+                     severity, reason_code, status, owner_explanation,
+                     actor_type, correlation_id
+                 ) VALUES (
+                     gen_random_uuid(), {workspace_id}, {batch_id}, {report_id}, {control_id},
+                     'critical', 'bank_transaction_count_mismatch', 'open',
+                     'Acceptance fixture documents an exact bank control difference requiring explicit signoff.',
+                     'system', {correlation_id}
+                 )"
+            )
+            .insert()
+            .await?;
+        }
+        Ok(())
+    })
+    .await?;
+
+    let partial_acceptance = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::accept_documented_difference(VerificationAcceptanceInput {
+                workspace_id,
+                verification_report_id: report_id,
+                actor_user_id: user.id as i64,
+                reason: "Inflow difference is explicitly documented first.".to_string(),
+                corrective_fallback_expectation: Some(
+                    "Correct through an explicit corrective remediation batch.".to_string(),
+                ),
+                acceptance_scope: Some(json!({"control_total_ids": [inflow_control_id]})),
+            })
+            .await
+        },
+    )
+    .await?;
+    assert_eq!(partial_acceptance.batch_status, "verifying");
+    assert!(!partial_acceptance.idempotent_replay);
+    let open_after_partial: i64 = db::query!(
+        "SELECT COUNT(*)::bigint FROM migration_exceptions
+         WHERE workspace_id = {workspace_id}
+           AND verification_report_id = {report_id}
+           AND status IN ('open', 'acknowledged')"
+    )
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    assert_eq!(open_after_partial, 1);
+
+    let acceptance = with_workspace_context(
+        workspace_id,
+        Some(user.id as i64),
+        WorkspaceRole::Owner,
+        async move |_ctx| {
+            MigrationVerificationService::accept_documented_difference(VerificationAcceptanceInput {
+                workspace_id,
+                verification_report_id: report_id,
+                actor_user_id: user.id as i64,
+                reason: "All exact documented bank differences are accepted for corrective review.".to_string(),
+                corrective_fallback_expectation: Some(
+                    "Correct through an explicit corrective remediation batch.".to_string(),
+                ),
+                acceptance_scope: Some(json!({"scope": "entire_exact_report"})),
             })
             .await
         },
@@ -1464,13 +1590,13 @@ async fn documented_bank_difference_requires_exact_acceptance_before_verified(ap
         async move |_ctx| {
             MigrationVerificationService::accept_documented_difference(VerificationAcceptanceInput {
                 workspace_id,
-                verification_report_id: verification.verification_report_id,
+                verification_report_id: report_id,
                 actor_user_id: user.id as i64,
-                reason: "Reviewer-test bank staging amount was deliberately perturbed after migration; source-of-truth discrepancy is documented for corrective review.".to_string(),
-                corrective_fallback_expectation: Some("Correct the mutable staging row or create a corrective remediation batch before commit.".to_string()),
-                acceptance_scope: Some(json!({
-                    "scope": "entire_exact_report",
-                })),
+                reason: "All exact documented bank differences are accepted for corrective review.".to_string(),
+                corrective_fallback_expectation: Some(
+                    "Correct through an explicit corrective remediation batch.".to_string(),
+                ),
+                acceptance_scope: Some(json!({"scope": "entire_exact_report"})),
             })
             .await
         },
@@ -1478,23 +1604,10 @@ async fn documented_bank_difference_requires_exact_acceptance_before_verified(ap
     .await?;
     assert!(accepted_replay.idempotent_replay);
     assert_eq!(accepted_replay.acceptance_id, acceptance.acceptance_id);
-    let accepted_exceptions: i64 = db::query!(
-        "SELECT COUNT(*)::bigint FROM migration_exceptions
-         WHERE workspace_id = {workspace_id}
-           AND verification_report_id = {verification.verification_report_id}
-           AND status = 'accepted'"
-    )
-    .scalar()
-    .await?
-    .unwrap_or(0);
-    assert!(
-        accepted_exceptions > 0,
-        "acceptance must update exact report exception states"
-    );
     let open_exceptions: i64 = db::query!(
         "SELECT COUNT(*)::bigint FROM migration_exceptions
          WHERE workspace_id = {workspace_id}
-           AND verification_report_id = {verification.verification_report_id}
+           AND verification_report_id = {report_id}
            AND status IN ('open', 'acknowledged')"
     )
     .scalar()
