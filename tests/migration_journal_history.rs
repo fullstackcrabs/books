@@ -19,6 +19,9 @@ use laravel::time::civil::Date;
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 
+#[path = "support/external_database.rs"]
+mod external_database;
+
 async fn create_user(email: &str) -> User {
     let password = Password::from("JournalHistory!2026");
     create!(User {
@@ -48,43 +51,12 @@ async fn workspace(app: &Application, slug: &str) -> (Uuid, User) {
     (workspace_id, user)
 }
 
-async fn external_admin_execute(sql: String) -> laravel::Result<()> {
-    use laravel::db::sqlx::{AssertSqlSafe, Connection as _, Executor as _};
-
-    let base_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
-    let (prefix, _) = base_url
-        .rsplit_once('/')
-        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
-    let admin_url = format!("{prefix}/postgres");
-    let mut connection = db::sqlx::postgres::PgConnection::connect(&admin_url).await?;
-    connection.execute(db::sqlx::raw_sql(AssertSqlSafe(sql))).await?;
-    Ok(())
-}
-
-fn external_database_url(database: &str) -> laravel::Result<String> {
-    let base_url =
-        std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:postgres@127.0.0.1/laravel".into());
-    let (prefix, _) = base_url
-        .rsplit_once('/')
-        .ok_or_else(|| laravel::Error::msg("DATABASE_URL does not name a database"))?;
-    Ok(format!("{prefix}/{database}"))
-}
-
 async fn external_journal_history_app() -> laravel::Result<(Application, String)> {
-    let database = format!("journal_history_external_{}", str::uuid().simple());
-    external_admin_execute(format!("CREATE DATABASE {database}")).await?;
-    let url = external_database_url(&database)?;
-    let external_app = app::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_envs([("DATABASE_URL", url.clone()), ("ADMIN_DATABASE_URL", url)])
-        .create();
-    external_app.command("migrate").await.assert_successful();
-    Ok((external_app, database))
+    external_database::migrated_app("journal_history_external").await
 }
 
 async fn cleanup_external_journal_history_database(database: String) -> laravel::Result<()> {
-    external_admin_execute(format!("DROP DATABASE IF EXISTS {database} WITH (FORCE)")).await
+    external_database::drop_database(database).await
 }
 
 fn zip_files(files: Vec<(&str, Vec<u8>)>) -> Vec<u8> {
