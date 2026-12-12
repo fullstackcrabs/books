@@ -50,7 +50,7 @@ export function Modal({
     const [entered, setEntered] = useState(false);
 
     useScrollLock(open);
-    useFocusTrap(open, panelRef);
+    useFocusTrap(open && mounted, panelRef);
     useEscapeKey(open, onClose);
 
     useEffect(() => setMounted(true), []);

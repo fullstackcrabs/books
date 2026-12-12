@@ -8,6 +8,7 @@ import {
     ChevronRight,
     FileJson,
     FileSpreadsheet,
+    FileUp,
     FolderTree,
     Inbox,
     LayoutDashboard,
@@ -118,6 +119,13 @@ export function AppSidebar() {
 
     const workspaceItems: NavItem[] = slug
         ? [
+              {
+                  key: 'migration',
+                  label: 'QB Migration',
+                  href: workspacePath(slug, '/migration'),
+                  icon: FileUp,
+                  matchPrefix: workspacePath(slug, '/migration'),
+              },
               {
                   key: 'reference',
                   label: 'Directory & FX',

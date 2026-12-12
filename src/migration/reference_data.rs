@@ -464,9 +464,13 @@ async fn load_approved_mappings(
                 decision.decision_target_id,
                 decision.target_diff_json
          FROM migration_mapping_states state
+         -- Evidence-only successors are unsigned; application must use the latest approved
+         -- immutable version whose exact dependency evidence still matches the chain head.
          JOIN migration_mappings mapping
            ON mapping.workspace_id = state.workspace_id
-          AND mapping.id = state.current_mapping_id
+          AND mapping.root_batch_id = state.root_batch_id
+          AND mapping.subject_type = state.subject_type
+          AND mapping.subject_key = state.subject_key
          JOIN migration_mapping_decisions decision
            ON decision.workspace_id = mapping.workspace_id
           AND decision.mapping_id = mapping.id
@@ -497,6 +501,8 @@ async fn load_approved_mappings(
                  AND head.root_batch_id = mapping.root_batch_id
                  AND head.subject_type = mapping.subject_type
                  AND head.subject_key = mapping.subject_key
+                 AND head.status = 'approved'
+                 AND head.dependency_input_sha256 = mapping.dependency_input_sha256
            )
          ORDER BY CASE WHEN mapping.subject_type = 'financial_account' THEN 1 ELSE 0 END,
                   mapping.subject_type ASC,

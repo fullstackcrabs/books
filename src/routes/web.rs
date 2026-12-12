@@ -4,9 +4,9 @@ use laravel::prelude::*;
 
 use crate::http::handlers::{
     account_activity, accounts, ai_connection_tests, ai_connections, ai_defaults, ai_model_verifications, ai_models,
-    ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_imports,
-    migration_mappings, migration_reference_data, periods, proposals, reconciliations, reference, reports,
-    rule_feedback, statement_extractions, transactions, webhooks, welcome, workspaces,
+    ai_settings, auth, business_rules, ingestion, invitations, ledger_batch, ledger_transfer, migration_batches,
+    migration_imports, migration_mappings, migration_reference_data, periods, proposals, reconciliations, reference,
+    reports, rule_feedback, statement_extractions, transactions, webhooks, welcome, workspaces,
 };
 use crate::http::middleware::{enforce_json_content_contract, normalize_machine_action_json, resolve_workspace};
 
@@ -119,9 +119,16 @@ pub fn routes(route: &mut Router) {
             route
                 .post("/ingestion/uploads", ingestion::store_upload)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(25));
+            route.get("/migration", migration_batches::page);
+            route.get("/migration/batches", migration_batches::index);
+            route.get(
+                "/migration/target-snapshots/{target_type}/{target_id}",
+                migration_batches::target_snapshot,
+            );
             route
                 .post("/migration/imports", migration_imports::store)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(35));
+            route.get("/migration/batches/{batch_id}", migration_batches::show);
             route
                 .get("/migration/batches/{batch_id}/mappings", migration_mappings::index)
                 .middleware(laravel::http::middleware::LimitBody::megabytes(1));

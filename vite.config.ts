@@ -20,7 +20,7 @@ export default defineConfig({
         printWidth: 120,
         tabWidth: 4,
         singleQuote: true,
-        // Large machine-generated data artifacts keep their upstream serialization rather than being rewritten.
+        // Large machine-generated data artifacts keep their upstream form.
         ignorePatterns: [
             '**/*.md',
             'resources/views/**',

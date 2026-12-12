@@ -1519,6 +1519,74 @@ async fn reviewer_probe_create_new_rejects_unique_key_collision(app: Application
 }
 
 #[laravel::test]
+async fn collision_evidence_distinguishes_exact_raw_unique_keys_from_canonical_similarity(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "map-exact-unique-evidence").await;
+    let zip = zip_files(vec![(
+        "Accounts.csv",
+        concat!(
+            "QuickBooks Accounts Export\n",
+            "name,account_number,account_type,subtype,currency\n",
+            "Case Sensitive Source,x100,asset,cash,php\n"
+        )
+        .as_bytes()
+        .to_vec(),
+    )]);
+    let batch_id = import_bytes(workspace_id, &user, "exact-unique-evidence-import", zip).await?;
+    for (number, name, active) in [
+        ("X100", "Canonical Similarity Target", true),
+        ("x100", "Exact Raw Target", false),
+    ] {
+        let account_id = str::uuid();
+        db::query!(
+            "INSERT INTO accounts (id, workspace_id, account_number, name, account_type, normal_balance, currency_code, is_active)
+             VALUES ({account_id}, {workspace_id}, {number}, {name}, 'asset', 'debit', 'PHP', {active})"
+        )
+        .insert()
+        .await?;
+    }
+    generate(workspace_id, batch_id, user.id as i64).await?;
+
+    let candidates: Value = db::query!(
+        "SELECT current.evidence_metadata->'collision_candidates'
+         FROM migration_mappings current
+         JOIN migration_mapping_states state ON state.workspace_id = current.workspace_id
+          AND state.current_mapping_id = current.id
+         WHERE current.workspace_id = {workspace_id}
+           AND current.subject_type = 'account'
+           AND current.dependency_input_json->>'account_number' = 'x100'
+         ORDER BY current.mapping_version DESC LIMIT 1"
+    )
+    .scalar()
+    .await?
+    .expect("collision candidates evidence");
+    let rows = candidates.as_array().expect("collision candidates array");
+    let uppercase = rows
+        .iter()
+        .find(|row| {
+            row["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.starts_with("X100 · "))
+        })
+        .expect("canonical uppercase collision");
+    assert_eq!(uppercase["strong_key"].as_bool(), Some(true));
+    assert_eq!(uppercase["exact_unique_key_conflict"].as_bool(), Some(false));
+    let lowercase = rows
+        .iter()
+        .find(|row| {
+            row["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.starts_with("x100 · "))
+        })
+        .expect("exact lowercase collision");
+    assert_eq!(lowercase["strong_key"].as_bool(), Some(true));
+    assert_eq!(lowercase["exact_unique_key_conflict"].as_bool(), Some(true));
+    assert_eq!(lowercase["active"].as_bool(), Some(false));
+    Ok(())
+}
+
+#[laravel::test]
 async fn create_new_rejects_tax_and_dimension_unique_key_collisions(app: Application) -> laravel::Result<()> {
     let (workspace_id, user) = workspace(&app, "map-unique-tax-dimension").await;
     let zip = zip_files(vec![
@@ -1905,5 +1973,92 @@ async fn reviewer_probe_non_iso_currency_cannot_be_approved_for_create(app: Appl
         .await
         .expect_err("a synthesized non-ISO currency policy must not be appliable");
     assert_eq!(err.status(), laravel::http::StatusCode::UNPROCESSABLE_ENTITY);
+    Ok(())
+}
+
+#[laravel::test]
+async fn migration_batch_inventory_http_exposes_readonly_batch_source_inventory(
+    app: Application,
+) -> laravel::Result<()> {
+    let (workspace_id, user) = workspace(&app, "migration-inventory-http").await;
+    let batch_id = import_fixture(workspace_id, &user, "inventory-http-import").await?;
+
+    let unauthenticated = app
+        .get(format!("/w/migration-inventory-http/migration/batches/{batch_id}"))
+        .await;
+    unauthenticated.assert_status(401);
+
+    let response = app
+        .get(format!("/w/migration-inventory-http/migration/batches/{batch_id}"))
+        .acting_as(&user)
+        .await;
+    response.assert_status(200);
+    let body = response.json();
+    assert_eq!(body["batch"]["id"].as_str(), Some(batch_id.to_string().as_str()));
+    assert_eq!(body["batch"]["status"].as_str(), Some("mapping_review"));
+    assert_eq!(body["artifact"]["filename"].as_str(), Some("mapping-review.zip"));
+    assert_eq!(
+        body["workspace_authority"]["current_authoritative_system"].as_str(),
+        Some("quickbooks_online")
+    );
+    assert_eq!(
+        body["workspace_authority"]["migration_interaction_mode"].as_str(),
+        Some("migration_trial")
+    );
+    assert!(body["inventory"]["object_count"].as_i64().unwrap() >= 7);
+    assert!(
+        body["inventory"]["by_type"]
+            .as_array()
+            .expect("inventory by type")
+            .iter()
+            .any(|row| row["source_object_type"].as_str() == Some("account"))
+    );
+    assert!(
+        body["inventory"]["objects"]
+            .as_array()
+            .expect("inventory objects")
+            .iter()
+            .any(|row| row["source_object_type"].as_str() == Some("account"))
+    );
+
+    let list = app
+        .get("/w/migration-inventory-http/migration/batches")
+        .acting_as(&user)
+        .await;
+    list.assert_status(200);
+    assert!(
+        list.json()["batches"]
+            .as_array()
+            .expect("batch list")
+            .iter()
+            .any(|row| row["id"].as_str() == Some(batch_id.to_string().as_str()))
+    );
+
+    let account_id: Uuid =
+        db::query!("SELECT id FROM accounts WHERE workspace_id = {workspace_id} AND account_number = '10100'")
+            .scalar()
+            .await?
+            .expect("seeded collision account");
+    let target_unauthenticated = app
+        .get(format!(
+            "/w/migration-inventory-http/migration/target-snapshots/account/{account_id}"
+        ))
+        .await;
+    target_unauthenticated.assert_status(401);
+    let target = app
+        .get(format!(
+            "/w/migration-inventory-http/migration/target-snapshots/account/{account_id}"
+        ))
+        .acting_as(&user)
+        .await;
+    target.assert_status(200);
+    let target_body = target.json();
+    assert_eq!(target_body["active"].as_bool(), Some(true));
+    assert_eq!(
+        target_body["snapshot"]["id"].as_str(),
+        Some(account_id.to_string().as_str())
+    );
+    assert_eq!(target_body["snapshot"]["account_number"].as_str(), Some("10100"));
+    assert_eq!(target_body["snapshot"]["name"].as_str(), Some("Cash on Hand"));
     Ok(())
 }
